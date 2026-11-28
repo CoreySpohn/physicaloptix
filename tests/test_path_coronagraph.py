@@ -1053,6 +1053,20 @@ def test_stellar_map_rejects_finite_diameters(bare_telescope):
     assert finite.grid == point.grid
     assert finite.quantity == point.quantity
 
+    # Host admission: concrete refusals; traced values pass and keep the NaN.
+    c.require_servable(np.array([600.0, 610.0]), 0.0)
+    with pytest.raises(ValueError, match="finite stellar diameter"):
+        c.require_servable(600.0, np.array([0.0, 0.1]))
+    with pytest.raises(ValueError, match="below the shortest"):
+        c.require_servable(np.array([610.0, 570.0]), 0.0)
+
+    @eqx.filter_jit
+    def traced_check(wavelength, diameter):
+        c.require_servable(wavelength, diameter)
+        return diameter
+
+    traced_check(jnp.asarray(570.0), jnp.asarray(0.1))
+
 
 @pytest.fixture(scope="module")
 def square_telescope():

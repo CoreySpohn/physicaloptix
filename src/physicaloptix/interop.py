@@ -863,6 +863,31 @@ class PathCoronagraph(AbstractImagingCoronagraph):
                 f"active wavelength {self.low_nm:g} nm"
             )
 
+    def require_servable(self, wavelengths_nm, stellar_diameter_arcsec):
+        """Refuse a scene this path cannot serve, before any render.
+
+        Host only. A traced value is not checked and keeps the documented
+        in-graph behavior (a traced nonzero stellar diameter reads as NaN),
+        so a staged render that passes concrete values gets the refusal and a
+        jitted one is unchanged.
+
+        Args:
+            wavelengths_nm: Serving wavelengths in nanometers, any shape.
+            stellar_diameter_arcsec: Stellar angular diameter in arcseconds;
+                only zero is supported.
+
+        Raises:
+            ValueError: The concrete stellar diameter is nonzero, or a single
+                wavelength model is served below low_nm.
+        """
+        if not isinstance(stellar_diameter_arcsec, jax.core.Tracer) and np.any(
+            np.asarray(stellar_diameter_arcsec) != 0
+        ):
+            raise ValueError("finite stellar diameter requires a prepared stellar map")
+        if not isinstance(wavelengths_nm, jax.core.Tracer):
+            for wavelength_nm in np.ravel(np.asarray(wavelengths_nm)):
+                self._check_wavelength(wavelength_nm)
+
     def _psf(self, science, source, energy, grid):
         """Read a live source on its native grid or over detector footprints.
 
