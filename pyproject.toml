@@ -19,7 +19,7 @@ classifiers = [
 # scipy (scipy.special.j1) is a direct import of the round band-limited mask.
 dependencies = [
     "equinox>=0.13.2",
-    "hwoutils[jax]>=3.1.0",
+    "hwoutils[jax]>=4.0.0",
     "pyyaml>=6.0.1",
     "jax>=0.8.1",
     "jaxlib>=0.8.1",
@@ -27,7 +27,7 @@ dependencies = [
     "numpy>=2.0",
     "optixstuff>=8.0.0",
     "scipy>=1.13",
-    "yippy>=4.0.0",
+    "yippy>=5.0.0",
 ]
 
 [project.optional-dependencies]
@@ -61,7 +61,7 @@ test = [
     "astropy>=6.1",
     "hcipy>=0.7.0",
     # The jaxedith rate cross-check in test_path_coronagraph.
-    "jaxedith>=4.0.0",
+    "jaxedith>=5.0.0",
 ]
 # hwostyle is a DIRECT import of viz/train.py and viz/modes.py (cmaps.opd,
 # palette, roles), so it is declared here rather than relied on transitively
