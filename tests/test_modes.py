@@ -9,7 +9,7 @@ from conftest import TEST_FRAME
 from hwoutils.testing import ulps
 from optixstuff.grids import PixelGrid
 
-from physicaloptix.apertures import eac1_primary, rasterize_primary, rasterize_segments
+from physicaloptix.apertures import eac1_pupil, rasterize_pupil, rasterize_segments
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements import ModeBasis
@@ -21,7 +21,7 @@ from physicaloptix.transforms import Fraunhofer
 
 @pytest.fixture(scope="module")
 def primary():
-    return eac1_primary()
+    return eac1_pupil()
 
 
 def _aperture(grid, diameter=1.0):
@@ -246,7 +246,7 @@ class TestLinearizeIntegration:
             primary: Segmented entrance pupil geometry.
         """
         pupil = PixelGrid.pupil(48)
-        pupil_arr = rasterize_primary(primary, 48, supersample=4)
+        pupil_arr = rasterize_pupil(primary, 48, supersample=4)
         path = _science_path(pupil)
         field = Field(
             data=jnp.asarray(pupil_arr, dtype=complex),

@@ -22,10 +22,10 @@ the linear speckle generator (E_nom, G) and is backend-free.
 from physicaloptix import stats
 from physicaloptix._version import __version__
 from physicaloptix.apertures import (
-    eac1_primary,
-    load_primary_yaml,
+    eac1_pupil,
+    load_pupil_yaml,
     normalize_unit_energy,
-    rasterize_primary,
+    rasterize_pupil,
     rasterize_segments,
 )
 from physicaloptix.coatings import multilayer_response, sellmeier, thickness_kernel
@@ -155,13 +155,13 @@ __all__ = [
     "command_response",
     "detector_scene",
     "diff_spec",
-    "eac1_primary",
+    "eac1_pupil",
     "fourier_dm_basis",
     "linearity_residual",
     "linearize",
     "linearize_shared",
     "linearize_stages",
-    "load_primary_yaml",
+    "load_pupil_yaml",
     "load_train_yaml",
     "mft_sampling_parameter",
     "multilayer_response",
@@ -175,7 +175,7 @@ __all__ = [
     "quadrature_audit",
     "quadrature_audit_from_jacobians",
     "quadrature_partner",
-    "rasterize_primary",
+    "rasterize_pupil",
     "rasterize_segments",
     "segment_ptt_basis",
     "sellmeier",

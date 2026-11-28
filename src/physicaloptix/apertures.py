@@ -1,12 +1,12 @@
 """Pupil geometry: the YAML loader and the segmented-aperture rasterizer.
 
-``load_primary_yaml`` reads a hexagonal ring, segment, and gap geometry
+``load_pupil_yaml`` reads a hexagonal ring, segment, and gap geometry
 YAML into an optixstuff
 ``SegmentedPupil``, deriving the collecting area from the segment geometry.
-The EAC-1 parameters ship with the package (``eac1_primary``), sourced from
+The EAC-1 parameters ship with the package (``eac1_pupil``), sourced from
 the design-survey baseline pupil FITS headers.
 
-``rasterize_primary`` renders the segmented aperture to a gray-pixel pupil
+``rasterize_pupil`` renders the segmented aperture to a gray-pixel pupil
 array using the same conventions as the design-survey baseline pupils: a
 half-pixel-offset pixel grid spanning the circumscribed diameter, flat-top
 hexagonal segments tested with inclusive apothem half-planes, and mean
@@ -21,10 +21,10 @@ import yaml
 from hwoutils.radial import get_center
 from optixstuff import SegmentedPupil
 
-_EAC1_YAML = Path(__file__).parent / "data" / "eac1_primary.yaml"
+_EAC1_YAML = Path(__file__).parent / "data" / "eac1_pupil.yaml"
 
 
-def load_primary_yaml(path):
+def load_pupil_yaml(path):
     """Load a pupil-geometry YAML into a ``SegmentedPupil``.
 
     The schema::
@@ -38,7 +38,7 @@ def load_primary_yaml(path):
 
     The collecting area is derived from the segment geometry
     (``n_segments * (3 sqrt(3) / 8) * point_to_point**2``), so every number
-    in the primary traces to the YAML.
+    in the pupil traces to the YAML.
 
     Args:
         path: Path to the YAML file.
@@ -63,35 +63,35 @@ def load_primary_yaml(path):
     )
 
 
-def eac1_primary():
-    """The EAC-1 segmented primary from the bundled geometry YAML.
+def eac1_pupil():
+    """The EAC-1 segmented pupil from the bundled geometry YAML.
 
     Returns:
-        The EAC-1 segmented primary geometry loaded from the bundled YAML file.
+        The EAC-1 segmented pupil geometry loaded from the bundled YAML file.
     """
-    return load_primary_yaml(_EAC1_YAML)
+    return load_pupil_yaml(_EAC1_YAML)
 
 
-def _segment_setup(primary, npix, extent_m, supersample):
+def _segment_setup(pupil, npix, extent_m, supersample):
     """Shared grid, subpixel offsets, and hexagon geometry for rasterizing."""
-    if primary.segment_point_to_point_m is None:
+    if pupil.segment_point_to_point_m is None:
         raise ValueError(
             "rasterizing segments needs an exact segment size: set "
-            "segment_point_to_point_m on the primary"
+            "segment_point_to_point_m on the pupil"
         )
     extent = (
         float(extent_m)
         if extent_m is not None
-        else float(primary.diameter("circumscribed"))
+        else float(pupil.diameter("circumscribed"))
     )
     delta = extent / npix
     _, center_x = get_center((npix, npix))
     coords = (np.arange(npix) - center_x) * delta
     offsets = ((np.arange(supersample) + 0.5) / supersample - 0.5) * delta
-    circum = float(primary.segment_point_to_point_m)
+    circum = float(pupil.segment_point_to_point_m)
     apothem = np.cos(np.pi / 6) * circum / 2
     thetas = np.pi / 2 + np.arange(3) * np.pi / 3
-    centers = np.asarray(primary.segment_centers_m, dtype=float)
+    centers = np.asarray(pupil.segment_centers_m, dtype=float)
     half_box = circum / 2 + delta
     return coords, offsets, apothem, thetas, centers, half_box
 
@@ -122,11 +122,11 @@ def _segment_block(cx, cy, coords, offsets, apothem, thetas, half_box):
     return iy, ix, block / offsets.size**2
 
 
-def rasterize_primary(primary, npix, *, extent_m=None, supersample=16):
-    """Render a segmented primary to a gray-pixel pupil array.
+def rasterize_pupil(pupil, npix, *, extent_m=None, supersample=16):
+    """Render a segmented pupil to a gray-pixel array.
 
     Args:
-        primary: A ``SegmentedPupil`` with an exact segment size
+        pupil: A ``SegmentedPupil`` with an exact segment size
             (``segment_point_to_point_m``).
         npix: Output array side length in pixels.
         extent_m: Spatial extent of the array in meters; defaults to the
@@ -137,28 +137,28 @@ def rasterize_primary(primary, npix, *, extent_m=None, supersample=16):
         The pupil as an ``(npix, npix)`` float array in [0, 1].
     """
     coords, offsets, apothem, thetas, centers, half_box = _segment_setup(
-        primary, npix, extent_m, supersample
+        pupil, npix, extent_m, supersample
     )
-    pupil = np.zeros((npix, npix))
+    raster = np.zeros((npix, npix))
     for cx, cy in centers:
         rendered = _segment_block(cx, cy, coords, offsets, apothem, thetas, half_box)
         if rendered is None:
             continue
         iy, ix, block = rendered
-        pupil[np.ix_(iy, ix)] += block
-    return pupil
+        raster[np.ix_(iy, ix)] += block
+    return raster
 
 
-def rasterize_segments(primary, npix, *, extent_m=None, supersample=16):
+def rasterize_segments(pupil, npix, *, extent_m=None, supersample=16):
     """Render each segment to its own gray-pixel mask.
 
-    Like ``rasterize_primary`` but returns the per-segment stack rather than
+    Like ``rasterize_pupil`` but returns the per-segment stack rather than
     the summed pupil, so a segment-local basis (piston, tip, tilt) can key
     each mode to a single segment's pixels. The stack sums exactly to
-    ``rasterize_primary``, and for a nonzero gap the masks are disjoint.
+    ``rasterize_pupil``, and for a nonzero gap the masks are disjoint.
 
     Args:
-        primary: A ``SegmentedPupil`` with an exact segment size.
+        pupil: A ``SegmentedPupil`` with an exact segment size.
         npix: Output side length in pixels.
         extent_m: Spatial extent in meters; defaults to the circumscribed
             diameter.
@@ -166,10 +166,10 @@ def rasterize_segments(primary, npix, *, extent_m=None, supersample=16):
 
     Returns:
         An ``(n_segments, npix, npix)`` float array in [0, 1], ordered as
-        ``primary.segment_centers_m`` (center segment first).
+        ``pupil.segment_centers_m`` (center segment first).
     """
     coords, offsets, apothem, thetas, centers, half_box = _segment_setup(
-        primary, npix, extent_m, supersample
+        pupil, npix, extent_m, supersample
     )
     masks = np.zeros((len(centers), npix, npix))
     for seg, (cx, cy) in enumerate(centers):

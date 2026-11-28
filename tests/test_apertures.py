@@ -5,10 +5,10 @@ import pytest
 from optixstuff import SegmentedPupil
 
 from physicaloptix.apertures import (
-    eac1_primary,
-    load_primary_yaml,
+    eac1_pupil,
+    load_pupil_yaml,
     normalize_unit_energy,
-    rasterize_primary,
+    rasterize_pupil,
     rasterize_segments,
 )
 
@@ -16,7 +16,7 @@ from physicaloptix.apertures import (
 class TestYamlLoader:
     def test_bundled_eac1_geometry(self):
         """Fails for rounded supplied diameters; hexagon geometry at 8-eps floor."""
-        primary = eac1_primary()
+        primary = eac1_pupil()
         assert isinstance(primary, SegmentedPupil)
         assert primary.n_rings == 2
         assert primary.n_segments == 19
@@ -34,7 +34,7 @@ class TestYamlLoader:
         np.testing.assert_allclose(primary.segment_gap_m, 0.004)
 
     def test_area_is_derived_from_geometry(self):
-        primary = eac1_primary()
+        primary = eac1_pupil()
         hex_area = 3.0 * np.sqrt(3.0) / 8.0 * 1.65**2
         np.testing.assert_allclose(
             primary.collecting_area_m2, 19 * hex_area, rtol=1e-12
@@ -51,7 +51,7 @@ class TestYamlLoader:
         )
         path = tmp_path / "tiny.yaml"
         path.write_text(text)
-        primary = load_primary_yaml(path)
+        primary = load_pupil_yaml(path)
         assert primary.n_segments == 7
         np.testing.assert_allclose(
             primary.diameter("inscribed"),
@@ -69,13 +69,13 @@ class TestYamlLoader:
             "  gap_m: 0.01\n"
         )
         with pytest.raises(ValueError, match="hexagonal"):
-            load_primary_yaml(path)
+            load_pupil_yaml(path)
 
 
 @pytest.fixture(scope="module")
 def raster():
-    primary = eac1_primary()
-    return primary, rasterize_primary(primary, 192, supersample=4)
+    primary = eac1_pupil()
+    return primary, rasterize_pupil(primary, 192, supersample=4)
 
 
 class TestRasterizer:
@@ -118,24 +118,24 @@ class TestRasterizer:
 
 class TestSegmentRasterizer:
     def test_stack_sums_to_the_full_pupil(self):
-        primary = eac1_primary()
+        primary = eac1_pupil()
         npix = 96
         stack = rasterize_segments(primary, npix, supersample=4)
-        full = rasterize_primary(primary, npix, supersample=4)
+        full = rasterize_pupil(primary, npix, supersample=4)
         assert stack.shape == (primary.n_segments, npix, npix)
         np.testing.assert_allclose(stack.sum(axis=0), full, rtol=1e-12)
 
     def test_no_pixel_is_over_illuminated(self):
         """The masks partition the pupil at the subpixel level (the hexagons
         are gap-separated), so summed coverage never exceeds a full pixel."""
-        primary = eac1_primary()
+        primary = eac1_pupil()
         stack = rasterize_segments(primary, 96, supersample=4)
         assert stack.sum(axis=0).max() <= 1.0 + 1e-12
 
     def test_centre_segment_is_localized(self):
         """A segment mask is confined to its own hexagon, so a segment-local
         mode built on it cannot leak into the rest of the pupil."""
-        primary = eac1_primary()
+        primary = eac1_pupil()
         npix = 96
         stack = rasterize_segments(primary, npix, supersample=4)
         delta = primary.diameter("circumscribed") / npix
@@ -146,7 +146,7 @@ class TestSegmentRasterizer:
         assert np.all(stack[0][radius > bound] == 0.0)
 
     def test_each_segment_is_a_gray_mask(self):
-        primary = eac1_primary()
+        primary = eac1_pupil()
         stack = rasterize_segments(primary, 96, supersample=4)
         assert stack.min() >= 0.0
         assert stack.max() <= 1.0
@@ -160,8 +160,8 @@ class TestSegmentRasterizer:
 
 class TestNormalization:
     def test_unit_energy(self):
-        primary = eac1_primary()
-        pupil = rasterize_primary(primary, 96, supersample=2)
+        primary = eac1_pupil()
+        pupil = rasterize_pupil(primary, 96, supersample=2)
         delta = 7.2 / 96
         normalized = normalize_unit_energy(pupil, delta)
         energy = (normalized**2).sum() * delta**2

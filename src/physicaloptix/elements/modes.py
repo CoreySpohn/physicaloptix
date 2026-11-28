@@ -111,17 +111,17 @@ def _zernike(n, m, rho, theta):
     return radial
 
 
-def segment_ptt_basis(primary, grid, *, ptt_nm=1.0, supersample=16):
+def segment_ptt_basis(pupil, grid, *, ptt_nm=1.0, supersample=16):
     """Per-segment piston, tip, and tilt modes as an OPD ``ModeBasis``.
 
     Three modes per segment (piston, then the x- and y-tilts), ordered by
-    ``primary.segment_centers_m`` (center segment first). Each mode is confined
+    ``pupil.segment_centers_m`` (center segment first). Each mode is confined
     to its own segment and normalized so a coefficient of 1 gives ``ptt_nm`` of
     area-weighted RMS wavefront error over that segment. This is the dominant
     segment-phasing basis for a segmented aperture (the PASTIS control set).
 
     Args:
-        primary: A ``SegmentedPupil`` with an exact segment size.
+        pupil: A ``SegmentedPupil`` with an exact segment size.
         grid: The pupil ``PixelGrid`` the field is sampled on (sets ``npix`` and the
             dimensionless tilt coordinates).
         ptt_nm: Per-mode RMS amplitude in nanometers for a unit coefficient.
@@ -132,11 +132,11 @@ def segment_ptt_basis(primary, grid, *, ptt_nm=1.0, supersample=16):
         nanometers, zero coefficients, and ``kind="opd"``.
     """
     npix = grid.shape[0]
-    masks = rasterize_segments(primary, npix, supersample=supersample)
+    masks = rasterize_segments(pupil, npix, supersample=supersample)
     coords = np.asarray(grid_axis(grid))
     x_grid, y_grid = np.meshgrid(coords, coords)
-    centers = np.asarray(primary.segment_centers_m, dtype=float) / float(
-        primary.diameter("circumscribed")
+    centers = np.asarray(pupil.segment_centers_m, dtype=float) / float(
+        pupil.diameter("circumscribed")
     )
 
     modes = []

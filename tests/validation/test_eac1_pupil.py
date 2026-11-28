@@ -17,9 +17,9 @@ from conftest import TEST_FRAME
 from optixstuff.grids import PixelGrid
 
 from physicaloptix.apertures import (
-    eac1_primary,
+    eac1_pupil,
     normalize_unit_energy,
-    rasterize_primary,
+    rasterize_pupil,
 )
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
@@ -49,7 +49,7 @@ def cds_pupil_fits():
 
 @pytest.fixture(scope="session")
 def synthesized_pupil():
-    return rasterize_primary(eac1_primary(), 2048, supersample=16)
+    return rasterize_pupil(eac1_pupil(), 2048, supersample=16)
 
 
 class TestPupilReproduction:
