@@ -103,7 +103,9 @@ contract. Both expose `source_psfs(wavelength_nm, x_lod, y_lod, grid=...)`,
 `at_wavelength(wavelength_nm)` identifies the native grid of each product.
 `source_psfs` returns an image stack and a validity flag for each source.
 The live model estimates `uniform_sky_map` from independent complex pupil
-screens and `uniform_sky_response` from annular means of that map. The annular
+screens and `uniform_sky_response` from annular means of that map. Its relative standard error is
+1 / sqrt(`n_sky_screens`) per resolution element (3.2 percent at the default 1000);
+the image and aperture routes inherit it, the annular profile averages it down. The annular
 profile is the public field `uniform_sky_profile`, and
 `uniform_sky_response(separation_lod)` evaluates it. `PathCoronagraph.bandpass`
 is the entrance quadrature's `Band`, or `None` for an untagged field.
