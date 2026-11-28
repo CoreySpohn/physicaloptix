@@ -1945,6 +1945,37 @@ def test_synthesis_clock_origin_and_time_axes():
 
 
 @pytest.mark.parametrize("chromatic", [False, True], ids=["analytic", "chromatic"])
+@pytest.mark.parametrize(
+    ("bad", "error"),
+    [
+        (None, TypeError),
+        (2451545.0, TypeError),
+        ("J2000", TypeError),
+    ],
+    ids=["none", "float", "string"],
+)
+def test_fields_refuse_a_bad_epoch_through_the_base_check(chromatic, bad, error):
+    """Fails if a speckle field accepts an epoch that is not an ``Epoch``.
+
+    Exact: the check lives in ``optixstuff.AbstractSpeckleField``; rebuilding
+    each physicaloptix field with ``None``, a float or a string as the epoch
+    raises ``TypeError``, a non-finite ``epoch_d`` raises ``ValueError``, and
+    an ``Epoch`` with a finite origin is kept as given.
+    """
+    if chromatic:
+        field = _chromatic_process(coherent=True).draw(jax.random.PRNGKey(0))
+    else:
+        field = _field(coherent=True)
+    other = Epoch(2460000.5)
+    assert replace(field, epoch=other, epoch_d=1.5).epoch is other
+    with pytest.raises(error, match="epoch must be an Epoch"):
+        replace(field, epoch=bad)
+    for origin in (np.nan, np.inf):
+        with pytest.raises(ValueError, match="epoch_d must be finite"):
+            replace(field, epoch_d=origin)
+
+
+@pytest.mark.parametrize("chromatic", [False, True], ids=["analytic", "chromatic"])
 def test_fields_run_on_their_own_clock(chromatic, precision):
     """Fails if a field reads ``epoch_d``, overrides the kernel or takes days.
 
