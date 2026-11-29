@@ -34,7 +34,7 @@ from optixstuff.coronagraph import (
     SourcePSFs,
     on_grid,
 )
-from optixstuff.grids import Image, PixelGrid
+from optixstuff.grids import Image, PixelGrid, require_grid_for_shift
 from optixstuff.performance import SampledProfile, performance_curves
 from optixstuff.spectral import Band, Quadrature, same_wavelength
 
@@ -564,12 +564,13 @@ class _CachedSkyCoronagraph(AbstractImagingCoronagraph):
         self._check_wavelength(wavelength_nm)
         return ProductGrids(self.grid, self.grid, self.calibration.sky.grid)
 
-    def uniform_sky_map(self, wavelength_nm, *, grid):
+    def uniform_sky_map(self, wavelength_nm, *, grid, shift_pix=None):
         """Dimensionless extended-illumination transmission on the requested grid.
 
         Args:
             wavelength_nm: Serving wavelength in nanometers.
             grid: Target grid of the map.
+            shift_pix: Optional (columns, rows) displacement on ``grid`` in pixels.
 
         Returns:
             Dimensionless uniform-sky transmission image on the target grid.
@@ -580,9 +581,9 @@ class _CachedSkyCoronagraph(AbstractImagingCoronagraph):
         self._check_wavelength(wavelength_nm)
         sky = self.calibration.sky
         # Grid equality is a host comparison; a traced grid is resampled.
-        if not _has_tracer(grid) and sky.grid == grid:
+        if shift_pix is None and not _has_tracer(grid) and sky.grid == grid:
             return sky
-        return on_grid(sky, grid)
+        return on_grid(sky, grid, shift_pix=shift_pix)
 
 
 class PathCoronagraph(_CachedSkyCoronagraph):
@@ -956,7 +957,7 @@ class PathCoronagraph(_CachedSkyCoronagraph):
             for wavelength_nm in np.ravel(np.asarray(wavelengths_nm)):
                 self._check_wavelength(wavelength_nm)
 
-    def _psf(self, science, source, energy, grid):
+    def _psf(self, science, source, energy, grid, shift_pix=None):
         """Read a live source on its native grid or over detector footprints.
 
         Args:
@@ -964,14 +965,18 @@ class PathCoronagraph(_CachedSkyCoronagraph):
             source: Tilted entrance field.
             energy: Incident band-averaged entrance power.
             grid: Detector grid, or None for the native point density.
+            shift_pix: Optional (columns, rows) displacement on ``grid`` in pixels.
 
         Returns:
             Fraction of the incident flux per native area or per detector cell.
         """
         native = _native_psf(self.core_path, science, source, energy)
-        return native if grid is None else on_grid(native, grid)
+        require_grid_for_shift(grid, shift_pix)
+        return native if grid is None else on_grid(native, grid, shift_pix=shift_pix)
 
-    def stellar_map(self, wavelength_nm, stellar_diameter_lod, *, grid=None):
+    def stellar_map(
+        self, wavelength_nm, stellar_diameter_lod, *, grid=None, shift_pix=None
+    ):
         """Point-star flux fraction; reject concrete or mark traced finite stars NaN.
 
         Args:
@@ -979,6 +984,8 @@ class PathCoronagraph(_CachedSkyCoronagraph):
             stellar_diameter_lod: Stellar angular diameter in lambda/D; only zero is
                 supported, and a traced nonzero value yields NaN.
             grid: Target grid; None keeps the native grid.
+            shift_pix: Optional (columns, rows) displacement of the image on
+                ``grid`` in pixels; may be traced. Needs ``grid``.
 
         Returns:
             Stellar flux-fraction image of the on-axis star, native or resampled onto
@@ -996,7 +1003,11 @@ class PathCoronagraph(_CachedSkyCoronagraph):
         self._check_wavelength(wavelength_nm)
         science, place = self._camera()
         image = self._psf(
-            science, place((0.0, 0.0)), entrance_energy(self.input_field), grid
+            science,
+            place((0.0, 0.0)),
+            entrance_energy(self.input_field),
+            grid,
+            shift_pix,
         )
         if not isinstance(stellar_diameter_lod, jax.core.Tracer):
             return image
@@ -1021,7 +1032,7 @@ class PathCoronagraph(_CachedSkyCoronagraph):
         image = self.source_psfs(wavelength_nm, separation_lod, 0, grid=grid).image
         return replace(image, data=image.data[0], leading_axes=())
 
-    def source_psfs(self, wavelength_nm, x_lod, y_lod, *, grid=None):
+    def source_psfs(self, wavelength_nm, x_lod, y_lod, *, grid=None, shift_pix=None):
         """Native point densities or target pixel fractions for each pupil tilt.
 
         A tilt at or beyond the pupil Nyquist frequency on either axis is
@@ -1033,6 +1044,8 @@ class PathCoronagraph(_CachedSkyCoronagraph):
             x_lod: Source offsets along x in lambda/D, broadcast with y_lod.
             y_lod: Source offsets along y in lambda/D, broadcast with x_lod.
             grid: Target grid; None keeps the native grid.
+            shift_pix: Optional (columns, rows) displacement of every image on
+                ``grid`` in pixels; may be traced.
 
         Returns:
             Images of each source and a validity flag per source; invalid sources have
@@ -1046,7 +1059,7 @@ class PathCoronagraph(_CachedSkyCoronagraph):
         energy = entrance_energy(self.input_field)
 
         def one(x, y):
-            return self._psf(science, place((x, y)), energy, grid)
+            return self._psf(science, place((x, y)), energy, grid, shift_pix)
 
         nyquist_lod = (
             0.5
@@ -1236,20 +1249,23 @@ class RelayCoronagraph(_CachedSkyCoronagraph):
             calibration=self.calibration,
         )
 
-    def stellar_map(self, wavelength_nm, stellar_diameter_lod, *, grid=None):
+    def stellar_map(
+        self, wavelength_nm, stellar_diameter_lod, *, grid=None, shift_pix=None
+    ):
         """Refuse: a live reader needs the telescope.
 
         Args:
             wavelength_nm: Serving wavelength in nanometers.
             stellar_diameter_lod: Stellar angular diameter in lambda/D.
             grid: Target grid.
+            shift_pix: Optional (columns, rows) displacement in pixels.
 
         Raises:
             TypeError: Always; call ``for_telescope(telescope)`` first.
         """
         raise TypeError(_NEEDS_TELESCOPE)
 
-    def source_psfs(self, wavelength_nm, x_lod, y_lod, *, grid=None):
+    def source_psfs(self, wavelength_nm, x_lod, y_lod, *, grid=None, shift_pix=None):
         """Refuse: a live reader needs the telescope.
 
         Args:
@@ -1257,6 +1273,7 @@ class RelayCoronagraph(_CachedSkyCoronagraph):
             x_lod: Source offsets along x in lambda/D.
             y_lod: Source offsets along y in lambda/D.
             grid: Target grid.
+            shift_pix: Optional (columns, rows) displacement in pixels.
 
         Raises:
             TypeError: Always; call ``for_telescope(telescope)`` first.
