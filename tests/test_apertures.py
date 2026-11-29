@@ -1,6 +1,5 @@
 """Tests for the pupil YAML loader and the segmented rasterizer."""
 
-import ineedvalidation as vv
 import numpy as np
 import pytest
 from optixstuff import SegmentedPupil
@@ -160,65 +159,131 @@ class TestSegmentRasterizer:
             SegmentedPupil(n_rings=2, segment_point_to_point_m=0.0)
 
 
-def _edge_band(primary, npix):
-    """Pixels whose footprint may touch a segment edge, and the closest centre.
+def _clip(polygon, axis, bound, keep_below):
+    """Clip a convex polygon (list of (x, y)) to one side of a coordinate line."""
+    clipped = []
+    for previous, current in zip(polygon[-1:] + polygon[:-1], polygon, strict=True):
+        inside_prev = (previous[axis] <= bound) == keep_below or previous[axis] == bound
+        inside_curr = (current[axis] <= bound) == keep_below or current[axis] == bound
+        if inside_prev != inside_curr:
+            t = (bound - previous[axis]) / (current[axis] - previous[axis])
+            clipped.append(
+                tuple(a + t * (b - a) for a, b in zip(previous, current, strict=True))
+            )
+        if inside_curr:
+            clipped.append(current)
+    return clipped
 
-    A pixel is interior when, for every segment, the hexagon function
-    ``max_k |n_k . p| - apothem`` at its centre exceeds the half-diagonal in
-    magnitude: its whole footprint then lies inside one hexagon or outside
-    every hexagon, so every point sample in it agrees.
+
+def _area(polygon):
+    """Shoelace area of a simple polygon."""
+    if len(polygon) < 3:
+        return 0.0
+    x, y = np.array(polygon).T
+    return 0.5 * abs(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))
+
+
+def _crosses(edge, j, i):
+    """Whether a segment passes through the open square of pixel (row i, column j)."""
+    (x0, y0), (x1, y1) = edge
+    t0, t1 = 0.0, 1.0
+    for p, q in (
+        (x0 - x1, x0 - (j - 0.5)),
+        (x1 - x0, (j + 0.5) - x0),
+        (y0 - y1, y0 - (i - 0.5)),
+        (y1 - y0, (i + 0.5) - y0),
+    ):
+        if p == 0:
+            if q <= 0:
+                return False
+        elif p < 0:
+            t0 = max(t0, q / p)
+        else:
+            t1 = min(t1, q / p)
+    return t1 - t0 > 1e-12
+
+
+def _exact_pupil(primary, npix):
+    """Exact open fraction, edge crossings and centre test of every pixel.
+
+    Each segment is the flat-top hexagon with vertices at 0, 60, ..., 300 deg
+    from its centre at the circumradius (a vertex on the x axis, flat edges on
+    top and bottom), in pixel units on the centred grid. Pixel squares are
+    clipped against it exactly.
     """
     delta = primary.diameter("circumscribed") / npix
-    coords = (np.arange(npix) - (npix - 1) / 2) * delta
-    x, y = np.meshgrid(coords, coords)
-    apothem = np.sqrt(3) / 2 * primary.segment_point_to_point_m / 2
-    half_diagonal = delta / np.sqrt(2)
-    band = np.zeros((npix, npix), dtype=bool)
-    closest = np.inf
-    for cx, cy in np.asarray(primary.segment_centers_m, dtype=float):
-        h = np.full((npix, npix), -np.inf)
-        for theta in np.pi / 2 + np.arange(3) * np.pi / 3:
-            projection = np.cos(theta) * (x - cx) + np.sin(theta) * (y - cy)
-            h = np.maximum(h, np.abs(projection) - apothem)
-        band |= np.abs(h) <= half_diagonal
-        closest = min(closest, np.abs(h).min() / delta)
-    return band, closest
+    centre = (npix - 1) / 2
+    radius = primary.segment_point_to_point_m / 2 / delta
+    angles = np.radians(np.arange(6) * 60.0)
+    fraction = np.zeros((npix, npix))
+    crossings = np.zeros((npix, npix), dtype=int)
+    inside = np.zeros((npix, npix), dtype=bool)
+    margin = np.inf
+    rows, columns = np.indices((npix, npix))
+    for cx, cy in np.asarray(primary.segment_centers_m, dtype=float) / delta:
+        hexagon = [
+            (cx + centre + radius * np.cos(t), cy + centre + radius * np.sin(t))
+            for t in angles
+        ]
+        edges = list(zip(hexagon[-1:] + hexagon[:-1], hexagon, strict=True))
+        # Centre test from the vertices: left of every counterclockwise edge.
+        side = np.full((npix, npix), np.inf)
+        for (x0, y0), (x1, y1) in edges:
+            length = np.hypot(x1 - x0, y1 - y0)
+            cross = ((x1 - x0) * (rows - y0) - (y1 - y0) * (columns - x0)) / length
+            side = np.minimum(side, cross)
+        inside |= side >= 0
+        margin = min(margin, np.abs(side).min())
+        xs, ys = zip(*hexagon, strict=True)
+        for i in range(max(0, int(min(ys))), min(npix, int(max(ys)) + 2)):
+            for j in range(max(0, int(min(xs))), min(npix, int(max(xs)) + 2)):
+                polygon = hexagon
+                for axis, bound, below in (
+                    (0, j - 0.5, False),
+                    (0, j + 0.5, True),
+                    (1, i - 0.5, False),
+                    (1, i + 0.5, True),
+                ):
+                    polygon = _clip(polygon, axis, bound, below)
+                fraction[i, j] += _area(polygon)
+                crossings[i, j] += sum(_crosses(edge, j, i) for edge in edges)
+    return fraction, crossings, inside, margin
 
 
-@vv.seam("optixstuff.SegmentedPupil.amplitude", "physicaloptix.rasterize_pupil")
-def test_relay_and_all_in_one_pupils_agree_off_the_edge_band():
-    """Fails if the relay's binary pupil and the gray raster disagree in geometry.
+def test_relay_and_all_in_one_pupils_match_the_exact_hexagons():
+    """Fails if either pupil sampling departs from the stated segment geometry.
 
     The relay entrance field samples ``SegmentedPupil.amplitude`` at pixel
-    centres; the all-in-one builds use ``rasterize_pupil``. Truth sources:
-    (1) with one subsample per pixel the gray raster is the same point test at
-    the same centres, so the two are equal exactly; no pixel centre lies
-    within 1e-6 pixel of an edge on this lattice (asserted), far above round
-    off, so the boolean decisions cannot differ; (2) at 16 subsamples, every
-    pixel off the edge band is fully open or fully dark in both, exactly;
-    (3) the transmitted area against the hexagon formula: each binary edge
-    pixel is wrong by at most one pixel, so the binary total is within the
-    edge-pixel count, and the 16 x 16 midpoint lattice miscounts each edge
-    crossing of a subpixel column by at most one subsample, so a gray edge
-    pixel (at most two crossings, the two sides of a gap) is within 1/8.
+    centres; the all-in-one builds use ``rasterize_pupil``. Truth: the flat-top
+    hexagons built from their vertices (independently of either rasterizer's
+    half-plane normals), with each pixel square clipped exactly against them.
+    (1) The binary pupil is the centre-in-hexagon test, exactly; no centre lies
+    within 1e-6 pixel of an edge (asserted), far above round-off. (2) One
+    subsample per pixel of the gray raster is that same test, exactly. (3) At
+    16 subsamples, a pixel no edge crosses is exactly open or dark, and a
+    crossed pixel is within 1/32 of its exact open fraction per crossing edge:
+    the midpoint count of each of the 16 subsample columns rounds by at most
+    half a sample per boundary crossing, exact in the column for a straight
+    edge (a spike found at most 0.73 of the bound, at junctions and vertices).
+    The clipped fractions sum to the hexagon-area formula to round-off.
     """
     primary = eac1_pupil()
     npix = 64
-    binary = np.asarray(primary.amplitude(PixelGrid.pupil(npix)), dtype=float)
-    band, closest = _edge_band(primary, npix)
-    assert closest > 1e-6
-    np.testing.assert_array_equal(rasterize_pupil(primary, npix, supersample=1), binary)
-    gray = rasterize_pupil(primary, npix, supersample=16)
-    interior = ~band
-    np.testing.assert_array_equal(gray[interior], binary[interior])
-    assert set(np.unique(binary[interior])) == {0.0, 1.0}
-    n_edge = int(band.sum())
+    fraction, crossings, inside, margin = _exact_pupil(primary, npix)
     delta = primary.diameter("circumscribed") / npix
     area = primary.n_segments * 3 * np.sqrt(3) / 8 * primary.segment_point_to_point_m**2
-    area_pix = area / delta**2
-    assert abs(binary.sum() - area_pix) <= n_edge
-    assert abs(gray.sum() - area_pix) <= n_edge / 8
-    assert 0 < n_edge < npix**2 // 4
+    np.testing.assert_allclose(fraction.sum(), area / delta**2, rtol=1e-12)
+    assert margin > 1e-6
+    binary = np.asarray(primary.amplitude(PixelGrid.pupil(npix)), dtype=float)
+    np.testing.assert_array_equal(binary, inside.astype(float))
+    np.testing.assert_array_equal(rasterize_pupil(primary, npix, supersample=1), binary)
+    gray = rasterize_pupil(primary, npix, supersample=16)
+    crossed = crossings > 0
+    np.testing.assert_array_equal(gray[~crossed], fraction[~crossed])
+    assert set(np.unique(fraction[~crossed])) == {0.0, 1.0}
+    error = np.abs(gray - fraction)[crossed]
+    assert np.all(error <= crossings[crossed] / 32)
+    assert 0 < crossed.sum() < npix**2 // 4
 
 
 class TestNormalization:
