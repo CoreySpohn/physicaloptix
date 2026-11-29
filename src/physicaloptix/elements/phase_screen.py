@@ -11,6 +11,7 @@ from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import like
 from jaxtyping import Array
 from optixstuff.grids import PixelGrid
+from optixstuff.surface import AbstractSurface
 
 from physicaloptix.core import (
     AbstractChromaticOp,
@@ -22,7 +23,7 @@ from physicaloptix.elements.base import AbstractCommandableElement, Element
 from physicaloptix.elements.basis import ModeBasis
 
 
-class PhaseScreen(AbstractCommandableElement, AbstractChromaticOp):
+class PhaseScreen(AbstractCommandableElement, AbstractChromaticOp, AbstractSurface):
     """A pupil-plane phasor ``exp(i 2 pi (coeffs . B) / lambda)`` from a mode basis.
 
     The mode basis is the programmable state: its ``coeffs`` are the

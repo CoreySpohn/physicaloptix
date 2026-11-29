@@ -65,7 +65,7 @@ from physicaloptix.ifs import (
     detector_scene,
     psflet_pack,
 )
-from physicaloptix.interop import PathCoronagraph
+from physicaloptix.interop import PathCoronagraph, RelayCoronagraph
 from physicaloptix.linearize import (
     Linearization,
     linearity_residual,
@@ -137,6 +137,7 @@ __all__ = [
     "PointSource",
     "PolychromaticPath",
     "QuadratureAudit",
+    "RelayCoronagraph",
     "ReparameterizedDetector",
     "SampledOptic",
     "SampledPhaseScreen",
