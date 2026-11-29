@@ -888,7 +888,9 @@ class PathCoronagraph(AbstractImagingCoronagraph):
             for wavelength_nm in np.ravel(np.asarray(wavelengths_nm)):
                 self._check_wavelength(wavelength_nm)
 
-    def _psf(self, science, source, energy, grid):
+    def _psf(
+        self, science, source, energy, grid, shift_arcsec=None, wavelength_nm=None
+    ):
         """Read a live source on its native grid or over detector footprints.
 
         Args:
@@ -896,14 +898,24 @@ class PathCoronagraph(AbstractImagingCoronagraph):
             source: Tilted entrance field.
             energy: Incident band-averaged entrance power.
             grid: Detector grid, or None for the native point density.
+            shift_arcsec: Optional (x, y) displacement on ``grid``, in arcsec.
+            wavelength_nm: Wavelength expressing the shift in lambda/D.
 
         Returns:
             Fraction of the incident flux per native area or per detector cell.
         """
         native = _native_psf(self.core_path, science, source, energy)
-        return native if grid is None else on_grid(native, grid)
+        if grid is None:
+            if shift_arcsec is not None:
+                raise ValueError("shift_arcsec needs a grid")
+            return native
+        return on_grid(
+            native, grid, shift_arcsec=shift_arcsec, wavelength_nm=wavelength_nm
+        )
 
-    def stellar_map(self, wavelength_nm, stellar_diameter_lod, *, grid=None):
+    def stellar_map(
+        self, wavelength_nm, stellar_diameter_lod, *, grid=None, shift_arcsec=None
+    ):
         """Point-star flux fraction; reject concrete or mark traced finite stars NaN.
 
         Args:
@@ -911,6 +923,8 @@ class PathCoronagraph(AbstractImagingCoronagraph):
             stellar_diameter_lod: Stellar angular diameter in lambda/D; only zero is
                 supported, and a traced nonzero value yields NaN.
             grid: Target grid; None keeps the native grid.
+            shift_arcsec: Optional (x, y) displacement of the image on ``grid``
+                in arcsec along the grid axes; may be traced. Needs ``grid``.
 
         Returns:
             Stellar flux-fraction image of the on-axis star, native or resampled onto
@@ -928,7 +942,12 @@ class PathCoronagraph(AbstractImagingCoronagraph):
         self._check_wavelength(wavelength_nm)
         science, place = self._camera()
         image = self._psf(
-            science, place((0.0, 0.0)), entrance_energy(self.input_field), grid
+            science,
+            place((0.0, 0.0)),
+            entrance_energy(self.input_field),
+            grid,
+            shift_arcsec,
+            wavelength_nm,
         )
         if not isinstance(stellar_diameter_lod, jax.core.Tracer):
             return image
@@ -953,7 +972,7 @@ class PathCoronagraph(AbstractImagingCoronagraph):
         image = self.source_psfs(wavelength_nm, separation_lod, 0, grid=grid).image
         return replace(image, data=image.data[0], leading_axes=())
 
-    def source_psfs(self, wavelength_nm, x_lod, y_lod, *, grid=None):
+    def source_psfs(self, wavelength_nm, x_lod, y_lod, *, grid=None, shift_arcsec=None):
         """Native point densities or target pixel fractions for each pupil tilt.
 
         A tilt at or beyond the pupil Nyquist frequency on either axis is
@@ -965,6 +984,8 @@ class PathCoronagraph(AbstractImagingCoronagraph):
             x_lod: Source offsets along x in lambda/D, broadcast with y_lod.
             y_lod: Source offsets along y in lambda/D, broadcast with x_lod.
             grid: Target grid; None keeps the native grid.
+            shift_arcsec: Optional (x, y) displacement of every image on
+                ``grid`` in arcsec along the grid axes; may be traced.
 
         Returns:
             Images of each source and a validity flag per source; invalid sources have
@@ -978,7 +999,9 @@ class PathCoronagraph(AbstractImagingCoronagraph):
         energy = entrance_energy(self.input_field)
 
         def one(x, y):
-            return self._psf(science, place((x, y)), energy, grid)
+            return self._psf(
+                science, place((x, y)), energy, grid, shift_arcsec, wavelength_nm
+            )
 
         nyquist_lod = (
             0.5
