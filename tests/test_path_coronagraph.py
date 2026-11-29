@@ -209,10 +209,12 @@ class TestConformance:
             (center.performance_record, native.curves(Circular(0.7))),
             (center.curves(HalfMaximum(0.5)), native.curves(HalfMaximum(0.5))),
         ):
-            angle = expected.separation_lod * expected.frame.lod_to_arcsec(500.0)
+            angle = np.asarray(expected.separation_lod) * expected.frame.lod_to_arcsec(
+                500.0
+            )
             lod_arcsec = actual.frame.lod_to_arcsec(500.0)
             np.testing.assert_allclose(
-                actual.separation_lod * lod_arcsec,
+                np.asarray(actual.separation_lod) * lod_arcsec,
                 angle,
                 rtol=photometry_rtol,
                 atol=0,

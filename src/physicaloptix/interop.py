@@ -87,12 +87,16 @@ def _record_in_band_frame(record, scale, profile, rule):
         The same aperture photometry with converted axes, areas and densities.
     """
     area_scale = scale**2
+    diameters = record.stellar_diameters_lod
+    # The axes are static host grids: rescale them on the host in float64.
     return replace(
         record,
         frame=profile.frame,
         rule=rule,
-        separation_lod=record.separation_lod * scale,
-        stellar_diameters_lod=record.stellar_diameters_lod * scale,
+        separation_lod=np.asarray(record.separation_lod) * scale,
+        stellar_diameters_lod=None
+        if diameters is None
+        else np.asarray(diameters) * scale,
         iwa_lod=record.iwa_lod * scale,
         data_extent_lod=record.data_extent_lod * scale,
         core_area_lod2=record.core_area_lod2 * area_scale,
@@ -215,7 +219,7 @@ class PathCalibration(eqx.Module):
         if scale != 1.0:
             profile = replace(
                 profile,
-                separation_lod=profile.separation_lod * scale,
+                separation_lod=np.asarray(profile.separation_lod) * scale,
                 frame=replace(grid.frame, reference_wavelength_nm=center_nm),
             )
             records = tuple(
