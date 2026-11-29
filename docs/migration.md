@@ -1,0 +1,43 @@
+# Moving from 4.x
+
+physicaloptix 5.0 renames the primary-aperture names to pupil names, removes the
+instrument models, and binds a `PathCoronagraph` to the telescope. No aliases are kept.
+
+## What changed
+
+- `physicaloptix.instruments` is removed. The NIRCam and Roman models live in the
+  `instrumentarium` package, for example `from instrumentarium import build_nircam, RomanCompact`.
+  The PROPER-style operations are public as `physicaloptix.proper`; the private modules
+  `_proper_ops` and `_proper_beam` no longer exist.
+- `load_primary_yaml` is now `load_pupil_yaml`, `eac1_primary` is now `eac1_pupil`, and
+  `rasterize_primary` is now `rasterize_pupil`. The bundled data file `eac1_primary.yaml` is
+  now `eac1_pupil.yaml`. The first argument of `rasterize_pupil`, `rasterize_segments` and
+  `segment_ptt_basis` is renamed from `primary` to `pupil`.
+- `SegmentedPrimary` and `SimplePrimary` are renamed `SegmentedPupil` and `SimplePupil`
+  (optixstuff 8). `PathCoronagraph.from_path(primary=)` becomes `pupil=`.
+- A `PathCoronagraph` is used through an `optixstuff.Observatory`; `Instrument` no longer
+  takes `primary`.
+- `PathCalibration` gains static reads and `built_at`, so a pickled or hand-compared
+  calibration from 4.x has a different tree. Rebuild it.
+- `SpeckleProcess` and the fields it draws take a required `epoch=`. Pass the scene epoch to
+  keep a released field's meaning.
+
+## Before and after
+
+```text
+# 4.x
+from physicaloptix.instruments import build_nircam
+mask = rasterize_primary(primary, grid)
+coronagraph = PathCoronagraph.from_path(path, field, primary=primary, ...)
+process = SpeckleProcess(...)
+
+# 5.x
+from instrumentarium import build_nircam
+mask = rasterize_pupil(pupil, grid)
+coronagraph = PathCoronagraph.from_path(path, field, pupil=pupil, ...)
+process = SpeckleProcess(..., epoch=scene.epoch)
+```
+
+## Dependency floors
+
+physicaloptix 5.0 requires `hwoutils>=4.0.0`, `optixstuff>=8.0.0` and `yippy>=5.0.0`.

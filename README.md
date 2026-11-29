@@ -143,6 +143,11 @@ through the optixstuff interface with derived performance curves. The optical
 model is scalar; the chain propagates broadband on a fixed angular grid, and
 the yield-input-package emitter freezes it to tables.
 
+## Moving from 4.x
+
+The instrument models moved to `instrumentarium` and the primary names became pupil
+names. See [Moving from 4.x](https://physicaloptix.readthedocs.io/en/latest/migration.html).
+
 ## Verification and validation
 
 The propagation core is verified against closed-form physics in tests that
