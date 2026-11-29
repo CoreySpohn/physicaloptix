@@ -5,6 +5,7 @@ propagation; use one adapter per band in MultiBandCoronagraph for that purpose.
 Time is in days from the scene epoch; this static model ignores its value.
 """
 
+import abc
 import dataclasses
 import enum
 import hashlib
@@ -14,6 +15,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from equinox import AbstractVar
 from hwoutils.leaves import HostGrid
 from hwoutils.precision import like
 from hwoutils.provenance import (
@@ -56,6 +58,7 @@ CACHED_READERS = (
 LIVE_READERS = ("stellar_map", "off_axis_psf", "source_psfs")
 
 _FROZEN_FIELDS = ("core_path", "input_field")
+SURFACE_STAGE = "telescope_surface"
 
 
 def _native_psf(core_path, science, source, energy):
@@ -341,6 +344,18 @@ def _grid_facts(grid) -> HostGrid:
     )
 
 
+def _without_surface(core_path):
+    """The path without the telescope surface stage, which is never stamped.
+
+    The cached sky map is measured at the build surface and is not claimed to
+    follow it, so a different surface does not stale the calibration.
+    """
+    stages = getattr(core_path, "stages", None)
+    if stages is None or all(stage.name != SURFACE_STAGE for stage in stages):
+        return core_path
+    return OpticalPath(tuple(st for st in stages if st.name != SURFACE_STAGE))
+
+
 def _calibration_stamps(
     core_path,
     input_field,
@@ -364,6 +379,7 @@ def _calibration_stamps(
     """
     spectrum = input_field.spectrum
     bands = () if spectrum is None else spectrum.bands
+    core_path = _without_surface(core_path)
     return build_stamps(
         producer="physicaloptix.PathCoronagraph",
         producer_version=__version__,
@@ -421,7 +437,155 @@ def _inside_nyquist(offset, limit, field):
     return magnitude <= edge if float(edge) < limit else magnitude < edge
 
 
-class PathCoronagraph(AbstractImagingCoronagraph):
+class _CachedSkyCoronagraph(AbstractImagingCoronagraph):
+    """Read-only surface shared by the paths that carry a calibration snapshot.
+
+    The band, frame, serving-wavelength check, product grids and the cached
+    uniform-sky map are one definition for ``PathCoronagraph`` and
+    ``RelayCoronagraph``. The sky map is the one measured at calibration, so
+    it does not follow later changes of the optics it was measured on.
+
+    Attributes:
+        grid: Native science grid in reference-wavelength lambda/D.
+        low_nm: Shortest active wavelength in nanometers.
+        calibrated_pupil_id: Pupil prescription identifier of the build, or None.
+        calibration: Snapshot measured at build time.
+    """
+
+    grid: AbstractVar[PixelGrid]
+    low_nm: AbstractVar[float]
+    calibrated_pupil_id: AbstractVar[str | None]
+    calibration: AbstractVar[PathCalibration]
+
+    @property
+    @abc.abstractmethod
+    def _entrance_spectrum(self) -> Quadrature | None:
+        """Entrance spectrum of the build, or None for a mono field."""
+
+    @property
+    def bandpass(self) -> Band | None:
+        """Entrance wavelength band, or None for an untagged field."""
+        spectrum = self._entrance_spectrum
+        return None if spectrum is None else spectrum.bands[0]
+
+    @property
+    def band_averaged(self) -> bool:
+        """Return whether the build spectrum spans a nonzero wavelength interval."""
+        band = self.bandpass
+        return band is not None and band.width_nm > 0
+
+    @property
+    def frame(self):
+        """Angular frame of the native image grid."""
+        return self.grid.frame
+
+    @property
+    def pupil_id(self) -> str | None:
+        """Identifier of the pupil prescription the model was calibrated on."""
+        return self.calibrated_pupil_id
+
+    def scale_wavelength_nm(self, wavelength_nm, band_center_nm):
+        """Scale the reference grid by the observing-to-build wavelength ratio.
+
+        A mono response scales with the node wavelength. A band average scales
+        once with the observing band's center relative to its build band center.
+
+        Args:
+            wavelength_nm: Node wavelength in nm.
+            band_center_nm: Center of the exposure's observing band in nm.
+
+        Returns:
+            The wavelength setting the angular scale of the native lambda/D grid.
+        """
+        scale_nm = super().scale_wavelength_nm(wavelength_nm, band_center_nm)
+        band = self.bandpass
+        if band is None:
+            return scale_nm
+        return scale_nm * (self.frame.reference_wavelength_nm / band.center_nm)
+
+    def frozen_reads(self, reader: str) -> tuple[str, ...]:
+        """Owner-qualified paths a reader takes from the calibration snapshot.
+
+        A cached reader returns the snapshot's reads; a live reader follows the
+        path and returns an empty tuple. Pass the result to
+        ``hwoutils.provenance.bind_reads`` and ``stale_reads``.
+
+        Args:
+            reader: One of ``CACHED_READERS`` or ``LIVE_READERS``.
+
+        Returns:
+            The reads, relative to the owners the snapshot names.
+
+        Raises:
+            ValueError: The reader is not known.
+        """
+        if reader in LIVE_READERS:
+            return ()
+        if reader in CACHED_READERS:
+            return self.calibration.reads
+        raise ValueError(
+            f"unknown reader {reader!r}; cached readers are {CACHED_READERS}, "
+            f"live readers are {LIVE_READERS}"
+        )
+
+    def _check_wavelength(self, wavelength_nm):
+        """Check the lower sampling limit of a single-wavelength model.
+
+        Args:
+            wavelength_nm: Requested serving wavelength in nanometers.
+
+        Raises:
+            ValueError: A single-wavelength model is served below low_nm.
+        """
+        if (
+            not self.band_averaged
+            and not isinstance(wavelength_nm, jax.core.Tracer)
+            and float(wavelength_nm) < self.low_nm
+            and not same_wavelength(wavelength_nm, self.low_nm)
+        ):
+            raise ValueError(
+                f"wavelength {float(wavelength_nm):g} nm is below the shortest "
+                f"active wavelength {self.low_nm:g} nm"
+            )
+
+    def at_wavelength(self, wavelength_nm):
+        """Return the product grids of the build spectrum.
+
+        Args:
+            wavelength_nm: Serving wavelength in nanometers.
+
+        Returns:
+            Product grids, with the native grid for the stellar and source images and
+            the sky map grid for the uniform sky.
+
+        Raises:
+            ValueError: A single-wavelength model is served below low_nm.
+        """
+        self._check_wavelength(wavelength_nm)
+        return ProductGrids(self.grid, self.grid, self.calibration.sky.grid)
+
+    def uniform_sky_map(self, wavelength_nm, *, grid):
+        """Dimensionless extended-illumination transmission on the requested grid.
+
+        Args:
+            wavelength_nm: Serving wavelength in nanometers.
+            grid: Target grid of the map.
+
+        Returns:
+            Dimensionless uniform-sky transmission image on the target grid.
+
+        Raises:
+            ValueError: A single-wavelength model is served below low_nm.
+        """
+        self._check_wavelength(wavelength_nm)
+        sky = self.calibration.sky
+        # Grid equality is a host comparison; a traced grid is resampled.
+        if not _has_tracer(grid) and sky.grid == grid:
+            return sky
+        return on_grid(sky, grid)
+
+
+class PathCoronagraph(_CachedSkyCoronagraph):
     """Live optical train with a fixed sky-angle grid and a calibration snapshot.
 
     Attributes:
@@ -460,35 +624,9 @@ class PathCoronagraph(AbstractImagingCoronagraph):
     calibration: PathCalibration
 
     @property
-    def bandpass(self) -> Band | None:
-        """Entrance wavelength band, or None for an untagged field."""
-        spectrum = self.input_field.spectrum
-        return None if spectrum is None else spectrum.bands[0]
-
-    @property
-    def band_averaged(self) -> bool:
-        """Return whether the build spectrum spans a nonzero wavelength interval."""
-        band = self.bandpass
-        return band is not None and band.width_nm > 0
-
-    def scale_wavelength_nm(self, wavelength_nm, band_center_nm):
-        """Scale the reference grid by the observing-to-build wavelength ratio.
-
-        A mono response scales with the node wavelength. A band average scales
-        once with the observing band's center relative to its build band center.
-
-        Args:
-            wavelength_nm: Node wavelength in nm.
-            band_center_nm: Center of the exposure's observing band in nm.
-
-        Returns:
-            The wavelength setting the angular scale of the native lambda/D grid.
-        """
-        scale_nm = super().scale_wavelength_nm(wavelength_nm, band_center_nm)
-        band = self.bandpass
-        if band is None:
-            return scale_nm
-        return scale_nm * (self.frame.reference_wavelength_nm / band.center_nm)
+    def _entrance_spectrum(self) -> Quadrature | None:
+        """Entrance spectrum of the build, or None for an untagged field."""
+        return self.input_field.spectrum
 
     @classmethod
     def from_path(
@@ -633,11 +771,6 @@ class PathCoronagraph(AbstractImagingCoronagraph):
         )
         return eqx.tree_at(lambda model: model.calibration, self, calibration)
 
-    @property
-    def pupil_id(self) -> str | None:
-        """Identifier of the pupil prescription the model was calibrated on."""
-        return self.calibrated_pupil_id
-
     def for_telescope(self, telescope) -> "PathCoronagraph":
         """Serve a telescope without rebinding the path.
 
@@ -685,31 +818,6 @@ class PathCoronagraph(AbstractImagingCoronagraph):
             Sorted build stamps, empty when they are unknown.
         """
         return self.calibration.built_at
-
-    def frozen_reads(self, reader: str) -> tuple[str, ...]:
-        """Owner-qualified paths a reader takes from the calibration snapshot.
-
-        A cached reader returns the snapshot's reads; a live reader follows the
-        path and returns an empty tuple. Pass the result to
-        ``hwoutils.provenance.bind_reads`` and ``stale_reads``.
-
-        Args:
-            reader: One of ``CACHED_READERS`` or ``LIVE_READERS``.
-
-        Returns:
-            The reads, relative to the owner named ``coronagraph``.
-
-        Raises:
-            ValueError: The reader is not known.
-        """
-        if reader in LIVE_READERS:
-            return ()
-        if reader in CACHED_READERS:
-            return self.calibration.reads
-        raise ValueError(
-            f"unknown reader {reader!r}; cached readers are {CACHED_READERS}, "
-            f"live readers are {LIVE_READERS}"
-        )
 
     def stale_calibration(self) -> tuple[str, ...]:
         """Labels whose present value differs from what the calibration froze.
@@ -777,11 +885,6 @@ class PathCoronagraph(AbstractImagingCoronagraph):
                 return record
         raise ValueError("No prepared record for this rule and leakage_rule")
 
-    @property
-    def frame(self):
-        """Angular frame of the native image grid."""
-        return self.grid.frame
-
     def coronagraph_at(self, wavelength_nm):
         """Select the live model at a serving wavelength.
 
@@ -796,22 +899,6 @@ class PathCoronagraph(AbstractImagingCoronagraph):
         """
         self._check_wavelength(wavelength_nm)
         return self
-
-    def at_wavelength(self, wavelength_nm):
-        """Return the product grids of the build spectrum.
-
-        Args:
-            wavelength_nm: Serving wavelength in nanometers.
-
-        Returns:
-            Product grids, with the native grid for the stellar and source images and
-            the sky map grid for the uniform sky.
-
-        Raises:
-            ValueError: A single-wavelength model is served below low_nm.
-        """
-        self._check_wavelength(wavelength_nm)
-        return ProductGrids(self.grid, self.grid, self.calibration.sky.grid)
 
     def uniform_sky_response(self, separation_lod):
         """Annular mean of the uniform-sky map in the performance frame.
@@ -843,26 +930,6 @@ class PathCoronagraph(AbstractImagingCoronagraph):
             reference_wavelength_nm=self.frame.reference_wavelength_nm,
             low_nm=self.low_nm,
         )
-
-    def _check_wavelength(self, wavelength_nm):
-        """Check the lower sampling limit of a single-wavelength model.
-
-        Args:
-            wavelength_nm: Requested serving wavelength in nanometers.
-
-        Raises:
-            ValueError: A single-wavelength model is served below low_nm.
-        """
-        if (
-            not self.band_averaged
-            and not isinstance(wavelength_nm, jax.core.Tracer)
-            and float(wavelength_nm) < self.low_nm
-            and not same_wavelength(wavelength_nm, self.low_nm)
-        ):
-            raise ValueError(
-                f"wavelength {float(wavelength_nm):g} nm is below the shortest "
-                f"active wavelength {self.low_nm:g} nm"
-            )
 
     def require_servable(self, wavelengths_nm, stellar_diameter_arcsec):
         """Refuse a scene this path cannot serve, before any render.
@@ -1001,26 +1068,6 @@ class PathCoronagraph(AbstractImagingCoronagraph):
         )
         return SourcePSFs(images, valid)
 
-    def uniform_sky_map(self, wavelength_nm, *, grid):
-        """Dimensionless extended-illumination transmission on the requested grid.
-
-        Args:
-            wavelength_nm: Serving wavelength in nanometers.
-            grid: Target grid of the map.
-
-        Returns:
-            Dimensionless uniform-sky transmission image on the target grid.
-
-        Raises:
-            ValueError: A single-wavelength model is served below low_nm.
-        """
-        self._check_wavelength(wavelength_nm)
-        sky = self.calibration.sky
-        # Grid equality is a host comparison; a traced grid is resampled.
-        if not _has_tracer(grid) and sky.grid == grid:
-            return sky
-        return on_grid(sky, grid)
-
 
 def _entrance_field(pupil, pupil_grid, spectrum) -> Field:
     """Entrance field of a pupil's sampled amplitude, on a spectrum or mono."""
@@ -1040,7 +1087,7 @@ def _telescope_path(telescope, relay_path):
     return OpticalPath((Stage(SURFACE_STAGE, surface), *relay_path.stages))
 
 
-class RelayCoronagraph(AbstractImagingCoronagraph):
+class RelayCoronagraph(_CachedSkyCoronagraph):
     """A coronagraph relay that takes its entrance pupil and wavefront from a telescope.
 
     The relay holds the optics behind the telescope, from the first plane after
@@ -1050,10 +1097,20 @@ class RelayCoronagraph(AbstractImagingCoronagraph):
     surface and a gradient with respect to the surface reaches all of them.
 
     The calibration is measured once, on the telescope the relay was built
-    with; it reads the relay path and the telescope pupil and surface, and the
-    stamps refuse a cached read once any of them differs. The live readers
-    (``stellar_map``, ``source_psfs``) belong to the bound model that
-    ``for_telescope`` returns and are refused here.
+    with. It reads the relay path and the telescope pupil, and the stamps
+    refuse a cached read once either differs. It does not read or stamp
+    ``telescope.surface``: the cached uniform-sky map (``uniform_sky_map``) is
+    measured at the surface the relay was built with and does not follow a
+    later change of the surface. For a toy surface a shift of +1 changes that
+    map by about 1.65 percent at most (see the test that pins it), so a fit of
+    the surface should read the live map. A live sky map built through
+    ``for_telescope`` is a later, additive option and is not built here. The
+    live readers (``stellar_map``, ``source_psfs``) belong to the bound model
+    that ``for_telescope`` returns and are refused here.
+
+    Setting a surface on a telescope that holds None changes the telescope's
+    pytree structure, so a surface cannot be freed from None by
+    ``eqx.tree_at``; build the telescope with one.
 
     Attributes:
         relay_path: Optics from the telescope surface plane to the Lyot pupil.
@@ -1071,6 +1128,8 @@ class RelayCoronagraph(AbstractImagingCoronagraph):
         seed: Seed of the screen sequence.
         calibrated_pupil_id: Pupil prescription identifier of the build, or None.
         calibration: Snapshot measured on the build telescope.
+        consumes_telescope_surface: Class flag, True: the relay prepends the
+            telescope surface.
     """
 
     relay_path: OpticalPath
@@ -1088,6 +1147,13 @@ class RelayCoronagraph(AbstractImagingCoronagraph):
     seed: int = eqx.field(static=True)
     calibrated_pupil_id: str | None = eqx.field(static=True)
     calibration: PathCalibration
+
+    consumes_telescope_surface = True
+
+    @property
+    def _entrance_spectrum(self) -> Quadrature | None:
+        """Entrance spectrum of the build, or None for a mono field."""
+        return self.spectrum
 
     @classmethod
     def from_relay(cls, relay_path, telescope, *, pupil_grid, spectrum=None, **options):
@@ -1111,7 +1177,7 @@ class RelayCoronagraph(AbstractImagingCoronagraph):
             **options,
         )
         reads = qualify("coronagraph", ("relay_path",)) + qualify(
-            "telescope", ("pupil", "surface")
+            "telescope", ("pupil",)
         )
         return cls(
             relay_path=relay_path,
@@ -1130,27 +1196,6 @@ class RelayCoronagraph(AbstractImagingCoronagraph):
             calibrated_pupil_id=model.calibrated_pupil_id,
             calibration=replace(model.calibration, reads=reads),
         )
-
-    @property
-    def bandpass(self) -> Band | None:
-        """Entrance wavelength band, or None for an untagged field."""
-        return None if self.spectrum is None else self.spectrum.bands[0]
-
-    @property
-    def band_averaged(self) -> bool:
-        """Return whether the build spectrum spans a nonzero wavelength interval."""
-        band = self.bandpass
-        return band is not None and band.width_nm > 0
-
-    @property
-    def frame(self):
-        """Angular frame of the native image grid."""
-        return self.grid.frame
-
-    @property
-    def pupil_id(self) -> str | None:
-        """Identifier of the pupil prescription the relay was calibrated on."""
-        return self.calibrated_pupil_id
 
     def for_telescope(self, telescope) -> "PathCoronagraph":
         """Build the complete path of this relay behind a telescope.
@@ -1191,70 +1236,6 @@ class RelayCoronagraph(AbstractImagingCoronagraph):
             calibration=self.calibration,
         )
 
-    def scale_wavelength_nm(self, wavelength_nm, band_center_nm):
-        """Scale the reference grid by the observing-to-build wavelength ratio.
-
-        Args:
-            wavelength_nm: Node wavelength in nm.
-            band_center_nm: Center of the exposure's observing band in nm.
-
-        Returns:
-            The wavelength setting the angular scale of the native lambda/D grid.
-        """
-        scale_nm = super().scale_wavelength_nm(wavelength_nm, band_center_nm)
-        band = self.bandpass
-        if band is None:
-            return scale_nm
-        return scale_nm * (self.frame.reference_wavelength_nm / band.center_nm)
-
-    def frozen_reads(self, reader: str) -> tuple[str, ...]:
-        """Owner-qualified paths a reader takes from the calibration snapshot.
-
-        Args:
-            reader: One of ``CACHED_READERS`` or ``LIVE_READERS``.
-
-        Returns:
-            The reads, relative to the owners named ``coronagraph`` and ``telescope``.
-
-        Raises:
-            ValueError: The reader is not known.
-        """
-        if reader in LIVE_READERS:
-            return ()
-        if reader in CACHED_READERS:
-            return self.calibration.reads
-        raise ValueError(
-            f"unknown reader {reader!r}; cached readers are {CACHED_READERS}, "
-            f"live readers are {LIVE_READERS}"
-        )
-
-    def at_wavelength(self, wavelength_nm) -> ProductGrids:
-        """Return the product grids of the build spectrum.
-
-        Args:
-            wavelength_nm: Serving wavelength in nanometers.
-
-        Returns:
-            Product grids, with the native grid for the stellar and source images and
-            the sky map grid for the uniform sky.
-        """
-        return ProductGrids(self.grid, self.grid, self.calibration.sky.grid)
-
-    def uniform_sky_map(self, wavelength_nm, *, grid):
-        """The cached uniform-sky transmission on the requested grid.
-
-        Args:
-            wavelength_nm: Serving wavelength in nanometers.
-            grid: Target grid of the map.
-
-        Returns:
-            Dimensionless uniform-sky transmission image on the target grid.
-        """
-        sky = self.calibration.sky
-        if not _has_tracer(grid) and sky.grid == grid:
-            return sky
-        return on_grid(sky, grid)
-
     def stellar_map(self, wavelength_nm, stellar_diameter_lod, *, grid=None):
         """Refuse: a live reader needs the telescope.
 
@@ -1283,7 +1264,6 @@ class RelayCoronagraph(AbstractImagingCoronagraph):
         raise TypeError(_NEEDS_TELESCOPE)
 
 
-SURFACE_STAGE = "telescope_surface"
 _NEEDS_TELESCOPE = (
     "a RelayCoronagraph has no entrance pupil of its own; call "
     "for_telescope(telescope) and read the returned model"
