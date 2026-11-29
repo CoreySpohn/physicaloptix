@@ -319,3 +319,31 @@ def test_a_focal_plane_mask_relay_matches_the_all_in_one_path():
         peak = float(jnp.max(jnp.abs(want)))
         assert peak > 0
         np.testing.assert_allclose(got, want, rtol=0, atol=64 * eps(want.dtype) * peak)
+
+
+def test_relay_reads_honour_shift_pix(telescope, relay):
+    """Fails if the relay or its bound model ignores or mis-signs ``shift_pix``.
+
+    Truth: np.roll of the unshifted read by two columns and minus one row,
+    compared away from the wrapped edge; a whole-pixel shift permutes the
+    resampling weights exactly, so the tolerance is round-off, 1e-9 of the
+    peak in float64 and 1e-4 in float32. The relay reads the cached sky map;
+    the bound model reads the live star and source images.
+    """
+    shift = jnp.array([2.0, -1.0])
+    inner = (slice(0, -1), slice(2, None))
+    sky_grid = relay.calibration.sky.grid
+    plain = np.asarray(relay.uniform_sky_map(600.0, grid=sky_grid).data)
+    moved = np.asarray(
+        relay.uniform_sky_map(600.0, grid=sky_grid, shift_pix=shift).data
+    )
+    bound = relay.for_telescope(telescope)
+    star = np.asarray(bound.stellar_map(600.0, 0.0, grid=relay.grid).data)
+    star_moved = np.asarray(
+        bound.stellar_map(600.0, 0.0, grid=relay.grid, shift_pix=shift).data
+    )
+    for base, got in ((plain, moved), (star, star_moved)):
+        tol = (1e-9 if base.dtype == np.float64 else 1e-4) * base.max()
+        want = np.roll(base, (-1, 2), axis=(0, 1))
+        np.testing.assert_allclose(got[inner], want[inner], rtol=0, atol=tol)
+        assert not np.allclose(got, base)
