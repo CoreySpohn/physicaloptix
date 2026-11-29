@@ -1,8 +1,10 @@
 """Tests for the pupil YAML loader and the segmented rasterizer."""
 
+import ineedvalidation as vv
 import numpy as np
 import pytest
 from optixstuff import SegmentedPupil
+from optixstuff.grids import PixelGrid
 
 from physicaloptix.apertures import (
     eac1_pupil,
@@ -156,6 +158,67 @@ class TestSegmentRasterizer:
     def test_requires_exact_segment_size(self):
         with pytest.raises(ValueError, match="segment size"):
             SegmentedPupil(n_rings=2, segment_point_to_point_m=0.0)
+
+
+def _edge_band(primary, npix):
+    """Pixels whose footprint may touch a segment edge, and the closest centre.
+
+    A pixel is interior when, for every segment, the hexagon function
+    ``max_k |n_k . p| - apothem`` at its centre exceeds the half-diagonal in
+    magnitude: its whole footprint then lies inside one hexagon or outside
+    every hexagon, so every point sample in it agrees.
+    """
+    delta = primary.diameter("circumscribed") / npix
+    coords = (np.arange(npix) - (npix - 1) / 2) * delta
+    x, y = np.meshgrid(coords, coords)
+    apothem = np.sqrt(3) / 2 * primary.segment_point_to_point_m / 2
+    half_diagonal = delta / np.sqrt(2)
+    band = np.zeros((npix, npix), dtype=bool)
+    closest = np.inf
+    for cx, cy in np.asarray(primary.segment_centers_m, dtype=float):
+        h = np.full((npix, npix), -np.inf)
+        for theta in np.pi / 2 + np.arange(3) * np.pi / 3:
+            projection = np.cos(theta) * (x - cx) + np.sin(theta) * (y - cy)
+            h = np.maximum(h, np.abs(projection) - apothem)
+        band |= np.abs(h) <= half_diagonal
+        closest = min(closest, np.abs(h).min() / delta)
+    return band, closest
+
+
+@vv.seam("optixstuff.SegmentedPupil.amplitude", "physicaloptix.rasterize_pupil")
+def test_relay_and_all_in_one_pupils_agree_off_the_edge_band():
+    """Fails if the relay's binary pupil and the gray raster disagree in geometry.
+
+    The relay entrance field samples ``SegmentedPupil.amplitude`` at pixel
+    centres; the all-in-one builds use ``rasterize_pupil``. Truth sources:
+    (1) with one subsample per pixel the gray raster is the same point test at
+    the same centres, so the two are equal exactly; no pixel centre lies
+    within 1e-6 pixel of an edge on this lattice (asserted), far above round
+    off, so the boolean decisions cannot differ; (2) at 16 subsamples, every
+    pixel off the edge band is fully open or fully dark in both, exactly;
+    (3) the transmitted area against the hexagon formula: each binary edge
+    pixel is wrong by at most one pixel, so the binary total is within the
+    edge-pixel count, and the 16 x 16 midpoint lattice miscounts each edge
+    crossing of a subpixel column by at most one subsample, so a gray edge
+    pixel (at most two crossings, the two sides of a gap) is within 1/8.
+    """
+    primary = eac1_pupil()
+    npix = 64
+    binary = np.asarray(primary.amplitude(PixelGrid.pupil(npix)), dtype=float)
+    band, closest = _edge_band(primary, npix)
+    assert closest > 1e-6
+    np.testing.assert_array_equal(rasterize_pupil(primary, npix, supersample=1), binary)
+    gray = rasterize_pupil(primary, npix, supersample=16)
+    interior = ~band
+    np.testing.assert_array_equal(gray[interior], binary[interior])
+    assert set(np.unique(binary[interior])) == {0.0, 1.0}
+    n_edge = int(band.sum())
+    delta = primary.diameter("circumscribed") / npix
+    area = primary.n_segments * 3 * np.sqrt(3) / 8 * primary.segment_point_to_point_m**2
+    area_pix = area / delta**2
+    assert abs(binary.sum() - area_pix) <= n_edge
+    assert abs(gray.sum() - area_pix) <= n_edge / 8
+    assert 0 < n_edge < npix**2 // 4
 
 
 class TestNormalization:
