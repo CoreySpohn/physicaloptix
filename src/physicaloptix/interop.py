@@ -43,6 +43,7 @@ from physicaloptix._sky import (
 )
 from physicaloptix._version import __version__
 from physicaloptix.core import Field, PlaneKind
+from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.sources import _fixed_angle_camera
 
 CACHED_READERS = (
@@ -1019,3 +1020,271 @@ class PathCoronagraph(AbstractImagingCoronagraph):
         if not _has_tracer(grid) and sky.grid == grid:
             return sky
         return on_grid(sky, grid)
+
+
+def _entrance_field(pupil, pupil_grid, spectrum) -> Field:
+    """Entrance field of a pupil's sampled amplitude, on a spectrum or mono."""
+    amplitude = pupil.amplitude(pupil_grid)
+    if spectrum is not None:
+        amplitude = jnp.broadcast_to(
+            amplitude, (spectrum.nodes_nm.shape[-1], *amplitude.shape)
+        )
+    return Field(amplitude, pupil_grid, PlaneKind.PUPIL, spectrum)
+
+
+def _telescope_path(telescope, relay_path):
+    """The relay stages behind the telescope surface, when it has one."""
+    surface = telescope.surface
+    if surface is None:
+        return relay_path
+    return OpticalPath((Stage(SURFACE_STAGE, surface), *relay_path.stages))
+
+
+class RelayCoronagraph(AbstractImagingCoronagraph):
+    """A coronagraph relay that takes its entrance pupil and wavefront from a telescope.
+
+    The relay holds the optics behind the telescope, from the first plane after
+    the telescope surface to the Lyot pupil. ``for_telescope`` prepends the
+    telescope's sampled pupil (the entrance field) and its ``surface`` (a
+    pupil-plane stage), so several instruments on one telescope share one
+    surface and a gradient with respect to the surface reaches all of them.
+
+    The calibration is measured once, on the telescope the relay was built
+    with; it reads the relay path and the telescope pupil and surface, and the
+    stamps refuse a cached read once any of them differs. The live readers
+    (``stellar_map``, ``source_psfs``) belong to the bound model that
+    ``for_telescope`` returns and are refused here.
+
+    Attributes:
+        relay_path: Optics from the telescope surface plane to the Lyot pupil.
+        pupil_grid: Pupil grid the entrance field is sampled on.
+        spectrum: Entrance spectrum of the build, or None for a mono field.
+        grid: Native science grid in reference-wavelength lambda/D.
+        wavelength_nm: Wavelength that bound monochromatic screens, or None.
+        low_nm: Shortest active wavelength in nanometers.
+        max_separation_lod: Largest sampled separation in lambda/D.
+        separation_step_lod: Spacing of the sampled separations in lambda/D.
+        fov_margin_lod: Extra half field of view in lambda/D.
+        rules: Aperture rules prepared in the calibration.
+        leakage_rule: Reduction applied to the stellar map.
+        n_sky_screens: Number of screens behind the uniform-sky map.
+        seed: Seed of the screen sequence.
+        calibrated_pupil_id: Pupil prescription identifier of the build, or None.
+        calibration: Snapshot measured on the build telescope.
+    """
+
+    relay_path: OpticalPath
+    pupil_grid: PixelGrid
+    spectrum: Quadrature | None
+    grid: PixelGrid
+    wavelength_nm: float | None = eqx.field(static=True)
+    low_nm: float = eqx.field(static=True)
+    max_separation_lod: float = eqx.field(static=True)
+    separation_step_lod: float = eqx.field(static=True)
+    fov_margin_lod: float = eqx.field(static=True)
+    rules: tuple = eqx.field(static=True)
+    leakage_rule: str = eqx.field(static=True)
+    n_sky_screens: int = eqx.field(static=True)
+    seed: int = eqx.field(static=True)
+    calibrated_pupil_id: str | None = eqx.field(static=True)
+    calibration: PathCalibration
+
+    @classmethod
+    def from_relay(cls, relay_path, telescope, *, pupil_grid, spectrum=None, **options):
+        """Calibrate a relay on a telescope.
+
+        Args:
+            relay_path: Optics from the telescope surface plane to the Lyot pupil.
+            telescope: The ``Telescope`` that supplies the pupil and surface.
+            pupil_grid: Pupil grid the entrance field is sampled on.
+            spectrum: Entrance spectrum, or None for a mono field.
+            **options: The keyword options of ``PathCoronagraph.from_path`` except
+                ``pupil``.
+
+        Returns:
+            The relay, with its calibration measured on ``telescope``.
+        """
+        model = PathCoronagraph.from_path(
+            _telescope_path(telescope, relay_path),
+            _entrance_field(telescope.pupil, pupil_grid, spectrum),
+            pupil=telescope.pupil,
+            **options,
+        )
+        reads = qualify("coronagraph", ("relay_path",)) + qualify(
+            "telescope", ("pupil", "surface")
+        )
+        return cls(
+            relay_path=relay_path,
+            pupil_grid=pupil_grid,
+            spectrum=model.input_field.spectrum,
+            grid=model.grid,
+            wavelength_nm=model.wavelength_nm,
+            low_nm=model.low_nm,
+            max_separation_lod=model.max_separation_lod,
+            separation_step_lod=model.separation_step_lod,
+            fov_margin_lod=model.fov_margin_lod,
+            rules=model.rules,
+            leakage_rule=model.leakage_rule,
+            n_sky_screens=model.n_sky_screens,
+            seed=model.seed,
+            calibrated_pupil_id=model.calibrated_pupil_id,
+            calibration=replace(model.calibration, reads=reads),
+        )
+
+    @property
+    def bandpass(self) -> Band | None:
+        """Entrance wavelength band, or None for an untagged field."""
+        return None if self.spectrum is None else self.spectrum.bands[0]
+
+    @property
+    def band_averaged(self) -> bool:
+        """Return whether the build spectrum spans a nonzero wavelength interval."""
+        band = self.bandpass
+        return band is not None and band.width_nm > 0
+
+    @property
+    def frame(self):
+        """Angular frame of the native image grid."""
+        return self.grid.frame
+
+    @property
+    def pupil_id(self) -> str | None:
+        """Identifier of the pupil prescription the relay was calibrated on."""
+        return self.calibrated_pupil_id
+
+    def for_telescope(self, telescope) -> "PathCoronagraph":
+        """Build the complete path of this relay behind a telescope.
+
+        Host checks are the default ones (frame diameter, pupil identifiers).
+        The rest is array work on the telescope's leaves, so the call is legal
+        under ``jit``, ``vmap`` and ``grad`` and a gradient with respect to
+        ``telescope.surface`` flows through the returned model.
+
+        Args:
+            telescope: The ``Telescope`` that supplies the pupil and surface.
+
+        Returns:
+            A ``PathCoronagraph`` whose path is the telescope surface followed by
+            the relay and whose entrance field is the telescope pupil.
+
+        Raises:
+            ValueError: The frame diameter differs from the pupil diameter.
+            StampMismatchError: Both pupil identifiers are known and differ.
+        """
+        super().for_telescope(telescope)
+        return PathCoronagraph(
+            core_path=_telescope_path(telescope, self.relay_path),
+            input_field=_entrance_field(
+                telescope.pupil, self.pupil_grid, self.spectrum
+            ),
+            grid=self.grid,
+            wavelength_nm=self.wavelength_nm,
+            low_nm=self.low_nm,
+            max_separation_lod=self.max_separation_lod,
+            separation_step_lod=self.separation_step_lod,
+            fov_margin_lod=self.fov_margin_lod,
+            rules=self.rules,
+            leakage_rule=self.leakage_rule,
+            n_sky_screens=self.n_sky_screens,
+            seed=self.seed,
+            calibrated_pupil_id=self.calibrated_pupil_id,
+            calibration=self.calibration,
+        )
+
+    def scale_wavelength_nm(self, wavelength_nm, band_center_nm):
+        """Scale the reference grid by the observing-to-build wavelength ratio.
+
+        Args:
+            wavelength_nm: Node wavelength in nm.
+            band_center_nm: Center of the exposure's observing band in nm.
+
+        Returns:
+            The wavelength setting the angular scale of the native lambda/D grid.
+        """
+        scale_nm = super().scale_wavelength_nm(wavelength_nm, band_center_nm)
+        band = self.bandpass
+        if band is None:
+            return scale_nm
+        return scale_nm * (self.frame.reference_wavelength_nm / band.center_nm)
+
+    def frozen_reads(self, reader: str) -> tuple[str, ...]:
+        """Owner-qualified paths a reader takes from the calibration snapshot.
+
+        Args:
+            reader: One of ``CACHED_READERS`` or ``LIVE_READERS``.
+
+        Returns:
+            The reads, relative to the owners named ``coronagraph`` and ``telescope``.
+
+        Raises:
+            ValueError: The reader is not known.
+        """
+        if reader in LIVE_READERS:
+            return ()
+        if reader in CACHED_READERS:
+            return self.calibration.reads
+        raise ValueError(
+            f"unknown reader {reader!r}; cached readers are {CACHED_READERS}, "
+            f"live readers are {LIVE_READERS}"
+        )
+
+    def at_wavelength(self, wavelength_nm) -> ProductGrids:
+        """Return the product grids of the build spectrum.
+
+        Args:
+            wavelength_nm: Serving wavelength in nanometers.
+
+        Returns:
+            Product grids, with the native grid for the stellar and source images and
+            the sky map grid for the uniform sky.
+        """
+        return ProductGrids(self.grid, self.grid, self.calibration.sky.grid)
+
+    def uniform_sky_map(self, wavelength_nm, *, grid):
+        """The cached uniform-sky transmission on the requested grid.
+
+        Args:
+            wavelength_nm: Serving wavelength in nanometers.
+            grid: Target grid of the map.
+
+        Returns:
+            Dimensionless uniform-sky transmission image on the target grid.
+        """
+        sky = self.calibration.sky
+        if not _has_tracer(grid) and sky.grid == grid:
+            return sky
+        return on_grid(sky, grid)
+
+    def stellar_map(self, wavelength_nm, stellar_diameter_lod, *, grid=None):
+        """Refuse: a live reader needs the telescope.
+
+        Args:
+            wavelength_nm: Serving wavelength in nanometers.
+            stellar_diameter_lod: Stellar angular diameter in lambda/D.
+            grid: Target grid.
+
+        Raises:
+            TypeError: Always; call ``for_telescope(telescope)`` first.
+        """
+        raise TypeError(_NEEDS_TELESCOPE)
+
+    def source_psfs(self, wavelength_nm, x_lod, y_lod, *, grid=None):
+        """Refuse: a live reader needs the telescope.
+
+        Args:
+            wavelength_nm: Serving wavelength in nanometers.
+            x_lod: Source offsets along x in lambda/D.
+            y_lod: Source offsets along y in lambda/D.
+            grid: Target grid.
+
+        Raises:
+            TypeError: Always; call ``for_telescope(telescope)`` first.
+        """
+        raise TypeError(_NEEDS_TELESCOPE)
+
+
+SURFACE_STAGE = "telescope_surface"
+_NEEDS_TELESCOPE = (
+    "a RelayCoronagraph has no entrance pupil of its own; call "
+    "for_telescope(telescope) and read the returned model"
+)
