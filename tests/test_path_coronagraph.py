@@ -1441,7 +1441,8 @@ def test_for_telescope_serves_the_calibrated_pupil(square_telescope):
     Rules: a matching pupil returns the same object, a diameter off by one
     part in 1e5 or two known, different identifiers refuse, one unknown
     identifier passes and is reported unverified. All exact host checks. The
-    bound call adds no operation under jit or vmap over a batched telescope.
+    bound call adds no operation under jit, or under vmap over a telescope of
+    one diameter with a batched collecting area.
     """
     c = replace(square_telescope, calibrated_pupil_id="design-a")
     assert c.pupil_id == "design-a"
@@ -1458,7 +1459,7 @@ def test_for_telescope_serves_the_calibrated_pupil(square_telescope):
 
     batched = Telescope(
         SimplePupil(
-            circumscribed_diameter_m=jnp.full(2, DIAMETER_M),
+            circumscribed_diameter_m=DIAMETER_M,
             collecting_area_m2=jnp.full(2, np.pi * DIAMETER_M**2 / 4),
         )
     )

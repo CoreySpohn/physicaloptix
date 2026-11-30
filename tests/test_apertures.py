@@ -2,6 +2,7 @@
 
 import numpy as np
 import pytest
+from hwoutils.leaves import canonical
 from optixstuff import SegmentedPupil
 from optixstuff.grids import PixelGrid
 
@@ -16,7 +17,7 @@ from physicaloptix.apertures import (
 
 class TestYamlLoader:
     def test_bundled_eac1_geometry(self):
-        """Fails for rounded supplied diameters; hexagon geometry at 8 working eps."""
+        """Fails for rounded supplied diameters; hexagon geometry at 8 float64 eps."""
         primary = eac1_pupil()
         assert isinstance(primary, SegmentedPupil)
         assert primary.n_rings == 2
@@ -28,7 +29,7 @@ class TestYamlLoader:
         for kind, expected in (("circumscribed", circ), ("inscribed", insc)):
             got = primary.diameter(kind)
             np.testing.assert_allclose(
-                got, expected, rtol=8 * float(np.finfo(got.dtype).eps)
+                got, expected, rtol=8 * float(np.finfo(np.float64).eps)
             )
         np.testing.assert_allclose(primary.segment_point_to_point_m, 1.65)
         np.testing.assert_allclose(primary.segment_gap_m, 0.004)
@@ -58,7 +59,7 @@ class TestYamlLoader:
         np.testing.assert_allclose(
             got,
             np.sqrt(3) * (np.sqrt(3) / 2 + 0.01) + 0.5,
-            rtol=8 * float(np.finfo(got.dtype).eps),
+            rtol=8 * float(np.finfo(np.float64).eps),
         )
 
     def test_loader_rejects_unknown_segmentation(self, tmp_path):
@@ -158,6 +159,26 @@ class TestSegmentRasterizer:
     def test_requires_exact_segment_size(self):
         with pytest.raises(ValueError, match="segment size"):
             SegmentedPupil(n_rings=2, segment_point_to_point_m=0.0)
+
+    @pytest.mark.float64_only(reason="narrows a float64 pupil to float32")
+    def test_narrowing_the_pupil_leaves_the_segment_masks_unchanged(self):
+        """Fails if the rasterizer reads the segment geometry at leaf precision.
+
+        Truth: the segment size, gap and diameters of a pupil are static
+        float64 values that ``canonical`` does not touch, so the masks of the
+        bundled pupil narrowed to float32 equal those of the float64 pupil.
+        Basis: exact, bitwise, and mutation for the sampling. A geometry read
+        from float32 leaves rounds the size, gap and diameter by 4e-9 to 5e-8
+        relative; at 176 pixels with 4 by 4 subsamples that flips the coverage
+        of 4 pixels, while a coarser sampling (96 pixels, 4 by 4) happens to
+        see no flip, so this sampling is the one that discriminates.
+        """
+        primary = eac1_pupil()
+        narrowed = canonical(primary, precision="float32")
+        np.testing.assert_array_equal(
+            rasterize_segments(narrowed, 176, supersample=4),
+            rasterize_segments(primary, 176, supersample=4),
+        )
 
 
 def _clip(polygon, axis, bound, keep_below):
