@@ -161,15 +161,12 @@ class PathCalibration(eqx.Module):
         )
         # Rules and records are stated in build-centre lambda/D; the native
         # measurement is converted on the host before each record is fitted.
-        frame, scale = None, None
+        frame = None
         if input_field.spectrum is not None:
             center_nm = input_field.spectrum.bands[0].center_nm
-            scale = grid.frame.reference_wavelength_nm / center_nm
-            if scale != 1.0:
+            if grid.frame.reference_wavelength_nm / center_nm != 1.0:
                 frame = replace(grid.frame, reference_wavelength_nm=center_nm)
-            else:
-                scale = None
-        profile = SampledProfile.from_uniform_sky(sky, frame=frame, lod_scale=scale)
+        profile = SampledProfile.from_uniform_sky(sky, frame=frame)
         records = tuple(
             performance_curves(
                 images.__getitem__,
@@ -180,7 +177,6 @@ class PathCalibration(eqx.Module):
                 stellar_diameter_lod=0.0,
                 uniform_sky=profile,
                 frame=frame,
-                lod_scale=scale,
             )
             for rule in rules
         )
