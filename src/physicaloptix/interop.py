@@ -27,7 +27,7 @@ from hwoutils.provenance import (
     qualify,
     stamp_value,
 )
-from optixstuff.apertures import DEFAULT_APERTURE_RULE, Circular, HalfMaximum
+from optixstuff.apertures import DEFAULT_APERTURE_RULE, HalfMaximum
 from optixstuff.coronagraph import (
     AbstractImagingCoronagraph,
     ProductGrids,
@@ -76,35 +76,6 @@ def _native_psf(core_path, science, source, energy):
     lyot, _ = core_path.propagate(source)
     power = science.forward(lyot).intensity()
     return replace(power, data=power.data / energy, quantity="stellar_flux_fraction")
-
-
-def _record_in_band_frame(record, scale, profile, rule):
-    """Express native aperture measurements in the build band's lambda/D.
-
-    Args:
-        record: Performance curves measured on the native grid.
-        scale: Reference wavelength divided by the build band centre.
-        profile: Uniform-sky profile already expressed in the build frame.
-        rule: Aperture rule as requested, in build-centre lambda/D.
-
-    Returns:
-        The same aperture photometry with converted axes, areas and densities.
-    """
-    area_scale = scale**2
-    return replace(
-        record,
-        frame=profile.frame,
-        rule=rule,
-        separation_lod=record.separation_lod * scale,
-        stellar_diameters_lod=record.stellar_diameters_lod * scale,
-        iwa_lod=record.iwa_lod * scale,
-        data_extent_lod=record.data_extent_lod * scale,
-        core_area_lod2=record.core_area_lod2 * area_scale,
-        core_area_variance_lod2=record.core_area_variance_lod2 * area_scale,
-        leakage_density_lod2=record.leakage_density_lod2 / area_scale,
-        leakage_density_variance_lod2=record.leakage_density_variance_lod2 / area_scale,
-        uniform_sky=profile,
-    )
 
 
 class PathCalibration(eqx.Module):
@@ -192,40 +163,31 @@ class PathCalibration(eqx.Module):
             n_screens=n_sky_screens,
             seed=seed,
         )
-        profile = SampledProfile.from_uniform_sky(sky)
-        scale = 1.0
+        # Rules and records are stated in build-centre lambda/D; the native
+        # measurement is converted on the host before each record is fitted.
+        frame, scale = None, None
         if input_field.spectrum is not None:
             center_nm = input_field.spectrum.bands[0].center_nm
             scale = grid.frame.reference_wavelength_nm / center_nm
-
-        def native(rule):
-            # Rules are stated in build-centre lambda/D; measure on the native grid.
-            if scale != 1.0 and isinstance(rule, Circular):
-                return replace(rule, radius_lod=rule.radius_lod / scale)
-            return rule
-
+            if scale != 1.0:
+                frame = replace(grid.frame, reference_wavelength_nm=center_nm)
+            else:
+                scale = None
+        profile = SampledProfile.from_uniform_sky(sky, frame=frame, lod_scale=scale)
         records = tuple(
             performance_curves(
                 images.__getitem__,
                 images[0.0],
-                native(rule),
+                rule,
                 separations_lod=seps,
                 leakage_rule=leakage_rule,
                 stellar_diameter_lod=0.0,
                 uniform_sky=profile,
+                frame=frame,
+                lod_scale=scale,
             )
             for rule in rules
         )
-        if scale != 1.0:
-            profile = replace(
-                profile,
-                separation_lod=profile.separation_lod * scale,
-                frame=replace(grid.frame, reference_wavelength_nm=center_nm),
-            )
-            records = tuple(
-                _record_in_band_frame(record, scale, profile, rule)
-                for record, rule in zip(records, rules, strict=True)
-            )
         return cls(
             jax.tree.map(jnp.asarray, records),
             sky,

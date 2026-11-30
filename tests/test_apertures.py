@@ -15,7 +15,7 @@ from physicaloptix.apertures import (
 
 class TestYamlLoader:
     def test_bundled_eac1_geometry(self):
-        """Fails for rounded supplied diameters; hexagon geometry at 8-eps floor."""
+        """Fails for rounded supplied diameters; hexagon geometry at 8 working eps."""
         primary = eac1_pupil()
         assert isinstance(primary, SegmentedPupil)
         assert primary.n_rings == 2
@@ -24,20 +24,20 @@ class TestYamlLoader:
         pitch = np.sqrt(3) * a + 0.004
         circ = 2 * np.hypot(np.sqrt(3) * pitch + a, pitch)
         insc = 2 * np.hypot(np.sqrt(3) * pitch + a / 2, np.sqrt(3) * a / 2)
-        np.testing.assert_allclose(
-            primary.diameter("circumscribed"), circ, rtol=8 * np.finfo(float).eps
-        )
-        np.testing.assert_allclose(
-            primary.diameter("inscribed"), insc, rtol=8 * np.finfo(float).eps
-        )
+        for kind, expected in (("circumscribed", circ), ("inscribed", insc)):
+            got = primary.diameter(kind)
+            np.testing.assert_allclose(
+                got, expected, rtol=8 * float(np.finfo(got.dtype).eps)
+            )
         np.testing.assert_allclose(primary.segment_point_to_point_m, 1.65)
         np.testing.assert_allclose(primary.segment_gap_m, 0.004)
 
     def test_area_is_derived_from_geometry(self):
         primary = eac1_pupil()
         hex_area = 3.0 * np.sqrt(3.0) / 8.0 * 1.65**2
+        area = primary.collecting_area_m2
         np.testing.assert_allclose(
-            primary.collecting_area_m2, 19 * hex_area, rtol=1e-12
+            area, 19 * hex_area, rtol=max(1e-12, 4 * float(np.finfo(area.dtype).eps))
         )
 
     def test_loader_reads_an_explicit_path(self, tmp_path):
@@ -53,10 +53,11 @@ class TestYamlLoader:
         path.write_text(text)
         primary = load_pupil_yaml(path)
         assert primary.n_segments == 7
+        got = primary.diameter("inscribed")
         np.testing.assert_allclose(
-            primary.diameter("inscribed"),
+            got,
             np.sqrt(3) * (np.sqrt(3) / 2 + 0.01) + 0.5,
-            rtol=8 * np.finfo(float).eps,
+            rtol=8 * float(np.finfo(got.dtype).eps),
         )
 
     def test_loader_rejects_unknown_segmentation(self, tmp_path):

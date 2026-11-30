@@ -43,7 +43,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.constants import two_pi
-from hwoutils.leaves import is_traced
+from hwoutils.leaves import as_float_leaf, is_traced
 from hwoutils.numerics import same
 from hwoutils.precision import like, precision_of
 from jax import lax
@@ -156,7 +156,7 @@ class LensletChain(eqx.Module):
         """
         self.pupil_field = pupil_field
         self.pupil_grid = pupil_grid
-        self.stop_opd_nm = None if stop_opd_nm is None else jnp.asarray(stop_opd_nm)
+        self.stop_opd_nm = None if stop_opd_nm is None else as_float_leaf(stop_opd_nm)
         self.pitch_lod_ref = float(pitch_lod_ref)
         self.lam_ref_nm = float(lam_ref_nm)
         self.micropupil_px = float(micropupil_px)
