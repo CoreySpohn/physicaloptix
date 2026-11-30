@@ -1,4 +1,4 @@
-# Moving from 4.x
+# Moving from 4.0 to 5.0
 
 physicaloptix 5.0 renames the primary-aperture names to pupil names, removes the
 instrument models, and binds a `PathCoronagraph` to the telescope. No aliases are kept.
@@ -18,20 +18,20 @@ instrument models, and binds a `PathCoronagraph` to the telescope. No aliases ar
 - A `PathCoronagraph` is used through an `optixstuff.Observatory`; `Instrument` no longer
   takes `primary`.
 - `PathCalibration` gains static reads and `built_at`, so a pickled or hand-compared
-  calibration from 4.x has a different tree. Rebuild it.
+  calibration from 4.0 has a different tree. Rebuild it.
 - `SpeckleProcess` and the fields it draws take a required `epoch=`. Pass the scene epoch to
   keep a released field's meaning.
 
 ## Before and after
 
 ```text
-# 4.x
+# 4.0
 from physicaloptix.instruments import build_nircam
 mask = rasterize_primary(primary, grid)
 coronagraph = PathCoronagraph.from_path(path, field, primary=primary, ...)
 process = SpeckleProcess(...)
 
-# 5.x
+# 5.0
 from instrumentarium import build_nircam
 mask = rasterize_pupil(pupil, grid)
 coronagraph = PathCoronagraph.from_path(path, field, pupil=pupil, ...)
