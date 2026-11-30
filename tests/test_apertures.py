@@ -212,9 +212,9 @@ def _exact_pupil(primary, npix):
     top and bottom), in pixel units on the centred grid. Pixel squares are
     clipped against it exactly.
     """
-    delta = primary.diameter("circumscribed") / npix
+    delta = float(primary.diameter("circumscribed")) / npix
     centre = (npix - 1) / 2
-    radius = primary.segment_point_to_point_m / 2 / delta
+    radius = float(primary.segment_point_to_point_m) / 2 / delta
     angles = np.radians(np.arange(6) * 60.0)
     fraction = np.zeros((npix, npix))
     crossings = np.zeros((npix, npix), dtype=int)
@@ -257,7 +257,9 @@ def test_relay_and_all_in_one_pupils_match_the_exact_hexagons():
     The relay entrance field samples ``SegmentedPupil.amplitude`` at pixel
     centres; the all-in-one builds use ``rasterize_pupil``. Truth: the flat-top
     hexagons built from their vertices (independently of either rasterizer's
-    half-plane normals), with each pixel square clipped exactly against them.
+    half-plane normals) from the stored segment values read in float64, as
+    both samplers read them, with each pixel square clipped exactly against
+    them.
     (1) The binary pupil is the centre-in-hexagon test, exactly; no centre lies
     within 1e-6 pixel of an edge (asserted), far above round-off. (2) One
     subsample per pixel of the gray raster is that same test, exactly. (3) At
@@ -271,8 +273,9 @@ def test_relay_and_all_in_one_pupils_match_the_exact_hexagons():
     primary = eac1_pupil()
     npix = 64
     fraction, crossings, inside, margin = _exact_pupil(primary, npix)
-    delta = primary.diameter("circumscribed") / npix
-    area = primary.n_segments * 3 * np.sqrt(3) / 8 * primary.segment_point_to_point_m**2
+    delta = float(primary.diameter("circumscribed")) / npix
+    size = float(primary.segment_point_to_point_m)
+    area = primary.n_segments * 3 * np.sqrt(3) / 8 * size**2
     np.testing.assert_allclose(fraction.sum(), area / delta**2, rtol=1e-12)
     assert margin > 1e-6
     binary = np.asarray(primary.amplitude(PixelGrid.pupil(npix)), dtype=float)
