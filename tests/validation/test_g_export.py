@@ -156,7 +156,7 @@ class TestGExportReproduction:
             float(dense_export["input_energy"]), float(field.energy()), rtol=1e-12
         )
         assert float(dense_export["pixel_scale_lod"]) == pytest.approx(
-            science_grid.step
+            float(science_grid.step)
         )
 
     def test_linearize_reproduces_g_columns(self, dense_export, aavc_speckle_path):

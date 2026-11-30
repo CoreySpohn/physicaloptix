@@ -362,7 +362,7 @@ def test_genchi2_sf_matches_pdf_tail_integral():
         tail = _genchi2_pdf_tail_gl(
             x0, lam, beta, x_min, x_max, side, n_u, u_max_sigmas, n_nodes
         )
-        assert s == pytest.approx(tail, rel=1e-6, abs=atol)
+        assert float(s) == pytest.approx(float(tail), rel=1e-6, abs=float(atol))
 
 
 @pytest.mark.float64_only(reason="float64 probability and tail laws")
