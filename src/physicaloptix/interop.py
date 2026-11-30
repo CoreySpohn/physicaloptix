@@ -1176,9 +1176,11 @@ class RelayCoronagraph(_CachedSkyCoronagraph):
         """Build the complete path of this relay behind a telescope.
 
         Host checks are the default ones (frame diameter, pupil identifiers).
-        The rest is array work on the telescope's leaves, so the call is legal
-        under ``jit``, ``vmap`` and ``grad`` and a gradient with respect to
-        ``telescope.surface`` flows through the returned model.
+        The entrance field is the pupil's ``amplitude``, sampled on the host
+        from its concrete geometry, so the pupil's leaves must be concrete. The
+        surface enters as array work on its leaves, so with respect to
+        ``telescope.surface`` the call is legal under ``jit``, ``vmap`` and
+        ``grad`` and a gradient flows through the returned model.
 
         Args:
             telescope: The ``Telescope`` that supplies the pupil and surface.
