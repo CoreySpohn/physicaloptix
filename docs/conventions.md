@@ -368,8 +368,7 @@ cell.
 `quantity="field_power"`; use `.data` for array arithmetic. Its numerical
 values and density convention are unchanged. `Field` subclasses `GridArray`.
 
-`PathCoronagraph` PSFs and stellar maps on a requested grid, `PolychromaticPath.image`,
-and `nircam_band_image`
+`PathCoronagraph` PSFs and stellar maps on a requested grid, and `PolychromaticPath.image`
 are `Image` objects with `measure=Measure.integral()` and
 `quantity="stellar_flux_fraction"`. Their values are fractions of the
 unocculted source flux in each pixel. With `grid=None`, the live coronagraph
