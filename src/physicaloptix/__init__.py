@@ -65,7 +65,11 @@ from physicaloptix.ifs import (
     detector_scene,
     psflet_pack,
 )
-from physicaloptix.interop import PathCoronagraph, RelayCoronagraph
+from physicaloptix.interop import (
+    CalibrationSettings,
+    PathCoronagraph,
+    RelayCoronagraph,
+)
 from physicaloptix.linearize import (
     Linearization,
     linearity_residual,
@@ -113,6 +117,7 @@ __all__ = [
     "AnalyticSpeckleField",
     "BeamSplitter",
     "Branch",
+    "CalibrationSettings",
     "ChannelLinearization",
     "ChromaticAnalyticSpeckleField",
     "ChromaticTable",

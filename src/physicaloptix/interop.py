@@ -86,7 +86,9 @@ class CalibrationSettings(eqx.Module):
     """Host options a calibration is measured and stamped with.
 
     One object holds them, so the measurement, the build stamps and the models
-    that carry a calibration read the same values.
+    that carry a calibration read the same values. Every field is static and
+    hashable, so equal settings share one compiled calibration. Change one with
+    ``dataclasses.replace(coro, settings=replace(coro.settings, seed=1))``.
 
     Attributes:
         low_nm: Shortest active wavelength in nanometers.
