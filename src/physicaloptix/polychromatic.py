@@ -7,14 +7,18 @@ weighted energy images. Because every node reads the same path object, a
 parameter shared across wavelengths (an OPD offset, a stop shift) is one
 leaf: its gradient is the sum over nodes by construction, not by bookkeeping.
 
-The loop is outer over nodes and inner over sources, one unit of work per
-(node, source), each optionally rematerialized (``eqx.filter_checkpoint``) so
-the backward pass holds about one propagation at a time.
+The fold is outer over nodes and inner over sources, one unit of work per
+(node, source), each optionally rematerialized (``eqx.filter_checkpoint``). The
+nodes are the steps of a ``lax.scan`` whose body switches on the node index, so
+the live set of the forward and the backward pass is one node's, however many
+nodes the band has.
 """
 
 from dataclasses import replace
 
 import equinox as eqx
+import jax
+import jax.numpy as jnp
 import numpy as np
 from hwoutils.precision import like
 from optixstuff.grids import Image, Measure
@@ -137,30 +141,44 @@ class PolychromaticPath(eqx.Module):
                 )
         total_weight = sum(self.weights)
         unit = eqx.filter_checkpoint(_node_image) if self.checkpoint else _node_image
-        first_grid = None
         shortest_nm = min(self.wavelengths_nm)
-        total = None
-        for k, (wavelength_nm, weight) in enumerate(
-            zip(self.wavelengths_nm, self.weights, strict=True)
-        ):
-            for source in sources:
-                scale = (weight / total_weight) * like(source.flux, self.entrance.data)
-                if source.spectral_weights is not None:
-                    scale = scale * like(source.spectral_weights[k], self.entrance.data)
-                image = unit(
-                    self.path,
-                    self.entrance,
+
+        def scale_of(k, source):
+            scale = (self.weights[k] / total_weight) * like(
+                source.flux, self.entrance.data
+            )
+            if source.spectral_weights is not None:
+                scale = scale * like(source.spectral_weights[k], self.entrance.data)
+            return scale
+
+        def node_units(k, path, entrance, sources):
+            return [
+                unit(
+                    path,
+                    entrance,
                     source,
-                    scale,
-                    wavelength_nm,
+                    scale_of(k, source),
+                    self.wavelengths_nm[k],
                     self.pupil_diameter_m,
                     self.source_parity,
                 )
+                for source in sources
+            ]
+
+        # Shapes and grids come from an abstract evaluation, so the grid checks stay on
+        # the host and the data loop below can be a scan.
+        first_grid = None
+        total_shape = None
+        for k, wavelength_nm in enumerate(self.wavelengths_nm):
+            for image in eqx.filter_eval_shape(
+                node_units, k, self.path, self.entrance, tuple(sources)
+            ):
                 grid = image.grid
                 if grid.unit != "arcsec":
                     grid = grid.to_arcsec(grid.frame.reference_wavelength_nm)
                 if first_grid is None:
                     first_grid = grid
+                    total_shape = image.data
                 elif (
                     grid.shape != first_grid.shape
                     or grid.orientation != first_grid.orientation
@@ -180,7 +198,34 @@ class PolychromaticPath(eqx.Module):
                     )
                 if wavelength_nm == shortest_nm:
                     common_grid = grid
-                total = image.data if total is None else total + image.data
+
+        def accumulate(k):
+            # The branch of node k: its images added in source order to the sum.
+            def branch(total, path, entrance, sources):
+                for image in node_units(k, path, entrance, sources):
+                    total = total + image.data
+                return total
+
+            return branch
+
+        def step(total, k):
+            total = jax.lax.switch(
+                k,
+                [accumulate(j) for j in range(n_nodes)],
+                total,
+                self.path,
+                self.entrance,
+                tuple(sources),
+            )
+            return total, None
+
+        # One node at a time: the nodes are the steps of a scan, so the live set of the
+        # forward and of the backward pass is one node's, not every node's.
+        total, _ = jax.lax.scan(
+            step,
+            jnp.zeros(total_shape.shape, total_shape.dtype),
+            jnp.arange(n_nodes),
+        )
         return Image(
             total,
             common_grid,

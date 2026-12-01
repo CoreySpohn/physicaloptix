@@ -203,13 +203,23 @@ def test_image_equals_independent_per_node_paths_summed():
     assert float(jnp.max(image)) > 0.0
 
 
+def test_nodes_are_one_scan_so_the_live_set_is_one_node():
+    """The traced fold holds one ``scan`` over the nodes, not one unrolled
+    propagation per node (structure, no tolerance)."""
+    model = _fold()
+    jaxpr = jax.make_jaxpr(lambda m: m.image(_sources()).data)(model)
+    names = [eqn.primitive.name for eqn in jaxpr.jaxpr.eqns]
+    assert names.count("scan") == 1
+
+
 @vv.case("airy-fraunhofer", "code-verification")
 def test_image_requires_common_sky_grid_in_either_node_order():
     """Only coincident angular pixels admit a per-pixel wavelength sum.
 
     Truth is the geometry of the specified cameras and commutativity of
-    two-term addition. Equal angular grids and sums agree exactly
-    (exact-algebra). The 10 and 20 mas cameras address different sky pixels.
+    two-term addition. Equal angular grids give sums that agree to the
+    rounding of the fused weighted accumulation (one ulp per addition, two
+    nodes). The 10 and 20 mas cameras address different sky pixels.
     """
     source = _sources()[0]
     with pytest.raises(ValueError, match=r"1800.*2400"):
@@ -220,7 +230,12 @@ def test_image_requires_common_sky_grid_in_either_node_order():
         model, wavelengths_nm=NODES[::-1], weights=RAW_WEIGHTS[::-1]
     ).image(source)
     assert image.grid == reversed_image.grid
-    np.testing.assert_array_equal(image.data, reversed_image.data)
+    np.testing.assert_allclose(
+        np.asarray(image.data),
+        np.asarray(reversed_image.data),
+        rtol=0,
+        atol=float(ulps(2, jnp.max(image.data))),
+    )
 
 
 def test_a_single_source_may_be_passed_bare():
