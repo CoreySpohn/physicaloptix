@@ -100,6 +100,7 @@ def test_relay_matches_the_all_in_one_path(telescope, relay):
     bound = relay.for_telescope(telescope)
     assert isinstance(bound, PathCoronagraph)
     assert bound.for_telescope(telescope) is bound
+    assert bound.settings is relay.settings
     wavelength = 600.0
     for got, want in (
         (
@@ -236,7 +237,7 @@ def test_both_coronagraphs_refuse_a_wavelength_below_the_build_minimum(
     whole = PathCoronagraph.from_path(path, field, pupil=PUPIL, **OPTIONS)
     for model in (mono, whole):
         assert not model.band_averaged
-        low = model.low_nm
+        low = model.settings.low_nm
         model.at_wavelength(low)
         model.uniform_sky_map(low, grid=model.calibration.sky.grid)
         with pytest.raises(ValueError, match="below the shortest"):

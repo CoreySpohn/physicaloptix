@@ -146,6 +146,11 @@ def band_telescope(small_path, chromatic_field):
     )
 
 
+def _with_settings(model, **changes):
+    """The model with some calibration settings replaced (host only)."""
+    return replace(model, settings=replace(model.settings, **changes))
+
+
 def _point_energy(coro, x_lod, y_lod):
     """Sum each point source's native PSF, NaN outside the admitted support."""
     x, y = jnp.broadcast_arrays(jnp.asarray(x_lod), jnp.asarray(y_lod))
@@ -584,10 +589,10 @@ class TestSamplingExplicitContract:
         source must deliver light, and excluded sources give exact zero images.
         """
         model = canonical(bare_telescope, precision="float32")
-        wave = np.float32(model.low_nm / 2)
-        model = replace(model, low_nm=float(wave) + float(np.spacing(wave)) / 8)
+        wave = np.float32(model.settings.low_nm / 2)
+        model = _with_settings(model, low_nm=float(wave) + float(np.spacing(wave)) / 8)
         limit = (0.5 / model.input_field.grid.step) * (
-            model.low_nm / model.frame.reference_wavelength_nm
+            model.settings.low_nm / model.frame.reference_wavelength_nm
         )
         host = np.array(
             [np.nextafter(limit, 0), -limit, np.nextafter(limit, np.inf), 0, 0]
@@ -597,7 +602,7 @@ class TestSamplingExplicitContract:
         device = jnp.asarray([0, 0, 0, -inner, outer], dtype=jnp.float32)
 
         def sources(coro, y):
-            return coro.source_psfs(coro.low_nm, host, y)
+            return coro.source_psfs(coro.settings.low_nm, host, y)
 
         for run in (sources, eqx.filter_jit(sources)):
             batch = run(model, device)
@@ -1165,11 +1170,11 @@ def test_uniform_sky_transmission_uses_sky_area(square_telescope):
         pupil=PUPIL,
         reference_wavelength_nm=600.0,
         wavelength_nm=500.0,
-        max_separation_lod=ratio * c.max_separation_lod,
-        fov_margin_lod=ratio * c.fov_margin_lod,
+        max_separation_lod=ratio * c.settings.max_separation_lod,
+        fov_margin_lod=ratio * c.settings.fov_margin_lod,
         pixel_scale_lod=ratio * c.grid.step,
-        n_sky_screens=c.n_sky_screens,
-        seed=c.seed,
+        n_sky_screens=c.settings.n_sky_screens,
+        seed=c.settings.seed,
     )
     reference = c.uniform_sky_map(600.0, grid=c.grid).data
     np.testing.assert_allclose(
@@ -1319,7 +1324,7 @@ def test_float32_contrast_floor(
     unocculted = request.getfixturevalue(unocculted_fixture)
     wavelength_nm = model.frame.reference_wavelength_nm
     radius = model.grid.radius()
-    region = (radius > inner_lod) & (radius < model.max_separation_lod)
+    region = (radius > inner_lod) & (radius < model.settings.max_separation_lod)
     peak = float(
         unocculted.source_psfs(wavelength_nm, offset_lod, 0.0).image.data.max()
     )
@@ -1650,12 +1655,16 @@ def _with_shift_order(model):
         ("square", _with_shift_order, ("path_structure",)),
         (
             "square",
-            lambda c: replace(c, rules=(c.rules[0], HalfMaximum(0.4))),
+            lambda c: _with_settings(c, rules=(c.settings.rules[0], HalfMaximum(0.4))),
             ("rules",),
         ),
-        ("square", lambda c: replace(c, n_sky_screens=5), ("n_sky_screens",)),
-        ("square", lambda c: replace(c, seed=18), ("seed",)),
-        ("square", lambda c: replace(c, leakage_rule="other"), ("leakage_rule",)),
+        ("square", lambda c: _with_settings(c, n_sky_screens=5), ("n_sky_screens",)),
+        ("square", lambda c: _with_settings(c, seed=18), ("seed",)),
+        (
+            "square",
+            lambda c: _with_settings(c, leakage_rule="other"),
+            ("leakage_rule",),
+        ),
         (
             "square",
             lambda c: eqx.tree_at(

@@ -16,7 +16,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from equinox import AbstractVar
-from hwoutils.leaves import HostGrid
+from hwoutils.leaves import HostGrid, holds_tracer, is_concrete
 from hwoutils.precision import like
 from hwoutils.provenance import (
     Digest,
@@ -59,6 +59,10 @@ LIVE_READERS = ("stellar_map", "off_axis_psf", "source_psfs")
 
 _FROZEN_FIELDS = ("core_path", "input_field")
 SURFACE_STAGE = "telescope_surface"
+_NEEDS_TELESCOPE = (
+    "a RelayCoronagraph has no entrance pupil of its own; call "
+    "for_telescope(telescope) and read the returned model"
+)
 
 
 def _native_psf(core_path, science, source, energy):
@@ -76,6 +80,34 @@ def _native_psf(core_path, science, source, energy):
     lyot, _ = core_path.propagate(source)
     power = science.forward(lyot).intensity()
     return replace(power, data=power.data / energy, quantity="stellar_flux_fraction")
+
+
+class CalibrationSettings(eqx.Module):
+    """Host options a calibration is measured and stamped with.
+
+    One object holds them, so the measurement, the build stamps and the models
+    that carry a calibration read the same values.
+
+    Attributes:
+        low_nm: Shortest active wavelength in nanometers.
+        max_separation_lod: Largest requested separation in lambda/D.
+        separation_step_lod: Spacing of the source offsets in lambda/D.
+        fov_margin_lod: Extra half field of view beyond the largest separation,
+            in lambda/D.
+        rules: Aperture rules to measure at the source offsets.
+        leakage_rule: Reduction applied to the stellar map.
+        n_sky_screens: Number of independent sky illumination screens.
+        seed: Seed for drawing those screens.
+    """
+
+    low_nm: float = eqx.field(static=True)
+    max_separation_lod: float = eqx.field(static=True)
+    separation_step_lod: float = eqx.field(static=True)
+    fov_margin_lod: float = eqx.field(static=True)
+    rules: tuple = eqx.field(static=True)
+    leakage_rule: str = eqx.field(static=True)
+    n_sky_screens: int = eqx.field(static=True)
+    seed: int = eqx.field(static=True)
 
 
 class PathCalibration(eqx.Module):
@@ -103,14 +135,8 @@ class PathCalibration(eqx.Module):
         core_path,
         input_field,
         grid,
+        settings,
         *,
-        low_nm,
-        max_separation_lod,
-        separation_step_lod,
-        rules,
-        leakage_rule,
-        n_sky_screens,
-        seed,
         built_at=(),
     ):
         """Measure aperture photometry and uniform-sky transmission.
@@ -122,13 +148,7 @@ class PathCalibration(eqx.Module):
             core_path: Optical train ending at the Lyot pupil.
             input_field: Untilted entrance field with its build spectrum.
             grid: Native science grid in reference-wavelength lambda/D.
-            low_nm: Shortest active wavelength in nanometers.
-            max_separation_lod: Largest requested separation in lambda/D.
-            separation_step_lod: Spacing of the source offsets in lambda/D.
-            rules: Aperture rules to measure at the source offsets.
-            leakage_rule: Reduction applied to the stellar map.
-            n_sky_screens: Number of independent sky illumination screens.
-            seed: Seed for drawing those screens.
+            settings: The ``CalibrationSettings`` to measure with.
             built_at: Build facts of this measurement, kept on the snapshot with
                 the reads that produced it.
 
@@ -139,11 +159,11 @@ class PathCalibration(eqx.Module):
             input_field,
             grid,
             reference_wavelength_nm=grid.frame.reference_wavelength_nm,
-            low_nm=low_nm,
+            low_nm=settings.low_nm,
         )
         energy = entrance_energy(input_field)
-        step = separation_step_lod
-        seps = np.arange(0.0, max_separation_lod + 2 * step, step)
+        step = settings.separation_step_lod
+        seps = np.arange(0.0, settings.max_separation_lod + 2 * step, step)
         images = {
             s: _native_psf(core_path, science, place((s, 0.0)), energy) for s in seps
         }
@@ -160,8 +180,8 @@ class PathCalibration(eqx.Module):
             core_path,
             science,
             sky_field,
-            n_screens=n_sky_screens,
-            seed=seed,
+            n_screens=settings.n_sky_screens,
+            seed=settings.seed,
         )
         # Rules and records are stated in build-centre lambda/D; the native
         # measurement is converted on the host before each record is fitted.
@@ -177,12 +197,12 @@ class PathCalibration(eqx.Module):
                 images[0.0],
                 rule,
                 separations_lod=seps,
-                leakage_rule=leakage_rule,
+                leakage_rule=settings.leakage_rule,
                 stellar_diameter_lod=0.0,
                 uniform_sky=profile,
                 frame=frame,
             )
-            for rule in rules
+            for rule in settings.rules
         )
         return cls(
             jax.tree.map(jnp.asarray, records),
@@ -211,12 +231,12 @@ def _tree_digest(tree, what) -> Digest:
             declared reads, never by a digest.
     """
     state = hashlib.sha256()
+    if not is_concrete(tree):
+        raise TypeError(
+            f"{what} holds a traced leaf; digests need concrete values, so "
+            "decide staleness from the declared reads"
+        )
     for leaf in jax.tree.leaves(tree):
-        if isinstance(leaf, jax.core.Tracer):
-            raise TypeError(
-                f"{what} holds a traced leaf; digests need concrete values, so "
-                "decide staleness from the declared reads"
-            )
         array = np.ascontiguousarray(np.asarray(leaf))
         state.update(f"{array.dtype.str}:{array.shape}:".encode())
         state.update(array.tobytes())
@@ -318,19 +338,23 @@ def _calibration_stamps(
     core_path,
     input_field,
     grid,
+    settings,
     *,
     wavelength_nm,
-    low_nm,
-    max_separation_lod,
-    separation_step_lod,
-    fov_margin_lod,
-    rules,
-    leakage_rule,
-    n_sky_screens,
-    seed,
     pupil_id,
 ) -> Stamps:
     """Build facts of everything a calibration depends on.
+
+    Args:
+        core_path: Optical train ending at the Lyot pupil.
+        input_field: Entrance field with its build spectrum.
+        grid: Native science grid.
+        settings: The ``CalibrationSettings`` of the calibration.
+        wavelength_nm: Monochromatic build wavelength, or None.
+        pupil_id: Pupil prescription identifier, or None.
+
+    Returns:
+        The sorted build stamps.
 
     Raises:
         TypeError: A leaf of the path or the field is traced.
@@ -354,23 +378,21 @@ def _calibration_stamps(
         else _tree_digest((spectrum.nodes_nm, spectrum.weights_nm), "spectrum"),
         bands=tuple(float(x) for band in bands for x in (band.low_nm, band.high_nm)),
         wavelength_nm=wavelength_nm,
-        low_nm=low_nm,
+        low_nm=settings.low_nm,
         grid=_grid_facts(grid),
-        max_separation_lod=max_separation_lod,
-        separation_step_lod=separation_step_lod,
-        fov_margin_lod=fov_margin_lod,
-        rules=tuple(repr(rule) for rule in rules),
-        leakage_rule=leakage_rule,
-        n_sky_screens=n_sky_screens,
-        seed=seed,
+        max_separation_lod=settings.max_separation_lod,
+        separation_step_lod=settings.separation_step_lod,
+        fov_margin_lod=settings.fov_margin_lod,
+        rules=tuple(repr(rule) for rule in settings.rules),
+        leakage_rule=settings.leakage_rule,
+        n_sky_screens=settings.n_sky_screens,
+        seed=settings.seed,
         pupil_id=pupil_id,
     )
 
 
 def _has_tracer(value) -> bool:
     """Whether a value or any nested dataclass field or sequence entry is traced."""
-    if isinstance(value, jax.core.Tracer):
-        return True
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return any(
             _has_tracer(getattr(value, field.name))
@@ -378,7 +400,20 @@ def _has_tracer(value) -> bool:
         )
     if isinstance(value, (tuple, list)):
         return any(_has_tracer(item) for item in value)
-    return False
+    return holds_tracer(value)
+
+
+def _refuse_finite_star(stellar_diameter):
+    """Refuse a concrete nonzero stellar diameter; a traced one is not checked.
+
+    Args:
+        stellar_diameter: Stellar angular diameter, in any unit.
+
+    Raises:
+        ValueError: The concrete diameter is nonzero.
+    """
+    if is_concrete(stellar_diameter) and np.any(np.asarray(stellar_diameter) != 0):
+        raise ValueError("finite stellar diameter requires a prepared stellar map")
 
 
 def _inside_nyquist(offset, limit, field):
@@ -405,13 +440,13 @@ class _CachedSkyCoronagraph(AbstractImagingCoronagraph):
 
     Attributes:
         grid: Native science grid in reference-wavelength lambda/D.
-        low_nm: Shortest active wavelength in nanometers.
+        settings: Host options the calibration was measured with.
         calibrated_pupil_id: Pupil prescription identifier of the build, or None.
         calibration: Snapshot measured at build time.
     """
 
     grid: AbstractVar[PixelGrid]
-    low_nm: AbstractVar[float]
+    settings: AbstractVar[CalibrationSettings]
     calibrated_pupil_id: AbstractVar[str | None]
     calibration: AbstractVar[PathCalibration]
 
@@ -497,13 +532,13 @@ class _CachedSkyCoronagraph(AbstractImagingCoronagraph):
         """
         if (
             not self.band_averaged
-            and not isinstance(wavelength_nm, jax.core.Tracer)
-            and float(wavelength_nm) < self.low_nm
-            and not same_wavelength(wavelength_nm, self.low_nm)
+            and is_concrete(wavelength_nm)
+            and float(wavelength_nm) < self.settings.low_nm
+            and not same_wavelength(wavelength_nm, self.settings.low_nm)
         ):
             raise ValueError(
                 f"wavelength {float(wavelength_nm):g} nm is below the shortest "
-                f"active wavelength {self.low_nm:g} nm"
+                f"active wavelength {self.settings.low_nm:g} nm"
             )
 
     def at_wavelength(self, wavelength_nm):
@@ -547,20 +582,17 @@ class _CachedSkyCoronagraph(AbstractImagingCoronagraph):
 class PathCoronagraph(_CachedSkyCoronagraph):
     """Live optical train with a fixed sky-angle grid and a calibration snapshot.
 
+    A complete path contains its own entrance pupil, so ``for_telescope`` runs
+    the default frame and pupil-identifier checks and returns the model.
+
     Attributes:
         core_path: Optical path from the entrance field to the Lyot pupil plane.
         input_field: Entrance field, optionally with a one-band spectrum.
         grid: Native sky-angle grid in reference-wavelength lambda/D.
         wavelength_nm: Monochromatic build wavelength when supplied.
-        low_nm: Shortest active build wavelength used to check native sampling,
-            in nm. Single-wavelength models also use it to check serving wavelengths.
-        max_separation_lod: Largest separation requested for aperture photometry.
-        separation_step_lod: Spacing of the calibrated source offsets in lambda/D.
-        fov_margin_lod: Extra half field of view beyond the largest separation.
-        rules: Aperture rules prepared in the calibration.
-        leakage_rule: Method for reducing stellar leakage to a curve.
-        n_sky_screens: Number of independent screens in the sky estimate.
-        seed: Seed used to reproduce the sky illumination.
+        settings: Host options of the calibration. ``settings.low_nm`` is the
+            shortest active build wavelength, which checks native sampling and,
+            for single-wavelength models, the serving wavelengths.
         calibrated_pupil_id: Identifier of the pupil prescription the model was
             built on, or None when that pupil declared none.
         calibration: Snapshot of the train's performance records and sky products,
@@ -571,14 +603,7 @@ class PathCoronagraph(_CachedSkyCoronagraph):
     input_field: Field
     grid: PixelGrid
     wavelength_nm: float | None = eqx.field(static=True)
-    low_nm: float = eqx.field(static=True)
-    max_separation_lod: float = eqx.field(static=True)
-    separation_step_lod: float = eqx.field(static=True)
-    fov_margin_lod: float = eqx.field(static=True)
-    rules: tuple = eqx.field(static=True)
-    leakage_rule: str = eqx.field(static=True)
-    n_sky_screens: int = eqx.field(static=True)
-    seed: int = eqx.field(static=True)
+    settings: CalibrationSettings = eqx.field(static=True)
     calibrated_pupil_id: str | None = eqx.field(static=True)
     calibration: PathCalibration
 
@@ -679,10 +704,11 @@ class PathCoronagraph(_CachedSkyCoronagraph):
                 f"{low_nm:g} nm (intensity Nyquist limit)"
             )
 
-        options = dict(
+        settings = CalibrationSettings(
             low_nm=low_nm,
             max_separation_lod=float(max_separation_lod),
             separation_step_lod=float(separation_step_lod),
+            fov_margin_lod=float(fov_margin_lod),
             rules=tuple(
                 dict.fromkeys((DEFAULT_APERTURE_RULE, HalfMaximum(0.5), *rules))
             ),
@@ -690,23 +716,25 @@ class PathCoronagraph(_CachedSkyCoronagraph):
             n_sky_screens=n_sky_screens,
             seed=seed,
         )
-        facts = dict(
-            wavelength_nm=None if wavelength_nm is None else float(wavelength_nm),
-            fov_margin_lod=float(fov_margin_lod),
+        build_wavelength_nm = None if wavelength_nm is None else float(wavelength_nm)
+        built_at = _calibration_stamps(
+            core_path,
+            input_field,
+            grid,
+            settings,
+            wavelength_nm=build_wavelength_nm,
             pupil_id=pupil.pupil_id,
         )
-        built_at = _calibration_stamps(core_path, input_field, grid, **facts, **options)
         return cls(
             core_path=core_path,
             input_field=input_field,
             grid=grid,
-            wavelength_nm=facts["wavelength_nm"],
-            fov_margin_lod=facts["fov_margin_lod"],
-            calibrated_pupil_id=facts["pupil_id"],
+            wavelength_nm=build_wavelength_nm,
+            settings=settings,
+            calibrated_pupil_id=pupil.pupil_id,
             calibration=PathCalibration._measure(
-                core_path, input_field, grid, built_at=built_at, **options
+                core_path, input_field, grid, settings, built_at=built_at
             ),
-            **options,
         )
 
     def recalibrated(self):
@@ -719,38 +747,10 @@ class PathCoronagraph(_CachedSkyCoronagraph):
             self.core_path,
             self.input_field,
             self.grid,
-            low_nm=self.low_nm,
-            max_separation_lod=self.max_separation_lod,
-            separation_step_lod=self.separation_step_lod,
-            rules=self.rules,
-            leakage_rule=self.leakage_rule,
-            n_sky_screens=self.n_sky_screens,
-            seed=self.seed,
+            self.settings,
             built_at=self._current_stamps(),
         )
         return eqx.tree_at(lambda model: model.calibration, self, calibration)
-
-    def for_telescope(self, telescope) -> "PathCoronagraph":
-        """Serve a telescope without rebinding the path.
-
-        A complete path contains its own entrance pupil, so it serves the
-        calibrated baseline and nothing is rebound. The checks are the default
-        ones: the frame diameter must equal the pupil diameter, and two known,
-        different pupil identifiers refuse the pairing. The call does no array
-        work, so it is legal under ``jit``, ``vmap`` and ``grad``.
-
-        Args:
-            telescope: The ``Telescope`` that supplies the pupil.
-
-        Returns:
-            This model.
-
-        Raises:
-            ValueError: The frame diameter differs from the pupil diameter.
-            StampMismatchError: Both pupil identifiers are known and differ.
-        """
-        super().for_telescope(telescope)
-        return self
 
     def _current_stamps(self) -> Stamps:
         """Build facts of the path and settings as they are now (host only)."""
@@ -758,15 +758,8 @@ class PathCoronagraph(_CachedSkyCoronagraph):
             self.core_path,
             self.input_field,
             self.grid,
+            self.settings,
             wavelength_nm=self.wavelength_nm,
-            low_nm=self.low_nm,
-            max_separation_lod=self.max_separation_lod,
-            separation_step_lod=self.separation_step_lod,
-            fov_margin_lod=self.fov_margin_lod,
-            rules=self.rules,
-            leakage_rule=self.leakage_rule,
-            n_sky_screens=self.n_sky_screens,
-            seed=self.seed,
             pupil_id=self.calibrated_pupil_id,
         )
 
@@ -839,7 +832,8 @@ class PathCoronagraph(_CachedSkyCoronagraph):
         Raises:
             ValueError: The aperture and leakage rule pair was not prepared.
         """
-        for prepared, record in zip(self.rules, self.calibration.records, strict=True):
+        rules = self.settings.rules
+        for prepared, record in zip(rules, self.calibration.records, strict=True):
             if prepared == rule and record.leakage_rule == leakage_rule:
                 return record
         raise ValueError("No prepared record for this rule and leakage_rule")
@@ -887,7 +881,7 @@ class PathCoronagraph(_CachedSkyCoronagraph):
             self.input_field,
             self.grid,
             reference_wavelength_nm=self.frame.reference_wavelength_nm,
-            low_nm=self.low_nm,
+            low_nm=self.settings.low_nm,
         )
 
     def require_servable(self, wavelengths_nm, stellar_diameter_arcsec):
@@ -907,11 +901,8 @@ class PathCoronagraph(_CachedSkyCoronagraph):
             ValueError: The concrete stellar diameter is nonzero, or a single
                 wavelength model is served below low_nm.
         """
-        if not isinstance(stellar_diameter_arcsec, jax.core.Tracer) and np.any(
-            np.asarray(stellar_diameter_arcsec) != 0
-        ):
-            raise ValueError("finite stellar diameter requires a prepared stellar map")
-        if not isinstance(wavelengths_nm, jax.core.Tracer):
+        _refuse_finite_star(stellar_diameter_arcsec)
+        if is_concrete(wavelengths_nm):
             for wavelength_nm in np.ravel(np.asarray(wavelengths_nm)):
                 self._check_wavelength(wavelength_nm)
 
@@ -953,11 +944,7 @@ class PathCoronagraph(_CachedSkyCoronagraph):
             ValueError: A single-wavelength model is served below low_nm, or the
                 concrete stellar diameter is nonzero.
         """
-        if (
-            not isinstance(stellar_diameter_lod, jax.core.Tracer)
-            and float(stellar_diameter_lod) != 0
-        ):
-            raise ValueError("finite stellar diameter requires a prepared stellar map")
+        _refuse_finite_star(stellar_diameter_lod)
         self._check_wavelength(wavelength_nm)
         science, place = self._camera()
         image = self._psf(
@@ -967,7 +954,7 @@ class PathCoronagraph(_CachedSkyCoronagraph):
             grid,
             shift_pix,
         )
-        if not isinstance(stellar_diameter_lod, jax.core.Tracer):
+        if is_concrete(stellar_diameter_lod):
             return image
         return replace(
             image,
@@ -1022,7 +1009,7 @@ class PathCoronagraph(_CachedSkyCoronagraph):
         nyquist_lod = (
             0.5
             / self.input_field.grid.step
-            * (self.low_nm / self.frame.reference_wavelength_nm)
+            * (self.settings.low_nm / self.frame.reference_wavelength_nm)
         )
         valid = jnp.atleast_1d(
             _inside_nyquist(x_lod, nyquist_lod, self.input_field.data)
@@ -1089,14 +1076,7 @@ class RelayCoronagraph(_CachedSkyCoronagraph):
         spectrum: Entrance spectrum of the build, or None for a mono field.
         grid: Native science grid in reference-wavelength lambda/D.
         wavelength_nm: Wavelength that bound monochromatic screens, or None.
-        low_nm: Shortest active wavelength in nanometers.
-        max_separation_lod: Largest sampled separation in lambda/D.
-        separation_step_lod: Spacing of the sampled separations in lambda/D.
-        fov_margin_lod: Extra half field of view in lambda/D.
-        rules: Aperture rules prepared in the calibration.
-        leakage_rule: Reduction applied to the stellar map.
-        n_sky_screens: Number of screens behind the uniform-sky map.
-        seed: Seed of the screen sequence.
+        settings: Host options of the calibration.
         calibrated_pupil_id: Pupil prescription identifier of the build, or None.
         calibration: Snapshot measured on the build telescope.
         consumes_telescope_surface: Class flag, True: the relay prepends the
@@ -1108,14 +1088,7 @@ class RelayCoronagraph(_CachedSkyCoronagraph):
     spectrum: Quadrature | None
     grid: PixelGrid
     wavelength_nm: float | None = eqx.field(static=True)
-    low_nm: float = eqx.field(static=True)
-    max_separation_lod: float = eqx.field(static=True)
-    separation_step_lod: float = eqx.field(static=True)
-    fov_margin_lod: float = eqx.field(static=True)
-    rules: tuple = eqx.field(static=True)
-    leakage_rule: str = eqx.field(static=True)
-    n_sky_screens: int = eqx.field(static=True)
-    seed: int = eqx.field(static=True)
+    settings: CalibrationSettings = eqx.field(static=True)
     calibrated_pupil_id: str | None = eqx.field(static=True)
     calibration: PathCalibration
 
@@ -1156,14 +1129,7 @@ class RelayCoronagraph(_CachedSkyCoronagraph):
             spectrum=model.input_field.spectrum,
             grid=model.grid,
             wavelength_nm=model.wavelength_nm,
-            low_nm=model.low_nm,
-            max_separation_lod=model.max_separation_lod,
-            separation_step_lod=model.separation_step_lod,
-            fov_margin_lod=model.fov_margin_lod,
-            rules=model.rules,
-            leakage_rule=model.leakage_rule,
-            n_sky_screens=model.n_sky_screens,
-            seed=model.seed,
+            settings=model.settings,
             calibrated_pupil_id=model.calibrated_pupil_id,
             calibration=replace(model.calibration, reads=reads),
         )
@@ -1197,14 +1163,7 @@ class RelayCoronagraph(_CachedSkyCoronagraph):
             ),
             grid=self.grid,
             wavelength_nm=self.wavelength_nm,
-            low_nm=self.low_nm,
-            max_separation_lod=self.max_separation_lod,
-            separation_step_lod=self.separation_step_lod,
-            fov_margin_lod=self.fov_margin_lod,
-            rules=self.rules,
-            leakage_rule=self.leakage_rule,
-            n_sky_screens=self.n_sky_screens,
-            seed=self.seed,
+            settings=self.settings,
             calibrated_pupil_id=self.calibrated_pupil_id,
             calibration=self.calibration,
         )
@@ -1239,9 +1198,3 @@ class RelayCoronagraph(_CachedSkyCoronagraph):
             TypeError: Always; call ``for_telescope(telescope)`` first.
         """
         raise TypeError(_NEEDS_TELESCOPE)
-
-
-_NEEDS_TELESCOPE = (
-    "a RelayCoronagraph has no entrance pupil of its own; call "
-    "for_telescope(telescope) and read the returned model"
-)
