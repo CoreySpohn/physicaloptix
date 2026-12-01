@@ -1269,7 +1269,6 @@ def test_local_zodi_rate_reads_the_record_sky(vortex_coronagraph):
         east,
         north,
         contrast=1e-10,
-        time_d=0.0,
         sources=sources,
     )
     node = quadrature.nodes_nm[0, 0]
