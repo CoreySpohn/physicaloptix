@@ -986,3 +986,37 @@ class TestLinearizeStages:
         basis = path.stages[0].op.basis  # any basis; the guard fires first
         with pytest.raises(NotImplementedError):
             linearity_residual(path, field, basis, lin, 1e-3)
+
+
+@vv.case("airy-fraunhofer", "code-verification", basis="spike")
+def test_jvp_compiled_temp_memory_is_flat_in_the_mode_count(setup):
+    """The compiled scratch of the ``jvp`` columns does not grow with the number of
+    modes, because the program maps over them one at a time.
+
+    Spike basis, measured on CPU before the test was written (2 versus 16 modes,
+    24 px pupil): mapped temp 50,376 B and 52,360 B in float64 (ratio 1.039) and
+    25,284 B and 26,244 B in float32 (ratio 1.038), the growth being a few
+    hundred bytes of loop bookkeeping. A ``vmap`` over the unit tangents holds
+    every mode and measured 45,056 B and 274,432 B in float64 (ratio 6.1) and
+    22,528 B and 137,216 B in float32 (ratio 6.1). The bound is 1.1, above the
+    mapped ratio and far below any per-mode growth. The output stack is not scratch.
+    """
+    from physicaloptix.linearize import _check_linearize_args, _jvp
+
+    path, field, _ = setup
+    probe = jax.jit(lambda x: x + 1.0).lower(jnp.ones(2)).compile()
+    if probe.memory_analysis() is None:
+        pytest.skip("this backend's compiled executables give no memory_analysis")
+
+    def temp_bytes(n_modes):
+        basis = ModeBasis(
+            B=jnp.ones((n_modes, *field.data.shape)), coeffs=jnp.zeros(n_modes)
+        )
+        plan = _check_linearize_args(
+            field, basis, WL_NM, "jvp", None, 2**30, None, None, None
+        )
+        fn = jax.jit(lambda b: _jvp(path, field, ModeBasis(b, basis.coeffs), plan)[0])
+        return fn.lower(basis.B).compile().memory_analysis().temp_size_in_bytes
+
+    few, many = temp_bytes(2), temp_bytes(16)
+    assert many <= 1.1 * few

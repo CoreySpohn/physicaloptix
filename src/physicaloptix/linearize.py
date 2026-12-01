@@ -16,8 +16,9 @@ carries the basis kind as its wavelength law. A chromatic response carries
 Memory policy: mode stacks at pupil resolution are the wall (a dense basis at
 2048^2 in complex128 is tens of MB per mode), so the analytic method streams
 mode chunks through a vmapped propagation when the full stack would exceed
-``memory_budget_bytes``; ``jvp`` is a host-side loop, memory-flat by
-construction.
+``memory_budget_bytes``; ``jvp`` maps over the modes in one compiled program,
+memory-flat by construction (peak is one mode), while ``jacfwd`` vectorizes
+every mode at once.
 
 Chromatic linearization: passing ``wavelengths_nm`` (matching
 ``field.spectrum.nodes_nm[0]``) builds a per-band stack, ``e_nom``
@@ -240,11 +241,19 @@ def perturbed_map(
         Function of the coefficient vector eps, shape (m,), that returns the complex
         propagated field data.
     """
-    if wavelengths_nm is not None:
-        factors = _factors(basis, wavelength_nm, wavelengths_nm, dispersion, field.data)
+    factors = (
+        None
+        if wavelengths_nm is None
+        else _factors(basis, wavelength_nm, wavelengths_nm, dispersion, field.data)
+    )
+    return _perturbed_run(path, field, basis, wavelength_nm, factors)
+
+
+def _perturbed_run(path, field, basis, wavelength_nm, factors):
+    """The map of :func:`perturbed_map`; ``factors`` is None for a monochromatic map."""
 
     def run(eps):
-        if wavelengths_nm is None:
+        if factors is None:
             mode_map = jnp.tensordot(eps, basis.B, axes=1)
             if basis.kind == "opd":
                 data = field.data * jnp.exp(_phase_factor(wavelength_nm) * mode_map)
@@ -257,6 +266,205 @@ def perturbed_map(
         return out.data
 
     return run
+
+
+class _Plan(eqx.Module):
+    """The validated arguments of one ``linearize`` call.
+
+    Attributes:
+        wavelength_nm: Design wavelength, defaulted for a chromatic call.
+        wavelengths_nm: Channel wavelengths in the field's real dtype, or None.
+        method: The method that runs (``auto`` already resolved).
+        chunk_size: Modes per propagation batch, or None for all at once.
+        factors: Per-mode complex factors, shape ``(m,)`` mono or ``(m, w)``
+            chromatic; None on the stage route.
+        stage: Name of the perturbed stage, or None for input-plane injection.
+    """
+
+    wavelength_nm: float = eqx.field(static=True)
+    wavelengths_nm: Array | None
+    method: str = eqx.field(static=True)
+    chunk_size: int | None = eqx.field(static=True)
+    factors: Array | None
+    stage: str | None = eqx.field(static=True)
+
+    @property
+    def chromatic_factors(self):
+        """The factors of a chromatic call, else None."""
+        return None if self.wavelengths_nm is None else self.factors
+
+
+def _check_linearize_args(
+    field,
+    basis,
+    wavelength_nm,
+    method,
+    chunk_size,
+    memory_budget_bytes,
+    wavelengths_nm,
+    dispersion,
+    perturbation_stage,
+):
+    """Validate the arguments of ``linearize`` and resolve them into a plan."""
+    if perturbation_stage is not None:
+        if basis is not None:
+            raise ValueError(
+                "pass either basis (input-plane injection) or "
+                "perturbation_stage (a stage's own modes), not both"
+            )
+        if method in ("auto", "analytic"):
+            raise NotImplementedError(
+                "analytic remaining-path injection is not built; use "
+                "method='jacfwd' (or 'jvp') with perturbation_stage"
+            )
+    elif basis is None:
+        raise ValueError("basis is required without perturbation_stage")
+
+    if dispersion is not None and wavelengths_nm is None:
+        raise ValueError("dispersion requires wavelengths_nm")
+    if wavelengths_nm is not None:
+        if field.spectrum is None:
+            raise ValueError(
+                "wavelengths_nm requires a chromatic field (with a spectrum)"
+            )
+        field_wavelengths = np.asarray(field.spectrum.nodes_nm[0])
+        query_wavelengths = np.asarray(wavelengths_nm)
+        if field_wavelengths.shape != query_wavelengths.shape or not np.all(
+            same(field_wavelengths, query_wavelengths)
+        ):
+            raise ValueError("wavelengths_nm must match field.spectrum.nodes_nm[0]")
+        wavelengths_nm = jnp.asarray(wavelengths_nm, dtype=field.data.real.dtype)
+        if wavelength_nm is None:
+            wavelength_nm = float(wavelengths_nm[0])
+    else:
+        if field.spectrum is not None:
+            raise ValueError(
+                "linearize is monochromatic without wavelengths_nm: pass "
+                "wavelengths_nm for a chromatic field or slice per band"
+            )
+        if wavelength_nm is None:
+            raise ValueError(
+                "wavelength_nm is required for a monochromatic linearization"
+            )
+
+    if method not in ("auto", "analytic", "jvp", "jacfwd"):
+        raise ValueError(f"method must be auto/analytic/jvp/jacfwd, got {method!r}")
+    if method == "auto":
+        method = "analytic"
+        estimate = basis.n_modes * field.data.size * 16
+        if chunk_size is None and estimate > memory_budget_bytes:
+            per_mode = field.data.size * 16
+            chunk_size = max(1, int(memory_budget_bytes // per_mode))
+    if perturbation_stage is not None and method == "jvp" and chunk_size is None:
+        chunk_size = 1
+    factors = (
+        None
+        if perturbation_stage is not None
+        else _factors(basis, wavelength_nm, wavelengths_nm, dispersion, field.data)
+    )
+    return _Plan(
+        wavelength_nm=wavelength_nm,
+        wavelengths_nm=wavelengths_nm,
+        method=method,
+        chunk_size=chunk_size,
+        factors=factors,
+        stage=perturbation_stage,
+    )
+
+
+def _analytic(path, field, basis, plan):
+    """Columns as the propagated modes: ``(G, kind)`` with the mode axis leading."""
+    # OPD columns carry the phase factor; amplitude columns are the
+    # propagated fractional-amplitude modes themselves (achromatic).
+    # Chunked in lockstep with B: a closed-over full-size factor table
+    # would raise at chunked sizes.
+    propagate_stack = jax.vmap(
+        lambda data: path.propagate(_replace_data(field, data))[0].data
+    )
+
+    if plan.wavelengths_nm is None:
+
+        def columns(mode_chunk, factor_chunk):
+            return propagate_stack(
+                factor_chunk[:, None, None] * mode_chunk * field.data
+            )
+    else:
+
+        def columns(mode_chunk, factor_chunk):
+            return propagate_stack(
+                factor_chunk[:, :, None, None] * mode_chunk[:, None] * field.data[None]
+            )
+
+    if plan.chunk_size is None:
+        g = columns(basis.B, plan.factors)
+    else:
+        size = plan.chunk_size
+        g = jnp.concatenate(
+            [
+                columns(basis.B[s : s + size], plan.factors[s : s + size])
+                for s in range(0, basis.n_modes, size)
+            ]
+        )
+    return g, basis.kind
+
+
+def _jvp(path, field, basis, plan):
+    """Columns as forward-mode tangents along each unit mode: ``(G, kind)``.
+
+    One mode at a time through ``lax.map``, so the live set is one mode.
+    """
+    run = _perturbed_run(path, field, basis, plan.wavelength_nm, plan.chromatic_factors)
+    real = field.data.real.dtype
+    zero = jnp.zeros(basis.n_modes, dtype=real)
+    g = jax.lax.map(
+        lambda tangent: jax.jvp(run, (zero,), (tangent,))[1],
+        jnp.eye(basis.n_modes, dtype=real),
+    )
+    return g, basis.kind
+
+
+def _jacfwd(path, field, basis, plan):
+    """Columns as the forward-mode Jacobian of the perturbed map: ``(G, kind)``."""
+    run = _perturbed_run(path, field, basis, plan.wavelength_nm, plan.chromatic_factors)
+    zero = jnp.zeros(basis.n_modes, dtype=field.data.real.dtype)
+    return jnp.moveaxis(jax.jacfwd(run)(zero), -1, 0), basis.kind
+
+
+def _stage(path, field, plan):
+    """The stage route: ``(nominal field, G, kind)`` from the stage's own command."""
+    response = command_response(path, field, plan.stage)
+    e_nom_field = response._propagate(response.element.command)
+    g = response.materialize(plan.chunk_size)
+    return e_nom_field, g, response.element.command_kind
+
+
+def _assemble(plan, field, e_nom_field, g, kind):
+    """Normalize the column layout and record the provenance of the product."""
+    # All three methods produce a leading mode axis; under the chromatic map
+    # that is (m, w, y, x), normalized here to the documented (w, m, y, x).
+    if plan.wavelengths_nm is None:
+        input_energy = float(field.energy())
+    else:
+        g = jnp.moveaxis(g, 1, 0)
+        input_energy = tuple(float(e) for e in field.energy())
+    # The stage route ignores dispersion (the stage's own per-wavelength physics
+    # runs unchanged), so no derived table describes what was applied: the plan
+    # holds no factors there and the product records None.
+    return Linearization(
+        e_nom=e_nom_field.data,
+        G=g,
+        wavelength_nm=float(plan.wavelength_nm),
+        method=plan.method,
+        kind=kind,
+        grid=e_nom_field.grid,
+        input_energy=input_energy,
+        wavelengths_nm=plan.wavelengths_nm,
+        dispersion=plan.chromatic_factors,
+        perturbation_stage=plan.stage,
+    )
+
+
+_METHODS = {"analytic": _analytic, "jvp": _jvp, "jacfwd": _jacfwd}
 
 
 def linearize(
@@ -330,155 +538,23 @@ def linearize(
     Returns:
         A ``Linearization``.
     """
-    if perturbation_stage is not None:
-        if basis is not None:
-            raise ValueError(
-                "pass either basis (input-plane injection) or "
-                "perturbation_stage (a stage's own modes), not both"
-            )
-        if method in ("auto", "analytic"):
-            raise NotImplementedError(
-                "analytic remaining-path injection is not built; use "
-                "method='jacfwd' (or 'jvp') with perturbation_stage"
-            )
-    elif basis is None:
-        raise ValueError("basis is required without perturbation_stage")
-
-    if dispersion is not None and wavelengths_nm is None:
-        raise ValueError("dispersion requires wavelengths_nm")
-    if wavelengths_nm is not None:
-        if field.spectrum is None:
-            raise ValueError(
-                "wavelengths_nm requires a chromatic field (with a spectrum)"
-            )
-        field_wavelengths = np.asarray(field.spectrum.nodes_nm[0])
-        query_wavelengths = np.asarray(wavelengths_nm)
-        if field_wavelengths.shape != query_wavelengths.shape or not np.all(
-            same(field_wavelengths, query_wavelengths)
-        ):
-            raise ValueError("wavelengths_nm must match field.spectrum.nodes_nm[0]")
-        wavelengths_nm = jnp.asarray(wavelengths_nm, dtype=field.data.real.dtype)
-        if wavelength_nm is None:
-            wavelength_nm = float(wavelengths_nm[0])
-    else:
-        if field.spectrum is not None:
-            raise ValueError(
-                "linearize is monochromatic without wavelengths_nm: pass "
-                "wavelengths_nm for a chromatic field or slice per band"
-            )
-        if wavelength_nm is None:
-            raise ValueError(
-                "wavelength_nm is required for a monochromatic linearization"
-            )
-
-    if method not in ("auto", "analytic", "jvp", "jacfwd"):
-        raise ValueError(f"method must be auto/analytic/jvp/jacfwd, got {method!r}")
-    resolved = method
-    if perturbation_stage is not None:
-        response = command_response(path, field, perturbation_stage)
-        e_nom_field = response._propagate(response.element.command)
-        kind = response.element.command_kind
-        if resolved == "jvp" and chunk_size is None:
-            chunk_size = 1
-        g = response.materialize(chunk_size)
+    plan = _check_linearize_args(
+        field,
+        basis,
+        wavelength_nm,
+        method,
+        chunk_size,
+        memory_budget_bytes,
+        wavelengths_nm,
+        dispersion,
+        perturbation_stage,
+    )
+    if plan.stage is not None:
+        e_nom_field, g, kind = _stage(path, field, plan)
     else:
         e_nom_field, _ = path.propagate(field)
-        kind = basis.kind
-
-    if method == "auto":
-        resolved = "analytic"
-        estimate = basis.n_modes * field.data.size * 16
-        if chunk_size is None and estimate > memory_budget_bytes:
-            per_mode = field.data.size * 16
-            chunk_size = max(1, int(memory_budget_bytes // per_mode))
-
-    if resolved == "analytic":
-        # OPD columns carry the phase factor; amplitude columns are the
-        # propagated fractional-amplitude modes themselves (achromatic).
-        # Chunked in lockstep with B: a closed-over full-size factor table
-        # would raise at chunked sizes.
-        factors = _factors(basis, wavelength_nm, wavelengths_nm, dispersion, field.data)
-        propagate_stack = jax.vmap(
-            lambda data: path.propagate(_replace_data(field, data))[0].data
-        )
-
-        if wavelengths_nm is None:
-
-            def columns(mode_chunk, factor_chunk):
-                return propagate_stack(
-                    factor_chunk[:, None, None] * mode_chunk * field.data
-                )
-        else:
-
-            def columns(mode_chunk, factor_chunk):
-                return propagate_stack(
-                    factor_chunk[:, :, None, None]
-                    * mode_chunk[:, None]
-                    * field.data[None]
-                )
-
-        if chunk_size is None:
-            g = columns(basis.B, factors)
-        else:
-            g = jnp.concatenate(
-                [
-                    columns(basis.B[s : s + chunk_size], factors[s : s + chunk_size])
-                    for s in range(0, basis.n_modes, chunk_size)
-                ]
-            )
-    elif perturbation_stage is None:
-        run = perturbed_map(
-            path,
-            field,
-            basis,
-            wavelength_nm,
-            wavelengths_nm=wavelengths_nm,
-            dispersion=dispersion,
-        )
-        n_modes = basis.n_modes
-        zero = jnp.zeros(n_modes, dtype=field.data.real.dtype)
-        if resolved == "jvp":
-            g = jnp.stack(
-                [
-                    jax.jvp(run, (zero,), (zero.at[k].set(1.0),))[1]
-                    for k in range(n_modes)
-                ]
-            )
-        else:
-            g = jnp.moveaxis(jax.jacfwd(run)(zero), -1, 0)
-
-    # All three methods produce a leading mode axis; under the chromatic map
-    # that is (m, w, y, x), normalized here to the documented (w, m, y, x).
-    if wavelengths_nm is not None:
-        g = jnp.moveaxis(g, 1, 0)
-
-    if wavelengths_nm is None:
-        input_energy = float(field.energy())
-        resolved_dispersion = None
-    else:
-        input_energy = tuple(float(e) for e in field.energy())
-        # The perturbation_stage route ignores dispersion (the stage's own
-        # per-wavelength physics runs unchanged), so there is no derived
-        # table that describes what was actually applied; record None
-        # rather than a plausible-looking but unused value.
-        resolved_dispersion = (
-            None
-            if perturbation_stage is not None
-            else _factors(basis, wavelength_nm, wavelengths_nm, dispersion, field.data)
-        )
-
-    return Linearization(
-        e_nom=e_nom_field.data,
-        G=g,
-        wavelength_nm=float(wavelength_nm),
-        method=resolved,
-        kind=kind,
-        grid=e_nom_field.grid,
-        input_energy=input_energy,
-        wavelengths_nm=wavelengths_nm,
-        dispersion=resolved_dispersion,
-        perturbation_stage=perturbation_stage,
-    )
+        g, kind = _METHODS[plan.method](path, field, basis, plan)
+    return _assemble(plan, field, e_nom_field, g, kind)
 
 
 def linearize_stages(
