@@ -52,12 +52,14 @@ DIAMETER_M = 6.5
 NFOCAL = 24
 
 
-def _grids(pitches_arcsec=(0.04, 0.04)):
+def _grids(pitches_arcsec=None, nodes=NODES):
+    if pitches_arcsec is None:
+        pitches_arcsec = (0.04,) * len(nodes)
     return PixelGrid.pupil(NPUP), {
         wl: PixelGrid.regular((NFOCAL, NFOCAL), pitch, "arcsec").to_lod(
             wl, Frame(wl, DIAMETER_M, "circumscribed")
         )
-        for wl, pitch in zip(NODES, pitches_arcsec, strict=True)
+        for wl, pitch in zip(nodes, pitches_arcsec, strict=True)
     }
 
 
@@ -93,10 +95,8 @@ def _entrance():
     )
 
 
-def _fold(
-    checkpoint=True, nodes=NODES, weights=RAW_WEIGHTS, pitches_arcsec=(0.04, 0.04)
-):
-    pupil, focal = _grids(pitches_arcsec)
+def _fold(checkpoint=True, nodes=NODES, weights=RAW_WEIGHTS, pitches_arcsec=None):
+    pupil, focal = _grids(pitches_arcsec, nodes)
     stages = (
         Stage(
             "entrance_pupil", SampledOptic(_pupil_amplitude(), pupil, PlaneKind.PUPIL)
@@ -130,13 +130,13 @@ def _fold(
     )
 
 
-def _sources():
+def _sources(spectral=(2.0, 0.5)):
     return (
         PointSource(jnp.asarray([0.021, -0.013])),
         PointSource(
             jnp.asarray([-0.05, 0.03]),
             flux=0.3,
-            spectral_weights=jnp.asarray([2.0, 0.5]),
+            spectral_weights=jnp.asarray(spectral),
         ),
     )
 
@@ -149,9 +149,9 @@ def _with_seams(model, offset=None, shift=None):
     return model
 
 
-def _direct_node_image(wavelength_nm, source, offset, shift):
+def _direct_node_image(wavelength_nm, source, offset, shift, nodes=NODES):
     """One node the direct way: plain per-node stages, no late binding."""
-    pupil, focal = _grids()
+    pupil, focal = _grids(nodes=nodes)
     stop = SampledOptic(_stop(), pupil, PlaneKind.PUPIL, shift_px=shift)
     stages = (
         Stage(
@@ -173,27 +173,42 @@ def _direct_node_image(wavelength_nm, source, offset, shift):
     return out.intensity().data * out.grid.pixel_area
 
 
-def test_image_equals_independent_per_node_paths_summed():
-    """Two length-N pupil dots, squaring, and the four weighted sources/nodes contribute
+@vv.case("airy-fraunhofer", "code-verification", basis="floating-point")
+@pytest.mark.parametrize(
+    ("nodes", "raw_weights", "spectral"),
+    [
+        (NODES, RAW_WEIGHTS, (2.0, 0.5)),
+        ((1800.0, 2100.0, 2400.0), (1.0, 2.0, 4.0), (2.0, 0.5, 1.5)),
+        ((1800.0,), (5.0,), (0.7,)),
+    ],
+    ids=["two-nodes", "three-nodes", "one-node"],
+)
+def test_image_equals_independent_per_node_paths_summed(nodes, raw_weights, spectral):
+    """Two length-N pupil dots, squaring, and the weighted sources/nodes contribute
     at the peak image scale.
+
+    The three-node case has distinct node weights and per-source spectral weights
+    (one source has none), so every branch of the node switch, beyond index 1, is
+    pinned to its own node, weight and spectral weight; the one-node case is the
+    scan of length one. Same independent per-node truth and floating-point basis.
     """
     offset = jnp.asarray(np.random.default_rng(2).standard_normal((NPUP, NPUP)))
     shift = jnp.asarray([0.3, -0.4])
-    model = _with_seams(_fold(), offset, shift)
-    sources = _sources()
+    model = _with_seams(_fold(nodes=nodes, weights=raw_weights), offset, shift)
+    sources = _sources(spectral)
     product = model.image(sources)
     assert product.reconstruction == "band_limited"
     image = product.data
-    weights = np.asarray(RAW_WEIGHTS) / np.sum(RAW_WEIGHTS)
+    weights = np.asarray(raw_weights) / np.sum(raw_weights)
     expected = 0.0
-    for k, wl in enumerate(NODES):
+    for k, wl in enumerate(nodes):
         for source in sources:
-            spectral = (
+            spectral_k = (
                 1.0 if source.spectral_weights is None else source.spectral_weights[k]
             )
             expected = expected + (
-                weights[k] * source.flux * spectral
-            ) * _direct_node_image(wl, source, offset, shift)
+                weights[k] * source.flux * spectral_k
+            ) * _direct_node_image(wl, source, offset, shift, nodes)
     np.testing.assert_allclose(
         np.asarray(image),
         np.asarray(expected),
@@ -210,6 +225,46 @@ def test_nodes_are_one_scan_so_the_live_set_is_one_node():
     jaxpr = jax.make_jaxpr(lambda m: m.image(_sources()).data)(model)
     names = [eqn.primitive.name for eqn in jaxpr.jaxpr.eqns]
     assert names.count("scan") == 1
+
+
+def _temp_bytes(fn, *args):
+    return jax.jit(fn).lower(*args).compile().memory_analysis().temp_size_in_bytes
+
+
+@vv.case("airy-fraunhofer", "code-verification", basis="spike")
+def test_compiled_temp_memory_is_flat_in_the_node_count():
+    """The compiled scratch of the image and of its gradient does not grow with
+    the number of nodes, because the scan holds one node's live set.
+
+    Spike basis, measured on CPU before the test was written (2 versus 8 nodes,
+    32 px, checkpoint on, two sources): forward temp 55,684 B at both counts
+    (float32) and 110,980 B at both (float64); gradient temp 108,100 B and
+    215,364 B at both. The ratio is 1.000 in both lanes, and a larger count adds
+    only a few hundred bytes of branch table. An unrolled fold grows with the
+    count (measured about 3.5x from 2 to 10 nodes in the forward). The bound is
+    1.1, ten percent above the measured ratio and far below any per-node growth.
+    """
+    probe = jax.jit(lambda x: x + 1.0).lower(jnp.ones(2)).compile()
+    if probe.memory_analysis() is None:
+        pytest.skip("this backend's compiled executables give no memory_analysis")
+
+    def temps(n_nodes):
+        nodes = tuple(1800.0 + 100.0 * i for i in range(n_nodes))
+        model = _fold(nodes=nodes, weights=(1.0,) * n_nodes)
+        sources = _sources((1.0,) * n_nodes)
+        offset = jnp.zeros((NPUP, NPUP))
+
+        def loss(o):
+            return jnp.sum(_with_seams(model, o).image(sources).data ** 2)
+
+        return (
+            _temp_bytes(lambda m: m.image(sources).data, model),
+            _temp_bytes(jax.grad(loss), offset),
+        )
+
+    few, many = temps(2), temps(8)
+    assert many[0] <= 1.1 * few[0]
+    assert many[1] <= 1.1 * few[1]
 
 
 @vv.case("airy-fraunhofer", "code-verification")
