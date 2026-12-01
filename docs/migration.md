@@ -26,6 +26,13 @@ instrument models, and binds a `PathCoronagraph` to the telescope. No aliases ar
   is now `coro.settings.seed`. To change one, replace the settings object, for example
   `replace(coro, settings=replace(coro.settings, seed=1))`. `PathCoronagraph.for_telescope`
   is now inherited from the base class instead of defined on the coronagraph.
+- `linearity_residual` takes the linearization first: `linearity_residual(linearization, path,
+  field, basis, eps)`, where 4.0 took `(path, field, basis, linearization, eps)`. It now refuses a
+  path, field or basis the linearization was not built from, and raises `ValueError` (or
+  `StampMismatchError` for the basis digest) naming the mismatch. `Linearization` gains a static
+  `built_at` holding the digest of the basis; a product without it, such as one from 4.0, is
+  checked on everything else and a warning reports the basis as unverified. Rebuild the product
+  to verify it. The check costs one extra propagation at `eps = 0`.
 - `SpeckleProcess` and the fields it draws take a required `epoch=`. Pass the scene epoch to
   keep a released field's meaning.
 
@@ -38,6 +45,7 @@ mask = rasterize_primary(primary, grid)
 coronagraph = PathCoronagraph.from_path(path, field, primary=primary, ...)
 process = SpeckleProcess(...)
 coronagraph = replace(coronagraph, seed=1)
+residual = linearity_residual(path, field, basis, linearization, eps)
 
 # 5.0
 from instrumentarium import build_nircam
@@ -45,6 +53,7 @@ mask = rasterize_pupil(pupil, grid)
 coronagraph = PathCoronagraph.from_path(path, field, pupil=pupil, ...)
 process = SpeckleProcess(..., epoch=scene.epoch)
 coronagraph = replace(coronagraph, settings=replace(coronagraph.settings, seed=1))
+residual = linearity_residual(linearization, path, field, basis, eps)
 ```
 
 ## Dependency floors

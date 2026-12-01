@@ -37,12 +37,17 @@ for the case this makes exact. The per-mode dispersion factors are otherwise
 independent across wavelength bands (no cross-band coupling is modeled).
 """
 
+import warnings
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.constants import two_pi
+from hwoutils.leaves import is_concrete
+from hwoutils.numerics import eps as machine_eps
 from hwoutils.numerics import same
+from hwoutils.provenance import Stamps, build_stamps, require_stamps
 from jaxtyping import Array
 from optixstuff import FocalResponse
 from optixstuff.grids import PixelGrid
@@ -93,6 +98,13 @@ class Linearization(eqx.Module):
         perturbation_stage: The name of the stage whose optical command
             was differentiated (the plane-aware route), or ``None`` for the
             input-plane injection route.
+        built_at: Build facts of the input-plane route, made with
+            ``hwoutils.provenance.build_stamps``: one fact, ``basis``, the
+            digest of the mode stack ``basis.B``. ``linearity_residual`` checks
+            it against the basis it is given. The path and the field are not
+            stored; they are checked through ``e_nom``, ``grid`` and
+            ``input_energy``. Empty on the stage route and on a product made
+            before the field existed, whose basis is then unverified.
     """
 
     e_nom: Array
@@ -105,6 +117,7 @@ class Linearization(eqx.Module):
     wavelengths_nm: Array | None = None
     dispersion: Array | None = None
     perturbation_stage: str | None = eqx.field(static=True, default=None)
+    built_at: Stamps = eqx.field(static=True, default=())
 
     @property
     def n_modes(self):
@@ -440,7 +453,7 @@ def _stage(path, field, plan):
     return e_nom_field, g, response.element.command_kind
 
 
-def _assemble(plan, field, e_nom_field, g, kind):
+def _assemble(plan, field, e_nom_field, g, kind, basis=None):
     """Normalize the column layout and record the provenance of the product."""
     # All three methods produce a leading mode axis; under the chromatic map
     # that is (m, w, y, x), normalized here to the documented (w, m, y, x).
@@ -463,6 +476,7 @@ def _assemble(plan, field, e_nom_field, g, kind):
         wavelengths_nm=plan.wavelengths_nm,
         dispersion=plan.chromatic_factors,
         perturbation_stage=plan.stage,
+        built_at=() if basis is None else build_stamps(basis=basis.B),
     )
 
 
@@ -556,7 +570,9 @@ def linearize(
     else:
         e_nom_field, _ = path.propagate(field)
         g, kind = _METHODS[plan.method](path, field, basis, plan)
-    return _assemble(plan, field, e_nom_field, g, kind)
+    return _assemble(
+        plan, field, e_nom_field, g, kind, basis=None if plan.stage else basis
+    )
 
 
 def linearize_stages(
@@ -657,7 +673,67 @@ def linearize_stages(
     return merged, slices
 
 
-def linearity_residual(path, field, basis, linearization, eps):
+def _check_pairing(linearization, path, field, basis):
+    """Refuse a path, field or basis the linearization was not built from.
+
+    Checks run in order of cost. The basis kind and mode count are static and
+    always run. The rest read values, so they run only when every input is
+    concrete: the field energy, the basis digest and the nominal propagation.
+
+    Returns:
+        The labels that could not be verified, sorted: ``"basis"`` when the
+        product records no basis digest, and ``"basis"``, ``"energy"`` and
+        ``"nominal"`` when the inputs are traced.
+
+    Raises:
+        ValueError: A fact differs; the message names it.
+        StampMismatchError: The basis digest differs.
+    """
+    if basis.kind != linearization.kind:
+        raise ValueError(
+            f"basis kind {basis.kind!r} differs from the linearization's "
+            f"{linearization.kind!r}"
+        )
+    if basis.n_modes != linearization.n_modes:
+        raise ValueError(
+            f"basis has {basis.n_modes} modes but the linearization has "
+            f"{linearization.n_modes}"
+        )
+    if not is_concrete(linearization, path, field, basis):
+        return ("basis", "energy", "nominal")
+    energy = np.asarray(field.energy(), dtype=np.float64)
+    built_energy = np.asarray(linearization.input_energy, dtype=np.float64)
+    if energy.shape != built_energy.shape or not np.all(same(energy, built_energy)):
+        raise ValueError(
+            f"field energy {energy.tolist()} differs from the linearization's "
+            f"input_energy {built_energy.tolist()}"
+        )
+    unverified = require_stamps(
+        linearization.built_at,
+        build_stamps(basis=basis.B),
+        what="linearization",
+        labels=["basis"],
+    )
+    nominal, _ = path.propagate(field)
+    if nominal.grid != linearization.grid:
+        raise ValueError("the path's output grid differs from the linearization's grid")
+    if nominal.data.shape != linearization.e_nom.shape:
+        raise ValueError(
+            f"the path's nominal field has shape {nominal.data.shape} but the "
+            f"linearization's e_nom has shape {linearization.e_nom.shape}"
+        )
+    scale = float(jnp.max(jnp.abs(linearization.e_nom)))
+    bound = 2 * max(nominal.data.shape[-2:]) * machine_eps(nominal.data) * scale
+    gap = float(jnp.max(jnp.abs(nominal.data - linearization.e_nom)))
+    if gap > bound:
+        raise ValueError(
+            "the path and field give a nominal focal field that differs from "
+            f"the linearization's e_nom by {gap:.3g} (bound {bound:.3g})"
+        )
+    return tuple(unverified)
+
+
+def linearity_residual(linearization, path, field, basis, eps):
     """Relative error of the linear model at coefficients ``eps``.
 
     ``|E(eps) - (E_nom + G eps)| / |E(eps)|`` over the focal plane -- the
@@ -666,24 +742,45 @@ def linearity_residual(path, field, basis, linearization, eps):
     ``perturbed_map`` (from the recorded ``wavelengths_nm`` / ``dispersion``)
     and contracting ``G``'s mode axis, which is no longer the leading axis.
 
+    The product comes first because it owns the wavelengths and the dispersion.
+    The path, field and basis are the caller's, so they are checked against it
+    before the residual is computed: the basis kind and mode count, the field
+    energy against ``input_energy``, the basis digest in ``built_at``, and the
+    nominal propagation (``eps = 0``, one extra propagation) against ``e_nom``
+    and ``grid``. A product with no recorded basis digest, or traced inputs,
+    leave those checks unverified and a warning names them.
+
     Args:
+        linearization: Linearization to check; it must be an input-plane one, with no
+            perturbation stage.
         path: Optical path used to build the linearization.
         field: Unperturbed input field the linearization was built around.
         basis: Mode basis the linearization was built with.
-        linearization: Linearization to check; it must be an input-plane one, with no
-            perturbation stage.
         eps: Coefficient vector, shape (m,), at which the linear model is compared with
             the nonlinear map.
 
     Returns:
         Relative error, a dimensionless float: the norm of the model minus exact
         difference divided by the norm of the exact field.
+
+    Raises:
+        NotImplementedError: The linearization is a ``perturbation_stage`` one.
+        ValueError: The path, field or basis differs from what built the
+            linearization; the message names the fact.
+        hwoutils.provenance.StampMismatchError: The basis digest differs.
     """
     if linearization.perturbation_stage is not None:
         raise NotImplementedError(
             "linearity_residual checks input-plane linearizations; for a "
             "perturbation_stage route, cross-check method='jvp' vs "
             "method='jacfwd' or use a finite difference"
+        )
+    unverified = _check_pairing(linearization, path, field, basis)
+    if unverified:
+        warnings.warn(
+            "linearity_residual could not verify: " + ", ".join(unverified),
+            UserWarning,
+            stacklevel=2,
         )
     eps = jnp.asarray(eps)
     run = perturbed_map(

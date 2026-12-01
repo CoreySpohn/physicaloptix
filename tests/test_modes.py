@@ -230,8 +230,8 @@ class TestLinearizeIntegration:
         lin = linearize(path, field, basis, wavelength_nm=500.0)
         assert lin.G.shape == (6, 32, 32)
         direction = jnp.asarray(np.random.default_rng(0).standard_normal(6))
-        r1 = linearity_residual(path, field, basis, lin, 0.25 * direction)
-        r2 = linearity_residual(path, field, basis, lin, 0.5 * direction)
+        r1 = linearity_residual(lin, path, field, basis, 0.25 * direction)
+        r2 = linearity_residual(lin, path, field, basis, 0.5 * direction)
         assert r1 < 1e-4
         assert r2 / r1 == pytest.approx(4.0, rel=0.3)
 
@@ -259,8 +259,8 @@ class TestLinearizeIntegration:
         direction = jnp.asarray(
             np.random.default_rng(1).standard_normal(3 * primary.n_segments)
         )
-        r1 = linearity_residual(path, field, basis, lin, 0.25 * direction)
-        r2 = linearity_residual(path, field, basis, lin, 0.5 * direction)
+        r1 = linearity_residual(lin, path, field, basis, 0.25 * direction)
+        r2 = linearity_residual(lin, path, field, basis, 0.5 * direction)
         assert r1 < 1e-4
         assert r2 / r1 == pytest.approx(4.0, rel=0.3)
 

@@ -9,6 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from conftest import EPOCH, TEST_FRAME
+from hwoutils.provenance import StampMismatchError
 from hwoutils.testbudget.compiles import compile_count, install
 from hwoutils.testing import ulps
 from jax.test_util import check_grads
@@ -177,10 +178,95 @@ class TestLinearity:
         direction = jnp.asarray(rng.standard_normal(4))
         eps1 = 0.5 * direction  # nm-scale OPD against a 500 nm wavelength
         eps2 = 2 * eps1
-        r1 = linearity_residual(path, field, basis, lin, eps1)
-        r2 = linearity_residual(path, field, basis, lin, eps2)
+        r1 = linearity_residual(lin, path, field, basis, eps1)
+        r2 = linearity_residual(lin, path, field, basis, eps2)
         assert r1 < 1e-4
         np.testing.assert_allclose(r2 / r1, 4.0, rtol=0.05)
+
+
+class TestLinearityPairing:
+    """linearity_residual refuses inputs the product was not built from."""
+
+    @pytest.fixture
+    def built(self, setup):
+        path, field, basis = setup
+        return path.linearize(field, basis, wavelength_nm=WL_NM)
+
+    def test_records_one_basis_digest(self, built):
+        """Fails if built_at holds anything but the basis digest, or none."""
+        assert [label for label, _ in built.built_at] == ["basis"]
+        assert built.built_at[0][1].startswith("array:")
+
+    def test_mismatched_path_raises(self, setup, built):
+        """Fails if a path with another stop is accepted."""
+        path, field, basis = setup
+        grid = path.stages[0].op.grid
+        x = np.asarray(grid_axis(grid))
+        xx, yy = np.meshgrid(x, x)
+        other = SampledOptic(
+            transmission=jnp.asarray(((xx**2 + yy**2) <= 0.16).astype(float)),
+            grid=grid,
+            plane=PlaneKind.PUPIL,
+        )
+        wrong = OpticalPath(stages=(Stage("stop", other), path.stages[1]))
+        with pytest.raises(ValueError, match="nominal focal field"):
+            linearity_residual(built, wrong, field, basis, jnp.full(4, 1e-3))
+
+    def test_mismatched_field_energy_raises(self, setup, built):
+        """Fails if a field with another energy is accepted."""
+        path, field, basis = setup
+        wrong = eqx.tree_at(lambda f: f.data, field, 0.9 * field.data)
+        with pytest.raises(ValueError, match="field energy"):
+            linearity_residual(built, path, wrong, basis, jnp.full(4, 1e-3))
+
+    def test_mismatched_field_same_energy_raises(self, setup, built):
+        """Fails if a shifted field of equal energy slips past the energy check."""
+        path, field, basis = setup
+        wrong = eqx.tree_at(lambda f: f.data, field, jnp.roll(field.data, 2, axis=0))
+        with pytest.raises(ValueError, match="nominal focal field"):
+            linearity_residual(built, path, wrong, basis, jnp.full(4, 1e-3))
+
+    def test_mismatched_basis_raises(self, setup, built):
+        """Fails if another basis of the same kind and size is accepted."""
+        path, field, basis = setup
+        wrong = replace(basis, B=basis.B[::-1])
+        with pytest.raises(StampMismatchError, match="basis"):
+            linearity_residual(built, path, field, wrong, jnp.full(4, 1e-3))
+
+    def test_mismatched_basis_shape_raises(self, setup, built):
+        """Fails if a basis with another mode count or kind is accepted."""
+        path, field, basis = setup
+        three = ModeBasis(B=basis.B[:3], coeffs=jnp.zeros(3))
+        with pytest.raises(ValueError, match="3 modes"):
+            linearity_residual(built, path, field, three, jnp.full(4, 1e-3))
+        amp = ModeBasis(B=basis.B, coeffs=basis.coeffs, kind="amplitude")
+        with pytest.raises(ValueError, match="basis kind"):
+            linearity_residual(built, path, field, amp, jnp.full(4, 1e-3))
+
+    def test_product_without_digest_warns_unverified(self, setup, built):
+        """Fails if a product with no recorded digest is checked silently."""
+        path, field, basis = setup
+        old = replace(built, built_at=())
+        with pytest.warns(UserWarning, match="could not verify: basis"):
+            linearity_residual(old, path, field, basis, jnp.full(4, 1e-3))
+
+    def test_traced_inputs_skip_the_value_checks(self, setup, built):
+        """Fails if a traced field is value-checked, or the skip goes unreported."""
+        from physicaloptix.linearize import _check_pairing
+
+        path, field, basis = setup
+        seen = []
+
+        def probe(data):
+            seen.append(
+                _check_pairing(
+                    built, path, eqx.tree_at(lambda f: f.data, field, data), basis
+                )
+            )
+            return data.real.sum()
+
+        jax.jit(probe)(field.data)
+        assert seen == [("basis", "energy", "nominal")]
 
 
 class TestSpeckleBridge:
@@ -229,7 +315,7 @@ class TestAmplitudeKind:
         lin = path.linearize(field, amp, wavelength_nm=WL_NM)
         rng = np.random.default_rng(0)
         eps = 0.05 * jnp.asarray(rng.standard_normal(4))
-        assert linearity_residual(path, field, amp, lin, eps) < ulps(
+        assert linearity_residual(lin, path, field, amp, eps) < ulps(
             2 * field.grid.shape[0] + basis.n_modes, field.data.real.dtype.type(1)
         )
 
@@ -699,9 +785,9 @@ class TestChromaticLinearize:
         rng = np.random.default_rng(0)
         direction = jnp.asarray(rng.standard_normal(opd_basis.n_modes))
         r1 = linearity_residual(
-            small_path, chromatic_field, opd_basis, lin, 0.5 * direction
+            lin, small_path, chromatic_field, opd_basis, 0.5 * direction
         )
-        r2 = linearity_residual(small_path, chromatic_field, opd_basis, lin, direction)
+        r2 = linearity_residual(lin, small_path, chromatic_field, opd_basis, direction)
         assert r1 < 1e-4
         np.testing.assert_allclose(r2 / r1, 4.0, rtol=0.05)
 
@@ -943,7 +1029,7 @@ class TestPerturbationStage:
             perturbation_stage="q_drift",
         )
         with pytest.raises(NotImplementedError):
-            linearity_residual(path, field, stage_basis, lin, 1e-3)
+            linearity_residual(lin, path, field, stage_basis, 1e-3)
 
 
 class TestLinearizeStages:
@@ -986,7 +1072,7 @@ class TestLinearizeStages:
         )
         basis = path.stages[0].op.basis  # any basis; the guard fires first
         with pytest.raises(NotImplementedError):
-            linearity_residual(path, field, basis, lin, 1e-3)
+            linearity_residual(lin, path, field, basis, 1e-3)
 
 
 @vv.case("airy-fraunhofer", "code-verification", basis="spike")
