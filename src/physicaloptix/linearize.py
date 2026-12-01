@@ -408,10 +408,12 @@ def _analytic(path, field, basis, plan):
     return g, basis.kind
 
 
+@eqx.filter_jit
 def _jvp(path, field, basis, plan):
     """Columns as forward-mode tangents along each unit mode: ``(G, kind)``.
 
-    One mode at a time through ``lax.map``, so the live set is one mode.
+    One mode at a time through ``lax.map``, so the live set is one mode. Jitted, so a
+    second call with the same shapes and static settings compiles nothing.
     """
     run = _perturbed_run(path, field, basis, plan.wavelength_nm, plan.chromatic_factors)
     real = field.data.real.dtype

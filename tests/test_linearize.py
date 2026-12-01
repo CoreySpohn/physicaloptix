@@ -9,6 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from conftest import EPOCH, TEST_FRAME
+from hwoutils.testbudget.compiles import compile_count, install
 from hwoutils.testing import ulps
 from jax.test_util import check_grads
 from optixstuff.grids import PixelGrid
@@ -1020,3 +1021,29 @@ def test_jvp_compiled_temp_memory_is_flat_in_the_mode_count(setup):
 
     few, many = temp_bytes(2), temp_bytes(16)
     assert many <= 1.1 * few
+
+
+def test_jvp_second_call_compiles_nothing(setup):
+    """A second ``jvp`` linearization of the same shapes, with new mode values,
+    compiles no program.
+
+    Fails if the mapped columns are rebuilt per call (a fresh closure under
+    ``lax.map`` that is traced and compiled every time), which raised the warm time
+    of the profile workload from 0.05 s to 0.08 s. The counter is warmed inside the
+    test and the assertion is a delta.
+    """
+    path, field, _ = setup
+    install()
+
+    def call(seed):
+        rng = np.random.default_rng(seed)
+        basis = ModeBasis(
+            B=jnp.asarray(rng.standard_normal((4, *field.data.shape))),
+            coeffs=jnp.zeros(4),
+        )
+        return linearize(path, field, basis, wavelength_nm=WL_NM, method="jvp").G
+
+    jax.block_until_ready(call(0))
+    before = compile_count()
+    jax.block_until_ready(call(1))
+    assert compile_count() - before == 0
