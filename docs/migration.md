@@ -19,6 +19,13 @@ instrument models, and binds a `PathCoronagraph` to the telescope. No aliases ar
   takes `primary`.
 - `PathCalibration` gains static reads and `built_at`, so a pickled or hand-compared
   calibration from 4.0 has a different tree. Rebuild it.
+- The calibration options of a `PathCoronagraph` and a `RelayCoronagraph` move onto one
+  `physicaloptix.CalibrationSettings` object, `coro.settings`. The eight attributes `seed`,
+  `low_nm`, `max_separation_lod`, `separation_step_lod`, `fov_margin_lod`, `rules`,
+  `leakage_rule` and `n_sky_screens` are no longer read from the coronagraph, so `coro.seed`
+  is now `coro.settings.seed`. To change one, replace the settings object, for example
+  `replace(coro, settings=replace(coro.settings, seed=1))`. `PathCoronagraph.for_telescope`
+  is now inherited from the base class instead of defined on the coronagraph.
 - `SpeckleProcess` and the fields it draws take a required `epoch=`. Pass the scene epoch to
   keep a released field's meaning.
 
@@ -30,12 +37,14 @@ from physicaloptix.instruments import build_nircam
 mask = rasterize_primary(primary, grid)
 coronagraph = PathCoronagraph.from_path(path, field, primary=primary, ...)
 process = SpeckleProcess(...)
+coronagraph = replace(coronagraph, seed=1)
 
 # 5.0
 from instrumentarium import build_nircam
 mask = rasterize_pupil(pupil, grid)
 coronagraph = PathCoronagraph.from_path(path, field, pupil=pupil, ...)
 process = SpeckleProcess(..., epoch=scene.epoch)
+coronagraph = replace(coronagraph, settings=replace(coronagraph.settings, seed=1))
 ```
 
 ## Dependency floors
