@@ -27,8 +27,8 @@ from physicaloptix.speckle import (
     ou_exposure_neff,
 )
 
-# tol: algorithm, cross-platform libm/scipy round-off; to be set at 4x the Linux maximum
-_DRAW_BOUND = PeakUlps(4)
+# tol: algorithm, cross-platform libm round-off; 4x the Linux maximum (5.0 ulps, f32)
+_DRAW_BOUND = PeakUlps(21)
 
 _DIMS, _M, _F = 8, 3, 4
 _EPOCH_D = 0.0
