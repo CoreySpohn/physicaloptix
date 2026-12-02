@@ -105,6 +105,9 @@ class OpticalPath(eqx.Module):
     def stage_index(self, name):
         """The position of the stage called ``name`` in ``stages``.
 
+        Use this when you need the position, for example to slice ``stages`` or
+        to address the stage in ``eqx.tree_at``; use ``stage`` to get its op.
+
         Args:
             name: The stage name.
 
