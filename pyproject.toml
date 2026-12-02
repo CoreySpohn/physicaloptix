@@ -62,6 +62,8 @@ test = [
     "hcipy>=0.7.0",
     # The jaxedith rate cross-check in test_path_coronagraph.
     "jaxedith>=5.0.0",
+    # test_path_coronagraph builds scenes and a zodi model directly.
+    "skyscapes>=7.0.0",
 ]
 # hwostyle is a DIRECT import of viz/train.py and viz/modes.py (cmaps.opd,
 # palette, roles), so it is declared here rather than relied on transitively
