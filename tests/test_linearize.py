@@ -256,8 +256,11 @@ class TestLinearityPairing:
         """Fails if a product with no recorded digest is checked silently."""
         path, field, basis = setup
         old = replace(built, built_at=())
-        with pytest.warns(UnverifiedWarning, match="unverified build stamps: basis"):
+        with pytest.warns(
+            UnverifiedWarning, match="unverified build stamps: basis"
+        ) as seen:
             linearity_residual(old, path, field, basis, jnp.full(4, 1e-3))
+        assert seen[0].filename == __file__
 
     def test_strict_filter_turns_unverified_into_an_error(self, setup, built):
         """Fails if the warning filter cannot make the read strict."""
