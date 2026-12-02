@@ -111,6 +111,40 @@ def _zernike(n, m, rho, theta):
     return radial
 
 
+def noll_zernike(j, rho, theta):
+    """Noll Zernike ``Z_j`` evaluated analytically on polar coordinates.
+
+    This is the coordinate-level counterpart of ``zernike_basis``: no grid, no
+    aperture mask, no discrete normalization. It is defined for any ``rho``,
+    including ``rho > 1`` (the polynomial continues past the unit circle).
+
+    Conventions follow Noll (1976, J. Opt. Soc. Am. 66, 207), with ``(n, m)``
+    from ``noll_to_nm``: ordering is Noll's, an even ``j`` is the
+    ``cos(m theta)`` member and an odd ``j`` the ``sin(|m| theta)`` member, and
+    ``theta`` is measured counterclockwise from the ``+x`` axis. The
+    normalization is Noll's: each mode has unit RMS over the unit disk, so the
+    prefactor is ``sqrt(n + 1)`` for ``m = 0`` and ``sqrt(2 (n + 1))``
+    otherwise, with no sign flip (``Z_2 = 2 rho cos(theta)``,
+    ``Z_4 = sqrt(3) (2 rho^2 - 1)``).
+
+    Args:
+        j: The 1-based Noll index.
+        rho: Radius in units of the aperture radius.
+        theta: Azimuth in radians.
+
+    Returns:
+        A float array broadcast from ``rho`` and ``theta`` (dimensionless).
+
+    Raises:
+        ValueError: ``j`` is less than 1.
+    """
+    n, m = noll_to_nm(j)
+    rho = np.asarray(rho, dtype=float)
+    theta = np.asarray(theta, dtype=float)
+    scale = math.sqrt(n + 1) if m == 0 else math.sqrt(2 * (n + 1))
+    return scale * _zernike(n, m, rho, theta)
+
+
 def segment_ptt_basis(pupil, grid, *, ptt_nm=1.0, supersample=16):
     """Per-segment piston, tip, and tilt modes as an OPD ``ModeBasis``.
 

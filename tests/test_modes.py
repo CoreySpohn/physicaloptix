@@ -13,7 +13,7 @@ from physicaloptix.apertures import eac1_pupil, rasterize_pupil, rasterize_segme
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements import ModeBasis
-from physicaloptix.elements.modes import segment_ptt_basis, zernike_basis
+from physicaloptix.elements.modes import noll_zernike, segment_ptt_basis, zernike_basis
 from physicaloptix.linearize import linearity_residual, linearize
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.transforms import Fraunhofer
@@ -295,3 +295,43 @@ class TestNollIndexing:
 
         with pytest.raises(ValueError, match="Noll index"):
             noll_to_nm(0)
+
+
+class TestNollZernike:
+    """The analytic coordinate-level Noll function against closed forms."""
+
+    RHO = np.array([0.0, 0.3, 0.7, 1.0, 1.1])
+    THETA = np.array([0.0, 0.5, 2.0, -1.2, 3.0])
+    TOL = 1e-13  # tol: algorithm, float64 evaluation of polynomials of degree <= 4
+
+    def test_low_orders_match_closed_forms(self):
+        r, t = self.RHO, self.THETA
+        closed = {
+            1: np.ones_like(r),
+            2: 2 * r * np.cos(t),
+            3: 2 * r * np.sin(t),
+            4: np.sqrt(3) * (2 * r**2 - 1),
+            5: np.sqrt(6) * r**2 * np.sin(2 * t),
+            6: np.sqrt(6) * r**2 * np.cos(2 * t),
+            7: np.sqrt(8) * (3 * r**3 - 2 * r) * np.sin(t),
+            8: np.sqrt(8) * (3 * r**3 - 2 * r) * np.cos(t),
+            11: np.sqrt(5) * (6 * r**4 - 6 * r**2 + 1),
+        }
+        for j, expected in closed.items():
+            np.testing.assert_allclose(
+                noll_zernike(j, r, t), expected, rtol=0, atol=self.TOL
+            )
+
+    def test_unit_rms_over_the_unit_disk(self):
+        axis = (np.arange(400) + 0.5) / 400 * 2 - 1
+        x, y = np.meshgrid(axis, axis)
+        rho = np.hypot(x, y)
+        inside = rho <= 1
+        theta = np.arctan2(y, x)
+        for j in range(1, 12):
+            z = noll_zernike(j, rho, theta)[inside]
+            assert np.sqrt(np.mean(z**2)) == pytest.approx(1.0, abs=2e-2)
+
+    def test_invalid_index_raises(self):
+        with pytest.raises(ValueError, match="Noll index"):
+            noll_zernike(0, 0.5, 0.0)

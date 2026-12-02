@@ -20,6 +20,7 @@ from physicaloptix.elements.inversion import CoordinateInversion
 from physicaloptix.elements.modes import (
     fourier_dm_basis,
     noll_to_nm,
+    noll_zernike,
     segment_ptt_basis,
     zernike_basis,
     zernike_name,
@@ -45,6 +46,7 @@ __all__ = [
     "fourier_dm_basis",
     "mask_window",
     "noll_to_nm",
+    "noll_zernike",
     "optional_float_leaf",
     "optional_leaf",
     "segment_ptt_basis",
