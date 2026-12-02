@@ -72,6 +72,7 @@ from physicaloptix.interop import (
 )
 from physicaloptix.linearize import (
     Linearization,
+    check_linearization,
     linearity_residual,
     linearize,
     linearize_stages,
@@ -156,6 +157,7 @@ __all__ = [
     "__version__",
     "broadcast_to_spectrum",
     "build_mirror_train",
+    "check_linearization",
     "cmft_bwd",
     "cmft_fwd",
     "command_response",

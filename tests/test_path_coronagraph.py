@@ -1262,6 +1262,7 @@ def test_local_zodi_rate_reads_the_record_sky(vortex_coronagraph):
         ),
     )
     rates = jaxedith.rates(
+        sources,
         record,
         scene,
         observatory.select("imager"),
@@ -1269,7 +1270,6 @@ def test_local_zodi_rate_reads_the_record_sky(vortex_coronagraph):
         east,
         north,
         contrast=1e-10,
-        sources=sources,
     )
     node = quadrature.nodes_nm[0, 0]
     separation = np.hypot(east, north) * arcsec_to_rad(1.0) / _lod_rad(600.0)

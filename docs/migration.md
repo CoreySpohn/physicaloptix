@@ -29,10 +29,12 @@ instrument models, and binds a `PathCoronagraph` to the telescope. No aliases ar
 - `linearity_residual` takes the linearization first: `linearity_residual(linearization, path,
   field, basis, eps)`, where 4.0 took `(path, field, basis, linearization, eps)`. It now refuses a
   path, field or basis the linearization was not built from, and raises `ValueError` (or
-  `StampMismatchError` for the basis digest) naming the mismatch. `Linearization` gains a static
-  `built_at` holding the digest of the basis; a product without it, such as one from 4.0, is
-  checked on everything else and a warning reports the basis as unverified. Rebuild the product
-  to verify it. The check costs one extra propagation at `eps = 0`.
+  `hwoutils.provenance.StampMismatchError` for the basis digest) naming the mismatch.
+  `Linearization` gains a static `built_at` holding the digest of the basis; a product without
+  it, such as one from 4.0, is checked on everything else and an `UnverifiedWarning` reports the
+  basis as unverified. `check_linearization(linearization, path, field, basis)` runs the same
+  checks and returns the unverified labels without warning. Rebuild the product to verify it. The
+  check costs one extra propagation at `eps = 0`.
 - `SpeckleProcess` and the fields it draws take a required `epoch=`. Pass the scene epoch to
   keep a released field's meaning.
 

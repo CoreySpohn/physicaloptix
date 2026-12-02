@@ -798,8 +798,9 @@ class PathCoronagraph(_CachedSkyCoronagraph):
 
         Raises:
             ValueError: The reader is not known.
-            StampMismatchError: A cached reader is asked of a stale calibration;
-                the message names the stale labels and ``recalibrated()``.
+            hwoutils.provenance.StampMismatchError: A cached reader is asked of a
+                stale calibration; the message names the stale labels and
+                ``recalibrated()``.
         """
         if not self.frozen_reads(reader):
             return
@@ -1155,7 +1156,8 @@ class RelayCoronagraph(_CachedSkyCoronagraph):
 
         Raises:
             ValueError: The frame diameter differs from the pupil diameter.
-            StampMismatchError: Both pupil identifiers are known and differ.
+            hwoutils.provenance.StampMismatchError: Both pupil identifiers are
+                known and differ.
         """
         super().for_telescope(telescope)
         return PathCoronagraph(

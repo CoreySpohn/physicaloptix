@@ -37,8 +37,6 @@ for the case this makes exact. The per-mode dispersion factors are otherwise
 independent across wavelength bands (no cross-band coupling is modeled).
 """
 
-import warnings
-
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -47,7 +45,7 @@ from hwoutils.constants import two_pi
 from hwoutils.leaves import is_concrete
 from hwoutils.numerics import eps as machine_eps
 from hwoutils.numerics import same
-from hwoutils.provenance import Stamps, build_stamps, require_stamps
+from hwoutils.provenance import Stamps, build_stamps, check_stamps, warn_unverified
 from jaxtyping import Array
 from optixstuff import FocalResponse
 from optixstuff.grids import PixelGrid
@@ -673,12 +671,21 @@ def linearize_stages(
     return merged, slices
 
 
-def _check_pairing(linearization, path, field, basis):
+def check_linearization(linearization, path, field, basis):
     """Refuse a path, field or basis the linearization was not built from.
 
     Checks run in order of cost. The basis kind and mode count are static and
     always run. The rest read values, so they run only when every input is
     concrete: the field energy, the basis digest and the nominal propagation.
+    The check never warns; a user-facing read passes the labels to
+    ``hwoutils.provenance.warn_unverified``.
+
+    Args:
+        linearization: The product to check; read first because it owns the
+            wavelengths and the dispersion.
+        path: Optical path the linearization was built from.
+        field: Unperturbed input field it was built around.
+        basis: Mode basis it was built with.
 
     Returns:
         The labels that could not be verified, sorted: ``"basis"`` when the
@@ -687,7 +694,7 @@ def _check_pairing(linearization, path, field, basis):
 
     Raises:
         ValueError: A fact differs; the message names it.
-        StampMismatchError: The basis digest differs.
+        hwoutils.provenance.StampMismatchError: The basis digest differs.
     """
     if basis.kind != linearization.kind:
         raise ValueError(
@@ -708,7 +715,7 @@ def _check_pairing(linearization, path, field, basis):
             f"field energy {energy.tolist()} differs from the linearization's "
             f"input_energy {built_energy.tolist()}"
         )
-    unverified = require_stamps(
+    unverified = check_stamps(
         linearization.built_at,
         build_stamps(basis=basis.B),
         what="linearization",
@@ -748,7 +755,8 @@ def linearity_residual(linearization, path, field, basis, eps):
     energy against ``input_energy``, the basis digest in ``built_at``, and the
     nominal propagation (``eps = 0``, one extra propagation) against ``e_nom``
     and ``grid``. A product with no recorded basis digest, or traced inputs,
-    leave those checks unverified and a warning names them.
+    leave those checks unverified; on concrete inputs an
+    ``UnverifiedWarning`` names them.
 
     Args:
         linearization: Linearization to check; it must be an input-plane one, with no
@@ -775,13 +783,9 @@ def linearity_residual(linearization, path, field, basis, eps):
             "perturbation_stage route, cross-check method='jvp' vs "
             "method='jacfwd' or use a finite difference"
         )
-    unverified = _check_pairing(linearization, path, field, basis)
-    if unverified:
-        warnings.warn(
-            "linearity_residual could not verify: " + ", ".join(unverified),
-            UserWarning,
-            stacklevel=2,
-        )
+    unverified = check_linearization(linearization, path, field, basis)
+    if is_concrete(linearization, path, field, basis):
+        warn_unverified(unverified, what="linearization", stacklevel=3)
     eps = jnp.asarray(eps)
     run = perturbed_map(
         path,

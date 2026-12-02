@@ -1,5 +1,6 @@
 """Tests for OpticalPath.linearize: the unified (E_nom, G) entry point."""
 
+import warnings
 from dataclasses import replace
 
 import equinox as eqx
@@ -9,14 +10,14 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from conftest import EPOCH, TEST_FRAME
-from hwoutils.provenance import StampMismatchError
+from hwoutils.provenance import StampMismatchError, UnverifiedWarning
 from hwoutils.testbudget.compiles import compile_count, install
 from hwoutils.testing import ulps
 from jax.test_util import check_grads
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 
-from physicaloptix import command_response
+from physicaloptix import check_linearization, command_response
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements import (
@@ -247,19 +248,35 @@ class TestLinearityPairing:
         """Fails if a product with no recorded digest is checked silently."""
         path, field, basis = setup
         old = replace(built, built_at=())
-        with pytest.warns(UserWarning, match="could not verify: basis"):
+        with pytest.warns(UnverifiedWarning, match="unverified build stamps: basis"):
             linearity_residual(old, path, field, basis, jnp.full(4, 1e-3))
+
+    def test_strict_filter_turns_unverified_into_an_error(self, setup, built):
+        """Fails if the warning filter cannot make the read strict."""
+        path, field, basis = setup
+        old = replace(built, built_at=())
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UnverifiedWarning)
+            with pytest.raises(UnverifiedWarning):
+                linearity_residual(old, path, field, basis, jnp.full(4, 1e-3))
+
+    def test_check_returns_labels_and_never_warns(self, setup, built):
+        """Fails if the check warns, or drops the labels of a stampless product."""
+        path, field, basis = setup
+        old = replace(built, built_at=())
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert check_linearization(old, path, field, basis) == ("basis",)
+            assert check_linearization(built, path, field, basis) == ()
 
     def test_traced_inputs_skip_the_value_checks(self, setup, built):
         """Fails if a traced field is value-checked, or the skip goes unreported."""
-        from physicaloptix.linearize import _check_pairing
-
         path, field, basis = setup
         seen = []
 
         def probe(data):
             seen.append(
-                _check_pairing(
+                check_linearization(
                     built, path, eqx.tree_at(lambda f: f.data, field, data), basis
                 )
             )
