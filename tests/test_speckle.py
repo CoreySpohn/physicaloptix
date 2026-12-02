@@ -1,6 +1,7 @@
 """Tests for AnalyticSpeckleField (the linear generator as an optixstuff field)."""
 
 from dataclasses import replace
+from pathlib import Path
 from typing import ClassVar
 
 import jax
@@ -131,6 +132,18 @@ class TestSpeckleProcess:
         )
         defaults.update(kwargs)
         return SpeckleProcess(**defaults, epoch=EPOCH)
+
+    @pytest.mark.parametrize("renormalize", [True, False])
+    def test_draw_matches_stored_bits(self, renormalize):
+        """A seeded draw reproduces its stored amplitudes and phases bitwise."""
+        lane = "f64" if jax.config.jax_enable_x64 else "f32"
+        stored = np.load(Path(__file__).parent / "data" / "speckle_draw_reference.npz")
+        field = self._process().draw(jax.random.PRNGKey(11), renormalize=renormalize)
+        for name in ("amplitudes", "phases"):
+            np.testing.assert_array_equal(
+                np.asarray(getattr(field, name)),
+                stored[f"{lane}_{name}_{renormalize}"],
+            )
 
     def test_draw_returns_field_with_shared_parameters(self):
         proc = self._process(coherent=True, epoch_d=2.0)
