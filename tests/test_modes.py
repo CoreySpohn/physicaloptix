@@ -316,6 +316,20 @@ class TestNollZernike:
             7: np.sqrt(8) * (3 * r**3 - 2 * r) * np.sin(t),
             8: np.sqrt(8) * (3 * r**3 - 2 * r) * np.cos(t),
             11: np.sqrt(5) * (6 * r**4 - 6 * r**2 + 1),
+            # Above j = 11: the sin/cos pairs at j = 9 and 10, 12 and 13, 14 and
+            # 15, 16 and 17, a three-fold mode of radial order five, and an
+            # m = 0 mode of order six.
+            9: np.sqrt(8) * r**3 * np.sin(3 * t),
+            10: np.sqrt(8) * r**3 * np.cos(3 * t),
+            12: np.sqrt(10) * (4 * r**4 - 3 * r**2) * np.cos(2 * t),
+            13: np.sqrt(10) * (4 * r**4 - 3 * r**2) * np.sin(2 * t),
+            14: np.sqrt(10) * r**4 * np.cos(4 * t),
+            15: np.sqrt(10) * r**4 * np.sin(4 * t),
+            16: np.sqrt(12) * (10 * r**5 - 12 * r**3 + 3 * r) * np.cos(t),
+            17: np.sqrt(12) * (10 * r**5 - 12 * r**3 + 3 * r) * np.sin(t),
+            18: np.sqrt(12) * (5 * r**5 - 4 * r**3) * np.cos(3 * t),
+            19: np.sqrt(12) * (5 * r**5 - 4 * r**3) * np.sin(3 * t),
+            22: np.sqrt(7) * (20 * r**6 - 30 * r**4 + 12 * r**2 - 1),
         }
         for j, expected in closed.items():
             np.testing.assert_allclose(
@@ -331,6 +345,28 @@ class TestNollZernike:
         for j in range(1, 12):
             z = noll_zernike(j, rho, theta)[inside]
             assert np.sqrt(np.mean(z**2)) == pytest.approx(1.0, abs=2e-2)
+
+    # tol: algorithm, the quadrature below is exact for these polynomials, so
+    # only float64 round-off of order 1e-15 remains; 1e-12 leaves headroom
+    GRAM_TOL = 1e-12
+
+    def test_modes_are_orthonormal_over_the_unit_disk(self):
+        """Truth source: the Zernike orthonormality definition,
+        ``(1/pi) int Z_i Z_j dA = delta_ij``, evaluated with a quadrature that
+        is exact for the integrand: Gauss-Legendre in ``rho`` (20 nodes, exact
+        to degree 39, the integrand has degree at most 2 * 7 + 1) and uniform
+        samples in ``theta`` (64, exact for harmonics below 64). A swapped
+        cos/sin pair or a wrong prefactor moves a Gram entry by order one."""
+        nodes, weights = np.polynomial.legendre.leggauss(20)
+        rho_1d = 0.5 * (nodes + 1.0)
+        w_rho = 0.5 * weights * rho_1d
+        n_theta = 64
+        theta_1d = 2.0 * np.pi * np.arange(n_theta) / n_theta
+        rho, theta = np.meshgrid(rho_1d, theta_1d, indexing="ij")
+        weight = (w_rho[:, None] * np.ones(n_theta)[None, :]) * (2.0 * np.pi / n_theta)
+        modes = np.stack([noll_zernike(j, rho, theta) for j in range(1, 37)])
+        gram = np.einsum("irt,jrt,rt->ij", modes, modes, weight) / np.pi
+        np.testing.assert_allclose(gram, np.eye(36), rtol=0, atol=self.GRAM_TOL)
 
     def test_invalid_index_raises(self):
         with pytest.raises(ValueError, match="Noll index"):
