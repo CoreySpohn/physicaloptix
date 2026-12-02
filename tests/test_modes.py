@@ -302,9 +302,9 @@ class TestNollZernike:
 
     RHO = np.array([0.0, 0.3, 0.7, 1.0, 1.1])
     THETA = np.array([0.0, 0.5, 2.0, -1.2, 3.0])
-    TOL = 1e-13  # tol: algorithm, float64 evaluation of polynomials of degree <= 4
+    TOL = 1e-13  # tol: algorithm, float64 evaluation of polynomials of degree <= 6
 
-    def test_low_orders_match_closed_forms(self):
+    def test_orders_to_six_match_closed_forms(self):
         r, t = self.RHO, self.THETA
         closed = {
             1: np.ones_like(r),
@@ -347,8 +347,9 @@ class TestNollZernike:
             assert np.sqrt(np.mean(z**2)) == pytest.approx(1.0, abs=2e-2)
 
     # tol: algorithm, the quadrature below is exact for these polynomials, so
-    # only float64 round-off of order 1e-15 remains; 1e-12 leaves headroom
-    GRAM_TOL = 1e-12
+    # only float64 round-off remains (measured worst entry 1.4e-14 in both
+    # precision lanes, because the host evaluation is NumPy float64); about 4x
+    GRAM_TOL = 6e-14
 
     def test_modes_are_orthonormal_over_the_unit_disk(self):
         """Truth source: the Zernike orthonormality definition,
@@ -356,7 +357,9 @@ class TestNollZernike:
         is exact for the integrand: Gauss-Legendre in ``rho`` (20 nodes, exact
         to degree 39, the integrand has degree at most 2 * 7 + 1) and uniform
         samples in ``theta`` (64, exact for harmonics below 64). A swapped
-        cos/sin pair or a wrong prefactor moves a Gram entry by order one."""
+        prefactor or radial polynomial moves a Gram entry by order one. A consistent
+        swap of a cos/sin pair only permutes labels and leaves the Gram matrix
+        the identity; the parity test below covers that."""
         nodes, weights = np.polynomial.legendre.leggauss(20)
         rho_1d = 0.5 * (nodes + 1.0)
         w_rho = 0.5 * weights * rho_1d
@@ -367,6 +370,36 @@ class TestNollZernike:
         modes = np.stack([noll_zernike(j, rho, theta) for j in range(1, 37)])
         gram = np.einsum("irt,jrt,rt->ij", modes, modes, weight) / np.pi
         np.testing.assert_allclose(gram, np.eye(36), rtol=0, atol=self.GRAM_TOL)
+
+    def test_cosine_and_sine_members_follow_the_noll_parity_rule(self):
+        """Fails if any cos/sin pair is swapped, at any order up to j = 36.
+
+        Cosine terms are even under ``theta -> -theta`` and sine terms odd, and
+        Noll's rule makes the even-j member of a pair the cosine; ``m = 0``
+        modes are even. Each mode also repeats with period ``2 pi / |m|``,
+        which ties it to the azimuthal order that ``noll_to_nm`` reports.
+        """
+        from physicaloptix.elements.modes import noll_to_nm
+
+        r, t = self.RHO, self.THETA
+        for j in range(1, 37):
+            _, m = noll_to_nm(j)
+            even = noll_zernike(j, r, t) + noll_zernike(j, r, -t)
+            odd = noll_zernike(j, r, t) - noll_zernike(j, r, -t)
+            is_cosine = m == 0 or j % 2 == 0
+            wrong_half = odd if is_cosine else even
+            np.testing.assert_allclose(
+                wrong_half, 0.0, rtol=0, atol=self.TOL, err_msg=f"Noll j={j}"
+            )
+            if m != 0:
+                shifted = noll_zernike(j, r, t + 2.0 * np.pi / abs(m))
+                np.testing.assert_allclose(
+                    shifted,
+                    noll_zernike(j, r, t),
+                    rtol=0,
+                    atol=self.TOL * 10,
+                    err_msg=f"Noll j={j}",
+                )
 
     def test_invalid_index_raises(self):
         with pytest.raises(ValueError, match="Noll index"):
