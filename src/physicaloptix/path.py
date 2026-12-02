@@ -102,7 +102,7 @@ class OpticalPath(eqx.Module):
             )
         )
 
-    def stage_index(self, name):
+    def _stage_index(self, name):
         """The position of the stage called ``name`` in ``stages``.
 
         Use this when you need the position, for example to slice ``stages`` or
@@ -144,7 +144,7 @@ class OpticalPath(eqx.Module):
         Raises:
             KeyError: No stage has that name.
         """
-        return self.stages[self.stage_index(name)].op
+        return self.stages[self._stage_index(name)].op
 
     def with_commands(self, commands):
         """The path with new commands written onto named commandable stages.
@@ -164,7 +164,7 @@ class OpticalPath(eqx.Module):
             KeyError: A name is not a stage.
             TypeError: A named stage is not a commandable element.
         """
-        indices = tuple(self.stage_index(name) for name in commands)
+        indices = tuple(self._stage_index(name) for name in commands)
         for name, index in zip(commands, indices, strict=True):
             op = self.stages[index].op
             if not isinstance(op, AbstractCommandableElement):

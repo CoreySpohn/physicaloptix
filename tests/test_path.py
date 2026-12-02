@@ -154,7 +154,7 @@ class TestStageByName:
 
 
 class TestStageIndexAndCommands:
-    """``stage_index`` and ``with_commands`` address stages by name."""
+    """``_stage_index`` and ``with_commands`` address stages by name."""
 
     def _path(self):
         grid = PixelGrid.pupil(8)
@@ -169,13 +169,13 @@ class TestStageIndexAndCommands:
     def test_stage_index_is_the_position_and_matches_stage(self):
         """Truth source: the stage tuple order. Exact."""
         path = self._path()
-        assert path.stage_index("a") == 0
-        assert path.stage_index("dm") == 1
-        assert path.stages[path.stage_index("dm")].op is path.stage("dm")
+        assert path._stage_index("a") == 0
+        assert path._stage_index("dm") == 1
+        assert path.stages[path._stage_index("dm")].op is path.stage("dm")
 
     def test_unknown_stage_index_raises_key_error(self):
         with pytest.raises(KeyError, match="no stage named"):
-            self._path().stage_index("missing")
+            self._path()._stage_index("missing")
 
     def test_with_commands_writes_the_named_command(self):
         """Truth source: ``with_command`` on the same op. Bit-identical."""
