@@ -594,6 +594,10 @@ def _check_stop_band(chain, wavelength_nm, fine, cx, cy, ppd):
 def psflet_template(chain, wavelength_nm, offsets, pupil=None, n_quad=8):
     """Pixel-integrated PSFlet template plane and its intensity centroid.
 
+    The centroid iteration runs on the host, so the wavelength and offsets
+    must be concrete (the function cannot be traced by ``jit`` or ``vmap``),
+    and ``(cx, cy)`` are NumPy scalars.
+
     Args:
         chain: The ``LensletChain``.
         wavelength_nm: Wavelength [nm].
@@ -611,10 +615,6 @@ def psflet_template(chain, wavelength_nm, offsets, pupil=None, n_quad=8):
         ValueError: The offset step is incompatible with ``n_quad``, a required
             pupil slice is missing, or a shifted render exceeds the stop grid's
             Nyquist half-band.
-
-    The centroid iteration runs on the host, so the wavelength and offsets
-    must be concrete (the function cannot be traced by ``jit`` or ``vmap``),
-    and ``(cx, cy)`` are NumPy scalars.
     """
     host_fine, stride = _fine_axis(np.asarray(offsets), n_quad)
     fine = like(host_fine, chain.pupil_field)

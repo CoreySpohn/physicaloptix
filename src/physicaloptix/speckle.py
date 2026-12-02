@@ -14,6 +14,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.epoch import Epoch
+from hwoutils.leaves import is_concrete
 from hwoutils.numerics import COARSEST
 from hwoutils.precision import float_dtype, like
 from jaxtyping import Array
@@ -84,7 +85,7 @@ def ou_exposure_neff(timescales_s, exposure_s):
     if not np.all(tau > 0.0):
         raise ValueError("timescales_s must be positive")
     tau_mantissa, tau_exponent = np.frexp(tau)
-    if isinstance(exposure_s, jax.Array | jax.core.Tracer):
+    if isinstance(exposure_s, jax.Array) or not is_concrete(exposure_s):
         duration = jnp.asarray(exposure_s, dtype=jnp.result_type(exposure_s, 1.0))
         result = _ou_device_neff(
             duration, like(tau_mantissa, duration), jnp.asarray(tau_exponent)
@@ -287,7 +288,7 @@ class ChromaticAnalyticSpeckleField(AnalyticSpeckleField):
         _check_wavelength_layout(self.response, self.wavelengths_nm)
         if self.wavelengths_nm.size < 1:
             raise ValueError("chromatic fields need at least one wavelength node")
-        if not isinstance(self.wavelengths_nm, jax.core.Tracer):
+        if is_concrete(self.wavelengths_nm):
             nodes = np.asarray(self.wavelengths_nm)
             if not (
                 np.all(np.isfinite(nodes))
@@ -996,31 +997,8 @@ class SpeckleProcess(eqx.Module):
         power = self.line_weights()
         rms = self.per_mode_rms[:, None]
         shape = (m, self.n_freq)
-        dtype = power.dtype
-        if renormalize:
-            k_amp, k_phase = jax.random.split(key)
-            amp = jnp.sqrt(power) * jax.random.normal(k_amp, shape, dtype=dtype)
-            amp = amp * (rms / jnp.sqrt(0.5 * jnp.sum(amp**2, axis=1, keepdims=True)))
-            phases = jax.random.uniform(
-                k_phase,
-                shape,
-                dtype=dtype,
-                minval=like(0.0, power),
-                maxval=like(2.0 * jnp.pi, power),
-            )
-        else:
-            # weights sum to 2 over frequency, the amplitude-squared convention
-            # that gives ensemble Var[eps_k] = rms_k^2 (matches the correlated
-            # spectral draw in the tiptilt family, here for diagonal covariance).
-            weights = 2.0 * power / jnp.sum(power, axis=1, keepdims=True)
-            k_real, k_imag = jax.random.split(key)
-            z = (
-                jax.random.normal(k_real, shape, dtype=dtype)
-                + 1j * jax.random.normal(k_imag, shape, dtype=dtype)
-            ) / jnp.sqrt(like(2.0, power))
-            c = jnp.sqrt(weights) * rms * z
-            amp = jnp.abs(c)
-            phases = jnp.angle(c)
+        draw = self._draw_renormalized if renormalize else self._draw_gaussian
+        amp, phases = draw(key, power, rms, shape)
         response = self.response
         if not self.coherent:
             response = replace(response, e_nom=jnp.zeros_like(response.e_nom))
@@ -1037,6 +1015,38 @@ class SpeckleProcess(eqx.Module):
         return ChromaticAnalyticSpeckleField(
             wavelengths_nm=self.wavelengths_nm, **common
         )
+
+    @staticmethod
+    def _draw_renormalized(key, power, rms, shape):
+        """Amplitudes and phases of the draw that fixes each mode's rms exactly."""
+        dtype = power.dtype
+        k_amp, k_phase = jax.random.split(key)
+        amp = jnp.sqrt(power) * jax.random.normal(k_amp, shape, dtype=dtype)
+        amp = amp * (rms / jnp.sqrt(0.5 * jnp.sum(amp**2, axis=1, keepdims=True)))
+        phases = jax.random.uniform(
+            k_phase,
+            shape,
+            dtype=dtype,
+            minval=like(0.0, power),
+            maxval=like(2.0 * jnp.pi, power),
+        )
+        return amp, phases
+
+    @staticmethod
+    def _draw_gaussian(key, power, rms, shape):
+        """Amplitudes and phases of the exact improper-Gaussian ensemble draw."""
+        dtype = power.dtype
+        # weights sum to 2 over frequency, the amplitude-squared convention
+        # that gives ensemble Var[eps_k] = rms_k^2 (matches the correlated
+        # spectral draw in the tiptilt family, here for diagonal covariance).
+        weights = 2.0 * power / jnp.sum(power, axis=1, keepdims=True)
+        k_real, k_imag = jax.random.split(key)
+        z = (
+            jax.random.normal(k_real, shape, dtype=dtype)
+            + 1j * jax.random.normal(k_imag, shape, dtype=dtype)
+        ) / jnp.sqrt(like(2.0, power))
+        c = jnp.sqrt(weights) * rms * z
+        return jnp.abs(c), jnp.angle(c)
 
     def renormalization_kurtosis(self, n_points=4000) -> Array:
         """Closed-form excess kurtosis of the ``renormalize=True`` modal draw.

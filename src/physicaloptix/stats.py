@@ -205,57 +205,14 @@ def genchi2_cumulants(lam, beta):
 def genchi2_sf(x_grid, lam, beta, n_u=100000, u_max_sigmas=20000.0, chunk=8):
     """P(Q > x) for Q = sum_i lam_i z_i^2 + beta_i z_i, z standard normal.
 
-    Host-side numpy float64; not jit-safe.
+    Host-side numpy float64; not jit-safe. Gil-Pelaez inversion in survival
+    form on the characteristic-function grid of :func:`genchi2_pdf`.
 
-    Gil-Pelaez inversion in survival form,
-    ``sf(x) = 1/2 + (1/pi) int_0^inf Im[phi(u) exp(-i u x)] / u du``,
-    on the same characteristic-function grid as :func:`genchi2_pdf` (same
-    ``scale``, ``u`` grid, ``log_phi``), except for the lower endpoint, which
-    differs deliberately (see the comment at that line). The 1/u envelope
-    makes this integral
-    converge far more slowly than :func:`genchi2_pdf`'s: resolving
-    ``exp(-i u x)`` needs ``du`` fine relative to the largest ``|x|``
-    plotted, and truncating the oscillatory tail at ``u_max`` has a
-    non-monotonic phase-dependent error until ``u_max`` is large enough that
-    the characteristic function's own decay dominates -- so the defaults
-    below were found by separating those two effects (see the module tests'
-    docstring notes for the sweep), not copied from :func:`genchi2_pdf`
-    (whose defaults stay frozen for existing figures) and not picked from an
-    isolated lucky point.
-
-    This function's accuracy is fundamentally absolute in character, not
-    relative. At ``(n_u=100000,
-    u_max_sigmas=20000.0)`` it matches the exact single-term closed form
-    (Q = lam z^2, beta = 0) to an absolute error of about 7e-7 or better
-    across x in [0.5, 25] (the tested range). The worst-point *relative*
-    error there is 1.5e-6 -- a 6.9x margin on a pure ``rtol=1e-5`` gate --
-    and that margin is stable, not fragile: doubling ``n_u`` alone leaves
-    it at 5.9x (flat, a converged plateau, not still climbing), and
-    doubling both ``n_u`` and ``u_max_sigmas`` together improves it to
-    11.0x by extending the truncation reach. But relative accuracy
-    degrades in the deep tail as a matter of course: it is small only
-    while ``sf`` itself is not small, and grows unboundedly once ``sf``
-    drops toward or below the absolute floor above -- e.g. at x=100 for
-    this same single-term case, sf ~= 2.5e-10 and the relative error
-    exceeds 100. A caller reading a survival curve on a log axis, where the
-    deep tail is the interesting part, should budget for this function's
-    absolute accuracy, not assume a fixed relative one, and raise both
-    ``n_u`` and ``u_max_sigmas`` together, preserving their ratio, for
-    deeper-tail precision -- see :func:`genchi2_pdf`'s own docstring
-    convergence note for the analogous pattern.
-
-    ``chunk`` loops over ``x_grid`` (in ``pixel_sf``'s idiom), so the
-    per-chunk integrand buffer does not grow with the number of points
-    evaluated -- 300 points take about 0.4 s, 1000 points about 1.4 s, at
-    comparable per-chunk memory. But ``denom`` and ``log_phi``'s
-    intermediate temporaries, shape ``(len(lam), n_u)``, are built once
-    outside the chunk loop, before ``x_grid`` is touched, so ``chunk`` does
-    NOT bound the mode axis: true peak memory scales as
-    ``max(chunk, len(lam)) * n_u`` complex128 elements, not ``chunk *
-    n_u``. Measured with ``tracemalloc`` at ``len(lam)=64``, 2 evaluation
-    points, and the defaults below (``chunk=8``, ``n_u=100000``): peak is
-    about 258 MB, versus the roughly 13 MB a ``chunk * n_u`` estimate would
-    suggest. At a few hundred speckle modes this is multiple GB.
+    The accuracy is absolute, about 1e-6 or better at the defaults, not
+    relative: it degrades in the deep tail once ``sf`` nears that floor. Raise
+    ``n_u`` and ``u_max_sigmas`` together, keeping their ratio, for a deeper
+    tail. Peak memory scales as ``max(chunk, len(lam)) * n_u`` complex128
+    elements, so ``chunk`` alone does not bound it at a large mode count.
 
     Args:
         x_grid: Points at which to evaluate the survival function. A scalar
@@ -266,12 +223,8 @@ def genchi2_sf(x_grid, lam, beta, n_u=100000, u_max_sigmas=20000.0, chunk=8):
             frequency axis.
         u_max_sigmas: Frequency-axis cutoff, in units of standard deviations
             of the distribution (``1 / scale``).
-        chunk: Number of ``x_grid`` points processed per pass. Bounds only
-            the per-chunk integrand buffer, not the ``(len(lam), n_u)``
-            characteristic-function setup built once outside the loop; true
-            peak memory scales as ``max(chunk, len(lam)) * n_u`` complex128
-            elements, so ``chunk`` alone does not bound memory at a large
-            mode count.
+        chunk: Number of ``x_grid`` points processed per pass; bounds the
+            per-chunk integrand buffer only.
 
     Returns:
         The survival probability ``P(Q > x)`` at each point in ``x_grid``

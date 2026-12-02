@@ -380,6 +380,19 @@ def test_genchi2_sf_exact_single_chisquare():
     # (200000, 40000.0) improves it to 11.0x by extending the truncation
     # reach; that stability across the doubling is the convergence
     # signature this test relies on.
+    # Why the defaults are what they are: the 1/u envelope of the survival
+    # integral converges far more slowly than the density's, so du must be fine
+    # relative to the largest |x| and the oscillatory tail truncated at a u_max
+    # large enough that the characteristic function's decay dominates (below
+    # that the truncation error is non-monotonic in phase). The absolute error
+    # against this closed form is about 7e-7 or better over x in [0.5, 25]; at
+    # x=100 sf is ~2.5e-10 and the relative error exceeds 100, so relative
+    # accuracy is only small while sf itself is not small.
+    # Memory: denom and log_phi build a (len(lam), n_u) complex128 buffer once
+    # outside the chunk loop; measured with tracemalloc at len(lam)=64, 2
+    # points, chunk=8, n_u=100000 the peak is about 258 MB against the ~13 MB
+    # a chunk * n_u estimate suggests, so chunk does not bound the mode axis.
+    # Cost: 300 points take about 0.4 s and 1000 points about 1.4 s.
     lam = np.array([2.5])
     beta = np.array([0.0])
     xs = np.array([0.5, 2.5, 10.0, 25.0])
