@@ -14,6 +14,11 @@ Cases: the vortex, bare-stop, square-stop, one-wavelength square-stop and
 three-node band paths of ``test_path_coronagraph`` and the band relay of
 ``test_relay_coronagraph``.
 
+The stored ``stamp_values`` were regenerated when absent facts (the build
+wavelength of a band-built model, an undeclared pupil identifier) changed from
+``unknown`` to ``absent``; they hold only stamp text, and every numeric key is
+bitwise the earlier value.
+
 Regenerate one lane's values by running this file under that lane with
 ``PHYSICALOPTIX_REGEN_GOLDEN=1``.
 """

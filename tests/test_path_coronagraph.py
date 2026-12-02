@@ -1757,3 +1757,22 @@ def test_traced_leaf_refuses_a_digest_but_live_readers_differentiate(
 
     slope = jax.grad(total)(jnp.asarray(0.7))
     assert np.isfinite(slope) and float(slope) > 0
+
+
+def test_absent_facts_are_stamped_absent_not_unknown(
+    band_telescope, square_telescope, mono_square
+):
+    """Fails if a fact the build does not have reads as unverifiable.
+
+    Truth: a band-built model has no build wavelength and a mono-field build
+    has no entrance spectrum; those are known absences, so the stamps of a
+    concrete build hold no unknown value and a read of them cannot warn.
+    """
+    band = dict(band_telescope.calibration_stamps())
+    mono = dict(mono_square.calibration_stamps())
+    plain = dict(square_telescope.calibration_stamps())
+    assert band["wavelength_nm"] == "absent"
+    assert mono["wavelength_nm"] != "absent"
+    assert plain["spectrum"] == "absent"
+    for stamps in (band, mono, plain):
+        assert "unknown" not in stamps.values()
