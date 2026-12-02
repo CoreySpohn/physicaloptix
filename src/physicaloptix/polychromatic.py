@@ -219,6 +219,12 @@ class PolychromaticPath(eqx.Module):
             )
             return total, None
 
+        if self.checkpoint:
+            # Recompute each node in the backward pass instead of saving its
+            # residuals: without this the scan stacks one full-size residual per
+            # node, so backward memory grows with the node count.
+            step = jax.checkpoint(step, policy=jax.checkpoint_policies.nothing_saveable)
+
         # One node at a time: the nodes are the steps of a scan, so the live set of the
         # forward and of the backward pass is one node's, not every node's.
         total, _ = jax.lax.scan(
