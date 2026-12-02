@@ -449,6 +449,14 @@ class OpticalSystem(eqx.Module):
         """
         return spectral_breaks(self.trunk, self.split, *(b.path for b in self.branches))
 
+    def _branch_index(self, name):
+        for index, branch in enumerate(self.branches):
+            if branch.name == name:
+                return index
+        raise KeyError(
+            f"no branch named {name!r}; branches are {[b.name for b in self.branches]}"
+        )
+
     def branch(self, name):
         """The branch called ``name``.
 
@@ -461,12 +469,7 @@ class OpticalSystem(eqx.Module):
         Raises:
             KeyError: No branch has that name.
         """
-        for branch in self.branches:
-            if branch.name == name:
-                return branch
-        raise KeyError(
-            f"no branch named {name!r}; branches are {[b.name for b in self.branches]}"
-        )
+        return self.branches[self._branch_index(name)]
 
     def with_commands(self, *, trunk=None, branches=None):
         """The system with new commands written onto named stages.
@@ -492,8 +495,7 @@ class OpticalSystem(eqx.Module):
                 lambda s: s.trunk, updated, updated.trunk.with_commands(trunk)
             )
         for name, commands in branches.items():
-            self.branch(name)  # KeyError for an unknown branch
-            index = [b.name for b in self.branches].index(name)
+            index = self._branch_index(name)
             updated = eqx.tree_at(
                 lambda s, i=index: s.branches[i].path,
                 updated,
