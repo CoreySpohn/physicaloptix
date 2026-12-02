@@ -119,6 +119,8 @@ def noll_zernike(j, rho, theta):
     including ``rho > 1`` (the polynomial continues past the unit circle). It is
     NumPy-only and runs on the host: the arguments are converted with
     ``np.asarray``, so a traced ``rho`` or ``theta`` fails under ``jax.jit``.
+    ``proper.ops.noll_z6`` stays a separate traced implementation in the running
+    precision because this function is NumPy float64.
 
     Conventions follow Noll (1976, J. Opt. Soc. Am. 66, 207), with ``(n, m)``
     from ``noll_to_nm``: ordering is Noll's, an even ``j`` is the

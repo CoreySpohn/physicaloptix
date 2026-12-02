@@ -348,7 +348,8 @@ class TestNollZernike:
 
     # tol: algorithm, the quadrature below is exact for these polynomials, so
     # only float64 round-off remains (measured worst entry 1.4e-14 in both
-    # precision lanes, because the host evaluation is NumPy float64); about 4x
+    # precision lanes, because the host evaluation is NumPy float64); the bound
+    # is about 4x the measured worst entry, headroom for another BLAS or libm
     GRAM_TOL = 6e-14
 
     def test_modes_are_orthonormal_over_the_unit_disk(self):
