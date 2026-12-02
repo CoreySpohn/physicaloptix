@@ -19,6 +19,7 @@ from equinox import AbstractVar
 from hwoutils.leaves import HostGrid, holds_tracer, is_concrete
 from hwoutils.precision import like
 from hwoutils.provenance import (
+    ABSENT,
     Digest,
     StampMismatchError,
     Stamps,
@@ -352,8 +353,10 @@ def _calibration_stamps(
         input_field: Entrance field with its build spectrum.
         grid: Native science grid.
         settings: The ``CalibrationSettings`` of the calibration.
-        wavelength_nm: Monochromatic build wavelength, or None.
-        pupil_id: Pupil prescription identifier, or None.
+        wavelength_nm: Monochromatic build wavelength, or None (stamped
+            ``ABSENT``: a band-built product has none).
+        pupil_id: Pupil prescription identifier, or None (stamped ``ABSENT``;
+            the pupil's values are covered by the ``input_field`` digest).
 
     Returns:
         The sorted build stamps.
@@ -375,11 +378,11 @@ def _calibration_stamps(
                 f"{_structure(grid)}".encode()
             ).hexdigest()
         ),
-        spectrum="none"
+        spectrum=ABSENT
         if spectrum is None
         else _tree_digest((spectrum.nodes_nm, spectrum.weights_nm), "spectrum"),
         bands=tuple(float(x) for band in bands for x in (band.low_nm, band.high_nm)),
-        wavelength_nm=wavelength_nm,
+        wavelength_nm=ABSENT if wavelength_nm is None else wavelength_nm,
         low_nm=settings.low_nm,
         grid=_grid_facts(grid),
         max_separation_lod=settings.max_separation_lod,
@@ -389,7 +392,7 @@ def _calibration_stamps(
         leakage_rule=settings.leakage_rule,
         n_sky_screens=settings.n_sky_screens,
         seed=settings.seed,
-        pupil_id=pupil_id,
+        pupil_id=ABSENT if pupil_id is None else pupil_id,
     )
 
 
