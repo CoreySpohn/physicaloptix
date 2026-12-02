@@ -243,3 +243,18 @@ class TestNcpaDifferential:
             rtol=0,
             atol=float(ulps(2 * basis.n_modes + 1, abs(basis.B).max() * 2)),
         )
+
+    def test_unknown_branch_name_raises_value_error(self):
+        """An unknown branch name is refused with a ``ValueError`` naming it."""
+        grid, _xx, _yy, _disk = _grid_bits()
+        split = BeamSplitter.energy(0.5, grid=grid, plane=PlaneKind.PUPIL)
+        system = OpticalSystem(
+            trunk=OpticalPath(stages=()),
+            split=split,
+            branches=(
+                Branch("a", "transmit", OpticalPath(stages=())),
+                Branch("b", "reflect", OpticalPath(stages=())),
+            ),
+        )
+        with pytest.raises(ValueError, match="unknown branch 'c'"):
+            ncpa_differential_opd(system, "a", "c")
