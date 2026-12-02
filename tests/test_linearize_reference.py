@@ -38,8 +38,10 @@ STORED = Path(__file__).parent / "data" / "linearize_reference.npz"
 # Roundings allowed per float leaf, at the leaf's peak magnitude. Basis: the stored
 # values are CPU output on one Mac, and a rerun there reproduces every leaf bitwise
 # (worst difference 0 in both lanes). Another XLA build vectorizes the FFTs and
-# reductions differently, so 64 roundings is the allowance for that, the same as
-# the other stored pins in this stack; it is not a measured Linux maximum.
+# reductions differently. On the Linux runner the largest difference (key
+# ``stage_p_drift_jacfwd/G``) was 10.8 roundings in float64 and 8.6 in float32,
+# 0.168 and 0.135 of the 64 allowed. The allowance stays at 64, above four times
+# that maximum; it is not tightened.
 _BOUND = PeakUlps(64)
 
 WL_NM = 500.0

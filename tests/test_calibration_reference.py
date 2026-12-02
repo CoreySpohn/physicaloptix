@@ -50,11 +50,13 @@ _UNSTORED_STAMPS = frozenset(
 # Roundings allowed per float leaf, at the leaf's peak magnitude. Basis: the stored
 # values are CPU output on one Mac, and a rerun there reproduces every leaf
 # bitwise (worst difference 0 in both lanes). Another XLA build vectorizes the FFTs
-# and reductions differently, so 64 roundings is the allowance for that, the same as
-# the other stored pins in this stack. On the Linux runner the throughput and
-# core-area fits and their derived leaves left that allowance by at most 1.84
-# bounds (float64), so those take 480 roundings, above four times that maximum.
-_BOUND = PeakUlps(64)
+# and reductions differently. On the Linux runner the largest difference among the
+# leaves with no fit or leakage name (key ``uniform_sky._fit[0]`` of the vortex
+# case) was 19.9 roundings in float64 and 16.3 in float32, 0.311 and 0.255 of the
+# earlier 64, so the allowance is 80, four times the larger maximum. The throughput
+# and core-area fits and their derived leaves left the earlier allowance by at most
+# 1.84 bounds (float64), so those take 480 roundings, above four times that maximum.
+_BOUND = PeakUlps(80)
 _FIT_BOUND = PeakUlps(480)
 
 # Relative allowance, at the leaf's peak, for the leakage and raw-contrast fits. Basis:
@@ -114,7 +116,7 @@ def test_calibration_stamps_and_arrays_match_the_stored_values(request, precisio
 
     Truth: the stored values of this lane, made from the adapters before their
     calibration options moved onto one settings object. Labels, host-data stamps
-    and reads are compared exactly. Floating leaves are compared within 64 roundings
+    and reads are compared exactly. Floating leaves are compared within 80 roundings
     at their peak, 480 for the throughput and core-area fits, and a relative
     allowance at the peak for the leakage and raw-contrast fits; the basis of each
     is stated beside its constant.
