@@ -116,7 +116,9 @@ def noll_zernike(j, rho, theta):
 
     This is the coordinate-level counterpart of ``zernike_basis``: no grid, no
     aperture mask, no discrete normalization. It is defined for any ``rho``,
-    including ``rho > 1`` (the polynomial continues past the unit circle).
+    including ``rho > 1`` (the polynomial continues past the unit circle). It is
+    NumPy-only and runs on the host: the arguments are converted with
+    ``np.asarray``, so a traced ``rho`` or ``theta`` fails under ``jax.jit``.
 
     Conventions follow Noll (1976, J. Opt. Soc. Am. 66, 207), with ``(n, m)``
     from ``noll_to_nm``: ordering is Noll's, an even ``j`` is the
