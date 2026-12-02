@@ -43,6 +43,8 @@ instrument models, and binds a `PathCoronagraph` to the telescope. No aliases ar
   reporting the label as unverified. Rebuild such a stored response.
 - `SpeckleProcess` and the fields it draws take a required `epoch=`. Pass the scene epoch to
   keep a released field's meaning.
+- `ncpa_differential_opd` raises `KeyError`, not `ValueError`, for a branch name the system does
+  not have, the same error as `OpticalSystem.branch`.
 
 ## Before and after
 
@@ -54,6 +56,10 @@ coronagraph = PathCoronagraph.from_path(path, field, primary=primary, ...)
 process = SpeckleProcess(...)
 coronagraph = replace(coronagraph, seed=1)
 residual = linearity_residual(path, field, basis, linearization, eps)
+try:
+    ncpa_differential_opd(system, "a", "missing")
+except ValueError:
+    ...
 
 # 5.0
 from instrumentarium import build_nircam
@@ -62,6 +68,10 @@ coronagraph = PathCoronagraph.from_path(path, field, pupil=pupil, ...)
 process = SpeckleProcess(..., epoch=scene.epoch)
 coronagraph = replace(coronagraph, settings=replace(coronagraph.settings, seed=1))
 residual = linearity_residual(linearization, path, field, basis, eps)
+try:
+    ncpa_differential_opd(system, "a", "missing")
+except KeyError:
+    ...
 ```
 
 ## Dependency floors

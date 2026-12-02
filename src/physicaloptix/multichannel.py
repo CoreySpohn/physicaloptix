@@ -178,11 +178,11 @@ def ncpa_differential_opd(system, name_a, name_b):
     Returns:
         The differential OPD map, shape ``(npix, npix)``, in the basis's
         length unit (nm by convention).
+
+    Raises:
+        KeyError: A branch name does not resolve.
     """
-    by_name = {branch.name: branch for branch in system.branches}
-    for name in (name_a, name_b):
-        if name not in by_name:
-            raise ValueError(f"unknown branch {name!r}; branches are {sorted(by_name)}")
+    branch_a, branch_b = system.branch(name_a), system.branch(name_b)
 
     def branch_opd(branch):
         npix = system.split.grid.shape[0]
@@ -192,4 +192,4 @@ def ncpa_differential_opd(system, name_a, name_b):
                 total = total + stage.op.opd()
         return total
 
-    return branch_opd(by_name[name_a]) - branch_opd(by_name[name_b])
+    return branch_opd(branch_a) - branch_opd(branch_b)
