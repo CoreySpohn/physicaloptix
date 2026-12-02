@@ -9,7 +9,7 @@ from optixstuff.grids import PixelGrid
 
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
-from physicaloptix.elements import SampledOptic
+from physicaloptix.elements import ModeBasis, PhaseScreen, SampledOptic
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.transforms import Fraunhofer
 
@@ -151,3 +151,47 @@ class TestStageByName:
         )
         with pytest.raises(KeyError, match="no stage named"):
             path.stage("missing")
+
+
+class TestStageIndexAndCommands:
+    """``stage_index`` and ``with_commands`` address stages by name."""
+
+    def _path(self):
+        grid = PixelGrid.pupil(8)
+        optic = SampledOptic(jnp.ones((8, 8)), grid, PlaneKind.PUPIL)
+        basis = ModeBasis(
+            B=jnp.asarray(np.random.default_rng(0).standard_normal((2, 8, 8))),
+            coeffs=jnp.zeros(2),
+        )
+        screen = PhaseScreen(basis, grid, wavelength_nm=500.0)
+        return OpticalPath((Stage("a", optic), Stage("dm", screen)))
+
+    def test_stage_index_is_the_position_and_matches_stage(self):
+        """Truth source: the stage tuple order. Exact."""
+        path = self._path()
+        assert path.stage_index("a") == 0
+        assert path.stage_index("dm") == 1
+        assert path.stages[path.stage_index("dm")].op is path.stage("dm")
+
+    def test_unknown_stage_index_raises_key_error(self):
+        with pytest.raises(KeyError, match="no stage named"):
+            self._path().stage_index("missing")
+
+    def test_with_commands_writes_the_named_command(self):
+        """Truth source: ``with_command`` on the same op. Bit-identical."""
+        path = self._path()
+        new = jnp.array([1.0, -2.0])
+        written = path.with_commands({"dm": new})
+        np.testing.assert_array_equal(
+            np.asarray(written.stage("dm").command),
+            np.asarray(path.stage("dm").with_command(new).command),
+        )
+        np.testing.assert_array_equal(np.asarray(written.stage("a").transmission), 1.0)
+        assert path.with_commands({}) is path
+
+    def test_with_commands_refuses_unknown_and_non_commandable(self):
+        path = self._path()
+        with pytest.raises(KeyError, match="no stage named"):
+            path.with_commands({"missing": jnp.zeros(2)})
+        with pytest.raises(TypeError, match="not a commandable element"):
+            path.with_commands({"a": jnp.zeros(2)})

@@ -13,7 +13,12 @@ from optixstuff.spectral import Band, Quadrature
 
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
-from physicaloptix.elements import SampledOptic, SampledPhaseScreen
+from physicaloptix.elements import (
+    ModeBasis,
+    PhaseScreen,
+    SampledOptic,
+    SampledPhaseScreen,
+)
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.sources import PointSource, broadcast_to_spectrum
 from physicaloptix.system import BeamSplitter, Branch, OpticalSystem
@@ -357,6 +362,50 @@ class TestOpticalSystem:
                 split=system.split,
                 branches=(Branch("sci", "backdoor", system.branches[0].path),),
             )
+
+
+class TestCommandsByName:
+    """``branch`` and ``with_commands`` address a forked system by name."""
+
+    def _system(self):
+        grid = PixelGrid.pupil(NPIX)
+        rng = np.random.default_rng(0)
+
+        def screen():
+            basis = ModeBasis(
+                B=jnp.asarray(rng.standard_normal((2, NPIX, NPIX))), coeffs=jnp.zeros(2)
+            )
+            return PhaseScreen(basis, grid, wavelength_nm=500.0)
+
+        split = BeamSplitter.energy(0.2, grid=grid, plane=PlaneKind.PUPIL)
+        return OpticalSystem(
+            trunk=OpticalPath(stages=(Stage("dm", screen()),)),
+            split=split,
+            branches=(
+                Branch(
+                    "sci", "transmit", OpticalPath(stages=(Stage("local", screen()),))
+                ),
+                Branch("wfs", "reflect", OpticalPath(stages=())),
+            ),
+        )
+
+    def test_with_commands_writes_trunk_and_branch(self):
+        """Truth source: ``with_command`` on each op. Bit-identical."""
+        system = self._system()
+        a, b = jnp.array([1.0, 2.0]), jnp.array([-3.0, 0.5])
+        written = system.with_commands(trunk={"dm": a}, branches={"sci": {"local": b}})
+        np.testing.assert_array_equal(np.asarray(written.trunk.stage("dm").command), a)
+        np.testing.assert_array_equal(
+            np.asarray(written.branch("sci").path.stage("local").command), b
+        )
+        assert system.with_commands() is system
+
+    def test_unknown_branch_raises_key_error(self):
+        system = self._system()
+        with pytest.raises(KeyError, match="no branch named"):
+            system.branch("missing")
+        with pytest.raises(KeyError, match="no branch named"):
+            system.with_commands(branches={"missing": {"local": jnp.zeros(2)}})
 
 
 class TestAsChannelPath:

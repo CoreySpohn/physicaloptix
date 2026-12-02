@@ -18,6 +18,7 @@ import numpy as np
 from optixstuff.spectral import spectral_breaks
 
 from physicaloptix.core.chromatic import AbstractChromaticOp
+from physicaloptix.elements.base import AbstractCommandableElement
 from physicaloptix.transforms import Fraunhofer, Fresnel, FullBandFraunhofer
 
 
@@ -101,6 +102,25 @@ class OpticalPath(eqx.Module):
             )
         )
 
+    def stage_index(self, name):
+        """The position of the stage called ``name`` in ``stages``.
+
+        Args:
+            name: The stage name.
+
+        Returns:
+            The index of the stage.
+
+        Raises:
+            KeyError: No stage has that name.
+        """
+        for index, stage in enumerate(self.stages):
+            if stage.name == name:
+                return index
+        raise KeyError(
+            f"no stage named {name!r}; stages are {[s.name for s in self.stages]}"
+        )
+
     def stage(self, name):
         """The op of the stage called ``name``.
 
@@ -121,11 +141,43 @@ class OpticalPath(eqx.Module):
         Raises:
             KeyError: No stage has that name.
         """
-        for stage in self.stages:
-            if stage.name == name:
-                return stage.op
-        raise KeyError(
-            f"no stage named {name!r}; stages are {[s.name for s in self.stages]}"
+        return self.stages[self.stage_index(name)].op
+
+    def with_commands(self, commands):
+        """The path with new commands written onto named commandable stages.
+
+        All writes land in one pytree update, so the result is identical to
+        replacing each stage's op with its ``with_command``.
+
+        Args:
+            commands: Mapping from stage name to the replacement command of
+                that stage, in the shape and units of its current command.
+
+        Returns:
+            A path with the same stages, the named ones carrying the new
+            commands.
+
+        Raises:
+            KeyError: A name is not a stage.
+            TypeError: A named stage is not a commandable element.
+        """
+        indices = tuple(self.stage_index(name) for name in commands)
+        for name, index in zip(commands, indices, strict=True):
+            op = self.stages[index].op
+            if not isinstance(op, AbstractCommandableElement):
+                raise TypeError(
+                    f"stage {name!r} is a {type(op).__name__}, "
+                    "not a commandable element"
+                )
+        if not indices:
+            return self
+        return eqx.tree_at(
+            lambda p: tuple(p.stages[i].op for i in indices),
+            self,
+            tuple(
+                self.stages[i].op.with_command(command)
+                for i, command in zip(indices, commands.values(), strict=True)
+            ),
         )
 
     def propagate(self, field, *, taps=()):

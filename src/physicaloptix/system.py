@@ -449,6 +449,58 @@ class OpticalSystem(eqx.Module):
         """
         return spectral_breaks(self.trunk, self.split, *(b.path for b in self.branches))
 
+    def branch(self, name):
+        """The branch called ``name``.
+
+        Args:
+            name: The branch name.
+
+        Returns:
+            The ``Branch``.
+
+        Raises:
+            KeyError: No branch has that name.
+        """
+        for branch in self.branches:
+            if branch.name == name:
+                return branch
+        raise KeyError(
+            f"no branch named {name!r}; branches are {[b.name for b in self.branches]}"
+        )
+
+    def with_commands(self, *, trunk=None, branches=None):
+        """The system with new commands written onto named stages.
+
+        Args:
+            trunk: Mapping from trunk stage name to its replacement command,
+                or ``None``.
+            branches: Mapping from branch name to a mapping from that
+                branch's stage names to replacement commands, or ``None``.
+
+        Returns:
+            A system with the same layout carrying the new commands.
+
+        Raises:
+            KeyError: A branch or stage name does not resolve.
+            TypeError: A named stage is not a commandable element.
+        """
+        trunk = trunk or {}
+        branches = branches or {}
+        updated = self
+        if trunk:
+            updated = eqx.tree_at(
+                lambda s: s.trunk, updated, updated.trunk.with_commands(trunk)
+            )
+        for name, commands in branches.items():
+            self.branch(name)  # KeyError for an unknown branch
+            index = [b.name for b in self.branches].index(name)
+            updated = eqx.tree_at(
+                lambda s, i=index: s.branches[i].path,
+                updated,
+                updated.branches[index].path.with_commands(commands),
+            )
+        return updated
+
     def _parse_taps(self, taps):
         """Split namespaced tap names into per-scope tuples."""
         trunk_names = {stage.name for stage in self.trunk.stages}
