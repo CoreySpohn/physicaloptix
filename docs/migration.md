@@ -35,6 +35,12 @@ instrument models, and binds a `PathCoronagraph` to the telescope. No aliases ar
   basis as unverified. `check_linearization(linearization, path, field, basis)` runs the same
   checks and returns the unverified labels without warning. Rebuild the product to verify it. The
   check costs one extra propagation at `eps = 0`.
+- A fact a build does not have stamps `absent`: `wavelength_nm` of a band build,
+  `pupil_id` when none is declared, and `spectrum` of a build with no spectrum. Before,
+  the first two stamped `unknown` and `spectrum` stamped the string `none`. A response or
+  calibration stored before this change carries `none` for `spectrum`, which now compares
+  against `absent` and raises `hwoutils.provenance.StampMismatchError` instead of
+  reporting the label as unverified. Rebuild such a stored response.
 - `SpeckleProcess` and the fields it draws take a required `epoch=`. Pass the scene epoch to
   keep a released field's meaning.
 
