@@ -13,7 +13,7 @@ from conftest import EPOCH, TEST_FRAME, analytic_from_density, speckle_grid
 from hwoutils.constants import d2s, s2d
 from hwoutils.epoch import Epoch
 from hwoutils.numerics import roundoff
-from hwoutils.testing import precision_pair, ulps
+from hwoutils.testing import PeakUlps, precision_pair, stored_reference, ulps
 from optixstuff import FocalResponse
 from optixstuff.grids import Measure
 from scipy.integrate import quad
@@ -26,6 +26,9 @@ from physicaloptix.speckle import (
     SpeckleProcess,
     ou_exposure_neff,
 )
+
+# tol: algorithm, cross-platform libm/scipy round-off; to be set at 4x the Linux maximum
+_DRAW_BOUND = PeakUlps(4)
 
 _DIMS, _M, _F = 8, 3, 4
 _EPOCH_D = 0.0
@@ -133,17 +136,27 @@ class TestSpeckleProcess:
         defaults.update(kwargs)
         return SpeckleProcess(**defaults, epoch=EPOCH)
 
-    @pytest.mark.parametrize("renormalize", [True, False])
-    def test_draw_matches_stored_bits(self, renormalize):
-        """A seeded draw reproduces its stored amplitudes and phases bitwise."""
-        lane = "f64" if jax.config.jax_enable_x64 else "f32"
-        stored = np.load(Path(__file__).parent / "data" / "speckle_draw_reference.npz")
-        field = self._process().draw(jax.random.PRNGKey(11), renormalize=renormalize)
-        for name in ("amplitudes", "phases"):
-            np.testing.assert_array_equal(
-                np.asarray(getattr(field, name)),
-                stored[f"{lane}_{name}_{renormalize}"],
+    def test_draw_matches_stored_values(self, precision):
+        """A seeded draw reproduces its stored amplitudes and phases.
+
+        Both ``renormalize`` branches are stored. The PRNG draw is bitwise; the
+        bound of a few roundings covers the arithmetic after it (``abs``,
+        ``angle``, ``exp``) on another platform.
+        """
+        values = {}
+        for renormalize in (True, False):
+            field = self._process().draw(
+                jax.random.PRNGKey(11), renormalize=renormalize
             )
+            for name in ("amplitudes", "phases"):
+                values[f"{name}_{renormalize}"] = np.asarray(getattr(field, name))
+        stored_reference(
+            Path(__file__).parent / "data" / "speckle_draw_reference.npz",
+            precision,
+            values,
+            _DRAW_BOUND,
+            "PHYSICALOPTIX_REGEN_GOLDEN",
+        )
 
     def test_draw_returns_field_with_shared_parameters(self):
         proc = self._process(coherent=True, epoch_d=2.0)
