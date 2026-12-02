@@ -234,6 +234,14 @@ class TestLinearityPairing:
         with pytest.raises(StampMismatchError, match="basis"):
             linearity_residual(built, path, field, wrong, jnp.full(4, 1e-3))
 
+    def test_stamp_failure_precedes_the_energy_check(self, setup, built):
+        """Fails if a value check runs before the stamps and hides their error."""
+        path, field, basis = setup
+        wrong_field = eqx.tree_at(lambda f: f.data, field, 0.9 * field.data)
+        wrong_basis = replace(basis, B=basis.B[::-1])
+        with pytest.raises(StampMismatchError, match="basis"):
+            check_linearization(built, path, wrong_field, wrong_basis)
+
     def test_mismatched_basis_shape_raises(self, setup, built):
         """Fails if a basis with another mode count or kind is accepted."""
         path, field, basis = setup

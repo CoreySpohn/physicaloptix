@@ -674,9 +674,10 @@ def linearize_stages(
 def check_linearization(linearization, path, field, basis):
     """Refuse a path, field or basis the linearization was not built from.
 
-    Checks run in order of cost. The basis kind and mode count are static and
-    always run. The rest read values, so they run only when every input is
-    concrete: the field energy, the basis digest and the nominal propagation.
+    Checks run in order of cost: static facts and shapes, then stamps, then
+    values. The basis kind and mode count are static and always run. The rest
+    read values, so they run only when every input is concrete: the basis
+    digest, the field energy and the nominal propagation.
     The check never warns; a user-facing read passes the labels to
     ``hwoutils.provenance.warn_unverified``.
 
@@ -708,6 +709,12 @@ def check_linearization(linearization, path, field, basis):
         )
     if not is_concrete(linearization, path, field, basis):
         return ("basis", "energy", "nominal")
+    unverified = check_stamps(
+        linearization.built_at,
+        build_stamps(basis=basis.B),
+        what="linearization",
+        labels=["basis"],
+    )
     energy = np.asarray(field.energy(), dtype=np.float64)
     built_energy = np.asarray(linearization.input_energy, dtype=np.float64)
     if energy.shape != built_energy.shape or not np.all(same(energy, built_energy)):
@@ -715,12 +722,6 @@ def check_linearization(linearization, path, field, basis):
             f"field energy {energy.tolist()} differs from the linearization's "
             f"input_energy {built_energy.tolist()}"
         )
-    unverified = check_stamps(
-        linearization.built_at,
-        build_stamps(basis=basis.B),
-        what="linearization",
-        labels=["basis"],
-    )
     nominal, _ = path.propagate(field)
     if nominal.grid != linearization.grid:
         raise ValueError("the path's output grid differs from the linearization's grid")
@@ -751,8 +752,8 @@ def linearity_residual(linearization, path, field, basis, eps):
 
     The product comes first because it owns the wavelengths and the dispersion.
     The path, field and basis are the caller's, so they are checked against it
-    before the residual is computed: the basis kind and mode count, the field
-    energy against ``input_energy``, the basis digest in ``built_at``, and the
+    before the residual is computed: the basis kind and mode count, the basis
+    digest in ``built_at``, the field energy against ``input_energy``, and the
     nominal propagation (``eps = 0``, one extra propagation) against ``e_nom``
     and ``grid``. A product with no recorded basis digest, or traced inputs,
     leave those checks unverified; on concrete inputs an
