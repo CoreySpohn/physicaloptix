@@ -1,13 +1,8 @@
 ---
-jupytext:
-  text_representation:
-    extension: .md
-    format_name: myst
-    format_version: 0.13
+file_format: mystnb
 kernelspec:
-  display_name: Python 3
-  language: python
   name: python3
+  display_name: Python 3
 ---
 
 # Draw a ray train
@@ -45,11 +40,37 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from physicaloptix.viz import mirror_train, ray_train
-from physicaloptix.viz.raytrace import hyperbola, parabola
+from physicaloptix.viz.raytrace import hyperbola, parabola, trace_paraxial
 
 hwostyle.use("light")
 # Docs-build only, to keep the page images small.
 plt.rcParams["savefig.dpi"] = 120
+```
+
+## One lens
+
+Start with the smallest train, a single lens of focal length $f$ with the pupil at the lens. The edges of an
+on-axis star's collimated beam, drawn as the filled band, meet at the focus one $f$ behind the lens. The chief
+ray of an off-axis source passes through the center of the lens undeviated and reaches the focal plane at
+height $f\theta$.
+
+```{code-cell} python
+f = 1.5
+star, planet = hwostyle.roles.star, hwostyle.roles.planet
+fig, ax = plt.subplots(figsize=(5.0, 2.2), layout="constrained")
+one = ray_train(
+    [(0.0, f)],
+    [(0.5, 0.0), (-0.5, 0.0), (0.0, 0.15)],
+    z_start=-1.0,
+    z_end=2.5,
+    beams=[(0.5, -0.5, 0.0)],
+    colors=[star, star, planet],
+    linestyles=["-", "-", (0, (4, 2))],
+    ax=ax,
+)
+ax.axvline(f, color="0.5", lw=0.6, ls=":")
+_ = ax.set(xlabel="$z$ ($D$)", ylabel="$y$ ($D$)", ylim=(-0.8, 0.8))
+plt.show()
 ```
 
 ## Pupils and foci in a relay chain
@@ -64,10 +85,8 @@ star's beam is filled between its edge rays and the planet's chief ray is
 dashed; the planes sit at $z = 0, 3, 6, 9$.
 
 ```{code-cell} python
-f = 1.5
 planes = [0.0, 3.0, 6.0, 9.0]
 lenses = [(0.5 * (a + b), f) for a, b in zip(planes[:-1], planes[1:])]
-star, planet = hwostyle.roles.star, hwostyle.roles.planet
 
 fig, ax = plt.subplots(figsize=(7.0, 2.6), layout="constrained")
 relay = ray_train(
@@ -83,7 +102,8 @@ relay = ray_train(
 for z, kind in zip(planes, ["pupil", "focus", "pupil", "focus"]):
     ax.axvline(z, color="0.5", lw=0.6, ls=":")
     ax.text(z, 0.68, kind, ha="center", va="bottom", fontsize=8)
-ax.set(xlabel="$z$ ($D$)", ylabel="$y$ ($D$)", ylim=(-0.8, 0.85))
+_ = ax.set(xlabel="$z$ ($D$)", ylabel="$y$ ($D$)", ylim=(-0.8, 0.85))
+plt.show()
 ```
 
 The chief ray is at height $f\theta$ at the first focus, the image of the
@@ -91,12 +111,24 @@ planet, and on the axis at the pupil image, where the planet's light fills the
 same circle as the star's. The relay also turns everything over: the top of
 the beam at the entrance pupil is at the bottom of the pupil image.
 
+The tracer behind the drawing is `physicaloptix.viz.raytrace.trace_paraxial`, which can be called alone. The
+heights of the chief ray at the four planes should be $0$, $f\theta$, $0$ and $-f\theta$, the sign flip being the
+overturn:
+
+```{code-cell} python
+theta = 0.15
+zs, ys = trace_paraxial(0.0, theta, lenses, -1.25, 9.0)
+for z_plane, kind in zip(planes, ["pupil", "focus", "pupil", "focus"]):
+    print(f"z = {z_plane:.0f} ({kind}): chief-ray height {round(float(np.interp(z_plane, zs, ys)), 3) + 0.0:.3f}")
+print(f"f x theta = {f * theta:.3f}")
+```
+
 `update` retraces new rays through the same lenses with the same artists, so
 a sweep of the source angle is an animation of one figure:
 
 ```{code-cell} python
 relay.update(rays=[(0.5, 0.0), (-0.5, 0.0), (0.0, 0.08)])
-fig
+fig  # the figure of the relay, now with the planet at half the angle
 ```
 
 ## Two off-axis parabolas, folded
@@ -113,7 +145,7 @@ second = parabola((2.0, 0.0), 1.0, opens=+1.0, piece=(-3.0, -1.0))
 starts = [((-0.4, h), (1.0, 0.0)) for h in (2.5, 2.0, 1.5)]
 
 fig, ax = plt.subplots(figsize=(4.0, 3.6), layout="constrained")
-mirror_train(
+_ = mirror_train(
     [first, second],
     starts,
     end=("z", 5.6),
@@ -123,8 +155,9 @@ mirror_train(
     ax=ax,
 )
 ax.plot(*first.focus, "o", color=star, mec="white", mew=0.6)
-ax.set(xlim=(-0.5, 5.7), ylim=(-3.1, 3.1), aspect="equal")
-ax.axis("off")
+_ = ax.set(xlim=(-0.5, 5.7), ylim=(-3.1, 3.1), aspect="equal")
+_ = ax.axis("off")
+plt.show()
 ```
 
 The middle ray is traced but not drawn (line style `"none"`), so it still
@@ -149,7 +182,7 @@ heights = (3.8, 2.8, 1.8)
 rays = [((-0.6, h), (1.0, 0.0)) for h in heights]
 
 fig, ax = plt.subplots(figsize=(7.0, 3.8), layout="constrained")
-mirror_train(
+_ = mirror_train(
     [primary, secondary, collimator],
     rays,
     end=("y", -2.6),
@@ -159,16 +192,17 @@ mirror_train(
     ax=ax,
 )
 ax.plot(12.0, 0.0, "o", color=star, mec="white", mew=0.6)
-ax.set(xlim=(-0.7, 16.2), ylim=(-3.0, 4.6), aspect="equal")
-ax.axis("off")
+_ = ax.set(xlim=(-0.7, 16.2), ylim=(-3.0, 4.6), aspect="equal")
+_ = ax.axis("off")
+plt.show()
 ```
 
 Each mirror's used piece spans the hits of the drawn rays, padded slightly;
 pass `used=` to set the pieces instead.
 
-## What you can do now
+## What you can do now, and the next page
 
 You can draw a train of thin lenses or curved mirrors from traced rays, mark which planes hold a pupil and
 which a focus, and retrace new rays through the same artists. The wave-optics counterpart of a relay, which
 re-images the pupil to apply a mask, is described in the
-[architecture page](../explanation/architecture).
+[architecture page](../explanation/architecture). The next page to read for the wave picture of the same trains is [Propagators and sampling](../tutorials/propagators_and_sampling).

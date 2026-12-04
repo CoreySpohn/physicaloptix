@@ -1,13 +1,8 @@
 ---
-jupytext:
-  text_representation:
-    extension: .md
-    format_name: myst
-    format_version: 0.13
+file_format: mystnb
 kernelspec:
-  display_name: Python 3
-  language: python
   name: python3
+  display_name: Python 3
 ---
 
 # Conventions
@@ -68,10 +63,11 @@ throughout, there is no sample at the origin:
 $$ x_i = \left(i - \tfrac{\mathrm{npix}}{2} + \tfrac{1}{2}\right)\,\mathrm{d}x,
 \qquad i = 0, \dots, \mathrm{npix}-1. $$
 
-The center falls between the four central pixels (index $(\mathrm{npix}-1)/2$),
-when the grid is centered. `PixelGrid.radius()` measures from the optical axis
-recorded in the grid, so a {func}`~physicaloptix.stats.dark_zone_mask` annulus
-also lines up with a displaced PSF center. The missing sample at $r = 0$ is deliberate: it steps around the
+The center falls between the four central pixels, at index
+$(\mathrm{npix}-1)/2$. For a grid whose optical axis is displaced,
+`PixelGrid.radius()` measures from the axis recorded in the grid, so a
+{func}`~physicaloptix.stats.dark_zone_mask` annulus lines up with the displaced
+PSF center. The missing sample at $r = 0$ is deliberate: it steps around the
 $\mathrm{atan2}$ singularity at the core of a {term}`vortex coronagraph` mask,
 where the gradient would otherwise be undefined. Odd `npix` is legal but places
 a sample exactly at $r = 0$, forfeiting that protection; use even grids in
@@ -84,8 +80,28 @@ center between the four middle pixels:
 primary = SimplePupil(circumscribed_diameter_m=1.0, collecting_area_m2=np.pi / 4)
 pupil8 = PixelGrid.pupil(8)
 focal8 = PixelGrid.focal(8, 0.5, primary.frame(550.0))
-print("pupil coordinates :", np.asarray(pupil8.coordinates().x[0]))
-print("focal coordinates :", np.asarray(focal8.coordinates().x[0]))
+print("pupil coordinates :", np.round(np.asarray(pupil8.coordinates().x[0]), 4).tolist())
+print("focal coordinates :", np.round(np.asarray(focal8.coordinates().x[0]), 4).tolist())
+```
+
+The same samples as a picture, with the optical axis marked: it sits in the gap
+between the four middle samples, never on one.
+
+```{code-cell} python
+import hwostyle
+import matplotlib.pyplot as plt
+
+hwostyle.use("light")
+fig, axes = plt.subplots(1, 2, figsize=(5.6, 2.8), layout="constrained")
+for ax, grid, unit in ((axes[0], pupil8, "pupil diameters"), (axes[1], focal8, r"$\lambda/D$")):
+    xs = np.asarray(grid.coordinates().x[0])
+    gx, gy = np.meshgrid(xs, xs)
+    ax.plot(gx.ravel(), gy.ravel(), "s", ms=5, color=hwostyle.roles.measured)
+    ax.plot(0, 0, "+", ms=14, color="k")
+    ax.set_aspect("equal")
+    ax.set_xlabel(f"x ({unit})")
+axes[0].set_ylabel("y")
+plt.show()
 ```
 
 ## Signs and phases
@@ -284,7 +300,7 @@ coexist in the stack and must not be mixed:
 
 - **Per-pixel flux fraction** (the convention at the boundary between libraries: the
   `AbstractImagingCoronagraph` maps {class}`~physicaloptix.PathCoronagraph` serves,
-  the YIP packages table readers consume, and and what every `AbstractSpeckleField.realize` returns): the fraction of
+  the YIP packages table readers consume, and what every `AbstractSpeckleField.realize` returns): the fraction of
   pre-coronagraph stellar flux landing in each pixel,
   $I\,\mathrm{d}u^2/E_{\mathrm{in}}$. An image-simulation consumer
   multiplies these maps by the star's total photon rate. The speckle classes

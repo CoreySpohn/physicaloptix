@@ -1,13 +1,8 @@
 ---
-jupytext:
-  text_representation:
-    extension: .md
-    format_name: myst
-    format_version: 0.13
+file_format: mystnb
 kernelspec:
-  display_name: Python 3
-  language: python
   name: python3
+  display_name: Python 3
 ---
 
 # Draw a boiling dark hole from one preparation
@@ -65,8 +60,8 @@ PROFILE = snapshot_profile(
 ## A speckle field to prepare
 
 `prepare_speckles` is typed on the speckle-field protocol, not on a concrete
-class: anything with `realize(wavelength_nm=..., elapsed_s=...)` returning a
-`Image` containing `(y, x)` data and its `grid` drives it. The synthetic field below
+class: anything with `realize(wavelength_nm=..., elapsed_s=...)` returning an
+{class}`optixstuff.grids.Image` containing `(y, x)` data and its `grid` drives it. The synthetic field below
 follows that protocol. A static pupil phase error behind an ideal
 coronagraph sets the deterministic field `e_nom`, and twelve sine ripples
 drift on top of it with periods between half an hour and two hours.
@@ -336,6 +331,48 @@ except ValueError as err:
     print("refused:", err)
 ```
 
+## Watching the boil decorrelate
+
+The signed frames also say how fast the speckles change. The left three panels are the drift alone at the
+first epoch, at epoch 10 and at the last, on the same symmetric scale. The curve is the correlation, over the
+3 to 11 $\lambda/D$ annulus, between the first frame and each later one, against the time since the first.
+The drift has twelve ripples with periods between half an hour and two hours, so a frame should lose
+resemblance to the first on the scale of a quarter of a typical period, which the cell prints for comparison. The correlation drops to a low value within that time, then partly
+recovers as the slow ripples return toward their starting phases.
+
+```{code-cell} python
+drift_frames = np.stack(
+    [find_element(delta.frame(i), "image").data for i in range(len(times_s))]
+)
+annulus = (np.hypot(*np.meshgrid(x_lod, x_lod)) > 3.0) & (np.hypot(*np.meshgrid(x_lod, x_lod)) < 11.0)
+lag_h = (times_s - times_s[0]) / 3600.0
+corr = [np.corrcoef(drift_frames[0][annulus], drift_frames[i][annulus])[0, 1] for i in range(len(times_s))]
+print(f"typical quarter period: {np.median(field.period_s) / 4.0 / 3600.0:.2f} h")
+print(f"correlation with the first frame: {corr[10]:.2f} at {lag_h[10]:.2f} h, {corr[-1]:.2f} at {lag_h[-1]:.2f} h")
+
+half = N_PIX * PIXSCALE_LOD / 2.0
+fig = plt.figure(figsize=(7.6, 2.6), layout="constrained")
+grid = fig.add_gridspec(1, 4, width_ratios=[1, 1, 1, 1.6])
+for k, i in enumerate((0, 10, len(times_s) - 1)):
+    ax = fig.add_subplot(grid[k])
+    im = ax.imshow(
+        drift_frames[i], origin="lower", cmap="RdBu_r", vmin=-6e-9, vmax=6e-9,
+        extent=[-half, half, -half, half],
+    )
+    ax.set_xlim(-12, 12)
+    ax.set_ylim(-12, 12)
+    ax.set_title(f"t = {lag_h[i]:.1f} h", fontsize=9)
+    ax.set_xlabel(r"x ($\lambda/D$)")
+    if k == 0:
+        ax.set_ylabel(r"y ($\lambda/D$)")
+ax = fig.add_subplot(grid[3])
+ax.plot(lag_h, corr, "o-", ms=3, color=hwostyle.roles.measured)
+ax.axhline(0.0, color="k", lw=0.6)
+ax.set_xlabel("time since first frame (h)")
+ax.set_ylabel("correlation")
+plt.show()
+```
+
 ## In a talk
 
 The same sequence plays as a native Manim clip through `eyepiece.manim`,
@@ -368,9 +405,9 @@ epochs. Eyepiece's
 [Manim guide](https://eyepiece.readthedocs.io/en/latest/manim.html) covers the
 parts, reveals, and Manim Slides.
 
-## What you can do now
+## What you can do now, and the next page
 
 You can prepare a drifting speckle field once and draw it as a still, a strip of epochs, a movie or a signed
-delta, with one scale and one set of data behind all of them. The field itself comes from a linearized path,
+delta, with one scale and one set of data behind all of them, and read how fast the speckles decorrelate from the same frames. The field itself comes from a linearized path,
 which [the speckle layer in code](../tutorials/speckle_layer_in_code) builds; the drift statistics behind it are in
-[speckles from first principles](../tutorials/speckles_from_first_principles).
+[speckles from first principles](../tutorials/speckles_from_first_principles). The next page, [Draw a field along its path](draw_a_field_along_its_path), draws the stages of an optical train instead of the epochs of a sequence.

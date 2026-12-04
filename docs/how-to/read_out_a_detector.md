@@ -1,13 +1,8 @@
 ---
-jupytext:
-  text_representation:
-    extension: .md
-    format_name: myst
-    format_version: 0.13
+file_format: mystnb
 kernelspec:
-  display_name: Python 3
-  language: python
   name: python3
+  display_name: Python 3
 ---
 
 # Turn a propagated PSF into a noisy frame
@@ -40,13 +35,14 @@ from optixstuff import Detector, FramePlan, Rates, SimplePupil
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Quadrature
 
+from eyepiece.style import neutral as ep_neutral
+
 from physicaloptix import Field, Fraunhofer, OpticalPath, PlaneKind, Stage
 
 hwostyle.use("light")
-plt.rcParams["figure.constrained_layout.use"] = True
 
 WL = 550.0  # nm
-primary = SimplePupil(circumscribed_diameter_m=7.208, collecting_area_m2=40.8)
+primary = SimplePupil(circumscribed_diameter_m=7.2, collecting_area_m2=33.6)  # the shared 7.2 m example
 NPUP, NFOC, PSCALE = 64, 128, 0.25
 pupil = PixelGrid.pupil(NPUP)
 focal = PixelGrid.focal(NFOC, PSCALE, primary.frame(WL))
@@ -108,7 +104,7 @@ for t_exp in (1.0, 30.0):
     key, draw_key = jax.random.split(key)
     reads[t_exp] = np.asarray(detector.draw(draw_key, electrons, FramePlan(t_exp, 1))[0])
 
-fig, axes = plt.subplots(1, 3, figsize=(10.5, 3.4))
+fig, axes = plt.subplots(1, 3, figsize=(8.4, 2.9), layout="constrained")
 im0 = axes[0].imshow(
     psf,
     origin="lower",
@@ -117,8 +113,8 @@ im0 = axes[0].imshow(
     extent=[-half, half] * 2,
     interpolation="none",
 )
-axes[0].set_title("noiseless intensity")
-fig.colorbar(im0, ax=axes[0], shrink=0.8, label="normalized")
+axes[0].set_title("noiseless intensity", fontsize=9)
+_ = fig.colorbar(im0, ax=axes[0], shrink=0.8, label="normalized")
 for ax, t_exp in zip(axes[1:], (1.0, 30.0)):
     im = ax.imshow(
         np.clip(reads[t_exp], 1.0, None),  # a log scale cannot show negative reads
@@ -128,20 +124,60 @@ for ax, t_exp in zip(axes[1:], (1.0, 30.0)):
         extent=[-half, half] * 2,
         interpolation="none",
     )
-    ax.set_title(f"{t_exp:.0f} s read")
-    fig.colorbar(im, ax=ax, shrink=0.8, label=r"$e^-$")
+    ax.set_title(f"{t_exp:.0f} s read", fontsize=9)
+    _ = fig.colorbar(im, ax=ax, shrink=0.8, label=r"electrons")
 for ax in axes:
-    ax.set_xlabel(r"$\lambda/D$")
+    ax.set_xlabel(r"x ($\lambda/D$)")
+axes[0].set_ylabel(r"y ($\lambda/D$)")
+plt.show()
 ```
 
-At the short exposure the read-noise floor hides the rings, and some pixels read negative because Gaussian read
-noise sits on a near-zero mean; the log scale shows those at its floor. At the long exposure the shot-noise-limited signal has grown faster than the fixed read
-noise and the rings appear. `detector.draw` is a pure JAX function of the rates and the key, so a loop over
+At the short exposure the read-noise floor hides the rings. At the long exposure the signal has grown
+faster than the fixed read noise and the rings appear. `detector.draw` is a pure JAX function of the rates and the key, so a loop over
 exposure times or pointings can be `vmap`ped.
 
-## What you can do now
+## Read the noise off the frames
 
-You can hand any physicaloptix intensity to an optixstuff detector once it carries a photon rate. Combining
+Two numbers describe each pixel: the expected electrons $\mu = (\mathrm{QE}\,r + d)\,t$ for photon rate $r$,
+dark rate $d$ and exposure $t$, and the noise $\sqrt{\mu + \sigma_\mathrm{read}^2}$ (shot noise plus read
+noise in quadrature). The left panel cuts a row through the core of the 30 s frame and compares it with that
+expectation; the right panel is a histogram of far-wing pixels where $\mu$ is small, so the spread is mostly the read
+noise and about half the reads are negative (the log scale above had to clip them).
+
+```{code-cell} python
+e_map = np.asarray(electrons.star_leakage)[0]  # expected electrons per second, (y, x)
+row = NFOC // 2
+xs = (np.arange(NFOC) - NFOC / 2 + 0.5) * PSCALE
+dark = 0.02
+mu = e_map[row] * 30.0 + dark * 30.0
+sigma = np.sqrt(mu + 5.0**2)
+far = (np.abs(xs)[None, :] > 10) & (np.abs(xs)[:, None] > 10)
+print(f"peak expected electrons at 30 s: {np.max(e_map) * 30.0:.0f} (QE x rate x time = {0.9 * stellar_peak_phot_per_s * 30.0:.0f} before the dark term)")
+for t_exp in (1.0, 30.0):
+    patch = reads[t_exp][far]
+    print(f"{t_exp:.0f} s far wings: std {patch.std():.2f} e (read noise 5.00), {100 * (patch < 0).mean():.0f} percent of reads negative")
+
+fig, (a0, a1) = plt.subplots(1, 2, figsize=(6.8, 2.7), layout="constrained")
+inner = np.abs(xs) < 4
+a0.fill_between(xs[inner], (mu - sigma)[inner], (mu + sigma)[inner], color=hwostyle.roles.model, alpha=0.3, label=r"expected $\pm 1\sigma$")
+a0.plot(xs[inner], reads[30.0][row][inner], ".", ms=4, color=hwostyle.roles.measured, label="30 s read")
+a0.set_yscale("symlog", linthresh=10)
+a0.set_xlabel(r"x ($\lambda/D$)")
+a0.set_ylabel("electrons")
+a0.legend(fontsize=7)
+for t_exp, shade in ((1.0, 0.7), (30.0, 0.2)):
+    a1.hist(reads[t_exp][far], bins=np.arange(-20, 20, 1.0), color=ep_neutral(shade), alpha=0.7, label=f"{t_exp:.0f} s")
+a1.set_xlabel("electrons in far-wing pixels")
+a1.set_ylabel("pixels")
+a1.legend(fontsize=7)
+plt.show()
+```
+
+## What you can do now, and the next page
+
+You can hand any physicaloptix intensity to an optixstuff detector once it carries a photon rate, and check
+the frame against the expected electrons and noise. The next page, [Draw a boiling dark hole](draw_a_boiling_dark_hole),
+lets the speckles themselves vary. Combining
 rates for the planet, the star's leakage and the backgrounds into an exposure time is the job of the
 exposure-time calculators ([jaxedith](https://jaxedith.readthedocs.io/en/latest/)), and
 image simulation with a scene is [coronagraphoto](https://coronagraphoto.readthedocs.io/en/latest/).

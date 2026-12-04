@@ -1,13 +1,8 @@
 ---
-jupytext:
-  text_representation:
-    extension: .md
-    format_name: myst
-    format_version: 0.13
+file_format: mystnb
 kernelspec:
-  display_name: Python 3
-  language: python
   name: python3
+  display_name: Python 3
 ---
 
 # Edit an element of a coronagraph and recalibrate it
@@ -35,6 +30,7 @@ import hwostyle
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
+from eyepiece.style import neutral as ep_neutral
 from optixstuff import SimplePupil
 from optixstuff.grids import PixelGrid
 
@@ -49,7 +45,6 @@ from physicaloptix import (
 from physicaloptix.elements import SampledOptic
 
 hwostyle.use("light")
-plt.rcParams["figure.constrained_layout.use"] = True
 ```
 
 ## Start from a coronagraph
@@ -59,7 +54,7 @@ small grid keeps the page fast; it is the same construction as in
 [Building a coronagraph](../tutorials/building_a_coronagraph).
 
 ```{code-cell} python
-D, WL, N = 7.208, 550.0, 64
+D, WL, N = 7.2, 550.0, 64  # the shared 7.2 m diameter, as a clear circle here
 primary = SimplePupil(circumscribed_diameter_m=D, collecting_area_m2=np.pi * D**2 / 4)
 pupil = PixelGrid.pupil(N)
 x = np.asarray(pupil.coordinates().x[0])
@@ -96,6 +91,18 @@ half the amplitude through the Lyot stop, which is a quarter of the intensity.
 edited = eqx.tree_at(
     lambda c: c.core_path.stages[-1].op.transmission, coro, replace_fn=lambda t: t / 2
 )
+before = np.asarray(coro.core_path.stages[-1].op.transmission)
+after = np.asarray(edited.core_path.stages[-1].op.transmission)
+print(f"Lyot transmission: original {before.max():.2f}, edited {after.max():.2f}")
+
+fig, axes = plt.subplots(1, 2, figsize=(5.2, 2.6), layout="constrained")
+for ax, name, t in zip(axes, ("original Lyot stop", "edited Lyot stop"), (before, after)):
+    im = ax.imshow(t, origin="lower", cmap="gray_r", vmin=0, vmax=1, extent=[-0.5, 0.5] * 2)
+    ax.set_title(name, fontsize=9)
+    ax.set_xlabel("x (pupil diameters)")
+axes[0].set_ylabel("y (pupil diameters)")
+_ = fig.colorbar(im, ax=axes, shrink=0.8, label="amplitude transmission")
+plt.show()
 ```
 
 ## Compare a live product and a measured one
@@ -142,22 +149,37 @@ fresh = edited.recalibrated()
 print("stale after recalibration:", fresh.stale_calibration())
 
 seps = np.linspace(0.5, 7.5, 40)
-fig, ax = plt.subplots(figsize=(5.0, 3.4))
-for model, label, style in ((coro, "original", "-"), (fresh, "edited and recalibrated", "--")):
+fig, ax = plt.subplots(figsize=(4.6, 3.0), layout="constrained")
+for model, label, style, shade in ((coro, "original", "-", 0.2), (fresh, "edited and recalibrated", "--", 0.6)):
     tau = [float(model.curves().evaluate("throughput", s)) for s in seps]
-    ax.plot(seps, tau, ls=style, label=label)
-ax.set(xlabel=r"separation [$\lambda/D$]", ylabel="core throughput")
+    ax.plot(seps, tau, ls=style, color=ep_neutral(shade), label=label)
+ax.set_xlabel(r"separation ($\lambda/D$)")
+ax.set_ylabel("core throughput")
 ax.legend(fontsize=8)
+plt.show()
 
 ratio = float(fresh.curves().evaluate("throughput", 5.0) / coro.curves().evaluate("throughput", 5.0))
 print(f"throughput at 5 lambda/D, edited / original = {ratio:.3f}")
+
+sky_ratio = float(fresh.uniform_sky_response(6.0) / coro.uniform_sky_response(6.0))
+stale_ratio = float(edited.uniform_sky_response(6.0) / coro.uniform_sky_response(6.0))
+labels = ["live star flux", "measured sky response\n(before recalibrating)", "measured sky response\n(after recalibrating)"]
+vals = [star_after / star_before, stale_ratio, sky_ratio]
+fig, ax = plt.subplots(figsize=(4.6, 2.6), layout="constrained")
+ax.barh(labels, vals, color=[ep_neutral(0.3), ep_neutral(0.7), ep_neutral(0.3)])
+ax.axvline(0.25, color="k", lw=1, ls=":")
+ax.set_xlabel("edited / original")
+plt.show()
 ```
+
+The dotted line is the quarter of the intensity that the edit implies. The live product sits on it at once; the measured
+one sits at 1 until `recalibrated()` moves it there.
 
 The throughput curve of the recalibrated coronagraph is the original one scaled by the same factor as the star, because
 the stop transmits a quarter of the intensity, and the printed ratio says so.
 
-## What you can do now
+## What you can do now, and the next page
 
 You can edit any leaf of a coronagraph, tell which products follow the edit and which keep the old
 measurement, and refresh the measurement when you need it. The other conventions that govern a coronagraph's
-products, including their normalizations, are in the [conventions reference](../reference/conventions).
+products, including their normalizations, are in the [conventions reference](../reference/conventions). The next page, [Draw a field along its path](draw_a_field_along_its_path), shows the field at each stage of a train like this one.

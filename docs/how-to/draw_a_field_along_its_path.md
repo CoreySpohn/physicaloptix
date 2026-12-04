@@ -1,13 +1,8 @@
 ---
-jupytext:
-  text_representation:
-    extension: .md
-    format_name: myst
-    format_version: 0.13
+file_format: mystnb
 kernelspec:
-  display_name: Python 3
-  language: python
   name: python3
+  display_name: Python 3
 ---
 
 # Draw a field along its path
@@ -100,11 +95,34 @@ res = plot_propagation(
     elements=[("plane", 1.0, "$N_F = 1$")],
     cbar_label="intensity / incident",
 )
+plt.show()
 ```
 
 The near field keeps the slit's edges, with Fresnel ripples inside the lit
 region. Around $N_F = 1$ the ripples merge, and well past it the pattern
 only widens: the far field is the same shape at every distance, scaled.
+
+Three rows of the map make that concrete. The far-field row has a first dark null where the angular
+spectrum of the slit first vanishes, at $x = \lambda z / b$, which in these units is $x/b = 1/(4 N_F)$. The
+cell reads the null off the computed row, as the lowest point between 1.5 and 3 $b$, and prints the estimate
+beside it.
+
+```{code-cell} python
+xs = x_full[keep] / b
+picks = [int(np.argmin(np.abs(nf - target))) for target in (20.0, 1.0, 0.1)]
+far = slit_map[-1]
+window = np.nonzero((xs > 1.5) & (xs < 3.0))[0]
+null = window[int(np.argmin(far[window]))]
+print(f"first null of the far-field row: x/b = {xs[null]:.2f}, from 1/(4 N_F) = {1 / (4 * nf[-1]):.2f}")
+
+fig, ax = plt.subplots(figsize=(5.2, 2.6), layout="constrained")
+for i, shade in zip(picks, (0.8, 0.5, 0.15)):
+    ax.plot(xs, slit_map[i], color=ep.style.neutral(shade), label=rf"$N_F$ = {nf[i]:.2g}")
+ax.set_xlabel("$x / b$")
+ax.set_ylabel("intensity / incident")
+ax.legend(fontsize=8)
+plt.show()
+```
 
 ## A lens focusing a plane wave
 
@@ -217,7 +235,7 @@ planes = [
 fig, (top, bottom) = plt.subplots(
     2, 1, figsize=(7.0, 4.6), sharex=True, layout="constrained"
 )
-plot_propagation(
+_ = plot_propagation(
     carpet,
     x,
     z,
@@ -227,7 +245,7 @@ plot_propagation(
     elements=[("phase", 0.0, -p, p, ripple), *planes],
     cbar_label="intensity",
 )
-plot_propagation(
+_ = plot_propagation(
     carpet,
     x,
     z,
@@ -235,14 +253,34 @@ plot_propagation(
     kind="phase",
     elements=planes,
 )
+plt.show()
+```
+
+Rows of the carpet at the quarter, half and full planes show the ripple directly. For a small phase ripple
+$\phi_0$ the quarter-plane intensity ripple is $1 + 2\phi_0\cos(2\pi x/p)$, a peak-to-peak swing of $4\phi_0$,
+which the cell compares with the computed row. The computed swing is somewhat smaller because 0.5 rad is not a
+small ripple.
+
+```{code-cell} python
+fig, ax = plt.subplots(figsize=(5.2, 2.6), layout="constrained")
+for frac, shade in ((0.0, 0.3), (0.25, 0.95), (0.5, 0.5), (1.0, 0.7)):
+    j = int(np.argmin(np.abs(z - frac * z_talbot)))
+    row = np.abs(carpet[j]) ** 2
+    ax.plot(x / p, row, color=ep.style.neutral(shade), label=rf"$z = {frac:g}\,z_T$")
+    if frac == 0.25:
+        print(f"quarter-plane peak-to-peak: {row.max() - row.min():.2f}, from 4 phi_0 = {4 * phi0:.2f}")
+ax.set_xlabel("$x / p$")
+ax.set_ylabel("intensity")
+ax.legend(fontsize=8, ncol=2)
+plt.show()
 ```
 
 The exact transfer function differs slightly from the paraxial one for the
 diffracted orders, so the revival at $z_T$ is close to, not exactly, the
 starting field; the difference shrinks as $p/\lambda$ grows.
 
-## What you can do now
+## What you can do now, and the next page
 
 You can turn a loop that propagates a 1D field to a list of distances into a propagation map, and mark screens,
 openings and planes on it. The physics behind the first map, and the same change from shadow to far field drawn
-three other ways, is in [Near field and far field](../explanation/near_and_far_field).
+three other ways, is in [Near field and far field](../explanation/near_and_far_field). The next page, [Draw a ray train](draw_a_ray_train), follows rays through an optical train instead of a wave.

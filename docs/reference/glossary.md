@@ -1,7 +1,7 @@
 # Glossary
 
 Terms used throughout the tutorials and reference, in plain language. Where a
-notebook uses one of these for the first time, this page is the place to look
+page uses one of these for the first time, this page is the place to look
 it up.
 
 ```{glossary}
@@ -157,6 +157,25 @@ coherent
   starlight, which is what makes {term}`speckle pinning` and dark-hole control
   possible. Incoherent contributions (different wavelengths, separate sources)
   add in intensity, not in field.
+
+modified Rician distribution
+  The intensity law of a {term}`speckle` that sits on a bright static field: a
+  steady part $I_c$ (the static field) plus a random part $I_s$ (the scattered
+  field). With no static field it reduces to the exponential law of a fully
+  developed speckle; as the static part grows the speckle becomes Gaussian
+  around it. See [the speckle layer in code](../tutorials/speckle_layer_in_code).
+
+impropriety
+  The degree $|P|/\Gamma$ to which a complex Gaussian field is not circular, with
+  $\Gamma$ its covariance and $P$ its pseudo-covariance. It is 1 when one real
+  coefficient drives the field and near 0 when cosine and sine quadratures
+  of every spatial frequency carry equal variance. See
+  [cross-band statistics](../explanation/cross-band-statistics).
+
+effective number of channels
+  Abbreviated $N_\mathrm{eff}$. The participation ratio of the band-band
+  intensity covariance at a pixel: 1 when every wavelength channel carries the
+  same speckle, and at most $m(m+3)/2$ for $m$ real control modes.
 
 Yield Input Package
   Abbreviated YIP. A precomputed table of coronagraph point-spread functions and
