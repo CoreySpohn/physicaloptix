@@ -160,7 +160,6 @@ travel, with screens, phase screens, and marked planes on the bench.
 :hidden:
 
 installation
-migration
 examples/Basics
 ```
 
