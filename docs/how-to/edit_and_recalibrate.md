@@ -97,7 +97,7 @@ print(f"Lyot transmission: original {before.max():.2f}, edited {after.max():.2f}
 
 fig, axes = plt.subplots(1, 2, figsize=(5.2, 2.6), layout="constrained")
 for ax, name, t in zip(axes, ("original Lyot stop", "edited Lyot stop"), (before, after)):
-    im = ax.imshow(t, origin="lower", cmap="gray_r", vmin=0, vmax=1, extent=[-0.5, 0.5] * 2)
+    im = ax.imshow(t, origin="lower", cmap="gray", vmin=0, vmax=1, extent=[-0.5, 0.5] * 2)
     ax.set_title(name, fontsize=9)
     ax.set_xlabel("x (pupil diameters)")
 axes[0].set_ylabel("y (pupil diameters)")

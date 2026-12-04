@@ -154,13 +154,17 @@ vortex's phase winds. Plane 3 is the pupil after the mask: the starlight has bee
 Plane 4 is the science image after the Lyot stop has blocked that ring.
 
 ```{code-cell} python
-field_columns(
+res = field_columns(
     planes,
-    gaps=("Fraunhofer", "mask, inverse transform", r"Lyot stop, Fraunhofer"),
+    gaps=("Fraunhofer", "mask,\ninverse\ntransform", "Lyot stop,\nFraunhofer"),
     titles={key: key for key in planes},
     intensity=("2 focal plane, at the mask", "4 science focal plane"),
-    intensity_range=(1e-10, 1.0),
-);
+    intensity_range=(1e-12, 1.0),
+    labels_on="figure",
+    blank_hatch="////",
+)
+for label in res.artists["text"]:  # the gap labels, kept inside the 0.64 inch gaps
+    label.set_fontsize(7)
 ```
 
 The star in plane 4 is down to the numerical floor of this 64-pixel grid, many orders below the bare Airy pattern, and
@@ -278,16 +282,16 @@ physicaloptix is deliberately narrow. It does the diffraction and nothing else:
 
 - The **hardware description**, telescope aperture, coronagraph choice,
   detector, filters, lives in
-  [optixstuff](https://optixstuff.readthedocs.io/en/latest/). physicaloptix consumes it.
-- **Sampled PSF tables** are [yippy](https://yippy.readthedocs.io/en/latest/)'s job.
+  [optixstuff](https://optixstuff.readthedocs.io/en/latest/explanation/architecture.html). physicaloptix consumes it.
+- **Sampled PSF tables** are [yippy](https://yippy.readthedocs.io/en/latest/examples/Basics.html)'s job.
   physicaloptix is the live-propagation sibling; both back the same
   `AbstractImagingCoronagraph` slot, and downstream tools cannot tell them apart.
 - **Image simulation** (assembling a scene onto a detector) is
-  [coronagraphoto](https://coronagraphoto.readthedocs.io/en/latest/), and
+  [coronagraphoto](https://coronagraphoto.readthedocs.io/en/latest/tutorials/count_rates_and_exposure_time.html), and
   **exposure-time and yield** calculations are
-  [jaxedith](https://jaxedith.readthedocs.io/en/latest/).
+  [jaxedith](https://jaxedith.readthedocs.io/en/latest/tutorials/exposure_time.html).
 - **Scenes**, stars, planets, disks, zodiacal light, live in
-  [skyscapes](https://skyscapes.readthedocs.io/en/latest/).
+  [skyscapes](https://skyscapes.readthedocs.io/en/latest/explanation/the_scene.html).
 - **Wavefront control and aberration generation** live in
   [tiptilt](https://tiptilt.readthedocs.io/en/latest/), which consumes the
   `(E_nom, G)` linearization to close a dark-hole loop and to produce drifting

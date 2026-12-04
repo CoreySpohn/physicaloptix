@@ -11,7 +11,7 @@ A propagated PSF is a noiseless intensity. A camera records electrons with shot 
 noise. This page hands a physicaloptix PSF to an {class}`optixstuff.Detector`, which owns the readout model,
 and draws frames at two exposure times so the rings emerge from the noise as the signal grows.
 The detector models themselves, and the exposure-time arithmetic built on them, are described by
-[optixstuff](https://optixstuff.readthedocs.io/en/latest/).
+[optixstuff](https://optixstuff.readthedocs.io/en/latest/how-to/choose_a_detector.html).
 
 ```{code-cell} python
 :tags: [remove-cell]
@@ -179,5 +179,5 @@ You can hand any physicaloptix intensity to an optixstuff detector once it carri
 the frame against the expected electrons and noise. The next page, [Draw a boiling dark hole](draw_a_boiling_dark_hole),
 lets the speckles themselves vary. Combining
 rates for the planet, the star's leakage and the backgrounds into an exposure time is the job of the
-exposure-time calculators ([jaxedith](https://jaxedith.readthedocs.io/en/latest/)), and
-image simulation with a scene is [coronagraphoto](https://coronagraphoto.readthedocs.io/en/latest/).
+exposure-time calculators ([jaxedith](https://jaxedith.readthedocs.io/en/latest/tutorials/exposure_time.html)), and
+image simulation with a scene is [coronagraphoto](https://coronagraphoto.readthedocs.io/en/latest/tutorials/count_rates_and_exposure_time.html).

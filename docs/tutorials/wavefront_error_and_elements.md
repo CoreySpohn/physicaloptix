@@ -224,10 +224,10 @@ fig, axes = plt.subplots(
     1, 2, figsize=(7.2, 3.0), layout="constrained", gridspec_kw={"width_ratios": [1.4, 1]}
 )
 axes[0].plot(sigmas, strehls, "o", color=hwostyle.roles.measured, label="propagated peak")
-axes[0].plot(sigmas, marechal, "--", color=hwostyle.roles.model, label="Marechal approximation")
+axes[0].plot(sigmas, marechal, "--", color=hwostyle.roles.model, label="Marechal")
 axes[0].set_xlabel("defocus (nm rms)")
 axes[0].set_ylabel("Strehl ratio")
-axes[0].legend()
+axes[0].legend(loc="lower left", fontsize=8)
 c60 = np.zeros(zern.n_modes)
 c60[3] = 60.0
 im = axes[1].imshow(
@@ -355,13 +355,14 @@ for m in range(dm.n_modes):
 
 fig, ax = plt.subplots(figsize=(4.0, 3.6), layout="constrained")
 im = ax.imshow(
-    reach, origin="lower", cmap=hwostyle.cmaps.intensity, vmin=0.0, extent=ext, interpolation="none"
+    np.maximum(reach, 1e-12), origin="lower", cmap=hwostyle.cmaps.intensity, norm=LogNorm(reach.max() * 1e-3, reach.max()),
+    extent=ext, interpolation="none"
 )
 for radius in (k_min, k_max):
     ax.add_patch(plt.Circle((0, 0), radius, fill=False, color=ep.style.neutral(0.9), ls=":", lw=1))
 ax.set_xlim(-14, 14), ax.set_ylim(-14, 14)
 ax.set_xlabel(r"$\lambda/D$"), ax.set_ylabel(r"$\lambda/D$")
-fig.colorbar(im, ax=ax, label="summed scattered contrast")
+fig.colorbar(im, ax=ax, shrink=0.8, label="summed scattered contrast")
 plt.show()
 ```
 

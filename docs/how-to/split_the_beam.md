@@ -113,10 +113,13 @@ for the reflect port, so each port carries the same pupil at a different amplitu
 trunk_out = trunk.propagate(flat)[0]
 fig, axes = plt.subplots(1, 2, figsize=(5.6, 2.8), layout="constrained")
 for ax, (name, field) in zip(axes, (("entrance aperture", flat), ("after the trunk stop", trunk_out))):
-    ax.imshow(np.abs(np.asarray(field.data)) ** 2, origin="lower", cmap="gray_r", extent=[-0.5, 0.5] * 2)
+    im = ax.imshow(
+        np.abs(np.asarray(field.data)) ** 2, origin="lower", cmap="gray", vmin=0, vmax=1, extent=[-0.5, 0.5] * 2
+    )
     ax.set_title(name, fontsize=9)
     ax.set_xlabel("x (pupil diameters)")
 axes[0].set_ylabel("y (pupil diameters)")
+fig.colorbar(im, ax=axes, shrink=0.8, label="intensity")
 plt.show()
 print(f"pupil energy before the stop: {float(flat.energy()):.4f}, after: {float(trunk_out.energy()):.4f}")
 ```

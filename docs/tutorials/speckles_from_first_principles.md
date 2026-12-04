@@ -163,24 +163,29 @@ perfect one with those two spots added, which is all a speckle is.
 
 Why two spots, and why there? A cosine ripple $\phi = a\cos(2\pi k u)$ is the sum of two plane waves tilted by
 $\pm k$ cycles across the aperture, and a tilt of $k$ cycles moves the image by $k\,\lambda/D$. The wavefront's
-spatial frequency is the speckle's angular separation. Let's draw the pupil ripple, its focal intensity, and a
-cut through the pair.
+spatial frequency is the speckle's angular separation. Let's draw the pupil ripple in nanometers of path, the field it scatters (the exact image minus the perfect one,
+so the star's own halo does not hide it), and a cut through the pair.
 
 ```{code-cell} ipython3
-out = tele.propagate(as_field(aperture * np.exp(1j * phi)))[0]
-speckled = eqx.tree_at(lambda f: f.data, out, out.data / np.sqrt(PEAK))
-rippled = as_field(aperture * np.exp(1j * phi))
+scattered = focal_field(aperture * np.exp(1j * phi)) - e_perfect  # the field the ripple adds
+scat_i = np.abs(scattered) ** 2
+cut_row = scat_i[NFOC // 2 - 1 : NFOC // 2 + 1].mean(axis=0)
+cut_x = (np.arange(NFOC) - (NFOC - 1) / 2) * PSCALE
 
-fig, axes = plt.subplots(1, 3, figsize=(8.0, 2.9), layout="constrained")
-po.viz.plot_field(rippled, ax=axes[0], kind="phase", colorbar=False)
-axes[0].set_title(f"pupil phase: {h_demo:.0f} nm ripple, k = {k_demo:.0f}", fontsize=9)
-po.viz.plot_field(
-    speckled, axes=(axes[1], axes[2]), cut="x", vmin=1e-8, vmax=1.0, colorbar=False, cbar_label="contrast"
+fig, axes = plt.subplots(1, 3, figsize=(9.0, 2.9), layout="constrained")
+opd = np.where(np.abs(aperture) > 0.5, phi * WL / (2 * np.pi), np.nan)
+im0 = axes[0].imshow(opd, origin="lower", cmap="RdBu_r", vmin=-h_demo, vmax=h_demo, extent=[-0.5, 0.5, -0.5, 0.5])
+fig.colorbar(im0, ax=axes[0], label="OPD [nm]", shrink=0.8)
+axes[0].set(title=f"pupil: {h_demo:.0f} nm ripple, k = {k_demo:.0f}", xlabel="aperture diameters")
+im1 = axes[1].imshow(
+    scat_i, origin="lower", cmap=hwostyle.cmaps.intensity, norm=LogNorm(1e-9, 1e-3), extent=ext, interpolation="none"
 )
-axes[1].set_title(r"focal intensity: a pair at $\pm k\,\lambda/D$", fontsize=9)
-axes[2].set_title("cut through the pair", fontsize=9)
-for s in (-k_demo, k_demo):
-    axes[2].axvline(s, color=MODEL, ls=":", lw=1)
+fig.colorbar(im1, ax=axes[1], label="contrast", shrink=0.8)
+axes[1].set(title=r"scattered field: a pair at $\pm k\,\lambda/D$", xlabel=r"$\lambda/D$", xlim=(-10, 10), ylim=(-10, 10))
+axes[2].semilogy(cut_x, cut_row, color=MEASURED)
+axes[2].set(title="cut through the pair", xlabel=r"$\lambda/D$", ylabel="contrast", xlim=(-10, 10))
+for sep in (-k_demo, k_demo):
+    axes[2].axvline(sep, color=MODEL, ls=":", lw=1)
 plt.show()
 ```
 
@@ -446,15 +451,17 @@ print(f"log-log slope, largest drifts:  bright pixel {slope(d_bright, large):.2f
 fig, ax = plt.subplots(figsize=(4.6, 3.2), layout="constrained")
 ax.loglog(eps_grid, d_bright, "o-", color=ep.style.neutral(0.95), label=r"bright pixel ($E_0$ large)")
 ax.loglog(eps_grid, d_dark, "s-", color=ep.style.neutral(0.5), label=r"dark pixel ($E_0 \approx 0$)")
-ax.loglog(eps_grid, d_bright[0] * eps_grid / eps_grid[0], color=MODEL, ls=":", lw=1)
+ax.loglog(eps_grid, d_bright[0] * eps_grid / eps_grid[0], color=MODEL, ls=":", lw=1, label="slope 1 and slope 2 guides")
 ax.loglog(eps_grid, d_dark[-1] * (eps_grid / eps_grid[-1]) ** 2, color=MODEL, ls=":", lw=1)
+ax.axhline(1e-11, color="0.6", lw=0.8, ls="--")
+ax.text(eps_grid[-1], 1.5e-11, "numerical floor", ha="right", va="bottom", fontsize=7, color="0.4")
 ax.set_xlabel("drift amplitude (nm)")
 ax.set_ylabel(r"$|\Delta I|$ (contrast)")
 ax.legend(fontsize=8)
 plt.show()
 ```
 
-The dotted lines are slope 1 and slope 2. The pixel with a bright $E_0$ responds at first order across the whole
+The dotted lines are slope 1 and slope 2, and the dashed line marks the numerical floor of the propagation (about 1e-11 in contrast). The pixel with a bright $E_0$ responds at first order across the whole
 range. The dark pixel follows the linear law over the middle of the range and steepens toward the quadratic one at
 the largest drifts, where $|\delta E|$ overtakes the small $|E_0|$ there; its smallest points sit near the
 numerical floor of the propagation, which is why the first slope printed for it is below 1. That is the pinning

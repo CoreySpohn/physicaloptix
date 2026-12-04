@@ -24,7 +24,7 @@ telescope at 550 nm.
 - **A propagation engine.** Wavefronts through pupil and focal planes via the continuous-FT MFT pair, with
   the sampling checked at construction rather than trusted at runtime.
 - **A coronagraph backend.** {class}`~physicaloptix.PathCoronagraph` is the live-propagation counterpart to
-  [yippy](https://yippy.readthedocs.io/en/latest/)'s sampled tables; both fill the same optixstuff
+  [yippy](https://yippy.readthedocs.io/en/latest/examples/Basics.html)'s sampled tables; both fill the same optixstuff
   `AbstractImagingCoronagraph` slot.
 - **A speckle model.** {func}`~physicaloptix.linearize.linearize` reduces any path to the linear `(E_nom, G)`
   speckle generator that feeds {class}`~physicaloptix.SpeckleProcess` and `physicaloptix.stats`. The same
@@ -36,15 +36,15 @@ telescope at 550 nm.
 ## What physicaloptix is not
 
 - **Not a hardware model.** The telescope, coronagraph interface and detector description live in
-  [optixstuff](https://optixstuff.readthedocs.io/en/latest/); physicaloptix consumes it.
+  [optixstuff](https://optixstuff.readthedocs.io/en/latest/explanation/architecture.html); physicaloptix consumes it.
 - **Not a PSF interpolator.** That is yippy's job (a sampled YIP table). Both back the same
   `AbstractImagingCoronagraph` slot.
 - **Not an instrument library.** The NIRCam and Roman Coronagraph models are in the separate instrumentarium
   package, which builds on physicaloptix.
 - **Not a scene or an image simulator.** Stars, planets, disks and zodi are
-  [skyscapes](https://skyscapes.readthedocs.io/en/latest/); images and count rates are
-  [coronagraphoto](https://coronagraphoto.readthedocs.io/en/latest/); exposure times are
-  [jaxedith](https://jaxedith.readthedocs.io/en/latest/).
+  [skyscapes](https://skyscapes.readthedocs.io/en/latest/explanation/the_scene.html); images and count rates are
+  [coronagraphoto](https://coronagraphoto.readthedocs.io/en/latest/tutorials/count_rates_and_exposure_time.html); exposure times are
+  [jaxedith](https://jaxedith.readthedocs.io/en/latest/tutorials/exposure_time.html).
 
 ## Where physicaloptix sits in the stack
 
@@ -69,7 +69,7 @@ flowchart LR
 physicaloptix and yippy are interchangeable coronagraph backends: one propagates on demand, the other
 interpolates a precomputed table. Downstream tools consume either as an `AbstractImagingCoronagraph`.
 Aperture rules and performance records are defined by optixstuff, which also owns the
-[exposure-time arithmetic](https://optixstuff.readthedocs.io/en/latest/) that turns the curves
+[exposure-time arithmetic](https://optixstuff.readthedocs.io/en/latest/tutorials/exposure_time.html) that turns the curves
 physicaloptix produces into an observing time.
 
 ## Quickstart

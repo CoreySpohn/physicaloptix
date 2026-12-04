@@ -179,7 +179,7 @@ effective number of channels
 
 Yield Input Package
   Abbreviated YIP. A precomputed table of coronagraph point-spread functions and
-  transmission maps. The [yippy](https://yippy.readthedocs.io/) library
+  transmission maps. The [yippy](https://yippy.readthedocs.io/en/latest/examples/Basics.html) library
   interpolates a YIP; physicaloptix is its live-propagation sibling.
 
 AbstractImagingCoronagraph

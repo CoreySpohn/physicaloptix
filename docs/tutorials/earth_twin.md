@@ -77,7 +77,7 @@ in those units. The planet is 1 AU from a star 10 pc away, so a circular orbit s
 radius $a/d$. The inclination of 60 degrees foreshortens one axis of the orbit by $\cos i$, so over
 one orbit the projected separation runs from $a\cos i$ to $a$. (The eccentricity of 0.0167 changes
 the orbit radius by under 2 percent; the orbit conventions are those of
-[orbix](https://orbix.readthedocs.io/en/latest/).)
+[orbix](https://orbix.readthedocs.io/en/latest/explanation/conventions.html).)
 
 The telescope is the one the siblings share. Its circumscribed diameter is the one the packaged EAC1
 geometry carries, and for this page we give it a clear circular aperture of that diameter; the
@@ -126,7 +126,7 @@ ax.set(
     aspect="equal",
     title=f"the planet is {sep_orbit.min():.1f} to {sep_orbit.max():.1f} $\\lambda/D$ out",
 )
-ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=2, fontsize=8);
+ax.legend(loc="upper right", fontsize=8);
 ```
 
 ## The bare telescope buries the planet
@@ -237,13 +237,17 @@ light = {
     "after the stop": taps["lyot"],
     "image": Field(data=final.data / np.sqrt(star_peak), grid=focal, plane=PlaneKind.FOCAL),
 }
-field_columns(
+res = field_columns(
     light,
     gaps=("vortex", r"$\times$ stop", r"$\mathcal{F}$"),
     titles={key: key for key in light},
     intensity=("image",),
-    intensity_range=(1e-10, 1.0),
-);
+    intensity_range=(1e-13, 1e-8),
+    labels_on="figure",
+    blank_hatch="////",
+)
+for label in res.artists["text"]:  # the gap labels, kept inside the gaps
+    label.set_fontsize(7)
 ```
 
 Dividing the image by the bare telescope's peak gives the star as the science camera sees it. The planet's orbit
@@ -330,7 +334,7 @@ ax_c.semilogy(seps, raw, color="0.2")
 ax_c.set_ylim(1e-11, 1e-6)
 ax_c.axhline(1e-10, color=planet_color, lw=1.2)
 ax_c.set(ylabel=r"raw contrast $c_\mathrm{raw}$", title="what is left of the star")
-ax_c.text(7.0, 1.4e-10, "Earth twin", fontsize=8, color=planet_color);
+ax_c.text(7.0, 1.7e-10, "Earth twin", fontsize=8, color=planet_color, bbox={"fc": "white", "ec": "none", "pad": 1.5});
 ```
 
 The shaded band is where the planet moves during its orbit. Where $c_\mathrm{raw}$ is below the horizontal
@@ -390,7 +394,7 @@ This section is a warning before it is a result. It sends the segmented EAC1 ape
 Lyot stop sized to its inscribed circle, and nothing else: there is no apodizer and no stop designed for the
 segments. The result is therefore not the performance of the EAC1 coronagraph design. That performance lives in the
 design's own simulated images, which the public `eac1_aavc_2d` product of
-[yippy](https://yippy.readthedocs.io/en/latest/) carries, and which the library reads as a coronagraph through the
+[yippy](https://yippy.readthedocs.io/en/latest/examples/Basics.html) carries, and which the library reads as a coronagraph through the
 same curves. What this section does show is how much the aperture alone matters.
 
 The packaged EAC1 geometry has hexagonal segments with gaps. We rasterize it on a 192-pixel pupil grid, and the Lyot
@@ -453,7 +457,7 @@ for ax, img, title in (
         img,
         origin="lower",
         cmap=hwostyle.cmaps.intensity,
-        norm=LogNorm(1e-12, 1e-4),
+        norm=LogNorm(1e-12, 1e-3),
         extent=[-half, half] * 2,
         interpolation="none",
     )

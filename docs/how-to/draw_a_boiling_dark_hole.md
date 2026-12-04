@@ -12,7 +12,7 @@ selected epochs, a movie, and a clip in a talk. Each form needs the same
 science: the speckle field evaluated at every epoch, the deterministic floor
 added back, the frames referenced to the telescope peak, one display scale for
 the whole sequence, and the dark-zone trace. `physicaloptix.viz.prepare_speckles`
-does that work once and returns an [eyepiece](https://eyepiece.readthedocs.io)
+does that work once and returns an [eyepiece](https://eyepiece.readthedocs.io/en/latest/explanation/prepared-views.html)
 prepared `Sequence`. Every output below reads that one sequence, so none of
 them evaluates the field again, and they cannot disagree about the data.
 
@@ -212,13 +212,16 @@ full `"series"` path and the one-point `"active"` datum.
 `sequence.frame(i)` is the complete state at one epoch. Rendering it with
 `eyepiece.mpl.render` gives a figure on the full-sequence scale. The epoch
 below is the first one after the pause; the straight segment in the trace is
-the pause itself, a stretch with no samples in it.
+the pause itself, a stretch with no samples in it, which the markers on the sampled epochs make plain.
 
 ```{code-cell} python
 fig, axes = plt.subplots(
     2, 1, figsize=(4.0, 5.2), height_ratios=[3.0, 1.0], layout="constrained"
 )
 still = mpl.render(sequence.frame(18), axes=axes, profile=PROFILE)
+# Speckle texture is busy, so give the clock a solid box, and mark each sampled epoch on the trace.
+still.parts["clock"].set_bbox({"fc": "white", "ec": "none", "pad": 1.5})
+still.parts["series"].set(marker="o", markersize=2.5)
 ```
 
 The returned `MplResult` maps each element ID to its artist, so a single
@@ -236,6 +239,9 @@ all.
 
 ```{code-cell} python
 strip = boiling_strip(sequence, indices=[0, 10, 18, 29], profile=PROFILE)
+for key, part in strip.parts.items():
+    if key.endswith("/clock"):
+        part.set_bbox({"fc": "white", "ec": "none", "pad": 1.5})
 ```
 
 Given raw input rather than a sequence, `boiling_strip` prepares it itself.
@@ -256,6 +262,8 @@ fig, axes = plt.subplots(
     2, 1, figsize=(3.6, 4.6), height_ratios=[3.0, 1.0], layout="constrained"
 )
 movie = mpl.animate(sequence, run_time=3.0, fps=10, axes=axes, profile=PROFILE)
+movie.result.parts["clock"].set_bbox({"fc": "white", "ec": "none", "pad": 1.5})
+movie.result.parts["series"].set(marker="o", markersize=2.5)
 html = movie.jshtml(dpi=100)
 plt.close(fig)
 print("output frames:", movie.n_frames)
@@ -366,7 +374,8 @@ for k, i in enumerate((0, 10, len(times_s) - 1)):
     if k == 0:
         ax.set_ylabel(r"y ($\lambda/D$)")
 ax = fig.add_subplot(grid[3])
-ax.plot(lag_h, corr, "o-", ms=3, color=hwostyle.roles.measured)
+pause = int(np.argmax(np.diff(lag_h))) + 1  # break the line across the pause, which has no samples
+ax.plot(np.insert(lag_h, pause, np.nan), np.insert(corr, pause, np.nan), "o-", ms=3, color=hwostyle.roles.measured)
 ax.axhline(0.0, color="k", lw=0.6)
 ax.set_xlabel("time since first frame (h)")
 ax.set_ylabel("correlation")

@@ -76,7 +76,7 @@ master_doc = "index"
 html_title = "physicaloptix"
 
 html_theme_options = {
-    "repository_url": "https://www.github.com/CoreySpohn/physicaloptix",
+    "repository_url": "https://github.com/CoreySpohn/physicaloptix",
     "repository_branch": "main",
     "use_repository_button": True,
     "show_toc_level": 2,

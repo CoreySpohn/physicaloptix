@@ -251,7 +251,7 @@ for i in (0, 3, 7):
     axes[1].plot(np.asarray(WLS), rho_mat[i], "o-", ms=3, label=f"{float(WLS[i]):.0f} nm channel")
 axes[1].set_xlabel("wavelength (nm)")
 axes[1].set_ylabel(r"$\rho(\lambda_i, \lambda)$")
-axes[1].legend(fontsize=7)
+fig.legend(*axes[1].get_legend_handles_labels(), loc="outside lower center", ncol=3, fontsize=7)
 plt.show()
 ```
 

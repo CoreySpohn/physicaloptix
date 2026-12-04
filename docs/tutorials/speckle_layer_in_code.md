@@ -157,13 +157,13 @@ def focal_field(data):
 fig, axes = plt.subplots(1, 4, figsize=(9.6, 3.0), layout="constrained")
 # The leakage is an absolute contrast; the modal responses are each shown
 # against their own peak, so the two get separate rows and separate scales.
-po.viz.contrast_row(
-    [focal_field(lin.e_nom)],
-    telescope_peak=PEAK,
-    titles=[r"$|E_\mathrm{nom}|^2$ (leakage)"],
-    axes=axes[:1],
-    **CONTRAST_WINDOW,
+leak = np.abs(np.asarray(lin.e_nom)) ** 2 / PEAK
+im_leak = axes[0].imshow(
+    leak, origin="lower", cmap=hwostyle.cmaps.intensity, norm=matplotlib.colors.LogNorm(**CONTRAST_WINDOW),
+    extent=focal.extent(), interpolation="none",
 )
+axes[0].set_title(r"$|E_\mathrm{nom}|^2$ (leakage)")
+fig.colorbar(im_leak, ax=axes[0], location="left", shrink=0.8, label="contrast (I / peak)")
 po.viz.contrast_row(
     [focal_field(lin.G[k] / jnp.abs(lin.G[k]).max()) for k in picks],
     titles=[rf"$|G_k|^2$ at {r_mode[k]:.1f} $\lambda/D$" for k in picks],
@@ -373,7 +373,7 @@ axes[3].plot(lags_h, corr.mean(axis=0), "o-", color=MEASURED, ms=3, label="map c
 axes[3].plot(lags_h, rho, "--", color=MODEL, label="mode autocorrelation")
 axes[3].set_xlabel("lag (h)")
 axes[3].set_ylabel("correlation with t = 0")
-axes[3].legend(fontsize=7)
+axes[3].legend(fontsize=7, loc="center right")
 plt.show()
 ```
 
@@ -438,6 +438,11 @@ ax.plot(lim, lim, "-", color=MODEL, lw=1, label="y = x")
 ax.set_xscale("log")
 ax.set_yscale("log")
 ax.minorticks_off()
+# The data span less than a decade, so a log axis alone would show one tick: place them by hand.
+decades = range(int(np.floor(np.log10(lim[0]))), int(np.ceil(np.log10(lim[1]))) + 1)
+ticks = [m * 10.0**e for e in decades for m in (1, 2, 3, 5) if 0.9 * lim[0] <= m * 10.0**e <= 1.1 * lim[1]]
+for axis in (ax.xaxis, ax.yaxis):
+    axis.set_ticks(ticks, labels=[f"{t:.0e}" for t in ticks])
 ax.set_xlabel(r"closed form $I_s$ / peak")
 ax.set_ylabel("Monte-Carlo mean / peak")
 ax.legend()
@@ -450,9 +455,9 @@ You can linearize a path into `(E_nom, G)`, read the coherent floor and the inco
 form, check them against drawn realizations, and watch a realization boil and decorrelate. Where this plugs in:
 
 - `AnalyticSpeckleField` implements optixstuff's `AbstractSpeckleField`, so
-  [coronagraphoto](https://coronagraphoto.readthedocs.io/en/latest/) consumes a drawn field directly as the
+  [coronagraphoto](https://coronagraphoto.readthedocs.io/en/latest/tutorials/count_rates_and_exposure_time.html) consumes a drawn field directly as the
   time-varying speckle term of an image.
-- The same `(E_nom, G)` product is what the [tiptilt](https://github.com/CoreySpohn/tiptilt) library builds on:
+- The same `(E_nom, G)` product is what the [tiptilt](https://tiptilt.readthedocs.io/en/latest/) library builds on:
   it drives the linear model to generate drifting aberrations and to close a dark-hole control loop.
 - The [architecture page](../explanation/architecture) places the speckle layer in the wider stack.
 

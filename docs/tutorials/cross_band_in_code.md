@@ -183,7 +183,7 @@ curve on the right is one row of it.
 ```{code-cell} ipython3
 fig, axes = plt.subplots(1, 2, figsize=(7.0, 3.0), layout="constrained")
 im = axes[0].imshow(
-    rho2[:, :, py, px], origin="lower", cmap="viridis", vmin=0.9, vmax=1.0
+    rho2[:, :, py, px], origin="lower", cmap="viridis", vmin=0.998, vmax=1.0
 )
 axes[0].set_title(r"$\rho(\lambda_i, \lambda_j)$ at the sample pixel", fontsize=9)
 axes[0].set_xlabel("channel j"), axes[0].set_ylabel("channel i")

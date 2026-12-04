@@ -259,10 +259,11 @@ plt.show()
 Rows of the carpet at the quarter, half and full planes show the ripple directly. For a small phase ripple
 $\phi_0$ the quarter-plane intensity ripple is $1 + 2\phi_0\cos(2\pi x/p)$, a peak-to-peak swing of $4\phi_0$,
 which the cell compares with the computed row. The computed swing is somewhat smaller because 0.5 rad is not a
-small ripple.
+small ripple. The rows at $z = 0$, $z_T/2$ and $z_T$ are flat lines at an intensity of one, because the field
+there is again a pure phase ripple, which carries no intensity ripple.
 
 ```{code-cell} python
-fig, ax = plt.subplots(figsize=(5.2, 2.6), layout="constrained")
+fig, ax = plt.subplots(figsize=(5.2, 2.9), layout="constrained")
 for frac, shade in ((0.0, 0.3), (0.25, 0.95), (0.5, 0.5), (1.0, 0.7)):
     j = int(np.argmin(np.abs(z - frac * z_talbot)))
     row = np.abs(carpet[j]) ** 2
@@ -271,7 +272,7 @@ for frac, shade in ((0.0, 0.3), (0.25, 0.95), (0.5, 0.5), (1.0, 0.7)):
         print(f"quarter-plane peak-to-peak: {row.max() - row.min():.2f}, from 4 phi_0 = {4 * phi0:.2f}")
 ax.set_xlabel("$x / p$")
 ax.set_ylabel("intensity")
-ax.legend(fontsize=8, ncol=2)
+fig.legend(*ax.get_legend_handles_labels(), loc="outside lower center", ncol=4, fontsize=8)
 plt.show()
 ```
 
