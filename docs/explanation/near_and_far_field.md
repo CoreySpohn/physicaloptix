@@ -1,13 +1,8 @@
 ---
-jupytext:
-  text_representation:
-    extension: .md
-    format_name: myst
-    format_version: 0.13
+file_format: mystnb
 kernelspec:
-  display_name: Python 3
-  language: python
   name: python3
+  display_name: Python 3
 ---
 
 # Near field and far field
@@ -53,6 +48,30 @@ hwostyle.use("light")
 plt.rcParams["savefig.dpi"] = 120
 ```
 
+## How many zones does an opening hold
+
+The Fresnel number is a plain ratio, so it is worth putting numbers on it before
+drawing it. Three openings at 550 nm, each seen from the distance the next optic
+sits at:
+
+```{code-cell} python
+wavelength = 550e-9
+cases = {
+    "10 mm beam relayed 0.5 m": (5e-3, 0.5),
+    "1 mm focal-plane mask, seen from 0.1 m": (0.5e-3, 0.1),
+    "7.2 m primary seen from the star at 10 pc": (3.6, 10 * 3.0857e16),
+}
+for name, (half_width, distance) in cases.items():
+    print(f"{name}: N_F = {half_width**2 / (wavelength * distance):.3g}")
+```
+
+The relayed beam holds about a hundred zones: it is deep in the near field and
+keeps its shadow, so a pupil survives a relay between optics. The small mask
+holds a few, where the pattern is changing. The telescope seen from the star
+holds a vanishing fraction of one zone, which is why starlight arrives as a
+plane wave. The slit below sweeps the same ratio from many zones to a fraction
+of one.
+
 ## A slit from near to far
 
 `prepare_near_to_far` propagates a unit plane wave through a slit of width
@@ -72,7 +91,7 @@ in_angle = prepare_near_to_far(
 
 fig, (left, right) = plt.subplots(1, 2, figsize=(9.0, 3.6), layout="constrained")
 res = plot_near_to_far(*near_far, ax=left, cbar_label="brightness / incident")
-plot_near_to_far(
+_ = plot_near_to_far(
     *in_angle, ax=right, vlim=1.0, cbar_label="brightness / brightest in row"
 )
 ```
@@ -88,7 +107,7 @@ The axes and the map carry gids (`"near-to-far"` and `"near-to-far/image"`
 by default), so a figure that carries the map elsewhere can find it again:
 
 ```{code-cell} python
-res.ax.get_gid(), res.artists["image"].get_gid()
+print(f"axes gid: {res.ax.get_gid()}, image gid: {res.artists['image'].get_gid()}")
 ```
 
 ## Fresnel zones
@@ -151,7 +170,7 @@ for ax, (name, (v0, v1)) in zip(axes, windows.items()):
     ax.set_title(f"{name}: {brightness:.2f}", fontsize=9)
 ```
 
-## What you can do now
+## What you can do now, and the next page
 
 You can read the Fresnel number of an opening as the number of Fresnel zones it holds, say whether a plane lies in
 the near or the far field, and draw the transition. The propagators that compute it, and the sampling each needs,
