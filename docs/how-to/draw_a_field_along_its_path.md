@@ -10,7 +10,7 @@ kernelspec:
   name: python3
 ---
 
-# Propagation maps
+# Draw a field along its path
 
 A propagation map shows a field along its direction of travel: the
 transverse cut of the field at each distance $z$, stacked into one picture
@@ -32,6 +32,14 @@ $\exp\!\left(i 2\pi z \sqrt{1/\lambda^2 - f^2}\right)$, and transformed
 back. Lengths are in wavelengths ($\lambda = 1$).
 
 ```{code-cell} python
+:tags: [remove-cell]
+
+import matplotlib
+
+matplotlib.rcParams["font.sans-serif"] += ["DejaVu Sans"]
+```
+
+```{code-cell} python
 import eyepiece as ep
 import hwostyle
 import matplotlib.pyplot as plt
@@ -40,7 +48,7 @@ from IPython.display import HTML
 
 from physicaloptix.viz import plot_propagation
 
-hwostyle.use("dark")
+hwostyle.use("light")
 # Docs-build only, to keep the page images small.
 plt.rcParams["savefig.dpi"] = 120
 
@@ -232,3 +240,9 @@ plot_propagation(
 The exact transfer function differs slightly from the paraxial one for the
 diffracted orders, so the revival at $z_T$ is close to, not exactly, the
 starting field; the difference shrinks as $p/\lambda$ grows.
+
+## What you can do now
+
+You can turn a loop that propagates a 1D field to a list of distances into a propagation map, and mark screens,
+openings and planes on it. The physics behind the first map, and the same change from shadow to far field drawn
+three other ways, is in [Near field and far field](../explanation/near_and_far_field).

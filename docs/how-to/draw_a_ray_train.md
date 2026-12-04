@@ -10,7 +10,7 @@ kernelspec:
   name: python3
 ---
 
-# Ray trains
+# Draw a ray train
 
 A side view of an optical train shows where its beams go: which planes hold
 an image of the pupil, which hold a focus, and how wide the beam is at each
@@ -32,6 +32,14 @@ SciPy. Lengths below are in units of the beam diameter $D$, and the drawn
 angles are exaggerated, as in any schematic side view.
 
 ```{code-cell} python
+:tags: [remove-cell]
+
+import matplotlib
+
+matplotlib.rcParams["font.sans-serif"] += ["DejaVu Sans"]
+```
+
+```{code-cell} python
 import hwostyle
 import matplotlib.pyplot as plt
 import numpy as np
@@ -39,7 +47,7 @@ import numpy as np
 from physicaloptix.viz import mirror_train, ray_train
 from physicaloptix.viz.raytrace import hyperbola, parabola
 
-hwostyle.use("dark")
+hwostyle.use("light")
 # Docs-build only, to keep the page images small.
 plt.rcParams["savefig.dpi"] = 120
 ```
@@ -157,3 +165,10 @@ ax.axis("off")
 
 Each mirror's used piece spans the hits of the drawn rays, padded slightly;
 pass `used=` to set the pieces instead.
+
+## What you can do now
+
+You can draw a train of thin lenses or curved mirrors from traced rays, mark which planes hold a pupil and
+which a focus, and retrace new rays through the same artists. The wave-optics counterpart of a relay, which
+re-images the pupil to apply a mask, is described in the
+[architecture page](../explanation/architecture).

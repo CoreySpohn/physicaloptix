@@ -10,7 +10,7 @@ kernelspec:
   name: python3
 ---
 
-# Speckle boiling, prepared once
+# Draw a boiling dark hole from one preparation
 
 A boiling dark hole is shown in several forms: a paper still, a strip of
 selected epochs, a movie, and a clip in a talk. Each form needs the same
@@ -30,6 +30,14 @@ are described in eyepiece's
 [prepared views guide](https://eyepiece.readthedocs.io/en/latest/prepared-views.html).
 
 ```{code-cell} python
+:tags: [remove-cell]
+
+import matplotlib
+
+matplotlib.rcParams["font.sans-serif"] += ["DejaVu Sans"]
+```
+
+```{code-cell} python
 import hwostyle
 import matplotlib.pyplot as plt
 import numpy as np
@@ -41,7 +49,7 @@ from eyepiece.prepared import find_element
 from eyepiece.style import snapshot_profile
 from physicaloptix.viz import boiling_strip, prepare_speckles
 
-hwostyle.use("dark")
+hwostyle.use("light")
 # Docs-build only, to keep the page images small. A figure script keeps the
 # style's print resolution and omits this line.
 plt.rcParams["savefig.dpi"] = 120
@@ -360,29 +368,9 @@ epochs. Eyepiece's
 [Manim guide](https://eyepiece.readthedocs.io/en/latest/manim.html) covers the
 parts, reveals, and Manim Slides.
 
-## Migrating from the earlier boiling functions
+## What you can do now
 
-Earlier releases drew `boiling_strip` and `animate_speckles` directly from a
-field or a cube. Both now prepare a sequence first and render it through
-eyepiece, which changes the following behavior.
-
-- A bare `(n_t, y, x)` cube must declare what it holds:
-  `sample_kind="instantaneous"` and `quantity="total"` or `"delta"`. A field
-  still declares both itself, deriving the quantity from `include_floor`.
-- The scale follows the declared quantity, not the sign of the data. A total
-  always takes a log scale and a delta always takes a symmetric diverging
-  scale, even when none of its values are negative. Earlier releases chose
-  the diverging scale only when a frame contained a negative value.
-- `boiling_strip` no longer accepts `titles=` or `imshow_kw=`. Restyle a
-  panel through its artist in `result.parts` instead, and set the time text
-  with `clock_fmt=`.
-- `boiling_strip` returns an `eyepiece.mpl.MplResult`, not a
-  `MosaicResult`. Its parts are keyed by element ID: `parts["0/image"]` is
-  the first panel's image and `parts["0/clock"]` its time label.
-- Each panel's acquisition time is a label inside the panel rather than an
-  axes title, in the strip and in the movie alike.
-- `animate_speckles` plays in physical time. It takes `run_time=` (by
-  default `len(times_s) / fps`) and spaces its output frames evenly from the
-  first epoch to the last, holding the most recent epoch at each frame.
-  Evenly spaced epochs play as before; unevenly spaced epochs hold through a
-  long gap instead of advancing one epoch per output frame.
+You can prepare a drifting speckle field once and draw it as a still, a strip of epochs, a movie or a signed
+delta, with one scale and one set of data behind all of them. The field itself comes from a linearized path,
+which [the speckle layer in code](../tutorials/speckle_layer_in_code) builds; the drift statistics behind it are in
+[speckles from first principles](../tutorials/speckles_from_first_principles).
