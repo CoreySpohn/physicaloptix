@@ -1,0 +1,460 @@
+---
+file_format: mystnb
+kernelspec:
+  name: python3
+  display_name: Python 3
+---
+
+# The speckle layer in code
+
+A coronagraph's residual starlight is a field of speckles, and we want to ask statistical questions of it: how
+bright is a typical pixel, how often does a speckle spike above its mean, how fast does the pattern change?
+Running the full propagation for every draw would answer them one realization at a time.
+[Speckles from first principles](speckles_from_first_principles) showed that a small wavefront error scatters a
+linear field on top of the perfect one. This page drives the software that packages that fact: the
+`linearize` to `(E_nom, G)` reduction, the closed-form `stats`, and the Monte-Carlo `SpeckleProcess` generator.
+The through-line is that the closed form and the generator are two views of one linear model, and they agree.
+
+A path is linear in the field, so around an operating point the focal field is an affine function of a small
+wavefront perturbation $\varepsilon$:
+
+$$ E(\varepsilon) = E_\mathrm{nom} + G\,\varepsilon, \qquad
+G_k = \frac{\partial E_\mathrm{focal}}{\partial \varepsilon_k}. $$
+
+`E_nom` is the deterministic coronagraphic leakage, and each column `G_k` is the focal-field response to one
+wavefront mode. That single pair generates every speckle quantity below.
+
+```{code-cell} ipython3
+:tags: [remove-cell]
+import matplotlib
+
+matplotlib.rcParams["font.sans-serif"] += ["DejaVu Sans"]
+```
+
+```{code-cell} ipython3
+import eyepiece as ep
+import hwostyle
+import jax
+import jax.numpy as jnp
+import matplotlib
+import matplotlib.patheffects as pe
+import matplotlib.pyplot as plt
+import numpy as np
+from hwoutils.epoch import Epoch
+from optixstuff import SimplePupil
+from optixstuff.grids import PixelGrid
+
+import physicaloptix as po
+import physicaloptix.viz  # eyepiece-backed shapes
+from physicaloptix import (
+    Field,
+    Fraunhofer,
+    MultiScaleVortex,
+    OpticalPath,
+    PlaneKind,
+    SampledOptic,
+    Stage,
+    fourier_dm_basis,
+    linearize,
+    stats,
+)
+
+jax.config.update("jax_enable_x64", True)  # the coherent cross term needs it
+hwostyle.use("light")
+print("physicaloptix", po.__version__)
+
+# One color per role. The brand roles pin the entities that recur across pages; the
+# pinned contrast window is this page's own shared scale, so every map is read against one ruler.
+MEASURED = hwostyle.roles.measured
+MODEL = hwostyle.roles.model
+CONTRAST_WINDOW = dict(vmin=1e-12, vmax=1e-7)
+```
+
+## The path we linearize
+
+We reuse the charge-6 vortex coronagraph from [building a coronagraph](building_a_coronagraph): a vortex
+focal-plane mask, a Lyot stop, and a final transform to the science focal plane. The telescope is a clear
+circle of diameter $D = 1$ m observed at 500 nm, with its pupil antialiased on 64 pixels and the focal plane at
+0.25 $\lambda/D$ per pixel. `linearize` records the photometric primitives (input energy, pixel scale) itself,
+so realized speckle maps come out as per-pixel flux fractions with no extra input; the bare telescope's sampled
+PSF peak, from `telescope_peak`, is only needed for the peak-contrast view the plots below use.
+
+```{code-cell} ipython3
+NPUP, NFOC, PSCALE = 64, 128, 0.25  # pupil and focal pixels, and lambda/D per focal pixel
+WL = 500.0  # design wavelength [nm]
+primary = SimplePupil(circumscribed_diameter_m=1.0, collecting_area_m2=np.pi / 4)
+
+pupil = PixelGrid.pupil(NPUP)
+focal = PixelGrid.focal(NFOC, PSCALE, primary.frame(WL))
+x = np.asarray(pupil.coordinates().x[0])
+xg, yg = np.meshgrid(x, x)
+
+offsets = ((np.arange(4) + 0.5) / 4 - 0.5) * pupil.step
+coverage = sum(((xg + ox) ** 2 + (yg + oy) ** 2 <= 0.25) for oy in offsets for ox in offsets)
+aperture = (coverage / 16.0).astype(complex)  # clear disk, radius 0.5, antialiased
+lyot = ((xg**2 + yg**2) <= 0.42**2).astype(float)
+flat = Field(data=jnp.asarray(aperture), grid=pupil, plane=PlaneKind.PUPIL)
+
+corona = OpticalPath(
+    stages=(
+        Stage("vortex", MultiScaleVortex.build(charge=6, npup=NPUP, q=64, scaling_factor=4, window_size=16)),
+        Stage("lyot", SampledOptic(transmission=jnp.asarray(lyot), grid=pupil, plane=PlaneKind.PUPIL)),
+        Stage("sci", Fraunhofer(grid_in=pupil, grid_out=focal)),
+    )
+)
+
+# reference for the peak-contrast VIEW (sampled on the science grid in use)
+PEAK = po.telescope_peak(flat, focal)
+print(f"telescope PSF peak = {PEAK:.4g}")
+```
+
+## Linearizing: one call, the whole model
+
+`linearize(path, field, basis, wavelength_nm=...)` propagates the operating
+point once to get `E_nom`, then builds the sensitivity stack `G` one column per
+basis mode. For an OPD basis the column is exact and analytic,
+$G_k = \mathrm{i}\,(2\pi/\lambda)\,\mathrm{Path}(B_k\,E_\mathrm{in})$, so no
+finite differencing is involved.
+
+We perturb with a band-limited Fourier (deformable-mirror) basis over 2 to 9
+$\lambda/D$: exactly the spatial frequencies that scatter starlight into that
+annulus of the focal plane.
+
+```{code-cell} ipython3
+basis = fourier_dm_basis(pupil, n_actuators=20, k_min=2.0, k_max=9.0, rms_nm=1.0)
+lin = linearize(corona, flat, basis, wavelength_nm=WL)
+
+print(f"basis kind      : {basis.kind}")
+print(f"modes (columns) : {lin.n_modes}")
+print(f"E_nom           : {lin.e_nom.shape} {lin.e_nom.dtype}")
+print(f"G               : {lin.G.shape} {lin.G.dtype}")
+print(f"pixel scale     : {lin.grid.step} lambda/D per pixel")
+print(f"input energy    : {lin.input_energy:.4g} (the photometric reference)")
+```
+
+`E_nom` is complex, it carries the leakage field's phase, not just its
+intensity, which is what makes the coherent pinning term below available at
+all. Each column of `G` is a full focal field. Their squared magnitudes are the
+per-mode speckle PSFs: a mode at frequency $k$ cycles per aperture lights up a
+speckle at radius $k\,\lambda/D$.
+
+```{code-cell} ipython3
+# three modes at increasing control frequency, by their focal-plane radius
+r_mode = []
+for k in range(lin.n_modes):
+    gk = np.abs(np.asarray(lin.G[k])) ** 2
+    yy, xx = np.unravel_index(int(gk.argmax()), gk.shape)
+    r_mode.append(np.hypot((xx - NFOC / 2) * PSCALE, (yy - NFOC / 2) * PSCALE))
+order = np.argsort(r_mode)
+picks = [order[len(order) // 6], order[len(order) // 2], order[-len(order) // 6]]
+
+
+def focal_field(data):
+    """Wrap a complex focal map as a Field so the row carries native units."""
+    return Field(data=data, grid=focal, plane=PlaneKind.FOCAL)
+
+
+fig, axes = plt.subplots(1, 4, figsize=(9.6, 3.0), layout="constrained")
+# The leakage is an absolute contrast; the modal responses are each shown
+# against their own peak, so the two get separate rows and separate scales.
+po.viz.contrast_row(
+    [focal_field(lin.e_nom)],
+    telescope_peak=PEAK,
+    titles=[r"$|E_\mathrm{nom}|^2$ (leakage)"],
+    axes=axes[:1],
+    **CONTRAST_WINDOW,
+)
+po.viz.contrast_row(
+    [focal_field(lin.G[k] / jnp.abs(lin.G[k]).max()) for k in picks],
+    titles=[rf"$|G_k|^2$ at {r_mode[k]:.1f} $\lambda/D$" for k in picks],
+    axes=axes[1:],
+    vmin=1e-4,
+    vmax=1.0,
+    cbar_label="response (peak-normalized)",
+)
+plt.show()
+```
+
+## The closed form: coherent floor plus incoherent halo
+
+With zero-mean, independent mode coefficients of per-mode variance $\sigma_k^2$, the mean focal intensity
+splits cleanly into a deterministic coherent part and a stochastic incoherent halo:
+
+$$ I_c = |E_\mathrm{nom}|^2, \qquad
+I_s = \sum_k \sigma_k^2\,|G_k|^2, \qquad
+\langle I \rangle = I_c + I_s. $$
+
+`stats.coherent_intensity` and `stats.incoherent_intensity` are those two sums, as pure functions of the same
+`(E_nom, G)`. We spend a total wavefront budget of 100 pm, spread evenly over the modes. A budget that small is
+what a space coronagraph asks of its wavefront control, and it puts the halo at the same level as the leakage,
+which is where the interesting statistics are.
+
+```{code-cell} ipython3
+TOTAL_RMS = 0.1  # nm of wavefront error, in quadrature over modes
+per_mode_rms = jnp.full((lin.n_modes,), TOTAL_RMS / np.sqrt(lin.n_modes))
+
+Ic = np.asarray(stats.coherent_intensity(lin.e_nom)) / PEAK
+Is = np.asarray(stats.incoherent_intensity(lin.G, per_mode_rms)) / PEAK
+mean_I = Ic + Is
+
+mask = np.asarray(stats.dark_zone_mask(focal, inner_working_angle_lod=3.0, outer_working_angle_lod=9.0))
+print(f"median contrast in the dark zone: {np.median(mean_I[mask]):.2e}")
+print(f"median leakage I_c {np.median(Ic[mask]):.2e}, median halo I_s {np.median(Is[mask]):.2e}")
+```
+
+Here is a back-of-envelope estimate of the halo. A wavefront of rms $\sigma$ scatters a fraction
+$(2\pi\sigma/\lambda)^2$ of the light out of the core, the perfect image holds $4/\pi$ of its peak per
+$(\lambda/D)^2$ summed over the plane, and the 2 to 9 $\lambda/D$ control annulus receives the light.
+
+```{code-cell} ipython3
+fraction = (2 * np.pi * TOTAL_RMS / WL) ** 2
+area = np.pi * (9.0**2 - 2.0**2)
+print(f"scattered fraction {fraction:.2e}, annulus {area:.0f} (lambda/D)^2")
+print(f"estimated mean halo {fraction * (4 / np.pi) / area:.2e}; computed mean I_s in the zone {Is[mask].mean():.2e}")
+```
+
+The estimate and the computed halo agree to within a factor of two. The same arithmetic with 5 nm would put the
+halo near $10^{-5}$, which is why nanometer-level error is not an option for an Earth twin.
+
+```{code-cell} ipython3
+def intensity_field(image):
+    """A real intensity map as a Field: |sqrt(I)|^2 is I, on the focal grid."""
+    return Field(data=jnp.sqrt(jnp.asarray(image)).astype(complex), grid=focal, plane=PlaneKind.FOCAL)
+
+
+# annulus= rings the working angles on every panel through the draw_dark_zone helper.
+po.viz.contrast_row(
+    [intensity_field(img) for img in (Ic, Is, mean_I)],
+    titles=[r"$I_c=|E_\mathrm{nom}|^2$", r"$I_s=\sum_k\sigma_k^2|G_k|^2$", r"$\langle I\rangle=I_c+I_s$"],
+    annulus=(3.0, 9.0),
+    **CONTRAST_WINDOW,
+)
+plt.show()
+```
+
+The coherent floor $I_c$ is the static leakage the design cannot remove, and the halo $I_s$ is the speckle field
+the wavefront error scatters into the control annulus. Where the two are comparable they interfere, which the
+mean does not show but the pixel statistics do.
+
+## Pixel statistics: the modified Rician
+
+At a single pixel the instantaneous intensity is not fixed at $I_c + I_s$. The field there is the deterministic
+leakage $E_\mathrm{nom}$ plus a zero-mean Gaussian random field $G\varepsilon$, and the intensity of such a sum
+follows the modified Rician distribution
+
+$$ p(I) = \frac{1}{I_s}\,
+\exp\!\left(-\frac{I + I_c}{I_s}\right)
+I_0\!\left(\frac{2\sqrt{I\,I_c}}{I_s}\right), $$
+
+whose bright tail is heavier than a Gaussian: the statistical signature of {term}`speckle pinning`.
+`stats.modified_rician_pdf` evaluates it. We compare it against a histogram of instantaneous intensities from many
+independent draws of the generator, at two pixels: one deep in the halo where $I_c \ll I_s$ (nearly exponential)
+and one where $I_c \sim I_s$ (a pinned, heavy tail). This is the one place in these tutorials where the law is
+written out; [the first-principles page](speckles_from_first_principles) shows the same lopsided histograms
+without it.
+
+```{code-cell} ipython3
+# generator with a complex E_nom so draws carry the coherent cross term;
+# the photometric primitives ride along from `lin`, no normalization input
+proc = lin.to_speckle_process(decorr_hours=2.0, total_rms=TOTAL_RMS, coherent=True, epoch=Epoch())
+
+# a deep halo pixel (Ic << Is) and a pinned pixel (Ic comparable to Is)
+ratio = np.where(mask, Ic / np.maximum(Is, 1e-30), 0.0)
+deep = np.unravel_index(int(np.where(mask, Is / np.maximum(Ic, 1e-30), 0.0).argmax()), Is.shape)
+pinned = np.unravel_index(int(np.where(mask & (Is > 0.3 * np.median(Is[mask])), ratio, 0.0).argmax()), Is.shape)
+print(f"deep pixel   I_c/I_s = {Ic[deep] / Is[deep]:.3f}")
+print(f"pinned pixel I_c/I_s = {Ic[pinned] / Is[pinned]:.2f}")
+
+keys = jax.random.split(jax.random.PRNGKey(0), 2000)
+
+
+def contrast_at(key, idx):
+    # peak_contrast is the peak-referenced VIEW of the flux-fraction realize()
+    delta = proc.draw(key).peak_contrast(telescope_peak=PEAK, wavelength_nm=WL, elapsed_s=0.0)
+    return Ic[idx] + delta[idx]
+
+
+fig, axes = plt.subplots(1, 2, figsize=(7.0, 3.0), layout="constrained")
+for ax, idx, label in ((axes[0], deep, "deep halo"), (axes[1], pinned, "pinned")):
+    samples = np.asarray(jax.lax.map(lambda k, idx=idx: contrast_at(k, idx), keys, batch_size=100))
+    ic_p, is_p = float(Ic[idx]), float(Is[idx])
+    # These maps are already peak-referenced, so the flux-fraction divisor is 1 and the abscissa
+    # is the intensity excess over the coherent floor.
+    po.viz.plot_speckle_ensemble(
+        samples - ic_p,
+        laws="rician",
+        i_c=ic_p,
+        gamma=is_p,
+        p=0.0,
+        phi_c=0.0,
+        normalization=1.0,
+        ax=ax,
+        log=False,
+        hist_kw={"bins": 40, "label": "draws"},
+    )
+    ax.axvline(is_p, color=MODEL, ls=":", lw=1, label=r"$\langle\Delta\rangle=I_s$")
+    ax.set_title(rf"{label}: $I_c/I_s = {ic_p / is_p:.2f}$", fontsize=9)
+    ax.legend(fontsize=8)
+plt.show()
+```
+
+The closed-form density and the sampled histogram lie on top of each other at both pixels, with nothing fit
+between them: the `stats` functions and the `SpeckleProcess` generator are the same model. Where
+$I_c \sim I_s$ the tail reaches well past the mean $I_c + I_s$. A pinned speckle spends part of its time far
+brighter than its average, which makes pinning a detection hazard rather than a bookkeeping detail.
+
+## From parameters to realizations
+
+`lin.to_speckle_process(...)` packaged `(E_nom, G)` with a temporal model. Its `draw(key)` returns an
+`AnalyticSpeckleField`: a frozen realization whose mode coefficients drift in time by spectral synthesis,
+$\varepsilon_k(t) = \sum_j a_{kj}\cos(2\pi f_j t + \phi_{kj})$. Calling
+`realize(wavelength_nm=..., elapsed_s=...)` evaluates the speckle field at a time, in seconds on its own clock.
+It returns the delta, the excess over the deterministic floor $|E_\mathrm{nom}|^2$, as per-pixel flux fractions
+(the units an image simulator multiplies by the star's total photon rate), so it adds cleanly on top of a
+coronagraph's static leakage downstream. For the plots we use `peak_contrast`, the peak-referenced view of the
+same map, and add the floor back to show the total. We watch one realization boil over two hours.
+
+```{code-cell} ipython3
+field = proc.draw(jax.random.PRNGKey(7))
+times_h = np.array([0.0, 0.7, 1.4, 2.1])
+frames = np.stack(
+    [
+        np.asarray(field.peak_contrast(telescope_peak=PEAK, wavelength_nm=WL, elapsed_s=t * 3600.0))
+        for t in times_h
+    ]
+)
+totals = Ic[None] + frames
+halo = [pe.withStroke(linewidth=2.5, foreground="white")]
+
+fig, axes = plt.subplots(1, 4, figsize=(9.0, 2.6), layout="constrained", sharey=True)
+for ax, t, tot in zip(axes, times_h, totals):
+    im = ax.imshow(
+        np.maximum(tot, 1e-30), origin="lower", cmap=hwostyle.cmaps.intensity,
+        norm=matplotlib.colors.LogNorm(1e-11, 1e-7), extent=focal.extent(), interpolation="none",
+    )
+    ax.set_xlim(-12, 12), ax.set_ylim(-12, 12)
+    ax.text(0.05, 0.93, f"{t:.1f} h", transform=ax.transAxes, va="top", path_effects=halo, fontsize=9)
+    ax.set_xlabel(r"$\lambda/D$")
+axes[0].set_ylabel(r"$\lambda/D$")
+fig.colorbar(im, ax=axes, shrink=0.8, label="contrast")
+plt.show()
+```
+
+The four frames look alike without being identical, and the eye cannot say how alike. Let's difference each later
+frame against the first, on a symmetric signed scale, and measure the correlation between the frame at time zero
+and the frame a lag later. The pattern decorrelates on the timescale set by `decorr_hours`; that temporal
+correlation is exactly what differential imaging leans on and what a wavefront-control loop has to keep up with.
+
+```{code-cell} ipython3
+lags_h = np.linspace(0.0, 6.0, 25)
+corr = []
+for seed in range(6):
+    f = proc.draw(jax.random.PRNGKey(100 + seed))
+    maps = [
+        np.asarray(f.peak_contrast(telescope_peak=PEAK, wavelength_nm=WL, elapsed_s=lag * 3600.0))[mask]
+        for lag in lags_h
+    ]
+    corr.append([np.corrcoef(maps[0], m)[0, 1] for m in maps])
+corr = np.array(corr)
+rho = np.asarray(proc.autocorrelation(jnp.asarray(lags_h * 3600.0))).mean(axis=0)
+print("lag (h)         ", np.round(lags_h[::6], 1).tolist())
+print("map correlation ", np.round(corr.mean(axis=0)[::6], 2).tolist())
+print("mean mode rho   ", np.round(rho[::6], 2).tolist())
+
+limit = np.abs(frames[1:] - frames[0]).max()
+fig, axes = plt.subplots(1, 4, figsize=(9.0, 2.6), layout="constrained")
+for ax, t, fr in zip(axes[:3], times_h[1:], frames[1:]):
+    dm = ax.imshow((fr - frames[0]), origin="lower", cmap="RdBu_r", vmin=-limit, vmax=limit, extent=focal.extent(), interpolation="none")
+    ax.set_xlim(-12, 12), ax.set_ylim(-12, 12)
+    ax.text(0.05, 0.93, f"{t:.1f} h minus 0 h", transform=ax.transAxes, va="top", path_effects=halo, fontsize=8)
+    ax.set_xlabel(r"$\lambda/D$")
+fig.colorbar(dm, ax=axes[:3], shrink=0.8, label="change in contrast")
+axes[3].plot(lags_h, corr.mean(axis=0), "o-", color=MEASURED, ms=3, label="map correlation")
+axes[3].plot(lags_h, rho, "--", color=MODEL, label="mode autocorrelation")
+axes[3].set_xlabel("lag (h)")
+axes[3].set_ylabel("correlation with t = 0")
+axes[3].legend(fontsize=7)
+plt.show()
+```
+
+## Coherent versus incoherent: pinning in the map
+
+By default a drawn field returns the strictly positive incoherent halo $|G\varepsilon|^2/\mathrm{norm}$. With
+`coherent=True` it also adds the cross term $2\,\mathrm{Re}(E_\mathrm{nom}^{*}\,G\varepsilon)$, the
+interference between the leakage and the speckle field. That term is what pins speckles to the bright leakage,
+and it can go negative, digging some speckles below the incoherent floor while brightening others. Using the same
+random draw with both switches we draw three maps in order: the incoherent halo, the cross term (the difference
+of the two draws), and the coherent total.
+
+```{code-cell} ipython3
+key = jax.random.PRNGKey(11)
+proc_inc = lin.to_speckle_process(decorr_hours=2.0, total_rms=TOTAL_RMS, coherent=False, epoch=Epoch())
+proc_coh = lin.to_speckle_process(decorr_hours=2.0, total_rms=TOTAL_RMS, coherent=True, epoch=Epoch())
+inc = np.asarray(proc_inc.draw(key).peak_contrast(telescope_peak=PEAK, wavelength_nm=WL, elapsed_s=0.0))
+coh = np.asarray(proc_coh.draw(key).peak_contrast(telescope_peak=PEAK, wavelength_nm=WL, elapsed_s=0.0))
+cross = coh - inc  # the pinning term, 2 Re(E_nom* G eps)
+
+fig, axes = plt.subplots(1, 3, figsize=(9.0, 3.0), layout="constrained")
+# The two positive maps share one log norm. The cross term is signed, so it takes a diverging
+# norm centered on zero; the sign is the whole content of that panel.
+po.viz.contrast_row(
+    [intensity_field(inc), intensity_field(np.abs(coh))],
+    titles=[r"incoherent $|G\varepsilon|^2$", "coherent total (abs)"],
+    axes=np.array([axes[0], axes[2]], dtype=object),
+    vmin=1e-12,
+    vmax=1e-7,
+)
+ep.plot.imshow_diverging(cross, ax=axes[1], extent=focal.extent(), cbar_label="contrast")
+axes[1].set_title(r"cross term $2\,\mathrm{Re}(E_\mathrm{nom}^* G\varepsilon)$")
+ep.plot.label_lod(axes[1])
+plt.show()
+```
+
+The cross term is largest where the leakage is bright, at small radii: that is the pinning. An intensity-only PSF
+table cannot produce it, because it has thrown away the phase of $E_\mathrm{nom}$. Carrying the complex field is
+the reason this generator exists.
+
+## The generator and the closed form agree
+
+The two views must be consistent: averaging many incoherent draws should reproduce the closed-form halo $I_s$.
+This is the numerical check that the Monte-Carlo path and the analytic path are one model, not two
+approximations that happen to look alike.
+
+```{code-cell} ipython3
+ens_keys = jax.random.split(jax.random.PRNGKey(21), 400)
+ensemble = jax.lax.map(
+    lambda k: proc_inc.draw(k).peak_contrast(telescope_peak=PEAK, wavelength_nm=WL, elapsed_s=0.0),
+    ens_keys,
+    batch_size=50,
+)
+mc_halo = np.asarray(jnp.mean(ensemble, axis=0))
+rel = np.abs(mc_halo[mask] - Is[mask]).mean() / Is[mask].mean()
+print(f"mean relative error over the dark zone: {rel:.1%}")
+
+fig, ax = plt.subplots(figsize=(3.8, 3.6), layout="constrained")
+ax.scatter(Is[mask], mc_halo[mask], s=4, alpha=0.3, color=ep.style.neutral(0.5))
+lim = [Is[mask].min(), Is[mask].max()]
+ax.plot(lim, lim, "-", color=MODEL, lw=1, label="y = x")
+ax.set_xscale("log")
+ax.set_yscale("log")
+ax.minorticks_off()
+ax.set_xlabel(r"closed form $I_s$ / peak")
+ax.set_ylabel("Monte-Carlo mean / peak")
+ax.legend()
+plt.show()
+```
+
+## What you can do now, and the next page
+
+You can linearize a path into `(E_nom, G)`, read the coherent floor and the incoherent halo from the closed
+form, check them against drawn realizations, and watch a realization boil and decorrelate. Where this plugs in:
+
+- `AnalyticSpeckleField` implements optixstuff's `AbstractSpeckleField`, so
+  [coronagraphoto](https://coronagraphoto.readthedocs.io/en/latest/) consumes a drawn field directly as the
+  time-varying speckle term of an image.
+- The same `(E_nom, G)` product is what the [tiptilt](https://github.com/CoreySpohn/tiptilt) library builds on:
+  it drives the linear model to generate drifting aberrations and to close a dark-hole control loop.
+- The [architecture page](../explanation/architecture) places the speckle layer in the wider stack.
+
+The next page, [Cross-band speckle statistics in code](cross_band_in_code), extends the same model across
+wavelength, where the channels share one random wavefront and are therefore correlated.
