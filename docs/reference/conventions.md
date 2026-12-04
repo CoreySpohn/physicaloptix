@@ -1,13 +1,50 @@
+---
+jupytext:
+  text_representation:
+    extension: .md
+    format_name: myst
+    format_version: 0.13
+kernelspec:
+  display_name: Python 3
+  language: python
+  name: python3
+---
+
 # Conventions
 
-The choices below are shared by every grid, field, and propagator in
-physicaloptix. They are stated once here so the tutorials can assume them. Terms
-in this page are defined in the [glossary](glossary).
+This page is the reference for the choices every grid, field, and propagator in
+physicaloptix shares. The tutorials introduce each one on a worked case first; this page states
+them in full so that a result can be checked against them. Terms are defined in the
+[glossary](glossary). The sections are, in order: coordinates and units, the half-pixel grid, signs and phases,
+orientation and parity, transform normalization and sampling gates, wavelength binding, plane tags, validation at
+construction, intensity and contrast, wavefront error, the speckle process, precision, the image boundaries of
+coronagraph products, and the PROPER-style operations.
+
+```{code-cell} python
+:tags: [remove-cell]
+
+import matplotlib
+
+matplotlib.rcParams["font.sans-serif"] += ["DejaVu Sans"]
+```
+
+```{code-cell} python
+import jax
+
+jax.config.update("jax_enable_x64", True)
+
+import jax.numpy as jnp
+import numpy as np
+from optixstuff import SimplePupil
+from optixstuff.grids import PixelGrid
+
+from physicaloptix import Field, Fraunhofer, OpticalPath, PlaneKind, Stage
+```
 
 ## Coordinates and units
 
 Each plane has its own natural unit, and a {class}`~optixstuff.grids.PixelGrid` carries
-its coordinates in that unit -- never in meters or pixels.
+its coordinates in that unit; never in meters or pixels.
 
 - A **pupil** grid, `PixelGrid.pupil(npix)`, spans one aperture diameter: its
   coordinates run over roughly $[-0.5, 0.5]$ in units of the pupil diameter, so
@@ -37,8 +74,19 @@ recorded in the grid, so a {func}`~physicaloptix.stats.dark_zone_mask` annulus
 also lines up with a displaced PSF center. The missing sample at $r = 0$ is deliberate: it steps around the
 $\mathrm{atan2}$ singularity at the core of a {term}`vortex coronagraph` mask,
 where the gradient would otherwise be undefined. Odd `npix` is legal but places
-a sample exactly at $r = 0$, forfeiting that protection -- use even grids in
+a sample exactly at $r = 0$, forfeiting that protection; use even grids in
 any chain containing an azimuthal-phase mask.
+
+A grid of 8 pupil pixels and one of 8 focal pixels at 0.5 $\lambda/D$ each show the layout, with the
+center between the four middle pixels:
+
+```{code-cell} python
+primary = SimplePupil(circumscribed_diameter_m=1.0, collecting_area_m2=np.pi / 4)
+pupil8 = PixelGrid.pupil(8)
+focal8 = PixelGrid.focal(8, 0.5, primary.frame(550.0))
+print("pupil coordinates :", np.asarray(pupil8.coordinates().x[0]))
+print("focal coordinates :", np.asarray(focal8.coordinates().x[0]))
+```
 
 ## Signs and phases
 
@@ -55,16 +103,16 @@ formula imported from a textbook must be checked against it before use.
 - **The forward Fourier kernel is $e^{-2i\pi u x}$** (pupil to focal;
   `cmft_fwd`), and the adjoint uses $e^{+2i\pi x u}$. Together with the sign
   above this fixes which way a tilt moves the PSF; the tilt column of `G` is
-  pinned against the Fourier shift theorem in the [validation](validation)
+  pinned against the Fourier shift theorem in the [validation](../explanation/validation)
   suite.
 - **The paraxial Fresnel transfer is $\exp(-i\pi\alpha\nu^2)$** with
-  $\alpha = \lambda z/D^2$ -- the transverse correction that accompanies the
-  $+ikz$ carrier -- and beyond the evanescent cutoff the wave decays, never
+  $\alpha = \lambda z/D^2$, the transverse correction that accompanies the
+  $+ikz$ carrier, and beyond the evanescent cutoff the wave decays, never
   grows. Pinned by the Talbot phase-to-amplitude conversion law in the
-  [validation](validation) suite.
+  [validation](../explanation/validation) suite.
 - **Imported formulas are unverified until sign-checked.** Much of the optics
-  literature -- notably the thin-film and coating lineage after Macleod, and
-  any $e^{+i\omega t}$ engineering text -- uses the complex conjugate of this
+  literature, notably the thin-film and coating lineage after Macleod, and
+  any $e^{+i\omega t}$ engineering text, uses the complex conjugate of this
   convention, and transcribing such a formula verbatim silently flips every
   phase it produces. The operational check: an index-matched slab of index
   $n$ and thickness $d$ is pure propagation and must multiply the field by
@@ -87,7 +135,7 @@ with any external code or transcribing any formula.
 
 - **Sky-upright, everywhere.** A pupil tilt of $+p$ cycles per diameter moves
   the focal peak to $+p$ {term}`lambda/D`, and the return to a pupil plane is
-  the adjoint transform, never a second forward transform -- so no plane in a
+  the adjoint transform, never a second forward transform: so no plane in a
   chain is ever parity-flipped. The Lyot pupil is upright relative to the
   entrance pupil (the physical two-transform relay inverts it); formulas
   imported from treatments that carry the physical inversion must be
@@ -96,7 +144,7 @@ with any external code or transcribing any formula.
   flip parity, but a path may contain an explicit reflection stage.
   `physicaloptix.elements.CoordinateInversion` reverses the field
   along one axis about the optical axis (lossless on the symmetric grid), and
-  the NIRCam builder in instrumentarium places it after the entrance pupil
+  the NIRCam builder in the instrumentarium package places it after the entrance pupil
   and the telescope OPD, to reproduce the coordinate inversion in y that the reference code
   (STPSF) puts after the telescope. Planes downstream of it (the mask plane,
   the Lyot stop, the exit-pupil wavefront error, the detector) are in the
@@ -112,7 +160,7 @@ with any external code or transcribing any formula.
   applies $e^{+i\ell\theta}$. The on-axis null is blind to the sign of
   $\ell$; the handedness matters whenever it couples to anything external.
 - **Off-axis offsets run along $+x$**, and exporting a coronagraph with a 1D
-  offset list asserts azimuthal symmetry -- table readers rotate those PSFs
+  offset list asserts azimuthal symmetry: table readers rotate those PSFs
   to arbitrary position angles. A design without that symmetry must export
   2D offsets. The optical axis of an emitted map sits at pixel coordinate
   $(\mathrm{npix}-1)/2$ (0-based), which `emit_yip` records as
@@ -126,7 +174,7 @@ $\mathrm{d}u^2$, so the pair is adjoint under the grids' weighted inner
 products, **not unitary**. Round trip and Parseval hold only on complete
 conjugate grids; on a zoomed focal grid the backward-forward composition is
 a band-limited projection. The unaberrated focal peak amplitude therefore
-equals the pupil integral -- $\pi/4$ for a unit-amplitude clear circle --
+equals the pupil integral, $\pi/4$ for a unit-amplitude clear circle,
 not 1. Grids are square, with one uniform ascending coordinate vector
 serving both axes; the transforms infer the integration weight from the
 first coordinate difference.
@@ -139,9 +187,25 @@ $\lambda$) and the blue edge to a fixed-grid `Fraunhofer`
 (`low_nm`; the scaled kernel is densest there). Omitting them
 gates only the design wavelength.
 
+A clear circular aperture of unit diameter shows the normalization. Its focal peak amplitude is the pupil
+integral, $\pi/4$, and not 1:
+
+```{code-cell} python
+pupil = PixelGrid.pupil(128)
+x = np.asarray(pupil.coordinates().x[0])
+xg, yg = np.meshgrid(x, x)
+aperture = Field(
+    data=jnp.asarray((np.hypot(xg, yg) <= 0.5).astype(complex)), grid=pupil, plane=PlaneKind.PUPIL
+)
+focal = PixelGrid.focal(64, 0.1, primary.frame(550.0))
+path = OpticalPath(stages=(Stage("sci", Fraunhofer(grid_in=pupil, grid_out=focal)),))
+peak = float(jnp.max(jnp.abs(path.propagate(aperture)[0].data)))
+print(f"focal peak amplitude = {peak:.4f}, pi/4 = {np.pi / 4:.4f}")
+```
+
 ## Wavelength binding and chromatic layout
 
-Wavefront error is stored achromatically -- an OPD map in nanometers -- and
+Wavefront error is stored achromatically, an OPD map in nanometers, and
 the wavelength binds late: the phasor $\exp(+i\,2\pi\,\mathrm{OPD}/\lambda)$
 is formed where the optic is applied, once per wavelength. This OPD phasor
 is the special case of a more general per-mode complex dispersion kernel
@@ -153,8 +217,8 @@ responses such as coatings. A chromatic
 one-row `optixstuff.spectral.Quadrature`; elements and propagators act on the
 wavelength axis slice by slice (nothing couples wavelength channels), and the
 quadrature weights enter only at incoherent summation (`Field.intensity`).
-Speckle sensitivity stacks keep the mode axis third from the end -- `G` is
-`(m, y, x)` monochromatic or `(w, m, y, x)` chromatic -- so a mode count is
+Speckle sensitivity stacks keep the mode axis third from the end, `G` is
+`(m, y, x)` monochromatic or `(w, m, y, x)` chromatic, so a mode count is
 always `G.shape[-3]`, never `G.shape[0]`.
 
 `Quadrature.build((Band(low_nm, high_nm),), path, order=4)` splits the
@@ -190,18 +254,18 @@ field's spectrum overrides the element's stored wavelength entirely.
 A {class}`~physicaloptix.Field` carries a {class}`~physicaloptix.PlaneKind` tag
 (`PUPIL`, `FOCAL`, `INTERMEDIATE`, or `DETECTOR`). Propagators and elements
 declare which plane they consume and which they produce, and the check runs when
-the {class}`~physicaloptix.OpticalPath` is built. A mis-wired train -- a
-focal-plane mask handed a pupil field -- fails at construction with a clear
+the {class}`~physicaloptix.OpticalPath` is built. A mis-wired train, a
+focal-plane mask handed a pupil field, fails at construction with a clear
 message rather than returning a quietly wrong number at run time.
 
 ## Validation runs at construction, not at mutation
 
-Every gate in the library -- plane chaining, shape and kind checks, the
-beamsplitter energy check, the propagator sampling gates -- runs in
+Every gate in the library, plane chaining, shape and kind checks, the
+beamsplitter energy check, the propagator sampling gates, runs in
 `__check_init__` when an object is built. `eqx.tree_at` bypasses them all by
 design; that is what makes per-step coefficient swaps free inside `jit`. The
-contract: swap only leaf values of unchanged shape and meaning -- in
-practice, `ModeBasis.coeffs` -- and reconstruct through the constructor for
+contract: swap only leaf values of unchanged shape and meaning, in
+practice, `ModeBasis.coeffs`, and reconstruct through the constructor for
 anything else, because a `tree_at` swap of a mode stack, a grid, or a basis
 kind is applied unvalidated. Optical layouts are also pytrees, and pytrees
 are trees, not DAGs: an optic shared by two arms must appear exactly once,
@@ -218,10 +282,9 @@ cell-area weight $\mathrm{d}x^2$.
 Deep results are quoted as {term}`contrast`, but three normalizations
 coexist in the stack and must not be mixed:
 
-- **Per-pixel flux fraction** (the seam convention: the
+- **Per-pixel flux fraction** (the convention at the boundary between libraries: the
   `AbstractImagingCoronagraph` maps {class}`~physicaloptix.PathCoronagraph` serves,
-  the YIP packages table readers consume, and -- since the 2026-07 seam fix
-  -- what every `AbstractSpeckleField.realize` returns): the fraction of
+  the YIP packages table readers consume, and and what every `AbstractSpeckleField.realize` returns): the fraction of
   pre-coronagraph stellar flux landing in each pixel,
   $I\,\mathrm{d}u^2/E_{\mathrm{in}}$. An image-simulation consumer
   multiplies these maps by the star's total photon rate. The speckle classes
@@ -241,7 +304,7 @@ coexist in the stack and must not be mixed:
   sampling).
 - **Intensity density** (`emit_yip` map values before the cell-area factor):
   intensity per $(\lambda_0/D)^2$ for unit pre-coronagraph energy, the
-  design-survey pipeline's internal convention -- larger than the per-pixel
+  design-survey pipeline's internal convention: larger than the per-pixel
   fractions shipped survey packages carry by the inverse pixel cell area.
   Check which convention a package uses before serving it to a table reader.
 
@@ -261,12 +324,12 @@ no record of which convention it encodes. `FocalResponse` carries
 `input_energy` and grid/frame provenance with the amplitude densities.
 The npz/YIP exports record those same references alongside their maps.
 
-A legacy *call* fails loudly; a legacy *value* does not. Passing a peak
+A wrong *call* fails loudly; a wrong *value* does not. Passing a peak
 intensity where a total energy belongs is type-correct, so the process builds
 and runs while every contrast it reports is wrong by the peak-pixel fraction
 (tens of times). {meth}`~physicaloptix.SpeckleProcess.photometry` is the
 one-line check for this: it prints the energy and grid,
-and warns on two conditions -- a nominal field carrying more energy than
+and warns on two conditions; a nominal field carrying more energy than
 `input_energy` claims entered (impossible, so `input_energy` is not an
 energy), and a `input_energy / (telescope_peak * grid.pixel_area)` of exactly 1 (which means
 `input_energy` was back-computed from a peak rather than measured, so
@@ -299,7 +362,7 @@ chunked Jacobian materialization.
 
 A speckle realization is a **flux-fraction delta**: the wavefront-error
 excess over the deterministic floor $|E_{\mathrm{nom}}|^2$, expressed as
-per-pixel flux fractions ($\Delta I\,\mathrm{d}u^2/E_{\mathrm{in}}$) -- the
+per-pixel flux fractions ($\Delta I\,\mathrm{d}u^2/E_{\mathrm{in}}$); the
 consumer's stellar-intensity map already carries the floor, so adding it
 here would double count. `SpeckleProcess` and `LinearSpeckleField` both
 store a density-amplitude `optixstuff.FocalResponse`. Use
@@ -321,13 +384,12 @@ nodes the propagated values are exact; between nodes this is an
 interpolation approximation. `broadened(quadrature=..., elapsed_s=...)` returns
 an `Image` of the normalized node sum at fixed native lambda/D coordinates.
 For detector photometry, resample each node at its wavelength before
-spectral weighting. `coefficients(elapsed_s=...)` replaces the old coefficient
-accessors; complex increments can be formed by contracting these with the Jacobian from
+spectral weighting. `coefficients(elapsed_s=...)` returns the coefficients; complex increments can be formed by contracting these with the Jacobian from
 `response.per_pixel()` and applying the wavelength factor. Raw moment kernels are named
 `gamma_pixel_map`, `p_pixel_map`, and `var_x_pixel_map` in energy/pixel units.
 
 The time axis is a frozen spectral synthesis: a draw fixes amplitudes and
-phases, after which `realize` is deterministic and differentiable in time --
+phases, after which `realize` is deterministic and differentiable in time;
 realizations vary by key, never by repeated calls at the same time. The
 temporal PSD is the knee form $(1 + (f/f_{\mathrm{knee}})^2)^{s/2}$, and a
 decorrelation time $\tau$ maps to $f_{\mathrm{knee}} = 1/(2\pi\tau)$ (the
@@ -341,7 +403,7 @@ float32 time at a nonzero epoch.
 Two draw statistics exist, and the defaults straddle them:
 `draw(renormalize=True)` (the default) honors the wavefront-error budget
 exactly per draw and is mildly sub-Gaussian, while `moments()` defaults to
-describing the exact-Gaussian ensemble (`renormalize=False` draws) -- so
+describing the exact-Gaussian ensemble (`renormalize=False` draws); so
 with both defaults a Monte-Carlo ensemble undershoots the predicted variance
 by the closed-form kurtosis correction. Match the flags when comparing
 drawn ensembles against closed-form moments.
@@ -349,7 +411,7 @@ drawn ensembles against closed-form moments.
 ## Precision
 
 Deep contrast lives below the float32 floor, so any run that reaches for
-$10^{-10}$ contrast -- a coronagraph null, the coherent speckle cross term --
+$10^{-10}$ contrast, a coronagraph null, the coherent speckle cross term,
 needs float64:
 
 ```python
@@ -388,51 +450,18 @@ Choose a native `pixel_scale_lod` no larger than
 $\lambda_{\min}/(2 L \lambda_{\mathrm{ref}})$, where $L$ is the full pupil
 grid width in diameters and $\lambda_{\min}$ is the shortest active wavelength.
 Reduce any coarser build pitch and pass the detector pitch on the caller grid.
-For code that previously read a cached Lyot field, use
-`coro.core_path.propagate(coro.input_field)[0]` for the current complex field.
-Use `coro.calibration` for the measured photometry and sky response.
+The current complex field is `coro.core_path.propagate(coro.input_field)[0]`, and the measured photometry and sky
+response are in `coro.calibration`.
 
 ### Live and measured readers
 
-A `PathCoronagraph` serves some products by following its path every time and
-others from a snapshot taken when it was built. The star (`stellar_map`), a single
-off-axis source (`off_axis_psf`) and a set of sources (`source_psfs`) are live: edit
-the Lyot stop and the star image moves. The aperture records (`curves`,
-`performance_record`) and the uniform-sky products (`uniform_sky_response`,
-`uniform_sky_map`, `uniform_sky_profile`) are measured once. They keep describing
-the path that was measured until you ask for a new measurement.
-
-The snapshot records which parts of the model it was measured through
-(`coro.frozen_reads(reader)` for a cached reader, an empty tuple for a live one) and
-the build facts of that measurement (`coro.calibration_stamps()`): the numbers of
-the path and the entrance field, the spectrum, the bands, the grid, every sampling
-and aperture setting, the seed, and a digest of the path structure, which catches a
-change of operator such as an interpolation order that leaves every array equal.
-`coro.stale_calibration()` compares those facts with the model as it is now and
-names the ones that differ.
-
-```python notest
-import equinox as eqx
-
-# Edit the Lyot stop: halve its amplitude.
-edited = eqx.tree_at(
-    lambda c: c.core_path.stages[-1].op.transmission, coro, replace_fn=lambda t: t / 2
-)
-
-star = edited.stellar_map(600.0, 0.0, grid=target)  # live: a quarter of the flux
-edited.uniform_sky_response(6.0)  # measured: unchanged
-
-edited.stale_calibration()  # ("core_path",)
-edited.require_fresh_calibration(reader="stellar_map")  # live reader: passes
-edited.require_fresh_calibration(reader="curves")  # raises, naming recalibrated()
-
-fresh = edited.recalibrated()  # measure the edited path, same seed
-fresh.stale_calibration()  # ()
-```
-
-A fit that frees the Lyot stop and evaluates only the live readers is valid. The
-same fit through a cached reader is refused where the product is frozen, with the
-declared reads as the comparison.
+A `PathCoronagraph` serves the star, a single off-axis source and a set of sources by following its path every
+time (live), and the aperture records and uniform-sky products from a snapshot taken when it was built
+(measured). An edit changes the live products at once; the measured ones keep describing the original path until
+`recalibrated()` is called. `coro.frozen_reads(reader)` lists the parts of the model a cached reader was
+measured through, `coro.calibration_stamps()` the build facts of the measurement, and `coro.stale_calibration()`
+names the facts that differ from the model as it is now. The how-to
+[Edit an element of a coronagraph and recalibrate it](../how-to/edit_and_recalibrate) runs through it.
 
 All coronagraph image methods take a target `PixelGrid`. Scalar performance
 methods take `time_d`; speckle methods take `elapsed_s`, seconds on the field's

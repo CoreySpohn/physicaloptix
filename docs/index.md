@@ -1,68 +1,56 @@
 # physicaloptix
 
-JAX-native physical optics -- PSFs and diffraction -- for the HWO
-direct-imaging simulation suite.
+An Earth twin is about ten billion times fainter than its star and a few diffraction widths from it.
+Whether a coronagraph lets that planet through depends on what the optics do to a wavefront, and the
+answer comes from propagating light through the instrument. physicaloptix does that in JAX: it turns a
+description of an optical system into point-spread functions by wave-optics propagation, for the
+coronagraph and exposure-time libraries of the Habitable Worlds Observatory (HWO) suite. Because the
+whole path is a JAX function it can be differentiated, compiled, and mapped over wavelength or field angle.
 
-`physicaloptix` turns a description of an optical system into point-spread
-functions by wave-optics propagation. It owns its propagation core: a
-plane-aware `PixelGrid` / `Field` data model, the validated continuous-Fourier
-matrix-DFT pair, the multi-scale vortex, and the `OpticalPath` fold with
-construction-time sampling gates. Built on
-[JAX](https://github.com/google/jax) and
-[Equinox](https://github.com/patrick-kidger/equinox), the whole path is
-differentiable and JIT-compilable, so you can `vmap` a propagation over
-wavelength or field angle and take gradients through it.
+It owns a plane-aware `PixelGrid` / `Field` data model, the continuous-Fourier matrix-DFT pair, the
+multi-scale vortex, and the `OpticalPath` fold with construction-time sampling gates. Its central type,
+{class}`~physicaloptix.PathCoronagraph`, implements optixstuff's `AbstractImagingCoronagraph`: build an
+{class}`~physicaloptix.OpticalPath` from the entrance pupil to the Lyot plane, wrap it, and use it in an
+observation. Its inner working angle and performance curves are derived from the propagated PSFs at
+construction, never declared. The [verification and validation page](explanation/validation) lists the
+analytic anchors and cross-code comparisons behind the numbers.
 
-The central type, {class}`~physicaloptix.PathCoronagraph`, implements
-optixstuff's `AbstractImagingCoronagraph`: build an {class}`~physicaloptix.OpticalPath`
-from entrance pupil to Lyot plane, wrap it, and use it in a diskless observation.
-Its inner working angle and scalar performance curves are **derived from the
-propagated PSFs at construction, never declared**. The core is
-[verified and validated](validation) at two tiers: analytic anchors that run
-everywhere (the Airy pattern absolutely, the vortex ideal-null theorem at the
-1e-11 contrast regime, gradient correctness against finite differences), and a
-cross-code benchmark against the HWO Coronagraph Design Survey (cds_pipeline)
-EAC-1 AAVC reaching an on-axis null of 3.05e-11 -- 0.2 percent of the
-reference.
+The [Earth twin tutorial](tutorials/earth_twin) runs the question end to end for the planet the sibling
+libraries share, an Earth-like world at 1 AU around a Sun-like star at 10 pc, seen through the 7.2 m EAC1
+telescope at 550 nm.
 
 ## What physicaloptix is
 
-- **A propagation engine.** Wavefronts through pupil and focal planes via the
-  continuous-FT MFT pair, with the sampling checked at construction rather than
-  trusted at runtime.
-- **A coronagraph backend.** {class}`~physicaloptix.PathCoronagraph` is the
-  live-propagation counterpart to {mod}`yippy`'s sampled tables; both fill the
-  same optixstuff `AbstractImagingCoronagraph` slot.
-- **A speckle model.** {func}`~physicaloptix.linearize.linearize` reduces any path to the
-  linear `(E_nom, G)` speckle generator that feeds
-  {class}`~physicaloptix.SpeckleProcess` and `physicaloptix.stats`. The same
-  `(E_nom, G)` product is what the `tiptilt` wavefront-control library builds
-  its dark-hole loop and drifting-aberration generator on.
+- **A propagation engine.** Wavefronts through pupil and focal planes via the continuous-FT MFT pair, with
+  the sampling checked at construction rather than trusted at runtime.
+- **A coronagraph backend.** {class}`~physicaloptix.PathCoronagraph` is the live-propagation counterpart to
+  [yippy](https://yippy.readthedocs.io/en/latest/)'s sampled tables; both fill the same optixstuff
+  `AbstractImagingCoronagraph` slot.
+- **A speckle model.** {func}`~physicaloptix.linearize.linearize` reduces any path to the linear `(E_nom, G)`
+  speckle generator that feeds {class}`~physicaloptix.SpeckleProcess` and `physicaloptix.stats`. The same
+  product is what the [tiptilt](https://github.com/CoreySpohn/tiptilt) wavefront-control library builds its
+  dark-hole loop on.
 - **Figures from one preparation.** The optional `physicaloptix.viz` package
-  (`pip install 'physicaloptix[viz]'`) draws fields, paths, and speckle
-  statistics through eyepiece. For a boiling dark hole,
-  `physicaloptix.viz.prepare_speckles` evaluates the speckle field,
-  the floor, the display scale, and the dark-zone trace once, and a still, a
-  strip, a movie, and a Manim clip all read that one preparation; see
-  [Speckle boiling, prepared once](prepared-speckles).
+  (`pip install 'physicaloptix[viz]'`) draws fields, paths, and speckle statistics through eyepiece.
 
-## What physicaloptix is NOT
+## What physicaloptix is not
 
-- **Not a hardware model.** The telescope / coronagraph / detector description
-  lives in {mod}`optixstuff`; physicaloptix consumes it.
-- **Not a PSF interpolator.** That is {mod}`yippy`'s job (a sampled YIP table).
-  physicaloptix is its functional sibling -- live propagation -- and both back
-  the same `AbstractImagingCoronagraph` slot.
-- **Not an instrument library.** The NIRCam and Roman Coronagraph models are in
-  the separate instrumentarium package, which builds on physicaloptix.
-- **Not a scene model.** Stars, planets, disks, and zodi live in
-  {mod}`skyscapes`.
+- **Not a hardware model.** The telescope, coronagraph interface and detector description live in
+  [optixstuff](https://optixstuff.readthedocs.io/en/latest/); physicaloptix consumes it.
+- **Not a PSF interpolator.** That is yippy's job (a sampled YIP table). Both back the same
+  `AbstractImagingCoronagraph` slot.
+- **Not an instrument library.** The NIRCam and Roman Coronagraph models are in the separate instrumentarium
+  package, which builds on physicaloptix.
+- **Not a scene or an image simulator.** Stars, planets, disks and zodi are
+  [skyscapes](https://skyscapes.readthedocs.io/en/latest/); images and count rates are
+  [coronagraphoto](https://coronagraphoto.readthedocs.io/en/latest/); exposure times are
+  [jaxedith](https://jaxedith.readthedocs.io/en/latest/).
 
 ## Where physicaloptix sits in the stack
 
 ```mermaid
 flowchart LR
-    opt["<b>optixstuff</b><br/>hardware description"]
+    opt["<b>optixstuff</b><br/>optical path and exposure time"]
     po(["<b>physicaloptix</b><br/>live propagation"])
     yip["<b>yippy</b><br/>sampled YIP tables"]
     tip["<b>tiptilt</b><br/>wavefront control"]
@@ -78,11 +66,11 @@ flowchart LR
     tip -.AbstractSpeckleField.-> cor
 ```
 
-`physicaloptix` and `yippy` are interchangeable coronagraph backends: one
-propagates on demand, the other interpolates a precomputed table. Downstream
-tools consume either as an `AbstractImagingCoronagraph`. The sampled backend is
-`yippy.Coronagraph`, which directly implements `AbstractTableCoronagraph`.
-Aperture rules and performance records are defined by `optixstuff`.
+physicaloptix and yippy are interchangeable coronagraph backends: one propagates on demand, the other
+interpolates a precomputed table. Downstream tools consume either as an `AbstractImagingCoronagraph`.
+Aperture rules and performance records are defined by optixstuff, which also owns the
+[exposure-time arithmetic](https://optixstuff.readthedocs.io/en/latest/) that turns the curves
+physicaloptix produces into an observing time.
 
 ## Quickstart
 
@@ -114,45 +102,26 @@ tele = OpticalPath(stages=(Stage("sci", Fraunhofer(grid_in=pupil, grid_out=focal
 airy, _ = tele.propagate(flat)
 ```
 
-See [Your first PSF](examples/Basics) for the full runnable version, which adds
-a vortex coronagraph that nulls an on-axis star.
+[Your first PSF](tutorials/first_psf) is the full runnable version, which adds a vortex
+coronagraph that nulls an on-axis star.
 
-## Learning path
+## Where to go next
 
-The tutorials build up in order, and each uses only ideas introduced before it.
-If a term is unfamiliar, the [glossary](glossary) defines it, and the
-[conventions](conventions) page collects the units and grid choices they all
-assume.
-
-- **[Your first PSF](examples/Basics)** is an optional two-minute taste of the
-  whole flow, from an aperture to a nulled star. It moves fast and uses ideas
-  the numbered tutorials explain properly; if you are new to coronagraphy, start
-  at notebook 1 and treat this as a preview.
-- **[1. Grids, Fields, and Planes](examples/01_Grids_and_Fields)** -- the core
-  data model: how a wavefront is represented, sampled, and read out.
-- **[2. Propagators and Sampling](examples/02_Propagators_and_Sampling)** -- the
-  far-field and near-field transforms, choosing focal sampling, and gradients.
-- **[3. Building a Coronagraph](examples/03_Building_a_Coronagraph)** -- masks
-  and stops that null a star and reveal a planet.
-- **[4. Wavefront Error and Elements](examples/04_Wavefront_Error_and_Elements)**
-  -- how aberrations enter a path and set the contrast floor.
-- **[5. Speckles from First Principles](examples/05_Speckles_from_First_Principles)**
-  -- the theory of the residual starlight a coronagraph fights.
-- **[6. The Speckle Layer in Code](examples/06_The_Speckle_Layer_in_Code)** -- the
-  `linearize` / `stats` / `SpeckleProcess` API that turns that theory into
-  `(E_nom, G)` speckle realizations.
-- **[7. Instrument Subsystems](examples/07_Instrument_Subsystems)** -- how-tos for
-  the beam splitter, the detector readout, and the integral-field spectrograph.
-- **[8. Cross-Band Speckle Statistics](examples/08_Cross_Band_Speckle_Statistics)**
-  -- driving `cross_band_moments`, its derived views, `joint_covariance`, and the
-  `scale_e_nom` fix on a genuinely chromatic process.
-
-Figures have their own guides.
-[Speckle boiling, prepared once](prepared-speckles) prepares a drifting
-speckle field once and draws it as a still, a strip of epochs, and a movie,
-with the same sequence ready for a Manim clip in a talk.
-[Propagation maps](propagation-maps) draws a field along its direction of
-travel, with screens, phase screens, and marked planes on the bench.
+- **New here:** start with [Your first PSF](tutorials/first_psf), then work through the tutorials in order.
+  Each uses only ideas introduced before it. If a term is unfamiliar, the
+  [glossary](reference/glossary) defines it, and the [conventions](reference/conventions) page states the units and
+  grid choices they all assume.
+- **Doing a task:** the how-to guides cover [splitting a beam](how-to/split_the_beam),
+  [reading out a detector](how-to/read_out_a_detector), [IFS template packs](how-to/build_a_psflet_pack),
+  [editing a coronagraph and recalibrating](how-to/edit_and_recalibrate), and the three figure guides:
+  [a boiling dark hole](how-to/draw_a_boiling_dark_hole),
+  [a field along its path](how-to/draw_a_field_along_its_path) and [a ray train](how-to/draw_a_ray_train).
+- **Understanding the design:** [architecture](explanation/architecture),
+  [near and far field](explanation/near_and_far_field),
+  [cross-band statistics](explanation/cross-band-statistics), [related work](explanation/related-work) and
+  [validation](explanation/validation).
+- **Looking something up:** the [API reference](autoapi/index), the [glossary](reference/glossary) and the
+  [conventions](reference/conventions).
 
 ```{toctree}
 :maxdepth: 1
@@ -160,7 +129,7 @@ travel, with screens, phase screens, and marked planes on the bench.
 :hidden:
 
 installation
-examples/Basics
+tutorials/first_psf
 ```
 
 ```{toctree}
@@ -168,25 +137,28 @@ examples/Basics
 :caption: Tutorials
 :hidden:
 
-examples/01_Grids_and_Fields
-examples/02_Propagators_and_Sampling
-examples/03_Building_a_Coronagraph
-examples/04_Wavefront_Error_and_Elements
-examples/05_Speckles_from_First_Principles
-examples/06_The_Speckle_Layer_in_Code
-examples/07_Instrument_Subsystems
-examples/08_Cross_Band_Speckle_Statistics
+tutorials/grids_and_fields
+tutorials/propagators_and_sampling
+tutorials/building_a_coronagraph
+tutorials/earth_twin
+tutorials/wavefront_error_and_elements
+tutorials/speckles_from_first_principles
+tutorials/speckle_layer_in_code
+tutorials/cross_band_in_code
 ```
 
 ```{toctree}
 :maxdepth: 1
-:caption: Figures
+:caption: How-to guides
 :hidden:
 
-prepared-speckles
-propagation-maps
-near-and-far-field
-ray-trains
+how-to/split_the_beam
+how-to/read_out_a_detector
+how-to/build_a_psflet_pack
+how-to/edit_and_recalibrate
+how-to/draw_a_boiling_dark_hole
+how-to/draw_a_field_along_its_path
+how-to/draw_a_ray_train
 ```
 
 ```{toctree}
@@ -195,8 +167,10 @@ ray-trains
 :hidden:
 
 explanation/architecture
-explanation/related-work
+explanation/near_and_far_field
 explanation/cross-band-statistics
+explanation/validation
+explanation/related-work
 ```
 
 ```{toctree}
@@ -204,9 +178,8 @@ explanation/cross-band-statistics
 :caption: Reference
 :hidden:
 
-conventions
-validation
-glossary
+reference/conventions
+reference/glossary
 ```
 
 ```{toctree}

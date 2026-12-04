@@ -28,6 +28,14 @@ units of the wavelength:
   behind a slit or an edge.
 
 ```{code-cell} python
+:tags: [remove-cell]
+
+import matplotlib
+
+matplotlib.rcParams["font.sans-serif"] += ["DejaVu Sans"]
+```
+
+```{code-cell} python
 import hwostyle
 import matplotlib.pyplot as plt
 import numpy as np
@@ -40,7 +48,7 @@ from physicaloptix.viz import (
     prepare_near_to_far,
 )
 
-hwostyle.use("dark")
+hwostyle.use("light")
 # Docs-build only, to keep the page images small.
 plt.rcParams["savefig.dpi"] = 120
 ```
@@ -142,3 +150,9 @@ for ax, (name, (v0, v1)) in zip(axes, windows.items()):
     brightness = abs(spiral(v1) - spiral(v0)) ** 2 / 2.0
     ax.set_title(f"{name}: {brightness:.2f}", fontsize=9)
 ```
+
+## What you can do now
+
+You can read the Fresnel number of an opening as the number of Fresnel zones it holds, say whether a plane lies in
+the near or the far field, and draw the transition. The propagators that compute it, and the sampling each needs,
+are covered in [Propagators and sampling](../tutorials/propagators_and_sampling).

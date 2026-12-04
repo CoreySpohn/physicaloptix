@@ -10,8 +10,7 @@ place it quickly.
 
 physicaloptix exists to serve one thing well: the HWO direct-imaging simulation
 stack. That stack is under active development, and its interfaces change often
-as the mission concept matures (and we change our mind about what we should be
-doing). In that setting, owning a small, readable propagation library that can
+as the mission concept matures. In that setting, owning a small, readable propagation library that can
 move in step with the stack was the path of least resistance. A tool understood
 end to end is easier to evolve alongside fast-moving requirements than a
 general-purpose dependency, and owning it lets the coronagraph-specific

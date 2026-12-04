@@ -152,5 +152,5 @@ correctness against finite differences) and validated against the HWO
 Coronagraph Design Survey EAC-1 reference to a 0.2 percent on-axis null
 agreement at 3e-11 contrast. The evidence, tolerances, and how to reproduce
 them are documented on the
-[validation page](https://physicaloptix.readthedocs.io/en/latest/validation.html).
+[validation page](https://physicaloptix.readthedocs.io/en/latest/explanation/validation.html).
 The deep-contrast path requires float64 (`jax_enable_x64`).
