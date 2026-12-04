@@ -28,7 +28,7 @@ telescope at 550 nm.
   `AbstractImagingCoronagraph` slot.
 - **A speckle model.** {func}`~physicaloptix.linearize.linearize` reduces any path to the linear `(E_nom, G)`
   speckle generator that feeds {class}`~physicaloptix.SpeckleProcess` and `physicaloptix.stats`. The same
-  product is what the [tiptilt](https://github.com/CoreySpohn/tiptilt) wavefront-control library builds its
+  product is what the [tiptilt](https://tiptilt.readthedocs.io/en/latest/) wavefront-control library builds its
   dark-hole loop on.
 - **Figures from one preparation.** The optional `physicaloptix.viz` package
   (`pip install 'physicaloptix[viz]'`) draws fields, paths, and speckle statistics through eyepiece.

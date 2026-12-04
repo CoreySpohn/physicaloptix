@@ -15,7 +15,8 @@ kernelspec:
 A coronagraph is easy to draw and hard to simulate: the mask lives at a focal plane, the stop at a pupil, and a
 dozen numerical choices sit between them. This page explains how physicaloptix puts the pieces together, using
 one small coronagraph as the running instance: the core types, how they compose into a propagation, and where
-the library's responsibilities start and stop. For runnable code, start with the
+the library's responsibilities start and stop. The instance comes first, drawn plane by plane, and the sections after
+it name the pieces it used. For runnable code, start with the
 [tutorials](../tutorials/grids_and_fields); for where these design ideas come from and how the library compares
 to hcipy, dLux, poppy, prysm, and chromatix, see [related work](related-work).
 
@@ -41,6 +42,7 @@ from optixstuff.grids import PixelGrid
 
 import physicaloptix as po
 import physicaloptix.viz
+from physicaloptix.viz import field_columns
 from physicaloptix import (
     Field,
     Fraunhofer,
@@ -83,9 +85,94 @@ Because the whole thing is built on [JAX](https://github.com/google/jax) and
 wavelength or field angle, and take gradients through it with respect to any
 leaf; a mirror shape, a mask parameter, a source position.
 
+## A worked instance: four planes, one path
+
+Let's start from a vortex coronagraph on a small grid and follow the starlight. The mask lives at a *focal* plane,
+yet the {term}`Lyot stop` after it lives at a *pupil*. So the mask stage has to re-image the pupil: it propagates
+the entrance pupil to a focal plane, applies the phase mask there, and propagates back to a re-imaged pupil. That
+pupil, focal, pupil, focal sequence is the defining structure of a Lyot coronagraph.
+
+```mermaid
+flowchart LR
+    A["1 entrance pupil<br/>aperture"] -->|forward| B["2 focal plane<br/>vortex mask"]
+    B -->|inverse| C["3 re-imaged pupil<br/>Lyot stop"]
+    C -->|forward| D["4 science<br/>focal plane"]
+```
+
+The path below is that coronagraph, on the 64-pixel pupil defined above and the same Lyot radius, 0.4 of the aperture,
+as the tutorials, on a coarser grid so that the page builds quickly. A coronagraph `OpticalPath` lists only three stages,
+`vortex`, `lyot` and a final `Fraunhofer`, even though four planes are involved, because the mask stage hides the
+hop through the focal plane.
+
+```{code-cell} python
+path = OpticalPath(
+    stages=(
+        Stage("vortex", MultiScaleVortex.build(charge=6, npup=N, q=64, scaling_factor=4, window_size=16)),
+        Stage(
+            "lyot",
+            SampledOptic(
+                transmission=jnp.asarray((np.hypot(xg, yg) <= 0.4).astype(float)),
+                grid=pupil,
+                plane=PlaneKind.PUPIL,
+            ),
+        ),
+        Stage("sci", Fraunhofer(grid_in=pupil, grid_out=focal)),
+    )
+)
+for stage in path.stages:
+    print(f"{stage.name:>6}: {type(stage.op).__name__}")
+```
+
+To draw the field at all four planes, including the focal plane inside the mask stage, we propagate the entrance
+pupil to a focal grid of our own choosing (the plane where the mask sits), and read the other planes from the path
+with `taps`. Each plane has its own grid, and the cell prints them.
+
+```{code-cell} python
+mask_grid = PixelGrid.focal(96, 0.1, primary.frame(550.0))
+at_mask = OpticalPath(stages=(Stage("mask plane", Fraunhofer(grid_in=pupil, grid_out=mask_grid)),))
+bare = OpticalPath(stages=(Stage("sci", Fraunhofer(grid_in=pupil, grid_out=focal)),))
+mask_field = at_mask.propagate(star)[0]
+science, taps = path.propagate(star, taps=("vortex", "lyot"))
+bare_peak = float(np.max(np.abs(np.asarray(bare.propagate(star)[0].data)) ** 2))
+mask_peak = float(np.max(np.abs(np.asarray(mask_field.data)) ** 2))
+
+planes = {
+    "1 entrance pupil": star,
+    "2 focal plane, at the mask": Field(data=mask_field.data / np.sqrt(mask_peak), grid=mask_grid, plane=PlaneKind.FOCAL),
+    "3 re-imaged pupil": taps["vortex"],
+    "4 science focal plane": Field(data=science.data / np.sqrt(bare_peak), grid=focal, plane=PlaneKind.FOCAL),
+}
+print(f"{'plane':<28} {'kind':<8} {'pixels':>6} {'pixel':>8}")
+for name, fld in planes.items():
+    unit = "D" if fld.plane == PlaneKind.PUPIL else "lambda/D"
+    print(f"{name:<28} {fld.plane.name:<8} {fld.grid.shape[0]:6d} {fld.grid.step:8.4f} {unit}")
+```
+
+The figure draws amplitude over phase at each plane, with what carries the light between planes written in the gaps.
+Plane 1 is the clear aperture. Plane 2 is the star's Airy pattern sitting on the mask's center, which is where the
+vortex's phase winds. Plane 3 is the pupil after the mask: the starlight has been flung outside the geometric pupil.
+Plane 4 is the science image after the Lyot stop has blocked that ring.
+
+```{code-cell} python
+field_columns(
+    planes,
+    gaps=("Fraunhofer", "mask, inverse transform", r"Lyot stop, Fraunhofer"),
+    titles={key: key for key in planes},
+    intensity=("2 focal plane, at the mask", "4 science focal plane"),
+    intensity_range=(1e-10, 1.0),
+);
+```
+
+The star in plane 4 is down to the numerical floor of this 64-pixel grid, many orders below the bare Airy pattern, and
+a planet off the axis would pass through plane 2 away from the mask's center and keep its light. The mask is built with
+`MultiScaleVortex.build(charge, npup, q, scaling_factor, window_size)`: `charge` is the physical
+{term}`vortex charge`, while `q`, `scaling_factor` and `window_size` are numerical knobs that set the multi-resolution
+focal-grid ladder the mask uses to stay sampled through its central phase singularity. The
+[tutorial](../tutorials/building_a_coronagraph) explains the mask's phase with a figure.
+
 ## The data model: `PixelGrid`, `Field`, `PlaneKind`
 
-A `PixelGrid` is an all-static sampling of a plane. It carries its pixel count and
+In the instance above, the table printed one grid per plane. In the instance above, the table printed one grid per plane. A `PixelGrid` is an all-static sampling of a plane. It carries its pixel count and
 pitch and the coordinate weights the propagators need; nothing about it is
 traced, so it can be compared and validated at construction time. Two
 factories cover the common cases: a pupil-plane grid spanning the aperture,
@@ -144,9 +231,9 @@ beam, a science arm and a wavefront-sensing arm behind a dichroic, an
 {class}`~physicaloptix.OpticalSystem` with a
 {class}`~physicaloptix.BeamSplitter` propagates the shared trunk once into
 named branches, with energy-conservation checks at the split. The
-[instrument-subsystems tutorial](../how-to/split_the_beam) works
-this through, alongside the detector readout and the integral-field
-spectrograph.
+[split-the-beam how-to](../how-to/split_the_beam) works
+this through; the [detector readout](../how-to/read_out_a_detector) and
+[lenslet pack](../how-to/build_a_psflet_pack) how-tos cover the other subsystems.
 
 {class}`~physicaloptix.PathCoronagraph` is the interoperability layer. It wraps
 an `OpticalPath` and presents the `AbstractImagingCoronagraph` interface to
@@ -164,57 +251,6 @@ contract. Both expose `source_psfs(wavelength_nm, x_lod, y_lod, grid=...)`,
 `source_psfs` returns an image stack and a validity flag for each source.
 
 The measured products and their statistical accuracy are listed in the reference section at the end of this page.
-
-## How a Lyot coronagraph is laid out
-
-A coronagraph path reads as a short list of stages, but it hides a plane
-sequence worth making explicit. A {term}`vortex coronagraph` mask lives at a
-*focal* plane, yet the {term}`Lyot stop` after it lives at a *pupil*. The mask
-stage therefore has to re-image the pupil: it propagates the entrance pupil to a
-focal plane, applies the phase mask there, and propagates back to a re-imaged
-pupil. That pupil-to-focal-to-pupil hop is the defining structure of a Lyot
-coronagraph.
-
-```mermaid
-flowchart LR
-    A["entrance pupil<br/>aperture"] -->|forward| B["focal plane<br/>vortex mask"]
-    B -->|inverse| C["re-imaged pupil<br/>Lyot stop"]
-    C -->|forward| D["science<br/>focal plane"]
-```
-
-The path below is that coronagraph. The figure draws the field at every plane of the path for an on-axis star:
-the entrance pupil, the field after the mask (the starlight has been flung outside the geometric pupil), the field
-after the Lyot stop, and the science focal plane.
-
-```{code-cell} python
-path = OpticalPath(
-    stages=(
-        Stage("vortex", MultiScaleVortex.build(charge=6, npup=N, q=64, scaling_factor=4, window_size=16)),
-        Stage(
-            "lyot",
-            SampledOptic(
-                transmission=jnp.asarray((np.hypot(xg, yg) <= 0.4).astype(float)),
-                grid=pupil,
-                plane=PlaneKind.PUPIL,
-            ),
-        ),
-        Stage("sci", Fraunhofer(grid_in=pupil, grid_out=focal)),
-    )
-)
-for stage in path.stages:
-    print(f"{stage.name:>6}: {type(stage.op).__name__}")
-res = po.viz.plot_path(path, star)
-```
-
-In physicaloptix that whole hop is encapsulated inside a single
-{class}`~physicaloptix.MultiScaleVortex` stage, which maps a pupil field to the
-post-mask (Lyot-plane) pupil field. This is why a coronagraph `OpticalPath`
-lists only `vortex`, `lyot`, and a final `Fraunhofer` even though four planes
-are involved. The mask stage is built with `MultiScaleVortex.build(charge, npup,
-q, scaling_factor, window_size)`: `charge` is the physical {term}`vortex charge`,
-while `q`, `scaling_factor`, and `window_size` are numerical knobs that set the
-multi-resolution focal-grid ladder the mask uses to stay sampled through its
-central phase singularity.
 
 ## The speckle layer
 
@@ -242,18 +278,18 @@ physicaloptix is deliberately narrow. It does the diffraction and nothing else:
 
 - The **hardware description**, telescope aperture, coronagraph choice,
   detector, filters, lives in
-  [optixstuff](https://optixstuff.readthedocs.io/). physicaloptix consumes it.
-- **Sampled PSF tables** are [yippy](https://yippy.readthedocs.io/)'s job.
+  [optixstuff](https://optixstuff.readthedocs.io/en/latest/). physicaloptix consumes it.
+- **Sampled PSF tables** are [yippy](https://yippy.readthedocs.io/en/latest/)'s job.
   physicaloptix is the live-propagation sibling; both back the same
   `AbstractImagingCoronagraph` slot, and downstream tools cannot tell them apart.
 - **Image simulation** (assembling a scene onto a detector) is
-  [coronagraphoto](https://coronagraphoto.readthedocs.io/), and
+  [coronagraphoto](https://coronagraphoto.readthedocs.io/en/latest/), and
   **exposure-time and yield** calculations are
-  [jaxedith](https://github.com/CoreySpohn/jaxedith).
+  [jaxedith](https://jaxedith.readthedocs.io/en/latest/).
 - **Scenes**, stars, planets, disks, zodiacal light, live in
-  [skyscapes](https://github.com/CoreySpohn/skyscapes).
+  [skyscapes](https://skyscapes.readthedocs.io/en/latest/).
 - **Wavefront control and aberration generation** live in
-  [tiptilt](https://github.com/CoreySpohn/tiptilt), which consumes the
+  [tiptilt](https://tiptilt.readthedocs.io/en/latest/), which consumes the
   `(E_nom, G)` linearization to close a dark-hole loop and to produce drifting
   wavefront-error realizations. physicaloptix provides the propagation and the
   linearization; tiptilt drives them.

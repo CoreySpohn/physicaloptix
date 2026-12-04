@@ -17,6 +17,12 @@ Can a coronagraph built from the pieces of the earlier tutorials let that planet
 This page answers for the planet the sibling libraries share, an Earth-like world at 1 AU around a Sun-like
 star 10 pc away, and ends with the two curves an exposure-time calculation reads from a coronagraph.
 
+The page uses one wavelength, 550 nm, the center of the 525 to 575 nm band the sibling libraries share,
+and a clear aperture of the EAC1 diameter. It stops at the coronagraph's curves: the photon rates, the
+collecting area of 33.6 m$^2$, the quantum efficiency and the post-processing factor belong to the
+[optixstuff exposure-time tutorial](https://optixstuff.readthedocs.io/en/latest/tutorials/exposure_time.html),
+which reads the two curves built here.
+
 ```{code-cell} python
 :tags: [remove-cell]
 
@@ -34,6 +40,7 @@ import hwostyle
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
+import eyepiece as ep
 from hwoutils import constants as const
 from matplotlib.colors import LogNorm
 from optixstuff import SimplePupil
@@ -52,9 +59,15 @@ from physicaloptix import (
 )
 from physicaloptix.apertures import eac1_pupil, rasterize_pupil
 from physicaloptix.elements import SampledOptic
+from physicaloptix.viz import field_columns
 
 hwostyle.use("light")
 plt.rcParams["figure.constrained_layout.use"] = True
+styles = ep.style.SourceStyles(
+    ["planet", "star leakage", "local zodi", "exozodi", "detector", "residual", "thermal"]
+)
+planet_color = styles["planet"]["color"]
+star_color = styles["star leakage"]["color"]
 ```
 
 ## Where the planet is, in units of the diffraction width
@@ -90,7 +103,9 @@ print(f"projected separation  = {sep_near:.2f} to {sep_far:.2f} lambda/D")
 ```
 
 Over a year the planet traces an ellipse around the star, and in the units the focal grid uses
-the ellipse is a few diffraction widths across. The star sits at the center.
+the ellipse is a few diffraction widths across. The star sits at the center, and the labels give the
+fraction of an orbit elapsed from the far end. The axes are offsets on the focal grid used below, not a sky map
+with east to the left.
 
 ```{code-cell} python
 theta = np.linspace(0.0, 2 * np.pi, 400)
@@ -98,16 +113,20 @@ orbit_x = sep_far * np.cos(theta)
 orbit_y = sep_far * np.sin(theta) * np.cos(inclination)
 sep_orbit = np.hypot(orbit_x, orbit_y)
 
-fig, ax = plt.subplots(figsize=(4.6, 4.0))
-ax.plot(orbit_x, orbit_y, color=hwostyle.roles.planet, label="planet orbit")
-ax.plot(0, 0, "*", ms=14, color=hwostyle.roles.star, label="star")
+fig, ax = plt.subplots(figsize=(4.8, 4.2))
+ax.plot(orbit_x, orbit_y, color=planet_color, label="planet orbit")
+ax.plot(0, 0, "*", ms=14, color=star_color, label="star")
+for phase, name in ((0, "0"), (90, "1/4"), (180, "1/2"), (270, "3/4")):
+    px, py = sep_far * np.cos(np.deg2rad(phase)), sep_far * np.sin(np.deg2rad(phase)) * np.cos(inclination)
+    ax.plot(px, py, "o", ms=4, color=planet_color)
+    ax.annotate(name, (px, py), textcoords="offset points", xytext=(5, 5), fontsize=8)
 ax.set(
-    xlabel=r"projected separation [$\lambda/D$]",
-    ylabel=r"projected separation [$\lambda/D$]",
+    xlabel=r"focal-plane offset, $x$ [$\lambda/D$]",
+    ylabel=r"focal-plane offset, $y$ [$\lambda/D$]",
     aspect="equal",
     title=f"the planet is {sep_orbit.min():.1f} to {sep_orbit.max():.1f} $\\lambda/D$ out",
 )
-ax.legend(loc="upper right", fontsize=8)
+ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=2, fontsize=8);
 ```
 
 ## The bare telescope buries the planet
@@ -167,7 +186,7 @@ im = ax.imshow(
 )
 ax.plot(orbit_x, orbit_y, color="white", lw=1.0, ls="--")
 ax.set(xlabel=r"$\lambda/D$", ylabel=r"$\lambda/D$", title="bare telescope, planet orbit dashed")
-fig.colorbar(im, ax=ax, label="contrast to the star's peak")
+fig.colorbar(im, ax=ax, label="contrast to the star's peak");
 ```
 
 Every point of the dashed orbit lies on a ring of the star's diffraction pattern at a million times the
@@ -175,9 +194,11 @@ planet's brightness. Removing that pattern is the coronagraph's job.
 
 ## A vortex coronagraph, stage by stage
 
-The path is the one from [Building a coronagraph](building_a_coronagraph): a charge-6 vortex at the focal plane
-(the charge of the EAC1 design), a Lyot stop that is a circle 80 percent of the aperture's radius, and a final
-propagation to the science focal plane. The cell builds it and prints the path.
+The path is the one from [Building a coronagraph](building_a_coronagraph), on the same grid: a 128-pixel pupil, a
+charge-6 vortex at the focal plane (the charge of the EAC1 design), a Lyot stop that is a circle 80 percent of the
+aperture's radius, and a final propagation to the science focal plane. That page explains the mask with a figure of
+its phase; here we use it. The two pages agree on the inner working angle printed further down because they build
+the same path. The cell builds it and prints the stage names.
 
 ```{code-cell} python
 lyot = disk(0.4, pupil)
@@ -204,8 +225,29 @@ for stage in sci_path.stages:
     print(f"{stage.name:>6}: {type(stage.op).__name__}")
 ```
 
-Propagating the clear aperture through it, and dividing by the bare telescope's peak, gives the star
-as the science camera sees it. The planet's orbit is drawn on top.
+Let's follow the starlight through the stages. Each column shows the field after a stage, amplitude over phase:
+the aperture, the field after the mask (the starlight has moved out of the pupil into a ring), the field after the
+Lyot stop (almost nothing is left) and the science image.
+
+```{code-cell} python
+final, taps = sci_path.propagate(flat, taps=("vortex", "lyot"))
+light = {
+    "entrance": flat,
+    "after the vortex": taps["vortex"],
+    "after the stop": taps["lyot"],
+    "image": Field(data=final.data / np.sqrt(star_peak), grid=focal, plane=PlaneKind.FOCAL),
+}
+field_columns(
+    light,
+    gaps=("vortex", r"$\times$ stop", r"$\mathcal{F}$"),
+    titles={key: key for key in light},
+    intensity=("image",),
+    intensity_range=(1e-10, 1.0),
+);
+```
+
+Dividing the image by the bare telescope's peak gives the star as the science camera sees it. The planet's orbit
+is drawn on top.
 
 ```{code-cell} python
 star = np.abs(np.asarray(sci_path.propagate(flat)[0].data)) ** 2 / star_peak
@@ -222,15 +264,16 @@ im = ax.imshow(
 )
 ax.plot(orbit_x, orbit_y, color="white", lw=1.0, ls="--")
 ax.set(xlabel=r"$\lambda/D$", ylabel=r"$\lambda/D$", title="vortex coronagraph, star on axis")
-fig.colorbar(im, ax=ax, label="contrast to the bare peak")
+fig.colorbar(im, ax=ax, label="contrast to the bare peak");
 halo_far = airy[ring].mean() / star_peak
 print(f"mean residual on the planet's far ring = {ring_mean:.1e} of the bare peak")
 print(f"the bare telescope had {halo_far:.1e} there, so the halo is down by {halo_far / ring_mean:.0e}")
 ```
 
-The residual along the orbit is down by the factor printed above, to the level of the planet's own $10^{-10}$. That
-is the ideal case: a perfect clear circle has no segments, no wavefront error and no stellar size, and this
-128-pixel grid limits how deep the null can go, as the [validation page](../explanation/validation) explains.
+The residual along the orbit is down by the factor printed above, to the level of the planet's own $10^{-10}$.
+That is the ideal case: a perfect clear circle has no segments, no wavefront error and no stellar size. The
+residual that remains is the numerical floor of this grid (the mask is sampled, the pupil edge is antialiased
+but not exact), and the [validation page](../explanation/validation) shows how that floor falls as the grid is refined.
 
 ## The planet loses light as well
 
@@ -242,9 +285,11 @@ from which it reports a raw contrast,
 
 $$ c_\mathrm{raw}(s) = \frac{\ell(s)\,A}{\tau(s)}, $$
 
-the residual starlight per unit area, times the aperture area $A$ the planet is measured in, divided by
-the throughput. A planet whose contrast to its star is higher than $c_\mathrm{raw}$ at its separation stands out
-above the residual in that aperture.
+where $\ell(s)$ is the fraction of the star's light per unit area, in $(\lambda/D)^{-2}$, averaged over position
+angle at separation $s$, $A$ is the area in $(\lambda/D)^2$ of the aperture the planet is measured in, and $\tau$
+is the throughput. So $\ell A$ is the fraction of the star's light inside the planet's aperture, and dividing by $\tau$
+asks what planet contrast would put as much light there as the star leaks. The raw contrast is the leakage
+before any post-processing: it is not yet a detection statement.
 
 ```{code-cell} python
 coro = PathCoronagraph.from_path(
@@ -275,7 +320,7 @@ raw = np.array([float(curves.evaluate("raw_contrast", s)) for s in seps])
 
 fig, (ax_t, ax_c) = plt.subplots(1, 2, figsize=(8.4, 3.4))
 for ax in (ax_t, ax_c):
-    ax.axvspan(sep_near, sep_far, color=hwostyle.roles.planet, alpha=0.15)
+    ax.axvspan(sep_near, sep_far, color=planet_color, alpha=0.15)
     ax.axvline(curves.iwa_lod, color="0.4", ls=":", lw=1)
     ax.set_xlabel(r"separation [$\lambda/D$]")
 ax_t.plot(seps, tau, color="0.2")
@@ -283,31 +328,74 @@ ax_t.set(ylabel=r"throughput $\tau$", title="what survives of the planet")
 ax_t.text(curves.iwa_lod + 0.1, 0.02, "IWA", fontsize=8, color="0.4")
 ax_c.semilogy(seps, raw, color="0.2")
 ax_c.set_ylim(1e-11, 1e-6)
-ax_c.axhline(1e-10, color=hwostyle.roles.planet, lw=1.2)
+ax_c.axhline(1e-10, color=planet_color, lw=1.2)
 ax_c.set(ylabel=r"raw contrast $c_\mathrm{raw}$", title="what is left of the star")
-ax_c.text(7.0, 1.4e-10, "Earth twin", fontsize=8, color=hwostyle.roles.planet)
+ax_c.text(7.0, 1.4e-10, "Earth twin", fontsize=8, color=planet_color);
 ```
 
 The shaded band is where the planet moves during its orbit. Where $c_\mathrm{raw}$ is below the horizontal
-line the planet is the brighter of the two in its aperture, and the throughput tells how much of its light is kept.
-The cell counts the share of the orbit where the planet wins.
+line the planet is the brighter of the two in its aperture, before any post-processing.
+
+The two numbers on the curves do not match the ring mean measured on the image above, and the next cell shows why.
+It rebuilds $c_\mathrm{raw}$ at the far end of the orbit by hand from the quantities the curves hold.
+
+```{code-cell} python
+frac = float(curves.evaluate("leakage_fraction", sep_far))
+area = float(curves.evaluate("core_area_lod2", sep_far))
+tau_far = float(curves.evaluate("throughput", sep_far))
+density_curves = frac / area
+density_image = ring_mean * np.pi / 4  # peak of an Airy image is pi/4 of the light per (lambda/D)^2
+print(f"flux fraction in the planet's aperture = {frac:.2e}  (aperture area {area:.2f} lambda/D squared)")
+print(f"raw contrast = fraction / throughput   = {frac / tau_far:.2e}  (the curve says {float(curves.evaluate('raw_contrast', sep_far)):.2e})")
+print(f"density from the curves                = {density_curves:.1e} per (lambda/D)^2")
+print(f"density from the image ring mean       = {density_image:.1e} per (lambda/D)^2")
+```
+
+The identity $c_\mathrm{raw}=\ell A/\tau$ holds exactly. The image ring mean and the curves' density differ by the
+factor printed above, for two reasons. The ring mean is of the image at one pixel scale, while the curves tabulate
+the leakage every 0.5 $\lambda/D$ and interpolate, and the residual has rings with a period near 1 $\lambda/D$ that the
+table undersamples. The curves also average over the planet's aperture, which smooths the rings. Treat $c_\mathrm{raw}$
+as a smooth summary of a rippled residual, good to a factor of order two at one separation. Dividing a ring mean by the
+throughput would instead give a contrast per pixel, not the contrast in the planet's aperture.
+
+## Whether the planet is detected is a different question
+
+The cell below counts how much of the orbit has a raw contrast below the planet's, and then applies the
+post-processing factor the sibling libraries share: after subtraction the residual left is $1/30$ of the raw
+leakage. The ratio of the planet's contrast to that residual says how far above the residual the planet sits. It
+does not say whether the planet is detected, because photon noise and the exposure time are missing.
+
 ```{code-cell} python
 raw_orbit = np.asarray(curves.evaluate("raw_contrast", sep_orbit))
 print(f"share of the orbit with raw contrast below 1e-10: {np.mean(raw_orbit < 1e-10):.2f}")
+for label, s in (("near end", sep_near), ("far end", sep_far)):
+    residual = float(curves.evaluate("raw_contrast", s)) / 30
+    print(f"{label}: planet / (raw contrast / 30) = {1e-10 / residual:.0f}")
 ```
+
+At the near end of the orbit the planet is dimmer than the raw leakage but sits above the post-processed
+residual, so the raw-contrast share printed above understates how much of the orbit is usable. The signal-to-noise
+ratio that decides it is built from throughput, raw contrast, the collecting area and the detector in
+[optixstuff](https://optixstuff.readthedocs.io/en/latest/tutorials/exposure_time.html), and the
+[jaxedith tutorial](https://jaxedith.readthedocs.io/en/latest/tutorials/exposure_time.html) turns it into an
+exposure time for this same planet.
 
 These two curves are the coronagraph's whole contribution to an exposure time:
 `optixstuff.exposure_time` and the libraries built on it read throughput and raw contrast at the planet's separation and
-turn them into photon rates. The exposure-time arithmetic is explained in
-[optixstuff](https://optixstuff.readthedocs.io/en/latest/).
+turn them into photon rates.
 
 ## What a segmented aperture adds
 
-The aperture above is a clean circle. The real telescope has hexagonal segments with gaps, and the
-packaged EAC1 geometry is that aperture. Rasterizing it on the same kind of grid and sending it
-through a vortex of the same charge, with a Lyot stop sized to the inscribed circle, shows what the
-segments do. The apodizer that the full coronagraph design adds is not modeled here, so this is a
-statement about the aperture, not about the performance of the design.
+This section is a warning before it is a result. It sends the segmented EAC1 aperture through the same vortex and a
+Lyot stop sized to its inscribed circle, and nothing else: there is no apodizer and no stop designed for the
+segments. The result is therefore not the performance of the EAC1 coronagraph design. That performance lives in the
+design's own simulated images, which the public `eac1_aavc_2d` product of
+[yippy](https://yippy.readthedocs.io/en/latest/) carries, and which the library reads as a coronagraph through the
+same curves. What this section does show is how much the aperture alone matters.
+
+The packaged EAC1 geometry has hexagonal segments with gaps. We rasterize it on a 192-pixel pupil grid, and the Lyot
+stop is a circle of radius $0.9\,r_\mathrm{in}$, 90 percent of the inscribed radius (as a fraction of the circumscribed
+diameter).
 
 ```{code-cell} python
 NS = 192
@@ -346,14 +434,17 @@ seg_path = OpticalPath(
 seg_star = np.abs(np.asarray(seg_path.propagate(segmented)[0].data)) ** 2 / peak_s
 r_s = np.hypot(*np.meshgrid(*(2 * [np.asarray(focal_s.coordinates().x[0])])))
 ring_s = (r_s > sep_far - 0.25) & (r_s < sep_far + 0.25)
+seg_ring = seg_star[ring_s].mean()
 print(f"clear circle: mean residual on the far ring = {ring_mean:.1e}")
-print(f"segmented:    mean residual on the far ring = {seg_star[ring_s].mean():.1e}")
+print(f"segmented:    mean residual on the far ring = {seg_ring:.1e}")
+print(f"the segmented residual is {seg_ring / ring_mean:.0e} times the clear one, about {np.log10(seg_ring / ring_mean):.0f} orders of magnitude")
 ```
 
 ```{code-cell} python
 fig, (ax_a, ax_b, ax_c) = plt.subplots(1, 3, figsize=(9.6, 3.6))
-ax_a.imshow(np.asarray(segmented.data).real, origin="lower", cmap="gray")
-ax_a.set(title="EAC1 aperture", xticks=[], yticks=[])
+ax_a.imshow(np.asarray(segmented.data).real, origin="lower", cmap="gray", extent=[-0.5, 0.5, -0.5, 0.5])
+ax_a.add_patch(plt.Circle((0, 0), 0.9 * r_in, fill=False, color=star_color, lw=1.2))
+ax_a.set(title="EAC1 aperture and Lyot stop", xlabel="pupil position [D]", xticks=[-0.5, 0, 0.5], yticks=[])
 for ax, img, title in (
     (ax_b, star, "clear circle"),
     (ax_c, seg_star, "segmented"),
@@ -368,18 +459,41 @@ for ax, img, title in (
     )
     ax.plot(orbit_x, orbit_y, color="white", lw=0.8, ls="--")
     ax.set(title=title, xlabel=r"$\lambda/D$")
-fig.colorbar(im, ax=[ax_b, ax_c], label="contrast to the bare peak", shrink=0.8)
+fig.colorbar(im, ax=[ax_b, ax_c], label="contrast to the bare peak", shrink=0.8);
 ```
 
-The segmented aperture leaves a residual that is orders of magnitude brighter, with structure that follows the
-segment edges, because the gaps and edges diffract starlight that the vortex theorem for a
-clean circle does not cover. Real designs pair the mask with an apodizer or a tailored Lyot stop to recover
-the depth, and the wavefront error of a real mirror adds to what is left.
+The segmented aperture leaves a residual that follows the segment edges. The vortex null is exact for a circular
+aperture, because the integral of a symmetric field times the winding phase vanishes; segments and gaps break that
+symmetry, and the starlight they diffract lands inside the Lyot stop. The 192-pixel grid resolves the gaps only
+coarsely, so the printed ratio is an order of magnitude, not a converged value. The radial profiles below put the two
+residuals on one axis.
+
+```{code-cell} python
+def radial_profile(img, rgrid, edges):
+    idx = np.digitize(rgrid.ravel(), edges)
+    flat_img = img.ravel()
+    return np.array([flat_img[idx == k].mean() for k in range(1, len(edges))])
+
+
+edges = np.linspace(0.0, 12.0, 49)
+mid = 0.5 * (edges[1:] + edges[:-1])
+fig, ax = plt.subplots(figsize=(5.4, 3.6))
+ax.semilogy(mid, radial_profile(airy / star_peak, r_lod, edges), color="0.65", label="bare circle")
+ax.semilogy(mid, radial_profile(star, r_lod, edges), color="0.4", label="vortex, clear circle")
+ax.semilogy(mid, radial_profile(seg_star, r_s, edges), color="0.1", label="vortex, EAC1 segments")
+ax.axvspan(sep_near, sep_far, color=planet_color, alpha=0.15)
+ax.axhline(1e-10, color=planet_color, lw=1.2)
+ax.set(xlabel=r"separation [$\lambda/D$]", ylabel="mean contrast to the bare peak", ylim=(1e-12, 1))
+ax.legend(fontsize=8, loc="upper right");
+```
+
+The shaded band is the planet's orbit and the horizontal line its contrast. For the clear circle the residual hovers around
+the planet's level across the orbit, and for the segments it stays several orders above it everywhere.
 
 ## What you can do now
 
 You can place a planet in units of $\lambda/D$ from its orbit and distance, build a vortex coronagraph path,
 measure its throughput, inner working angle and raw contrast with
 {class}`~physicaloptix.PathCoronagraph`, and see how much of the residual starlight is set by the aperture
-rather than by the mask. The next page, [Wavefront error and elements](wavefront_error_and_elements),
+rather than by the mask, and tell a raw contrast from a detection. The next page, [Wavefront error and elements](wavefront_error_and_elements),
 adds the aberrations of a real mirror and shows how they set the floor.
