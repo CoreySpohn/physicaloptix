@@ -35,11 +35,20 @@ def _cycle(num, den):
     return np.exp(2j * np.pi * ((num % den) / den))
 
 
-def _ramps(n, n_full):
+def ramps(n, n_full):
     """The three unit-modulus phase vectors of the forward and backward maps.
 
     ``2 c_n = n - 1`` and ``2 c_full = n_full - 1`` are integers, so every phase
     is an exact integer fraction of a turn that is reduced in integer arithmetic.
+
+    Args:
+        n: Pupil samples along one axis.
+        n_full: Full-band samples along one axis.
+
+    Returns:
+        The complex128 vectors ``(pre, post, bwd_in, bwd_out)``: ``pre`` (length ``n``)
+        and ``post`` (``n_full``) wrap the forward FFT; ``bwd_in`` (``n_full``) and
+        ``bwd_out`` (``n``) wrap the backward one.
     """
     j = np.arange(n, dtype=np.int64)
     k = np.arange(n_full, dtype=np.int64)
@@ -66,7 +75,7 @@ def fft_fwd(f, n_full):
         multiply by ``dx**2`` to get ``cmft_fwd``.
     """
     n = f.shape[-1]
-    pre, post, _, _ = _ramps(n, n_full)
+    pre, post, _, _ = ramps(n, n_full)
     pre = jnp.asarray(pre, dtype=f.dtype)
     post = jnp.asarray(post, dtype=f.dtype)
     g = f * pre[:, None] * pre[None, :]
@@ -86,7 +95,7 @@ def fft_bwd(h, n):
         ``du**2`` to get ``cmft_bwd``.
     """
     n_full = h.shape[-1]
-    _, _, bwd_in, bwd_out = _ramps(n, n_full)
+    _, _, bwd_in, bwd_out = ramps(n, n_full)
     bwd_in = jnp.asarray(bwd_in, dtype=h.dtype)
     bwd_out = jnp.asarray(bwd_out, dtype=h.dtype)
     g = jnp.fft.ifft2(h * bwd_in[:, None] * bwd_in[None, :]) * n_full**2
