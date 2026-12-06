@@ -371,3 +371,14 @@ class Fresnel(eqx.Module):
             plane=self.plane_in,
             spectrum=field.spectrum,
         )
+
+    def adjoint(self, field):
+        """The adjoint of :meth:`forward`, which is :meth:`backward` (unitary).
+
+        Args:
+            field: Field in plane_out on the propagation grid, mono or chromatic.
+
+        Returns:
+            Field in plane_in on the same grid, propagated by -distance_m.
+        """
+        return self.backward(field)

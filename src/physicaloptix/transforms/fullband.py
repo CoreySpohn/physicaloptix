@@ -204,3 +204,14 @@ class FullBandFraunhofer(eqx.Module):
             plane=self.plane_in,
             spectrum=field.spectrum,
         )
+
+    def adjoint(self, field):
+        """The weighted adjoint of :meth:`forward`, which is :meth:`backward`.
+
+        Args:
+            field: Monochromatic field in plane_out on the full-band focal grid.
+
+        Returns:
+            Field in plane_in on grid_in.
+        """
+        return self.backward(field)

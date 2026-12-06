@@ -199,6 +199,24 @@ class SampledOptic(Element):
             self, transmission=self.shifted_transmission(), shift_px=None
         )
 
+    def adjoint(self, field):
+        """The weighted adjoint of ``__call__``: multiply by the conjugate transmission.
+
+        Args:
+            field: Field on the grid of the optic, in the optic plane.
+
+        Returns:
+            Field with the same grid, plane and spectrum, multiplied by the conjugate
+            of the (shifted) transmission.
+        """
+        validate_field(field, plane=self.plane, grid=self.grid, context="SampledOptic")
+        return Field(
+            data=field.data * jnp.conj(self.shifted_transmission()),
+            grid=field.grid,
+            plane=field.plane,
+            spectrum=field.spectrum,
+        )
+
     def __call__(self, field):
         """Multiply the field by the (shifted) transmission.
 

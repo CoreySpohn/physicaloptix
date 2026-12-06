@@ -22,12 +22,7 @@ from optixstuff.spectral import spectral_breaks
 
 from physicaloptix.core.chromatic import AbstractChromaticOp
 from physicaloptix.elements.base import SampledOptic
-from physicaloptix.transforms import (
-    Fraunhofer,
-    Fresnel,
-    FullBandFraunhofer,
-    WindowedFraunhofer,
-)
+from physicaloptix.operators import apply, fold_adjoint
 
 
 def _named(field, name):
@@ -176,7 +171,7 @@ class OpticalPath(eqx.Module):
             f"no stage named {name!r}; stages are {[s.name for s in self.stages]}"
         )
 
-    def propagate(self, field, *, taps=(), save=()):
+    def propagate(self, field, *, taps=(), save=(), adjoint=False):
         """Fold the field through every stage.
 
         Args:
@@ -185,6 +180,10 @@ class OpticalPath(eqx.Module):
             save: Static tuple of stage names whose output fields are tagged
                 with ``jax.ad_checkpoint.checkpoint_name`` (the stage name), for a
                 rematerialization policy that saves only those fields.
+            adjoint: Fold with the adjoint reverse rule (``operators.fold_adjoint``):
+                the same value, and reverse mode costs one forward plus one adjoint
+                pass with no recomputation. Reverse mode only; incompatible with
+                ``taps`` and ``save``, which need the intermediate fields.
 
         Returns:
             ``(field, tapped)``: the output field and a dict mapping each
@@ -197,14 +196,13 @@ class OpticalPath(eqx.Module):
             raise ValueError(
                 f"unknown tap name(s) {unknown}; stages are {sorted(names)}"
             )
+        if adjoint:
+            if taps or save:
+                raise ValueError("adjoint=True does not support taps or save")
+            return fold_adjoint(self, field), {}
         tapped = {}
         for stage in self.stages:
-            if isinstance(
-                stage.op, Fraunhofer | Fresnel | FullBandFraunhofer | WindowedFraunhofer
-            ):
-                field = stage.op.forward(field)
-            else:
-                field = stage.op(field)
+            field = apply(stage.op, field)
             if stage.name in save:
                 field = _named(field, stage.name)
             if stage.name in taps:

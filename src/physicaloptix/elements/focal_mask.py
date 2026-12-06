@@ -301,6 +301,28 @@ class FocalPlaneMask(eqx.Module):
             spectrum=focal.spectrum,
         )
 
+    def adjoint(self, field):
+        """The weighted adjoint of ``__call__``: the mask with a conjugate transmission.
+
+        ``__call__`` is ``B[M F E]`` on the full band and ``E + B[(M - 1) F E]`` in
+        general, with ``B`` the adjoint of ``F``, so the adjoint swaps ``M`` for its
+        conjugate. The conjugate has the same constant rows, so the row plan
+        stays valid.
+
+        Args:
+            field: Monochromatic pupil field on the pupil grid of the transform.
+
+        Returns:
+            Field on the same pupil grid, in the plane_in plane.
+        """
+        conjugate = eqx.tree_at(
+            lambda mask: mask.transmission, self, jnp.conj(self.transmission)
+        )
+        out = conjugate(field)
+        return Field(
+            data=out.data, grid=out.grid, plane=self.plane_in, spectrum=out.spectrum
+        )
+
     def __call__(self, field):
         """Return the field arriving at the Lyot plane (same pupil grid).
 

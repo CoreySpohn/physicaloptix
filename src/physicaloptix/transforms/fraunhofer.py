@@ -248,6 +248,17 @@ class Fraunhofer(eqx.Module):
             spectrum=field.spectrum,
         )
 
+    def adjoint(self, field):
+        """The weighted adjoint of :meth:`forward`, which is :meth:`backward`.
+
+        Args:
+            field: Field in plane_out on grid_out, mono or chromatic.
+
+        Returns:
+            Field in plane_in on grid_in with the same spectrum.
+        """
+        return self.backward(field)
+
 
 class WindowedFraunhofer(eqx.Module):
     """Forward-only pupil-to-focal transform that sums over a pupil window.
@@ -350,4 +361,36 @@ class WindowedFraunhofer(eqx.Module):
             grid=self.grid_out,
             plane=self.plane_out,
             spectrum=field.spectrum,
+        )
+
+    def adjoint(self, field):
+        """The weighted adjoint of :meth:`forward`: zero outside the pupil window.
+
+        The adjoint of the window sum is the conjugate-kernel sum from the focal
+        grid back onto the window rows and columns, with the focal cell area, and
+        zeros elsewhere on the pupil grid. It is not an inverse: the windowed forward
+        discards what lies outside the window.
+
+        Args:
+            field: Field in plane_out on grid_out.
+
+        Returns:
+            Field in plane_in on grid_in, nonzero only inside the window.
+        """
+        validate_field(
+            field,
+            plane=self.plane_out,
+            grid=self.grid_out,
+            context="WindowedFraunhofer",
+        )
+        u = grid_axis(self.grid_out)
+        du = like(u[1] - u[0], field.data)
+        ky = jnp.conj(like(self.kernel_y, field.data))
+        kx = jnp.conj(like(self.kernel_x, field.data))
+        window = du**2 * (ky.T @ field.data @ kx)
+        (r0, r1), (c0, c1) = self.window
+        n = self.grid_in.shape[0]
+        data = jnp.pad(window, ((r0, n - r1), (c0, n - c1)))
+        return Field(
+            data=data, grid=self.grid_in, plane=self.plane_in, spectrum=field.spectrum
         )
