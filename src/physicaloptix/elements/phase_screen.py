@@ -4,6 +4,7 @@ import dataclasses
 from typing import Self
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.constants import two_pi
@@ -122,7 +123,7 @@ class PhaseScreen(AbstractCommandableElement, AbstractChromaticOp, AbstractSurfa
         else:
             wavelengths = field.spectrum.nodes_nm[0, :, None, None]
         phase = (opd / like(wavelengths, field.data)) * two_pi
-        phasor = jnp.exp(1j * phase)
+        phasor = jax.lax.complex(jnp.cos(phase), jnp.sin(phase))
         return Field(
             data=field.data * phasor,
             grid=field.grid,
@@ -226,7 +227,7 @@ class SampledPhaseScreen(Element, AbstractChromaticOp):
         else:
             wavelengths = field.spectrum.nodes_nm[0, :, None, None]
         phase = (self.opd_nm / like(wavelengths, self.opd_nm)) * two_pi
-        phasor = jnp.exp(1j * phase)
+        phasor = jax.lax.complex(jnp.cos(phase), jnp.sin(phase))
         return Field(
             data=field.data * phasor,
             grid=field.grid,

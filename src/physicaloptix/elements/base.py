@@ -1,5 +1,6 @@
 """Element base contract and the sampled (ingested-array) optic."""
 
+import dataclasses
 from abc import abstractmethod
 from typing import Self
 
@@ -167,6 +168,37 @@ class SampledOptic(Element):
                 f"{jnp.shape(self.shift_px)}"
             )
 
+    def shifted_transmission(self):
+        """The transmission after any shift, the array ``__call__`` multiplies by.
+
+        Returns:
+            The transmission, translated by ``shift_px`` when it is set.
+        """
+        transmission = self.transmission
+        if self.shift_px is not None:
+            transmission = shift_image(
+                transmission,
+                self.shift_px[1],
+                self.shift_px[0],
+                order=self.shift_order,
+                cval=jnp.zeros((), dtype=transmission.dtype),
+            )
+        return transmission
+
+    def bind_shift(self):
+        """The same optic with the shift applied once and removed.
+
+        A caller that applies the optic many times at one shift (every wavelength
+        node and source) computes the interpolation once here and passes the bound
+        optic instead; the product with a field is unchanged.
+
+        Returns:
+            A ``SampledOptic`` with the shifted transmission and ``shift_px=None``.
+        """
+        return dataclasses.replace(
+            self, transmission=self.shifted_transmission(), shift_px=None
+        )
+
     def __call__(self, field):
         """Multiply the field by the (shifted) transmission.
 
@@ -178,15 +210,7 @@ class SampledOptic(Element):
             after any shift.
         """
         validate_field(field, plane=self.plane, grid=self.grid, context="SampledOptic")
-        transmission = self.transmission
-        if self.shift_px is not None:
-            transmission = shift_image(
-                transmission,
-                self.shift_px[1],
-                self.shift_px[0],
-                order=self.shift_order,
-                cval=jnp.zeros((), dtype=transmission.dtype),
-            )
+        transmission = self.shifted_transmission()
         return Field(
             data=field.data * transmission,
             grid=field.grid,
