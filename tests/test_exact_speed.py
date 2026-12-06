@@ -185,6 +185,35 @@ class TestRowPrunedMask:
             lin(tangent), jnp.vdot(back, tangent), rtol=1e-10, atol=0
         )
 
+    @needs_x64
+    def test_transmission_gradient_equals_babinet(self):
+        """``grad`` with respect to every transmission entry, constant rows included,
+        matches the Babinet form to round-off.
+        """
+        pupil, pruned, babinet = _stage()
+        base = _field(pupil).data
+        weight = jnp.asarray(np.random.default_rng(8).uniform(0.5, 1.5, base.shape))
+        transform = pruned.transform
+
+        def loss_pruned(transmission):
+            mask = eqx.tree_at(lambda m: m.transmission, pruned, transmission)
+            out = mask(Field(base, pupil, PlaneKind.PUPIL)).data
+            return jnp.sum(weight * jnp.abs(out) ** 2)
+
+        def loss_babinet(transmission):
+            return jnp.sum(weight * jnp.abs(babinet(base, transmission)) ** 2)
+
+        t0 = pruned.transmission
+        got = jax.grad(loss_pruned)(t0)
+        want = jax.grad(loss_babinet)(t0)
+        assert transform is pruned.transform
+        np.testing.assert_allclose(
+            got, want, rtol=0, atol=1e-11 * float(np.abs(want).max())
+        )
+        # the constant rows are where the shortcut used to lose the gradient
+        constant = np.setdiff1d(np.arange(t0.shape[0]), np.asarray(pruned.row_plan))
+        assert np.abs(np.asarray(want)[constant, 1:]).max() > 0
+
     def test_stale_plan_raises(self):
         """A new varying row set by ``tree_at`` makes the call raise."""
         pupil, pruned, _ = _stage()
