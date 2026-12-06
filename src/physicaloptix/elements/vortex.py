@@ -46,7 +46,7 @@ import numpy as np
 from jaxtyping import Array
 from optixstuff.grids import PixelGrid
 
-from physicaloptix.core import Field, PlaneKind, validate_field
+from physicaloptix.core import Field, LinearStage, PlaneKind, validate_field
 from physicaloptix.transforms.cmft import cmft_bwd, cmft_fwd
 
 
@@ -187,7 +187,7 @@ def vortex_forward(e_pupil, x, levels):
     return lyot
 
 
-class MultiScaleVortex(eqx.Module):
+class MultiScaleVortex(LinearStage):
     """The vortex as a path stage: pupil in, Lyot-input pupil out.
 
     A composite operator (pupil -> focal ladder -> pupil), so unlike an

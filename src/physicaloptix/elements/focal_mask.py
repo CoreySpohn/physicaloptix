@@ -17,7 +17,7 @@ from jax.custom_derivatives import SymbolicZero
 from jaxtyping import Array
 from optixstuff.grids import PixelGrid
 
-from physicaloptix.core import Field, PlaneKind, validate_field
+from physicaloptix.core import Field, LinearStage, PlaneKind, validate_field
 from physicaloptix.transforms import Fraunhofer, FullBandFraunhofer
 from physicaloptix.transforms.fullband import ramps
 
@@ -59,9 +59,7 @@ def mask_window(pupil_grid, oversample, *, frame, extent_lod=None):
     return PixelGrid.focal(n_mask, 1.0 / oversample, frame)
 
 
-def select_mask_transform(
-    pupil_grid, window, oversample, mask_transform="auto", dtype=None
-):
+def select_mask_transform(pupil_grid, window, oversample, mask_transform="auto"):
     """The transform pair from the pupil grid to the mask-plane window.
 
     Args:
@@ -70,8 +68,6 @@ def select_mask_transform(
         oversample: The window samples per lambda/D used to build it.
         mask_transform: ``"auto"`` (FFT on the full band, MFT otherwise),
             ``"fft"`` (full band only) or ``"mft"`` (any window).
-        dtype: Real working precision of the MFT kernel (``Fraunhofer``); ``None``
-            is the active float precision. Unused by the FFT.
 
     Returns:
         A ``FullBandFraunhofer`` or a ``Fraunhofer`` (sampling gate "raise").
@@ -95,7 +91,7 @@ def select_mask_transform(
         )
     if mask_transform == "fft" or (mask_transform == "auto" and full_band and integer):
         return FullBandFraunhofer(pupil_grid, window.frame, int(oversample))
-    return Fraunhofer(pupil_grid, window, on_undersampled="raise", dtype=dtype)
+    return Fraunhofer(pupil_grid, window, on_undersampled="raise")
 
 
 def _varying_rows(transmission):
@@ -149,7 +145,7 @@ def _pruned_apply_jvp(primals, tangents):
 _pruned_apply.defjvp(_pruned_apply_jvp, symbolic_zeros=True)
 
 
-class FocalPlaneMask(eqx.Module):
+class FocalPlaneMask(LinearStage):
     """Pupil -> focal-plane mask -> Lyot pupil, in the Babinet form.
 
     ``__call__`` returns ``E + B[(M - 1) F E]``: ``F`` / ``B`` are the
@@ -164,6 +160,11 @@ class FocalPlaneMask(eqx.Module):
     result equals ``B[M F E]``. A composite pupil-to-pupil
     stage, so it carries ``plane_in`` / ``plane_out`` like a propagator.
 
+    The Babinet form is the definition. ``plan`` can set ``row_plan``, a mode that
+    evaluates the same sums with the x passes only on the rows that vary along x (the
+    declared structure ``varying_rows``); the result equals the Babinet form to
+    round-off, and differentiating with respect to the transmission is exact.
+
     Attributes:
         transform: The Fraunhofer (MFT) or FullBandFraunhofer (FFT) pair, pupil grid ->
             mask-plane window.
@@ -171,11 +172,10 @@ class FocalPlaneMask(eqx.Module):
             at one wavelength, so the stage is monochromatic.
         plane_in: Plane of the incoming field (default pupil).
         plane_out: Plane of the returned field (default pupil).
-        row_plan: Indices of the mask rows that vary along x, classified at
-            construction when the transmission is concrete and the transform is the
-            full-band FFT; ``None`` otherwise (the Babinet form on every row). Valid
-            only for the transmission it was classified on: build a new mask with
-            ``with_transmission`` to change it.
+        row_plan: Mode set by ``plan`` on the full-band FFT: indices of the mask rows
+            that vary along x; ``None`` (default) is the Babinet form on every row. Rows
+            outside the plan must stay constant along x: ``prepare`` raises when a row
+            outside it varies.
     """
 
     transform: Fraunhofer | FullBandFraunhofer
@@ -190,51 +190,23 @@ class FocalPlaneMask(eqx.Module):
         transmission,
         plane_in=PlaneKind.PUPIL,
         plane_out=PlaneKind.PUPIL,
+        row_plan=None,
     ):
-        """Build the mask and, on the full-band FFT, classify its rows.
-
-        On the full-band FFT a concrete transmission is tested once, by exact
-        equality, for rows that are constant along x. On such a row the x transform
-        pair is the identity times that constant, so ``__call__`` transforms along y,
-        scales those rows, and runs the x FFT, mask and inverse FFT only on the rows
-        that vary. The result equals the Babinet form to round-off and ``mask_plane``
-        is unchanged. A traced transmission (a mask built inside ``jit``) or a
-        non-FFT transform keeps the Babinet form. Differentiating with
-        respect to the transmission is exact: the tangent uses the unpruned form.
+        """Build the mask.
 
         Args:
             transform: The Fraunhofer (MFT) or FullBandFraunhofer (FFT) pair.
             transmission: Mask amplitude transmission on the window, (n, n).
             plane_in: Plane of the incoming field.
             plane_out: Plane of the returned field.
+            row_plan: Indices of the rows that vary along x (full-band FFT only), or
+                ``None`` for the Babinet form.
         """
         self.transform = transform
         self.transmission = transmission
         self.plane_in = plane_in
         self.plane_out = plane_out
-        self.row_plan = None
-        if isinstance(transform, FullBandFraunhofer):
-            varying = _varying_rows(transmission)
-            if varying is not None:
-                self.row_plan = jnp.asarray(varying, dtype=jnp.int32)
-
-    def with_transmission(self, transmission):
-        """The mask with a new transmission, its rows classified again.
-
-        Replacing ``transmission`` with ``eqx.tree_at`` keeps the old row plan;
-        ``__call__`` raises when a concrete transmission then has a varying row the
-        plan omits. Inside ``jit`` the transmission is traced and the check cannot
-        run, so rebuild the mask before tracing.
-
-        Args:
-            transmission: Mask amplitude transmission on the window, (n, n).
-
-        Returns:
-            A new ``FocalPlaneMask`` with the same transform and planes.
-        """
-        return FocalPlaneMask(
-            self.transform, transmission, self.plane_in, self.plane_out
-        )
+        self.row_plan = None if row_plan is None else jnp.asarray(row_plan, jnp.int32)
 
     def spectral_breaks_nm(self) -> np.ndarray:
         """The sampled mask is fixed; its transform supplies any breaks.
@@ -268,33 +240,36 @@ class FocalPlaneMask(eqx.Module):
             )
 
     def varying_rows(self):
-        """Number of mask rows that vary along x (``None`` when not pruned).
+        """Declared structure: the rows of the transmission that vary along x.
 
         Returns:
-            The row count of ``row_plan``, or ``None``.
+            Row indices, or ``None`` for a traced transmission or a transform other
+            than the full-band FFT.
         """
-        return None if self.row_plan is None else int(self.row_plan.shape[0])
+        if not isinstance(self.transform, FullBandFraunhofer):
+            return None
+        return _varying_rows(self.transmission)
 
-    def _check_plan(self):
-        """Raise when a concrete transmission has a varying row the plan omits.
+    def prepare(self):
+        """The mask with its row plan checked, for repeated calls.
 
-        The plan is valid while every row outside it is constant along x; it may list
-        rows that have since become constant (for example after a cast to a lower
-        precision), which only costs time.
+        Runs inside ``jit`` and under ``grad``: when a row outside the plan varies along
+        x the error is raised by ``eqx.error_if`` at run time.
+
+        Returns:
+            The mask, its transmission threaded through the check.
         """
-        if isinstance(self.transmission, jax.core.Tracer) or isinstance(
-            self.row_plan, jax.core.Tracer
-        ):
-            return
-        missing = np.setdiff1d(
-            _varying_rows(self.transmission), np.asarray(self.row_plan)
+        if self.row_plan is None:
+            return self
+        rows = jnp.zeros(self.transmission.shape[0], bool).at[self.row_plan].set(True)
+        varying = jnp.any(self.transmission != self.transmission[:, :1], axis=1)
+        transmission = eqx.error_if(
+            self.transmission,
+            jnp.any(varying & ~rows),
+            "a mask row outside the row plan varies along x (the transmission "
+            "changed after planning); plan again",
         )
-        if missing.size:
-            raise ValueError(
-                f"rows {missing[:5].tolist()} of the transmission vary along x but are "
-                "not in the row plan (the transmission was replaced after "
-                "construction); build the mask again with with_transmission"
-            )
+        return eqx.tree_at(lambda m: m.transmission, self, transmission)
 
     def _direct(self, field):
         """``B[M F E]`` on the full band, with the x passes only on varying rows."""
@@ -305,7 +280,6 @@ class FocalPlaneMask(eqx.Module):
             grid=transform.grid_in,
             context="FocalPlaneMask",
         )
-        self._check_plan()
         n = field.data.shape[-1]
         n_full = self.transmission.shape[-1]
         pre = jnp.asarray(ramps(n, n_full)[0], dtype=field.data.dtype)
@@ -338,16 +312,16 @@ class FocalPlaneMask(eqx.Module):
             spectrum=focal.spectrum,
         )
 
-    def adjoint(self, field):
+    def adjoint(self, field, template=None):
         """The weighted adjoint of ``__call__``: the mask with a conjugate transmission.
 
         ``__call__`` is ``B[M F E]`` on the full band and ``E + B[(M - 1) F E]`` in
         general, with ``B`` the adjoint of ``F``, so the adjoint swaps ``M`` for its
-        conjugate. The conjugate has the same constant rows, so the row plan
-        stays valid.
+        conjugate. The conjugate has the same constant rows, so a row plan stays valid.
 
         Args:
             field: Monochromatic pupil field on the pupil grid of the transform.
+            template: Unused; the adjoint is direct.
 
         Returns:
             Field on the same pupil grid, in the plane_in plane.

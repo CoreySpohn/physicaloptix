@@ -34,6 +34,7 @@ from physicaloptix.core import (
     AbstractChromaticOp,
     ChromaticTable,
     Field,
+    LinearStage,
     PlaneKind,
 )
 from physicaloptix.detector import ReparameterizedDetector
@@ -79,6 +80,7 @@ from physicaloptix.multichannel import (
     ncpa_differential_opd,
 )
 from physicaloptix.path import OpticalPath, Stage
+from physicaloptix.plan import PlanDomain
 from physicaloptix.polychromatic import PolychromaticPath
 from physicaloptix.robustness import (
     SensitivityBudget,
@@ -104,7 +106,13 @@ from physicaloptix.trains import (
     load_train_yaml,
     synthesize_psd_surface,
 )
-from physicaloptix.transforms import Fraunhofer, Fresnel, cmft_bwd, cmft_fwd
+from physicaloptix.transforms import (
+    Fraunhofer,
+    Fresnel,
+    WindowedFraunhofer,
+    cmft_bwd,
+    cmft_fwd,
+)
 
 __all__ = [
     "REFLECTION_OPD_FACTOR",
@@ -123,6 +131,7 @@ __all__ = [
     "Fraunhofer",
     "Fresnel",
     "LensletChain",
+    "LinearStage",
     "Linearization",
     "MirrorSpec",
     "ModeBasis",
@@ -133,6 +142,7 @@ __all__ = [
     "PathCoronagraph",
     "PhaseScreen",
     "Photometry",
+    "PlanDomain",
     "PlaneKind",
     "PointSource",
     "PolychromaticPath",
@@ -147,6 +157,7 @@ __all__ = [
     "SpeckleProcess",
     "SplitterPort",
     "Stage",
+    "WindowedFraunhofer",
     "ZernikeWavefrontSensor",
     "__version__",
     "broadcast_to_spectrum",

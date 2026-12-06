@@ -1,284 +1,190 @@
-"""The linear-operator contract of the optical train, and the adjoint fold.
+"""The path fold: one rule for values, gradients and Gauss-Newton products.
 
-Every stage of an ``OpticalPath`` is linear in the field: ``E_out = L_n ... L_1 E_in``.
-What is not linear is how the operators depend on their leaves (``exp(i phi)`` in a
-phase screen, a shifted stop) and what is done to the output (``|E|^2``). A stage that
-declares an ``adjoint`` method states its operator transpose exactly; a stage without
-one is transposed by ``jax.linear_transpose`` of its call.
+``fold`` applies the stages of an ``OpticalPath`` in order. Its derivative is one
+``jax.custom_jvp`` rule built from the ``LinearStage`` contract (``core/stage.py``):
 
-``adjoint(cofield)`` is the adjoint under the weighted inner products of the stage's
-grids, ``<u, v> = pixel_area * sum(conj(u) * v)``. That is the pairing
-``Fraunhofer.backward`` documents, and it is what makes the continuous transforms and
-the pointwise stages agree with each other. ``adjoint_defect`` measures how well a
-stage keeps the identity ``<v, T u> = <T* v, u>``.
+- the tangent entering a stage with a differentiated leaf is the ``jax.jvp`` of that
+  stage on the field entering it (only that field is kept, and only for such stages);
+- the tangent already in flight crosses every later stage with
+  ``jax.custom_derivatives.linear_call``, whose transpose is the stage's adjoint, so no
+  stage is recomputed on the way back and no transform residual is stored.
 
-``fold_adjoint`` applies a path with a custom reverse rule: one forward pass, then one
-adjoint pass whose stage cotangents are exact transposes, so no stage is recomputed and
-no transform residual is stored. Only the field entering a stage that has a
-differentiated leaf is kept. The rule supports reverse mode only: forward mode
-(``jvp``, ``linearize``) through ``fold_adjoint`` raises, so a Gauss-Newton product
-runs on the plain fold.
+Because the rule is a JVP, reverse mode (``jax.grad``, ``jax.vjp``) is one forward pass
+plus one adjoint pass, and forward mode (``jax.jvp``, ``jax.linearize``) works, so a
+Gauss-Newton product is ``linearize`` followed by ``linear_transpose`` on the same
+rule. ``plain_fold`` is the same value by ordinary autodiff, used when intermediate
+fields are tapped or saved and as the reference in tests.
 """
-
-import dataclasses
-import functools
-from typing import Protocol, runtime_checkable
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from jax.custom_derivatives import CustomVJPPrimal
+from jax._src import core as _core
+from jax._src.custom_derivatives import linear_call_p
+from jax._src.interpreters import batching as _batching
+from jax.custom_derivatives import linear_call
 
-from physicaloptix.core import Field
-from physicaloptix.transforms import (
-    Fraunhofer,
-    Fresnel,
-    FullBandFraunhofer,
-    WindowedFraunhofer,
-)
+from physicaloptix.core import Field, LinearStage, adjoint_defect, apply, inner
+from physicaloptix.core.stage import declares_adjoint
 
 __all__ = [
-    "LinearOperator",
+    "LinearStage",
     "adjoint_defect",
     "apply",
-    "default_adjoint",
-    "fold_adjoint",
+    "fold",
     "inner",
+    "plain_fold",
 ]
 
-_PROPAGATORS = (Fraunhofer, Fresnel, FullBandFraunhofer, WindowedFraunhofer)
 
-
-@runtime_checkable
-class LinearOperator(Protocol):
-    """A stage that is linear in the field and states its adjoint.
-
-    The forward map is ``__call__`` for an element and ``forward`` for a propagator
-    (``apply`` picks the right one).
-    """
-
-    def adjoint(self, field: Field) -> Field:
-        """The adjoint of the stage under the weighted inner products of its grids.
-
-        Args:
-            field: A field in the output plane, on the output grid.
-
-        Returns:
-            The field in the input plane, on the input grid.
-        """
-        ...
-
-
-def apply(op, field):
-    """The forward map of a stage: ``forward`` for a propagator, ``__call__`` otherwise.
+def plain_fold(path, field):
+    """Apply every stage of ``path`` in order, differentiated by ordinary autodiff.
 
     Args:
-        op: An element or propagator.
-        field: The field to act on.
+        path: An ``OpticalPath`` already bound to a wavelength.
+        field: The input field.
 
     Returns:
-        The field after the stage.
+        The field after the last stage.
     """
-    if isinstance(op, _PROPAGATORS):
-        return op.forward(field)
-    return op(field)
-
-
-def inner(u, v):
-    """The weighted inner product ``pixel_area * sum(conj(u) * v)`` of two fields.
-
-    Args:
-        u: A field.
-        v: A field on the same grid as ``u``.
-
-    Returns:
-        The complex scalar ``<u, v>``.
-    """
-    return u.grid.pixel_area * jnp.sum(jnp.conj(u.data) * v.data)
-
-
-def adjoint_defect(op, u, v):
-    """Normalized failure of ``<v, T u> = <T* v, u>`` for a stage ``T`` with an adjoint.
-
-    Args:
-        op: A stage with an ``adjoint`` method.
-        u: A field in the input plane of ``op``.
-        v: A field in the output plane of ``op``.
-
-    Returns:
-        ``|<v, T u> - <T* v, u>| / (|T u| |v|)`` with the weighted norms.
-    """
-    t_u = apply(op, u)
-    t_star_v = op.adjoint(v)
-    gap = jnp.abs(inner(v, t_u) - inner(t_star_v, u))
-    norm = jnp.sqrt(jnp.real(inner(t_u, t_u))) * jnp.sqrt(jnp.real(inner(v, v)))
-    return gap / norm
-
-
-def default_adjoint(op, field_in, cofield):
-    """The weighted adjoint of any stage by ``jax.linear_transpose``.
-
-    The reference a hand-written ``adjoint`` is tested against; costs a trace of ``op``.
-
-    Args:
-        op: Any stage, linear in the field.
-        field_in: A field in the input plane (only its shape, grid and plane are used).
-        cofield: A field in the output plane, on the output grid.
-
-    Returns:
-        The field in the input plane, on the input grid.
-    """
-
-    def forward(data):
-        return apply(
-            op, Field(data, field_in.grid, field_in.plane, field_in.spectrum)
-        ).data
-
-    structure = jax.ShapeDtypeStruct(field_in.data.shape, field_in.data.dtype)
-    out_grid = jax.eval_shape(apply, op, field_in).grid
-    (transposed,) = jax.linear_transpose(forward, structure)(jnp.conj(cofield.data))
-    ratio = out_grid.pixel_area / field_in.grid.pixel_area
-    data = ratio * jnp.conj(transposed)
-    return Field(data, field_in.grid, field_in.plane, field_in.spectrum)
-
-
-def _adjoint_step(op, w_out, field_in, field_out):
-    """One adjoint step on the conjugated cotangent ``w = conj(ct)``.
-
-    ``jax.vjp`` pulls back with the plain transpose ``T^T``; with ``w = conj(c)`` it
-    reads ``w_in = conj(T^T conj(w)) = T^H w``, and ``T^H = r T*`` with ``T*`` the
-    weighted adjoint and ``r`` the input over the output cell area. A stage with a
-    declared adjoint therefore needs no conjugation at all; any other is transposed
-    by JAX.
-    """
-    if isinstance(op, LinearOperator):
-        ratio = field_in.grid.pixel_area / field_out.grid.pixel_area
-        cofield = Field(w_out, field_out.grid, field_out.plane, field_out.spectrum)
-        return ratio * op.adjoint(cofield).data
-
-    def forward(data):
-        return apply(
-            op, Field(data, field_in.grid, field_in.plane, field_in.spectrum)
-        ).data
-
-    (data,) = jax.linear_transpose(forward, field_in.data)(jnp.conj(w_out))
-    return jnp.conj(data)
-
-
-@jax.tree_util.register_static
-@dataclasses.dataclass(frozen=True)
-class _Plan:
-    """Which stage inputs are kept and whether the input field needs a cotangent.
-
-    Attributes:
-        needed: One flag per stage, true when a leaf of the stage is differentiated.
-        field_wanted: Whether the input field is differentiated.
-    """
-
-    needed: tuple
-    field_wanted: bool
-
-
-def _is_none(x):
-    return x is None
-
-
-def _is_primal(x):
-    return isinstance(x, CustomVJPPrimal)
-
-
-def _wanted(flags):
-    return any(bool(leaf) for leaf in jax.tree.leaves(flags))
-
-
-def _rebuild(static, arrays):
-    path_static, grid, plane, _ = static
-    path_arrays, data = arrays
-    return eqx.combine(path_arrays, path_static), Field(data, grid, plane)
-
-
-@functools.partial(jax.custom_vjp, nondiff_argnums=(0,))
-def _fold(static, arrays):
-    path, field = _rebuild(static, arrays)
     for stage in path.stages:
         field = apply(stage.op, field)
-    return field.data
+    return field
 
 
-def _fold_fwd(static, arrays):
-    values = jax.tree.map(lambda p: p.value, arrays, is_leaf=_is_primal)
-    flags = jax.tree.map(lambda p: p.perturbed, arrays, is_leaf=_is_primal)
-    path, field = _rebuild(static, values)
-    needed = tuple(_wanted(stage_flags) for stage_flags in flags[0].stages)
-    kept = []
-    for stage, wanted in zip(path.stages, needed, strict=True):
-        kept.append(field.data if wanted else None)
-        field = apply(stage.op, field)
-    residual = (values[0], tuple(kept), _Plan(needed, bool(flags[1])))
-    return field.data, residual
+def _batch_linear_call(
+    args, dims, *, callee, transpose_thunk, num_callee_consts, num_res
+):
+    """Batching rule JAX lacks for ``linear_call``: vmap both callees, call again.
+
+    The batched call is a ``linear_call`` whose forward and transpose are the vmapped
+    forward and transpose, so forward mode over batched tangents (``jacfwd``, a vmap of
+    ``jvp`` over drift modes) and reverse mode over that still use the stage adjoint.
+    """
+    size = next(x.shape[d] for x, d in zip(args, dims, strict=True) if d is not None)
+    args = [
+        x if d is None else jnp.moveaxis(x, d, 0)
+        for x, d in zip(args, dims, strict=True)
+    ]
+    axes = [None if d is None else 0 for d in dims]
+    n_res = num_callee_consts + num_res
+    resid, lin = args[:n_res], args[n_res:]
+    lin = [
+        x if d is not None else jnp.broadcast_to(x, (size, *x.shape))
+        for x, d in zip(lin, dims[n_res:], strict=True)
+    ]
+    res_axes = axes[:n_res]
+
+    def forward(r, x):
+        return jax.vmap(
+            lambda rr, xx: _core.eval_jaxpr(callee, (), *rr, *xx), in_axes=(res_axes, 0)
+        )(r, x)
+
+    def transpose(r, ct):
+        jaxpr, consts = transpose_thunk()
+        return jax.vmap(
+            lambda rr, cc: _core.eval_jaxpr(
+                jaxpr, consts, *rr[num_callee_consts:], *cc
+            ),
+            in_axes=(res_axes, 0),
+        )(r, ct)
+
+    out = linear_call(forward, transpose, list(resid), list(lin))
+    return out, [0] * len(out)
 
 
-def _fold_bwd(static, residual, ct):
-    path_arrays, kept, flags = residual
-    needed, field_wanted = flags.needed, flags.field_wanted
-    path = eqx.combine(path_arrays, static[0])
-    stages = path.stages
-    if isinstance(ct, jax.custom_derivatives.SymbolicZero):
-        ct = jnp.zeros(ct.shape, ct.dtype)
-    lowest = (
-        0
-        if field_wanted
-        else min((k for k, wanted in enumerate(needed) if wanted), default=len(stages))
-    )
+_batching.primitive_batchers[linear_call_p] = _batch_linear_call
 
-    # Shapes, grids and planes of every stage input and output, from a trace.
-    def chain(arrays, data):
-        traced_path, field = _rebuild(static, (arrays, data))
-        fields = [field]
-        for stage in traced_path.stages:
-            fields.append(apply(stage.op, fields[-1]))
-        return fields
 
-    fields = jax.eval_shape(chain, path_arrays, static[3])
-    w = jnp.conj(ct)
-    stage_grads = [None] * len(stages)
-    for k in range(len(stages) - 1, lowest - 1, -1):
-        op = stages[k].op
-        if needed[k]:
-            field_k = Field(
-                kept[k], fields[k].grid, fields[k].plane, fields[k].spectrum
+def _linear(op, state, out, tangent):
+    """``op`` applied to a tangent field, linear in it, transposed by the adjoint.
+
+    The leaves of ``op`` are residuals: their own tangents are handled by the caller.
+    """
+    arrays, static = eqx.partition(op, eqx.is_array)
+
+    def forward(leaves, data):
+        stage = eqx.combine(leaves, static)
+        return apply(stage, Field(data, state.grid, state.plane, state.spectrum)).data
+
+    def transpose(leaves, cotangent):
+        stage = eqx.combine(leaves, static)
+        if not declares_adjoint(stage):
+            structure = jax.ShapeDtypeStruct(tangent.shape, tangent.dtype)
+            (data,) = jax.linear_transpose(lambda d: forward(leaves, d), structure)(
+                cotangent
             )
-            ct_k = Field(jnp.conj(w), fields[k + 1].grid, fields[k + 1].plane, None)
-            _, pull = eqx.filter_vjp(lambda o, f=field_k: apply(o, f), op)
-            (stage_grads[k],) = pull(ct_k)
-        if k > lowest or field_wanted:
-            w = _adjoint_step(op, w, fields[k], fields[k + 1])
+            return data
+        # JAX's transpose is T^T c = conj(T^H conj(c)), and T^H = (A_in / A_out) T*.
+        cofield = Field(jnp.conj(cotangent), out.grid, out.plane, out.spectrum)
+        ratio = state.grid.pixel_area / out.grid.pixel_area
+        return jnp.conj(ratio * stage.adjoint(cofield, template=state).data)
 
-    flat = []
-    for stage, grad in zip(stages, stage_grads, strict=True):
-        primal = jax.tree.leaves(stage, is_leaf=_is_none)
-        grads = (
-            [None] * len(primal)
-            if grad is None
-            else jax.tree.leaves(grad, is_leaf=_is_none)
-        )
-        flat.extend(g for p, g in zip(primal, grads, strict=True) if eqx.is_array(p))
-    path_grad = jax.tree.unflatten(jax.tree.structure(path_arrays), flat)
-    return ((path_grad, jnp.conj(w) if field_wanted else None),)
+    @eqx.filter_custom_jvp
+    def crossed(leaves, data):
+        return linear_call(forward, transpose, leaves, data)
+
+    @crossed.def_jvp
+    def _crossed_jvp(primals, tangents):
+        # linear_call cannot be differentiated in its residuals, which higher orders
+        # (grad of jvp, jvp of jvp) need: the leaf term uses the stage's own forward.
+        leaves, data = primals
+        leaves_dot, data_dot = tangents
+        out = crossed(leaves, data)
+        dot = None if data_dot is None else crossed(leaves, data_dot)
+        if any(leaf is not None for leaf in jax.tree.leaves(leaves_dot)):
+            _, via_leaves = eqx.filter_jvp(
+                lambda leaf: forward(leaf, data), (leaves,), (leaves_dot,)
+            )
+            dot = via_leaves if dot is None else dot + via_leaves
+        return out, jnp.zeros_like(out) if dot is None else dot
+
+    return crossed(arrays, tangent)
 
 
-_fold.defvjp(_fold_fwd, _fold_bwd, symbolic_zeros=True)
+@eqx.filter_custom_jvp
+def _fold(path, field):
+    return plain_fold(path, field)
 
 
-def fold_adjoint(path, field):
-    """Apply every stage of ``path`` with the adjoint reverse rule.
+@_fold.def_jvp
+def _fold_jvp(primals, tangents):
+    path, field = primals
+    path_tangent, field_tangent = tangents
+    state = field
+    tangent = None if field_tangent is None else field_tangent.data
+    for stage, stage_tangent in zip(path.stages, path_tangent.stages, strict=True):
+        op, op_tangent = stage.op, stage_tangent.op
+        template = jax.eval_shape(apply, op, state)
+        injected = None
+        if any(leaf is not None for leaf in jax.tree.leaves(op_tangent)):
+            data, injected = eqx.filter_jvp(
+                lambda o, s=state: apply(o, s).data, (op,), (op_tangent,)
+            )
+        else:
+            data = apply(op, state).data
+        out = Field(data, template.grid, template.plane, state.spectrum)
+        if tangent is not None:
+            crossed = _linear(op, state, out, tangent)
+            tangent = crossed if injected is None else crossed + injected
+        else:
+            tangent = injected
+        state = out
+    nones = jax.tree.map(lambda _: None, state)
+    tangent_field = eqx.tree_at(
+        lambda f: f.data,
+        nones,
+        jnp.zeros_like(state.data) if tangent is None else tangent,
+        is_leaf=lambda x: x is None,
+    )
+    return state, tangent_field
 
-    The value is the plain fold. Reverse mode costs one forward and one adjoint pass:
-    the cotangent of each stage's input comes from the stage's ``adjoint`` (or its
-    ``jax.linear_transpose``), the cotangent of a stage's leaves from ``jax.vjp`` of
-    that stage on the field entering it. That field is the only residual kept, and only
-    for stages whose leaves are differentiated; neither the input field nor any
-    intermediate of a transform is stored. Forward mode is not supported.
+
+def fold(path, field):
+    """Apply every stage of ``path``; the derivative is the one rule above.
+
+    The value is ``plain_fold``. Reverse mode costs one forward and one adjoint pass.
+    Forward mode and Gauss-Newton products use the same rule.
 
     Args:
         path: An ``OpticalPath`` already bound to a wavelength.
@@ -287,15 +193,5 @@ def fold_adjoint(path, field):
     Returns:
         The field after the last stage.
     """
-    path_arrays, path_static = eqx.partition(path, eqx.is_array)
-    data_struct = jax.ShapeDtypeStruct(field.data.shape, field.data.dtype)
-    static = (path_static, field.grid, field.plane, data_struct)
-    data = _fold(static, (path_arrays, field.data))
-    out_struct = jax.eval_shape(_apply_chain, path, field)
-    return Field(data, out_struct.grid, out_struct.plane, out_struct.spectrum)
-
-
-def _apply_chain(path, field):
-    for stage in path.stages:
-        field = apply(stage.op, field)
-    return field
+    out = _fold(path, field)
+    return Field(out.data, out.grid, out.plane, field.spectrum)

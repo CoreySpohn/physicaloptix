@@ -13,10 +13,10 @@ from hwoutils.transforms import shift_image
 from jaxtyping import Array
 from optixstuff.grids import PixelGrid
 
-from physicaloptix.core import Field, PlaneKind, validate_field
+from physicaloptix.core import Field, LinearStage, PlaneKind, validate_field
 
 
-class Element(eqx.Module):
+class Element(LinearStage):
     """An optic: a plane-validated ``Field -> Field`` operator.
 
     Concrete elements declare the plane they act in (``plane``) and validate
@@ -112,6 +112,20 @@ def optional_leaf(value):
     return None if value is None else array_leaf(value)
 
 
+@jax.custom_jvp
+def _frozen(transmission):
+    """The transmission of a stop that fixed a window; it does not differentiate."""
+    return transmission
+
+
+@_frozen.defjvp
+def _frozen_jvp(primals, tangents):
+    raise ValueError(
+        "the transmission of a stop whose support fixed a window is frozen by the "
+        "plan; differentiate the unplanned path or plan again"
+    )
+
+
 class SampledOptic(Element):
     """An ingested transmission array, stamped with the grid it was sampled on.
 
@@ -138,6 +152,14 @@ class SampledOptic(Element):
             ``+x`` moves the content to larger column index and ``+y`` to
             larger row index. ``None`` (default) applies no shift.
         shift_order: Interpolation order of the shift (static).
+        box: Mode set by ``plan``: the support box a window was derived from, ``None``
+            (default) when none was. ``prepare`` raises when the transmission is nonzero
+            outside it, and the transmission can no longer be differentiated (its
+            window would drop the part of the derivative outside the box); the shift
+            stays differentiable.
+        shift_bound_px: Mode set by ``plan``: the largest ``|shift_px|`` the window
+            allows, per axis; ``prepare`` raises beyond it.
+        pointwise: Declared structure: the stage multiplies sample by sample.
     """
 
     transmission: Array = eqx.field(converter=_amplitude_leaf)
@@ -145,6 +167,9 @@ class SampledOptic(Element):
     plane: PlaneKind = eqx.field(static=True)
     shift_px: Array | None = eqx.field(default=None, converter=optional_float_leaf)
     shift_order: int = eqx.field(static=True, default=1)
+    box: tuple | None = eqx.field(static=True, default=None)
+    shift_bound_px: float | None = eqx.field(static=True, default=None)
+    pointwise = True
 
     def spectral_breaks_nm(self) -> np.ndarray:
         """The fixed spatial transmission has no wavelength breaks.
@@ -185,25 +210,67 @@ class SampledOptic(Element):
             )
         return transmission
 
-    def bind_shift(self):
-        """The same optic with the shift applied once and removed.
+    def support_box(self):
+        """Structure declaration: the bounding box of the nonzero transmission.
 
-        A caller that applies the optic many times at one shift (every wavelength
-        node and source) computes the interpolation once here and passes the bound
-        optic instead; the product with a field is unchanged.
+        Returns:
+            ``((row0, row1), (col0, col1))`` half-open, ignoring any shift, or ``None``
+            for a traced or all-zero transmission.
+        """
+        if isinstance(self.transmission, jax.core.Tracer):
+            return None
+        stop = np.asarray(self.transmission) != 0
+        if not stop.any():
+            return None
+        return tuple(
+            (int(hits[0]), int(hits[-1]) + 1)
+            for hits in (np.flatnonzero(stop.any(axis=a)) for a in (1, 0))
+        )
+
+    def prepare(self):
+        """The optic ready for repeated calls: guards checked, shift applied once.
+
+        Where a plan fixed a window on this stop (``box``, ``shift_bound_px``) the
+        guards run here, inside ``jit`` and under ``grad`` (``eqx.error_if``): the
+        transmission must be zero outside ``box`` and the shift within the bound. The
+        shifted transmission is computed once, so a fold over many nodes and sources
+        interpolates the stop once, and it stays differentiable in ``shift_px``.
 
         Returns:
             A ``SampledOptic`` with the shifted transmission and ``shift_px=None``.
         """
+        transmission, shift = self.transmission, self.shift_px
+        if self.box is not None:
+            (r0, r1), (c0, c1) = self.box
+            rows = jnp.arange(transmission.shape[0])
+            cols = jnp.arange(transmission.shape[1])
+            inside = ((rows >= r0) & (rows < r1))[:, None]
+            inside = inside & ((cols >= c0) & (cols < c1))[None, :]
+            transmission = _frozen(transmission)
+            transmission = eqx.error_if(
+                transmission,
+                jnp.any((transmission != 0) & ~inside),
+                "the stop is nonzero outside the support box its plan windowed on "
+                "(it changed after planning); plan again",
+            )
+        if shift is not None and self.shift_bound_px is not None:
+            shift = eqx.error_if(
+                shift,
+                jnp.any(jnp.abs(shift) > self.shift_bound_px),
+                "the stop shift exceeds the bound its plan windowed on; "
+                "plan again with a larger shift_bound_px",
+            )
+        prepared = dataclasses.replace(self, transmission=transmission, shift_px=shift)
         return dataclasses.replace(
-            self, transmission=self.shifted_transmission(), shift_px=None
+            prepared, transmission=prepared.shifted_transmission(), shift_px=None
         )
 
-    def adjoint(self, field):
+    def adjoint(self, field, template=None):
         """The weighted adjoint of ``__call__``: multiply by the conjugate transmission.
 
         Args:
             field: Field on the grid of the optic, in the optic plane.
+            template: Unused; the adjoint is direct.
 
         Returns:
             Field with the same grid, plane and spectrum, multiplied by the conjugate

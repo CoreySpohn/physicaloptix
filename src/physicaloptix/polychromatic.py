@@ -42,13 +42,10 @@ def _node_image(
     pupil_diameter_m,
     parity,
     save=(),
-    adjoint=False,
 ):
     """Energy image of one source at one node, times ``scale``."""
     field = source.entrance_field(entrance, wavelength_nm, pupil_diameter_m, parity)
-    out, _ = path.at_wavelength(wavelength_nm).propagate(
-        field, save=save, adjoint=adjoint
-    )
+    out, _ = path.at_wavelength(wavelength_nm).propagate(field, save=save)
     intensity = out.intensity()
     return replace(
         intensity,
@@ -85,12 +82,6 @@ class PolychromaticPath(eqx.Module):
             recomputation, at one saved field per name, node and source (memory then
             grows with the node count). Every name must be a stage of ``path``, and
             setting names with ``checkpoint=False`` raises.
-        adjoint: Fold every node with the adjoint reverse rule
-            (``OpticalPath.propagate(adjoint=True)``): reverse mode is one forward
-            plus one adjoint pass per node and keeps only the field entering each
-            stage with a differentiated leaf, so ``checkpoint=False`` is the intended
-            pairing. Forward mode (``jvp``, ``linearize``) is not available while it
-            is set. Incompatible with ``save_names``.
     """
 
     path: OpticalPath
@@ -103,7 +94,6 @@ class PolychromaticPath(eqx.Module):
     )
     checkpoint: bool = eqx.field(static=True, default=True)
     save_names: tuple[str, ...] = eqx.field(static=True, default=(), converter=tuple)
-    adjoint: bool = eqx.field(static=True, default=False)
 
     def __check_init__(self):
         """Validate the nodes and weights, and that the path binds at every node."""
@@ -128,11 +118,6 @@ class PolychromaticPath(eqx.Module):
             raise ValueError(f"source_parity must be (x, y), got {self.source_parity}")
         if self.entrance.spectrum is not None:
             raise ValueError("the entrance field must be monochromatic")
-        if self.adjoint and self.save_names:
-            raise ValueError(
-                "save_names name fields of the recomputed forward; the adjoint fold "
-                "recomputes nothing, so use one or the other"
-            )
         if self.save_names:
             if not self.checkpoint:
                 raise ValueError(
@@ -147,6 +132,17 @@ class PolychromaticPath(eqx.Module):
                 )
         for wavelength_nm in self.wavelengths_nm:
             self.path.at_wavelength(wavelength_nm)
+
+    def plan(self, domain=None):
+        """The model with its path planned; see ``OpticalPath.plan``.
+
+        Args:
+            domain: A ``PlanDomain``, or ``None`` for the default domain.
+
+        Returns:
+            A ``PolychromaticPath`` whose path is the planned path.
+        """
+        return replace(self, path=self.path.plan(domain))
 
     def image(self, sources):
         """The weighted energy image of the sources over all nodes.
@@ -184,8 +180,9 @@ class PolychromaticPath(eqx.Module):
                     f"spectral_weights has {source.spectral_weights.shape[0]} "
                     f"entries for {n_nodes} nodes"
                 )
-        # Shifted stops are interpolated once, outside the node and source fold.
-        path = self.path.bind_shifts()
+        # Shifted stops are interpolated once and the plan's guards run once, outside
+        # the node and source fold.
+        path = self.path.prepare()
         total_weight = sum(self.weights)
         shortest_nm = min(self.wavelengths_nm)
 
@@ -208,7 +205,6 @@ class PolychromaticPath(eqx.Module):
                     self.pupil_diameter_m,
                     self.source_parity,
                     self.save_names,
-                    self.adjoint,
                 )
                 for source in sources
             ]

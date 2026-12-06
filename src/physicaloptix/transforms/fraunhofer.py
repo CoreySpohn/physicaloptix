@@ -35,7 +35,7 @@ import numpy as np
 from hwoutils.precision import complex_of, float_dtype, like
 from optixstuff.grids import PixelGrid
 
-from physicaloptix.core import Field, PlaneKind, validate_field
+from physicaloptix.core import Field, LinearStage, PlaneKind, validate_field
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.diagnostics import mft_sampling_parameter
 from physicaloptix.transforms.cmft import (
@@ -46,7 +46,7 @@ from physicaloptix.transforms.cmft import (
 )
 
 
-class Fraunhofer(eqx.Module):
+class Fraunhofer(LinearStage):
     """Pupil <-> focal propagation in the dimensionless (achromatic) core.
 
     ``forward`` maps a ``plane_in`` field on ``grid_in`` to ``plane_out`` on
@@ -71,9 +71,8 @@ class Fraunhofer(eqx.Module):
             output grid, or None when the output grid is in lambda/D at each wavelength.
         matmul_precision: ``jax.lax.Precision`` of the MFT matrix products, or None
             for the backend default.
-        kernel: Precomputed forward kernel (built in float64 on the host, cast to the
-            field dtype at call), or None for a chromatic transform, whose kernel
-            depends on the wavelength.
+        separable: Declared structure: the transform is a product of row and column
+            kernels.
     """
 
     grid_in: PixelGrid
@@ -84,7 +83,7 @@ class Fraunhofer(eqx.Module):
     sampling_parameter: float = eqx.field(static=True)
     reference_wavelength_nm: float | None = eqx.field(static=True)
     matmul_precision: jax.lax.Precision | None = eqx.field(static=True)
-    kernel: jax.Array | None
+    separable = True
 
     def __init__(
         self,
@@ -97,7 +96,6 @@ class Fraunhofer(eqx.Module):
         reference_wavelength_nm=None,
         low_nm=None,
         matmul_precision=None,
-        dtype=None,
     ):
         """Build the propagator and evaluate its sampling gate.
 
@@ -117,9 +115,6 @@ class Fraunhofer(eqx.Module):
                 densest there); defaults to the reference wavelength.
             matmul_precision: Optional ``jax.lax.Precision`` for the matrix products
                 (default None: the backend's).
-            dtype: Real working precision (float32 or float64) of the cached kernel of
-                an achromatic transform; a builder passes the precision of its inputs.
-                ``None`` (default) is the active float precision.
         """
         if on_undersampled not in ("raise", "warn", "record"):
             raise ValueError(
@@ -134,12 +129,6 @@ class Fraunhofer(eqx.Module):
             None if reference_wavelength_nm is None else float(reference_wavelength_nm)
         )
         self.matmul_precision = matmul_precision
-        self.kernel = None
-        if self.reference_wavelength_nm is None:
-            # The achromatic transform is one fixed matrix: build it once here.
-            real = np.dtype(float_dtype() if dtype is None else dtype)
-            kernel = kernel_fwd(grid_axis(grid_in), grid_axis(grid_out))
-            self.kernel = jnp.asarray(kernel.astype(complex_of(real)))
         gate_coords = grid_axis(grid_out)
         if self.reference_wavelength_nm is not None and low_nm:
             gate_coords = gate_coords * (self.reference_wavelength_nm / float(low_nm))
@@ -187,15 +176,7 @@ class Fraunhofer(eqx.Module):
         x = grid_axis(self.grid_in)
         u = like(grid_axis(self.grid_out), field.data)
         scaling = self._chromatic_scaling(field)
-        if scaling is None and self.kernel is not None:
-            data = cmft_fwd_kernels(
-                field.data,
-                self.kernel,
-                self.kernel,
-                x[1] - x[0],
-                self.matmul_precision,
-            )
-        elif scaling is None:
+        if scaling is None:
             data = cmft_fwd(field.data, x, u, precision=self.matmul_precision)
         else:
             data = jax.vmap(
@@ -248,11 +229,23 @@ class Fraunhofer(eqx.Module):
             spectrum=field.spectrum,
         )
 
-    def adjoint(self, field):
+    def apply(self, field):
+        """The forward map, :meth:`forward`.
+
+        Args:
+            field: Field in plane_in on grid_in, mono or chromatic.
+
+        Returns:
+            Field in plane_out on grid_out with the same spectrum.
+        """
+        return self.forward(field)
+
+    def adjoint(self, field, template=None):
         """The weighted adjoint of :meth:`forward`, which is :meth:`backward`.
 
         Args:
             field: Field in plane_out on grid_out, mono or chromatic.
+            template: Unused; the adjoint is direct.
 
         Returns:
             Field in plane_in on grid_in with the same spectrum.
@@ -260,26 +253,31 @@ class Fraunhofer(eqx.Module):
         return self.backward(field)
 
 
-class WindowedFraunhofer(eqx.Module):
-    """Forward-only pupil-to-focal transform that sums over a pupil window.
+class WindowedFraunhofer(LinearStage):
+    """An achromatic ``Fraunhofer`` with cached kernels and a pupil window.
 
-    The forward sum runs over the rows and columns of ``window`` only, with its
-    kernels precomputed, which is exact when the field is zero outside the window
-    (the product of a field with a stop whose support lies inside it). Content
-    outside the window is dropped, not an error. The restricted forward is not the
-    adjoint of any ``backward``, so the type has none: it cannot be mistaken for a
-    ``Fraunhofer`` where an adjoint is needed. The window belongs to the stop in
-    front of it, so the caller derives it from the stop and its shift bound.
+    The forward sum runs over the rows and columns of ``window`` only, with its kernels
+    built once, which is exact when the field is zero outside the window (the product of
+    a field with stops whose support lies inside it) and drops content outside it. The
+    full window is the cached transform alone. The window belongs to the stops in front
+    of it, so ``plan`` derives it from their declared support and the shift bound.
+
+    The adjoint is the conjugate-kernel sum from the focal grid back onto the window,
+    with zeros elsewhere on the pupil grid; it is not an inverse, and it is the adjoint
+    of the restricted forward, not of ``Fraunhofer.backward``.
 
     Attributes:
         grid_in: Pupil grid.
         grid_out: Focal grid.
-        plane_in: Plane of the incoming field (default pupil).
-        plane_out: Plane of the returned field (default focal).
+        plane_in: Plane of the incoming field.
+        plane_out: Plane of the returned field.
         window: ``((row0, row1), (col0, col1))`` half-open pupil window, static.
         matmul_precision: ``jax.lax.Precision`` of the matrix products, or None.
         kernel_y: Forward row kernel over the window rows.
         kernel_x: Forward column kernel over the window columns.
+        separable: Declared structure: the transform is a product of row and column
+            kernels.
+        forward: Alias of ``apply``, the restricted forward map.
     """
 
     grid_in: PixelGrid
@@ -290,31 +288,37 @@ class WindowedFraunhofer(eqx.Module):
     matmul_precision: jax.lax.Precision | None = eqx.field(static=True)
     kernel_y: jax.Array
     kernel_x: jax.Array
+    separable = True
 
-    def __init__(self, transform, window):
+    def __init__(self, transform, window=None, dtype=None):
         """Restrict an achromatic ``Fraunhofer`` to a pupil window.
 
         Args:
             transform: The achromatic ``Fraunhofer`` whose grids, planes and matmul
                 precision are taken (its sampling gate has already run).
-            window: ``((row0, row1), (col0, col1))`` half-open pupil window.
+            window: ``((row0, row1), (col0, col1))`` half-open pupil window; ``None`` is
+                the whole grid (cached kernels only).
+            dtype: Real working precision of the kernels (built in float64 on the host);
+                ``None`` is the active float precision.
 
         Raises:
             ValueError: The transform has a reference wavelength, or the window is
                 empty or outside the grid.
         """
-        if transform.kernel is None:
+        if getattr(transform, "reference_wavelength_nm", None) is not None:
             raise ValueError(
                 "a pupil window is for the achromatic transform; drop "
                 "reference_wavelength_nm"
             )
         x = grid_axis(transform.grid_in)
+        n_rows, n_cols = transform.grid_in.shape
+        window = ((0, n_rows), (0, n_cols)) if window is None else window
         rows, cols = (tuple(int(v) for v in axis) for axis in window)
-        for lo, hi in (rows, cols):
-            if not 0 <= lo < hi <= x.shape[0]:
+        for (lo, hi), n in ((rows, n_rows), (cols, n_cols)):
+            if not 0 <= lo < hi <= n:
                 raise ValueError(
-                    f"window {window} is empty or outside the "
-                    f"{x.shape[0]} pupil samples"
+                    f"window {window} is empty or outside the {(n_rows, n_cols)} "
+                    "pupil samples"
                 )
         u = grid_axis(transform.grid_out)
         self.grid_in = transform.grid_in
@@ -323,9 +327,16 @@ class WindowedFraunhofer(eqx.Module):
         self.plane_out = transform.plane_out
         self.window = (rows, cols)
         self.matmul_precision = transform.matmul_precision
-        dtype = transform.kernel.dtype
-        self.kernel_y = jnp.asarray(kernel_fwd(x[rows[0] : rows[1]], u).astype(dtype))
-        self.kernel_x = jnp.asarray(kernel_fwd(x[cols[0] : cols[1]], u).astype(dtype))
+        real = np.dtype(float_dtype() if dtype is None else dtype)
+        complex_dtype = complex_of(real)
+        self.kernel_y = jnp.asarray(
+            kernel_fwd(x[rows[0] : rows[1]], u).astype(complex_dtype)
+        )
+        self.kernel_x = (
+            self.kernel_y
+            if rows == cols and n_rows == n_cols
+            else jnp.asarray(kernel_fwd(x[cols[0] : cols[1]], u).astype(complex_dtype))
+        )
 
     def spectral_breaks_nm(self) -> np.ndarray:
         """Fourier propagation varies smoothly with wavelength.
@@ -335,7 +346,7 @@ class WindowedFraunhofer(eqx.Module):
         """
         return np.empty(0)
 
-    def forward(self, field):
+    def apply(self, field):
         """Propagate ``plane_in`` -> ``plane_out`` summing over the window only.
 
         Args:
@@ -363,16 +374,14 @@ class WindowedFraunhofer(eqx.Module):
             spectrum=field.spectrum,
         )
 
-    def adjoint(self, field):
-        """The weighted adjoint of :meth:`forward`: zero outside the pupil window.
+    forward = apply
 
-        The adjoint of the window sum is the conjugate-kernel sum from the focal
-        grid back onto the window rows and columns, with the focal cell area, and
-        zeros elsewhere on the pupil grid. It is not an inverse: the windowed forward
-        discards what lies outside the window.
+    def adjoint(self, field, template=None):
+        """The weighted adjoint of :meth:`apply`: zero outside the pupil window.
 
         Args:
             field: Field in plane_out on grid_out.
+            template: Unused; the adjoint is direct.
 
         Returns:
             Field in plane_in on grid_in, nonzero only inside the window.
@@ -389,8 +398,8 @@ class WindowedFraunhofer(eqx.Module):
         kx = jnp.conj(like(self.kernel_x, field.data))
         window = du**2 * (ky.T @ field.data @ kx)
         (r0, r1), (c0, c1) = self.window
-        n = self.grid_in.shape[0]
-        data = jnp.pad(window, ((r0, n - r1), (c0, n - c1)))
+        n_rows, n_cols = self.grid_in.shape
+        data = jnp.pad(window, ((r0, n_rows - r1), (c0, n_cols - c1)))
         return Field(
             data=data, grid=self.grid_in, plane=self.plane_in, spectrum=field.spectrum
         )

@@ -40,12 +40,14 @@ class PhaseScreen(AbstractCommandableElement, AbstractChromaticOp, AbstractSurfa
         wavelength_nm: Wavelength in nanometers used to convert the OPD of a
             monochromatic field.
         plane: Plane the screen acts in.
+        pointwise: True: the element multiplies the field by a finite array.
     """
 
     basis: ModeBasis
     grid: PixelGrid
     wavelength_nm: float = eqx.field(static=True)
     plane: PlaneKind = eqx.field(static=True)
+    pointwise = True
 
     def __init__(self, basis, grid, *, wavelength_nm, plane=PlaneKind.PUPIL):
         """Build a phase screen from an OPD mode basis on a grid.
@@ -167,12 +169,14 @@ class SampledPhaseScreen(Element, AbstractChromaticOp):
         plane: The plane the screen acts in (default pupil).
         wavelength_nm: Wavelength for a monochromatic field, or ``None`` while
             unbound.
+        pointwise: True: the element multiplies the field by a finite array.
     """
 
     opd_nm: Array = eqx.field(converter=as_float_leaf)
     grid: PixelGrid
     plane: PlaneKind = eqx.field(static=True, default=PlaneKind.PUPIL)
     wavelength_nm: float | None = eqx.field(static=True, default=None)
+    pointwise = True
 
     def __check_init__(self):
         """Validate that the OPD map matches the grid."""

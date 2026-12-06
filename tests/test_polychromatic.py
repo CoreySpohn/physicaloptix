@@ -33,6 +33,8 @@ from jax.test_util import check_grads
 from optixstuff.grids import Frame, PixelGrid
 
 import physicaloptix.elements.base as base_module
+import physicaloptix.operators as operators
+import physicaloptix.path as path_module
 from physicaloptix.core import ChromaticTable, Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements import (
@@ -102,7 +104,6 @@ def _fold(
     weights=RAW_WEIGHTS,
     pitches_arcsec=None,
     save_names=(),
-    adjoint=False,
 ):
     pupil, focal = _grids(pitches_arcsec, nodes)
     stages = (
@@ -136,7 +137,6 @@ def _fold(
         DIAMETER_M,
         checkpoint=checkpoint,
         save_names=save_names,
-        adjoint=adjoint,
     )
 
 
@@ -311,14 +311,12 @@ def test_a_single_source_may_be_passed_bare():
     )
 
 
-def _loss_fn(checkpoint, save_names=(), adjoint=False):
+def _loss_fn(checkpoint, save_names=()):
     sources = _sources()
     weights = jnp.asarray(np.random.default_rng(1).standard_normal((NFOCAL, NFOCAL)))
 
     def loss(offset, shift, position, flux):
-        model = _with_seams(
-            _fold(checkpoint, save_names=save_names, adjoint=adjoint), offset, shift
-        )
+        model = _with_seams(_fold(checkpoint, save_names=save_names), offset, shift)
         src = (
             eqx.tree_at(
                 lambda s: (s.position_arcsec, s.flux), sources[0], (position, flux)
@@ -394,13 +392,18 @@ def test_saving_named_fields_leaves_value_and_gradient_unchanged():
         )
 
 
-def test_adjoint_fold_leaves_value_and_every_gradient_unchanged():
-    """The adjoint reverse rule is the same function: the value and the gradients with
-    respect to the offset (a phasor leaf), the stop shift (a stage leaf), and the source
-    position and flux (the field entering the path) equal those of the plain fold.
+def test_structured_fold_leaves_value_and_every_gradient_unchanged(monkeypatch):
+    """The structured fold (custom JVP, adjoint transpose) is the same function as the
+    plain sequential fold: the value and the gradients with respect to the offset (a
+    phasor leaf), the stop shift (a stage leaf), and the source position and flux (the
+    field entering the path) agree.
     """
-    plain, adjoint = _loss_fn(False), _loss_fn(False, adjoint=True)
-    reference = plain(*_POINT)
+    adjoint = _loss_fn(False)
+    with monkeypatch.context() as patch:
+        patch.setattr(path_module, "fold", operators.plain_fold)
+        plain = _loss_fn(False)
+        reference = plain(*_POINT)
+        grads_plain = jax.grad(plain, argnums=(0, 1, 2, 3))(*_POINT)
     np.testing.assert_allclose(
         adjoint(*_POINT),
         reference,
@@ -408,7 +411,6 @@ def test_adjoint_fold_leaves_value_and_every_gradient_unchanged():
         atol=0,
     )
     grads_adjoint = jax.grad(adjoint, argnums=(0, 1, 2, 3))(*_POINT)
-    grads_plain = jax.grad(plain, argnums=(0, 1, 2, 3))(*_POINT)
     for g_adjoint, g_plain in zip(grads_adjoint, grads_plain, strict=True):
         scale = jnp.max(jnp.abs(g_plain))
         assert scale > 0.0
@@ -503,20 +505,21 @@ def test_save_names_are_validated():
     )
 
 
-def test_adjoint_fold_is_reverse_mode_only_and_refuses_intermediates():
-    """Forward mode through the custom reverse rule raises instead of returning a wrong
-    tangent, and the fold refuses a tap, a save name, or ``save_names`` on the model.
+def test_structured_fold_supports_forward_mode_and_taps_use_the_plain_fold():
+    """Forward mode through the path rule matches the finite-difference slope of the
+    value, and taps and save names are served by the plain fold.
     """
-    loss = _loss_fn(False, adjoint=True)
-    with pytest.raises(TypeError, match="forward-mode"):
-        jax.jvp(lambda o: loss(o, *_POINT[1:]), (_POINT[0],), (_POINT[0],))
-    model = _fold(adjoint=True, checkpoint=False)
-    with pytest.raises(ValueError, match="taps or save"):
-        model.path.at_wavelength(NODES[0]).propagate(
-            _entrance(), taps=("lyot_stop",), adjoint=True
-        )
-    with pytest.raises(ValueError, match="recomputes nothing"):
-        _fold(adjoint=True, save_names=("science_focal",))
+    loss = _loss_fn(False)
+    offset = _POINT[0]
+    tangent = jnp.asarray(np.random.default_rng(5).standard_normal(offset.shape))
+    _, forward = jax.jvp(lambda o: loss(o, *_POINT[1:]), (offset,), (tangent,))
+    reverse = jax.grad(lambda o: loss(o, *_POINT[1:]))(offset)
+    np.testing.assert_allclose(forward, jnp.vdot(reverse, tangent), rtol=1e-4)
+    model = _fold(checkpoint=False)
+    _, taps = model.path.at_wavelength(NODES[0]).propagate(
+        _entrance(), taps=("lyot_stop",)
+    )
+    assert "lyot_stop" in taps
 
 
 def test_saved_fields_differentiate_on_a_single_node():
@@ -544,8 +547,7 @@ def test_saved_fields_differentiate_on_a_single_node():
     )
 
 
-def test_lyot_shift_is_interpolated_once_per_image(monkeypatch):
-    """The shifted stop is computed once per ``image`` call, not per node and source."""
+def _shift_calls(monkeypatch):
     calls = []
     real = base_module.shift_image
 
@@ -554,32 +556,118 @@ def test_lyot_shift_is_interpolated_once_per_image(monkeypatch):
         return real(*args, **kwargs)
 
     monkeypatch.setattr(base_module, "shift_image", counting)
+    return calls
+
+
+def test_lyot_shift_is_interpolated_once_per_image(monkeypatch):
+    """The shifted stop is interpolated once per image, planned or not, not per node
+    and source."""
+    calls = _shift_calls(monkeypatch)
     model = _with_seams(_fold(), shift=jnp.asarray([0.3, -0.4]))
+    jax.make_jaxpr(lambda m: m.plan().image(_sources()).data)(model)
+    assert len(calls) == 1
+    calls.clear()
     jax.make_jaxpr(lambda m: m.image(_sources()).data)(model)
     assert len(calls) == 1
 
 
 @pytest.mark.float64_only(reason="gradient equality to a few ulp")
-def test_hoisted_shift_matches_per_call_shift(monkeypatch):
-    """The hoisted stop gives the same image and the same gradient in the shift."""
+def test_planned_image_matches_the_plain_path_in_value_and_shift_gradient():
+    """The plan gives the same image and shift gradient as the plain path."""
     probe = jnp.asarray(np.random.default_rng(2).standard_normal((NFOCAL, NFOCAL)))
     shift = jnp.asarray([0.3, -0.4])
 
-    def value_and_grad(shift):
+    def value_and_grad(shift, planned):
         def loss(s):
             model = _with_seams(_fold(), shift=s)
+            model = model.plan() if planned else model
             return jnp.sum(probe * model.image(_sources()).data)
 
         return jax.value_and_grad(loss)(shift)
 
-    hoisted = value_and_grad(shift)
-    monkeypatch.setattr(OpticalPath, "bind_shifts", lambda self: self)
-    per_call = value_and_grad(shift)
-    scale = float(jnp.max(jnp.abs(per_call[1])))
+    planned, plain = value_and_grad(shift, True), value_and_grad(shift, False)
+    scale = float(jnp.max(jnp.abs(plain[1])))
     assert scale > 0.0
     np.testing.assert_allclose(
-        hoisted[0], per_call[0], rtol=0, atol=float(ulps(64, abs(per_call[0])))
+        planned[0], plain[0], rtol=0, atol=float(ulps(256, abs(plain[0])))
     )
     np.testing.assert_allclose(
-        hoisted[1], per_call[1], rtol=0, atol=float(ulps(64, scale))
+        planned[1], plain[1], rtol=0, atol=float(ulps(256, scale))
     )
+
+
+def test_gauss_newton_product_equals_the_plain_fold(monkeypatch):
+    """``linearize`` then ``linear_transpose`` of the render (the Gauss-Newton product)
+    through the structured fold equals the same product through the plain fold.
+    """
+    sources = _sources()
+    vec = jnp.asarray(np.random.default_rng(7).standard_normal((NPUP, NPUP)))
+
+    def product():
+        def render(offset):
+            model = _with_seams(_fold(False), offset, _POINT[1])
+            return model.image(sources[0]).data
+
+        offset = _POINT[0]
+        _, jvp = jax.linearize(render, offset)
+        return jax.linear_transpose(jvp, offset)(jvp(vec))[0]
+
+    got = product()
+    with monkeypatch.context() as patch:
+        patch.setattr(path_module, "fold", operators.plain_fold)
+        want = product()
+    scale = float(jnp.max(jnp.abs(want)))
+    assert scale > 0.0
+    np.testing.assert_allclose(
+        got, want, rtol=0, atol=scale * (1e-10 if jax.config.jax_enable_x64 else 1e-4)
+    )
+
+
+def _fold_derivative_products(offset, shift, tangents):
+    """Higher-order products of the render through whichever fold is installed.
+
+    Returns the batched forward product (vmap of jvp over a batch of drift modes), the
+    second-order product (jvp of jvp), and the gradient of a forward product with
+    respect to the offset and the stop shift (reverse over forward).
+    """
+    sources = _sources()
+
+    def render(o, s):
+        return _with_seams(_fold(False), o, s).image(sources[0]).data
+
+    def forward(o, s, t):
+        return jax.jvp(lambda x: render(x, s), (o,), (t,))[1]
+
+    batched = jax.vmap(lambda t: forward(offset, shift, t))(tangents)
+    second = jax.jvp(
+        lambda o: forward(o, shift, tangents[0]), (offset,), (tangents[1],)
+    )[1]
+
+    def scalar(o, s):
+        return jnp.sum(forward(o, s, tangents[0]) ** 2)
+
+    return batched, second, jax.grad(scalar, argnums=(0, 1))(offset, shift)
+
+
+def test_higher_order_products_equal_the_plain_fold(monkeypatch):
+    """The field-factor build (vmap of jvp over drift modes), jvp of jvp and grad of jvp
+    (Gauss-Newton and design products) through the structured fold equal the plain fold.
+    """
+    offset, shift = _POINT[0], _POINT[1]
+    tangents = jnp.asarray(
+        np.random.default_rng(11).standard_normal((3, *offset.shape))
+    )
+    got = _fold_derivative_products(offset, shift, tangents)
+    with monkeypatch.context() as patch:
+        patch.setattr(path_module, "fold", operators.plain_fold)
+        want = _fold_derivative_products(offset, shift, tangents)
+    tol = 1e-10 if jax.config.jax_enable_x64 else 1e-3
+    for name, g, w in zip(
+        ("vmap_jvp", "jvp_jvp", "grad_jvp_offset", "grad_jvp_shift"),
+        jax.tree.leaves(got),
+        jax.tree.leaves(want),
+        strict=True,
+    ):
+        scale = float(jnp.max(jnp.abs(w)))
+        assert scale > 0.0, name
+        np.testing.assert_allclose(g, w, rtol=0, atol=scale * tol, err_msg=name)

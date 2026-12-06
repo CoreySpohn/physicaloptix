@@ -23,7 +23,7 @@ import jax.numpy as jnp
 import numpy as np
 from optixstuff.grids import Frame, PixelGrid
 
-from physicaloptix.core import Field, PlaneKind, validate_field
+from physicaloptix.core import Field, LinearStage, PlaneKind, validate_field
 
 
 def _cycle(num, den):
@@ -102,7 +102,7 @@ def fft_bwd(h, n):
     return bwd_out[:, None] * bwd_out[None, :] * g[:n, :n]
 
 
-class FullBandFraunhofer(eqx.Module):
+class FullBandFraunhofer(LinearStage):
     """``Fraunhofer`` pupil <-> full-band focal propagation by zero-padded FFT.
 
     Same ``forward`` / ``backward`` contract as ``Fraunhofer`` without a
@@ -205,11 +205,23 @@ class FullBandFraunhofer(eqx.Module):
             spectrum=field.spectrum,
         )
 
-    def adjoint(self, field):
+    def apply(self, field):
+        """The forward map, :meth:`forward`.
+
+        Args:
+            field: Field in plane_in.
+
+        Returns:
+            Field in plane_out.
+        """
+        return self.forward(field)
+
+    def adjoint(self, field, template=None):
         """The weighted adjoint of :meth:`forward`, which is :meth:`backward`.
 
         Args:
             field: Monochromatic field in plane_out on the full-band focal grid.
+            template: Unused; the adjoint is direct.
 
         Returns:
             Field in plane_in on grid_in.

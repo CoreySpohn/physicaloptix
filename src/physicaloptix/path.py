@@ -13,6 +13,8 @@ intermediate fields (which carry their plane tags and grids, so a path
 renderer consumes them directly).
 """
 
+import dataclasses
+
 import equinox as eqx
 import jax
 import jax.ad_checkpoint
@@ -21,8 +23,8 @@ import numpy as np
 from optixstuff.spectral import spectral_breaks
 
 from physicaloptix.core.chromatic import AbstractChromaticOp
-from physicaloptix.elements.base import SampledOptic
-from physicaloptix.operators import apply, fold_adjoint
+from physicaloptix.core.stage import apply
+from physicaloptix.operators import fold
 
 
 def _named(field, name):
@@ -66,9 +68,11 @@ class OpticalPath(eqx.Module):
 
     Attributes:
         stages: Tuple of Stage objects applied in order.
+        prepared: True once ``prepare`` has run (static).
     """
 
     stages: tuple
+    prepared: bool = eqx.field(static=True, default=False)
 
     def __check_init__(self):
         """Reject duplicate names and plane-inconsistent chains at build."""
@@ -113,36 +117,55 @@ class OpticalPath(eqx.Module):
         Returns:
             A new ``OpticalPath`` with the same stage names.
         """
-        return OpticalPath(
+        return dataclasses.replace(
+            self,
             stages=tuple(
                 Stage(stage.name, stage.op.at_wavelength(wavelength_nm))
                 if isinstance(stage.op, AbstractChromaticOp)
                 else stage
                 for stage in self.stages
-            )
+            ),
         )
 
-    def bind_shifts(self):
-        """The path with every shifted ``SampledOptic`` stage's shift applied once.
+    def prepare(self):
+        """The path ready for repeated calls: each stage's ``prepare`` applied once.
 
-        Each ``SampledOptic`` with a ``shift_px`` is replaced by
-        ``SampledOptic.bind_shift()``, so a fold over many wavelength nodes and
-        sources interpolates the stop once instead of once per node and source. The
-        output is unchanged, and the shifted transmission stays differentiable with
-        respect to ``shift_px`` of this path (the bound stage is computed from it).
-        Stages without a shift are kept.
+        A shifted stop is interpolated once instead of at every node and source, and the
+        guards of a plan (``eqx.error_if``: shift bound, support box, mask row plan) run
+        once. The output is unchanged, the shifted transmission stays differentiable in
+        ``shift_px``, and ``propagate`` prepares an unprepared path itself, so only a
+        caller that propagates many times needs to call this.
 
         Returns:
-            A new ``OpticalPath`` with the same stage names.
+            An ``OpticalPath`` with the same stage names and ``prepared`` set.
         """
-        return OpticalPath(
+        if self.prepared:
+            return self
+        return dataclasses.replace(
+            self,
             stages=tuple(
-                Stage(stage.name, stage.op.bind_shift())
-                if isinstance(stage.op, SampledOptic) and stage.op.shift_px is not None
-                else stage
+                Stage(
+                    stage.name, getattr(stage.op, "prepare", lambda op=stage.op: op)()
+                )
                 for stage in self.stages
-            )
+            ),
+            prepared=True,
         )
+
+    def plan(self, domain=None):
+        """The path with the exact rewrites applied, from declared structure.
+
+        See :func:`physicaloptix.plan.plan`.
+
+        Args:
+            domain: A ``PlanDomain``; ``None`` is the default domain (no shift bound).
+
+        Returns:
+            An ``OpticalPath`` with the same stage names.
+        """
+        from physicaloptix.plan import plan
+
+        return plan(self, domain)
 
     def stage(self, name):
         """The op of the stage called ``name``.
@@ -171,7 +194,7 @@ class OpticalPath(eqx.Module):
             f"no stage named {name!r}; stages are {[s.name for s in self.stages]}"
         )
 
-    def propagate(self, field, *, taps=(), save=(), adjoint=False):
+    def propagate(self, field, *, taps=(), save=()):
         """Fold the field through every stage.
 
         Args:
@@ -180,28 +203,28 @@ class OpticalPath(eqx.Module):
             save: Static tuple of stage names whose output fields are tagged
                 with ``jax.ad_checkpoint.checkpoint_name`` (the stage name), for a
                 rematerialization policy that saves only those fields.
-            adjoint: Fold with the adjoint reverse rule (``operators.fold_adjoint``):
-                the same value, and reverse mode costs one forward plus one adjoint
-                pass with no recomputation. Reverse mode only; incompatible with
-                ``taps`` and ``save``, which need the intermediate fields.
 
         Returns:
             ``(field, tapped)``: the output field and a dict mapping each
             tapped stage name to the field just after that stage (empty when
             ``taps`` is empty).
+
+        Without ``taps`` and ``save`` the fold is ``operators.fold``: gradients and
+        Gauss-Newton products use the stage adjoints. With either, the stages are
+        applied in turn (the intermediate fields are needed) and ordinary autodiff
+        differentiates them.
         """
+        path = self.prepare()
         names = {stage.name for stage in self.stages}
         unknown = [t for t in taps if t not in names]
         if unknown:
             raise ValueError(
                 f"unknown tap name(s) {unknown}; stages are {sorted(names)}"
             )
-        if adjoint:
-            if taps or save:
-                raise ValueError("adjoint=True does not support taps or save")
-            return fold_adjoint(self, field), {}
+        if not taps and not save:
+            return fold(path, field), {}
         tapped = {}
-        for stage in self.stages:
+        for stage in path.stages:
             field = apply(stage.op, field)
             if stage.name in save:
                 field = _named(field, stage.name)
