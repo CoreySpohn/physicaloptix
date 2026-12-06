@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.precision import like
+from jax.custom_derivatives import SymbolicZero
 from jaxtyping import Array
 from optixstuff.grids import PixelGrid
 
@@ -105,6 +106,49 @@ def _varying_rows(transmission):
     return np.flatnonzero(np.any(values != values[:, :1], axis=1))
 
 
+def _pruned_core(g, mask, rows):
+    """``B[M F g]`` on the full band with the x passes only on the rows listed."""
+    n = g.shape[-1]
+    n_full = mask.shape[-1]
+    tall = jnp.fft.fft(g, n=n_full, axis=0)
+    z = mask[:, :1] * tall
+    if rows.shape[0]:
+        x_pass = jnp.fft.fft(tall[rows], n=n_full, axis=1)
+        x_pass = jnp.fft.ifft(x_pass * mask[rows], axis=1)[:, :n]
+        z = z.at[rows].set(x_pass, unique_indices=True, indices_are_sorted=True)
+    return jnp.fft.ifft(z, axis=0)[:n]
+
+
+@jax.custom_jvp
+def _pruned_apply(g, mask, rows):
+    """The pruned operator, exact to differentiate with respect to ``mask``.
+
+    The primal is the pruned form. The operator is linear in ``g`` and in ``mask``,
+    so the tangent is the pruned form on the ``g`` tangent plus the unpruned form
+    (every row, no constant-row shortcut) on the ``mask`` tangent. The shortcut
+    reads only the first column of a constant row, so differentiating through it
+    would drop the other entries of those rows. The unpruned term is built only
+    when the mask is a differentiated input.
+    """
+    return _pruned_core(g, mask, rows)
+
+
+def _pruned_apply_jvp(primals, tangents):
+    g, mask, rows = primals
+    dg, dmask, _ = tangents
+    out = _pruned_core(g, mask, rows)
+    tangent = jnp.zeros_like(out)
+    if not isinstance(dg, SymbolicZero):
+        tangent = tangent + _pruned_core(dg, mask, rows)
+    if not isinstance(dmask, SymbolicZero):
+        dense = jnp.arange(mask.shape[-1], dtype=rows.dtype)
+        tangent = tangent + _pruned_core(g, dmask, dense)
+    return out, tangent
+
+
+_pruned_apply.defjvp(_pruned_apply_jvp, symbolic_zeros=True)
+
+
 class FocalPlaneMask(eqx.Module):
     """Pupil -> focal-plane mask -> Lyot pupil, in the Babinet form.
 
@@ -155,8 +199,8 @@ class FocalPlaneMask(eqx.Module):
         scales those rows, and runs the x FFT, mask and inverse FFT only on the rows
         that vary. The result equals the Babinet form to round-off and ``mask_plane``
         is unchanged. A traced transmission (a mask built inside ``jit``) or a
-        non-FFT transform keeps the Babinet form. The pruned form is not
-        differentiable with respect to the transmission.
+        non-FFT transform keeps the Babinet form. Differentiating with
+        respect to the transmission is exact: the tangent uses the unpruned form.
 
         Args:
             transform: The Fraunhofer (MFT) or FullBandFraunhofer (FFT) pair.
@@ -267,14 +311,7 @@ class FocalPlaneMask(eqx.Module):
         pre = jnp.asarray(ramps(n, n_full)[0], dtype=field.data.dtype)
         g = field.data * pre[:, None] * pre[None, :]
         mask = like(self.transmission, field.data)
-        rows = self.row_plan
-        tall = jnp.fft.fft(g, n=n_full, axis=0)
-        z = mask[:, :1] * tall
-        if rows.shape[0]:
-            x_pass = jnp.fft.fft(tall[rows], n=n_full, axis=1)
-            x_pass = jnp.fft.ifft(x_pass * mask[rows], axis=1)[:, :n]
-            z = z.at[rows].set(x_pass, unique_indices=True, indices_are_sorted=True)
-        out = jnp.fft.ifft(z, axis=0)[:n]
+        out = _pruned_apply(g, mask, self.row_plan)
         return Field(
             data=jnp.conj(pre)[:, None] * jnp.conj(pre)[None, :] * out,
             grid=field.grid,
