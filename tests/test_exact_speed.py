@@ -23,7 +23,7 @@ from physicaloptix.elements import (
     select_mask_transform,
 )
 from physicaloptix.sources import PointSource
-from physicaloptix.transforms import Fraunhofer
+from physicaloptix.transforms import Fraunhofer, fullband
 
 ADJOINT_TOL = 1e-11 if jax.config.jax_enable_x64 else 1e-5
 needs_x64 = pytest.mark.skipif(
@@ -303,3 +303,22 @@ class TestPhasorChain:
         bound = optic.bind_shift()
         assert bound.shift_px is None
         np.testing.assert_array_equal(bound(field).data, optic(field).data)
+
+
+@pytest.mark.parametrize(("n", "n_full"), [(16, 32), (255, 1020), (1024, 2048)])
+def test_ramps_cancel_to_roundoff(n, n_full):
+    """The forward and backward ramps cancel to a constant at every index.
+
+    ``post[k] bwd_in[k]`` and ``pre[j] bwd_out[j]`` are the exact constants
+    ``exp(-+2j pi c_n c_full / N)``; the direct full-band form relies on that. Phase
+    arguments reduced in integer arithmetic keep the residual at a few ulp however
+    large the index product ``(k - c_full)(j - c_n)`` grows.
+    """
+    pre, post, bwd_in, bwd_out = fullband._ramps(n, n_full)
+    c_n, c_full = (n - 1) / 2, (n_full - 1) / 2
+    for ramp in (pre, post, bwd_in, bwd_out):
+        np.testing.assert_allclose(np.abs(ramp), 1.0, rtol=0, atol=4e-16)
+    const_post = np.exp(-2j * np.pi * ((c_n * c_full) % n_full) / n_full)
+    const_pre = np.exp(2j * np.pi * ((c_n * c_full) % n_full) / n_full)
+    np.testing.assert_allclose(post * bwd_in, const_post, rtol=0, atol=2e-15)
+    np.testing.assert_allclose(pre * bwd_out, const_pre, rtol=0, atol=2e-15)

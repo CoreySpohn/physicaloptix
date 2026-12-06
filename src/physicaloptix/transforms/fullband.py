@@ -26,17 +26,30 @@ from optixstuff.grids import Frame, PixelGrid
 from physicaloptix.core import Field, PlaneKind, validate_field
 
 
+def _cycle(num, den):
+    """``exp(2j pi num / den)`` with the integer ``num`` reduced modulo ``den`` first.
+
+    The phase argument stays below one turn, so the rounding of the product with
+    ``2 pi`` does not grow with the sample index.
+    """
+    return np.exp(2j * np.pi * ((num % den) / den))
+
+
 def _ramps(n, n_full):
-    """The three unit-modulus phase vectors of the forward and backward maps."""
-    j = np.arange(n)
-    k = np.arange(n_full)
-    c_n = (n - 1) / 2
-    c_full = (n_full - 1) / 2
-    pre = np.exp(2j * np.pi * c_full * j / n_full)
-    post = np.exp(-2j * np.pi * c_n * (c_full - k) / n_full)
-    bwd_in = np.exp(-2j * np.pi * c_n * k / n_full)
-    bwd_out = np.exp(2j * np.pi * c_n * c_full / n_full) * np.exp(
-        -2j * np.pi * c_full * j / n_full
+    """The three unit-modulus phase vectors of the forward and backward maps.
+
+    ``2 c_n = n - 1`` and ``2 c_full = n_full - 1`` are integers, so every phase
+    is an exact integer fraction of a turn that is reduced in integer arithmetic.
+    """
+    j = np.arange(n, dtype=np.int64)
+    k = np.arange(n_full, dtype=np.int64)
+    twice_n = n - 1
+    twice_full = n_full - 1
+    pre = _cycle(twice_full * j, 2 * n_full)
+    post = _cycle(-twice_n * (twice_full - 2 * k), 4 * n_full)
+    bwd_in = _cycle(-twice_n * k, 2 * n_full)
+    bwd_out = _cycle(twice_n * twice_full, 4 * n_full) * _cycle(
+        -twice_full * j, 2 * n_full
     )
     return pre, post, bwd_in, bwd_out
 
