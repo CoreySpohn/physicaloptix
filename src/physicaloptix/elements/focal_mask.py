@@ -18,6 +18,7 @@ from jaxtyping import Array
 from optixstuff.grids import PixelGrid
 
 from physicaloptix.core import Field, LinearStage, PlaneKind, validate_field
+from physicaloptix.elements.base import any_by_rows
 from physicaloptix.transforms import Fraunhofer, FullBandFraunhofer
 from physicaloptix.transforms.fullband import ramps
 
@@ -257,19 +258,23 @@ class FocalPlaneMask(LinearStage):
         x the error is raised by ``eqx.error_if`` at run time.
 
         Returns:
-            The mask, its transmission threaded through the check.
+            The mask, its row plan threaded through the check (a small index vector, so
+            no per-node copy of the transmission is made).
         """
         if self.row_plan is None:
             return self
         rows = jnp.zeros(self.transmission.shape[0], bool).at[self.row_plan].set(True)
-        varying = jnp.any(self.transmission != self.transmission[:, :1], axis=1)
-        transmission = eqx.error_if(
+        outside = any_by_rows(
+            lambda idx, t: jnp.any(t != t[:, :1], axis=1) & ~rows[idx],
             self.transmission,
-            jnp.any(varying & ~rows),
-            "a mask row outside the row plan varies along x (the transmission "
-            "changed after planning); plan again",
         )
-        return eqx.tree_at(lambda m: m.transmission, self, transmission)
+        row_plan = eqx.error_if(
+            self.row_plan,
+            outside,
+            "a mask row outside the row plan varies along x (the transmission "
+            "changed after planning); plan again with this stage declared free",
+        )
+        return eqx.tree_at(lambda m: m.row_plan, self, row_plan)
 
     def _direct(self, field):
         """``B[M F E]`` on the full band, with the x passes only on varying rows."""

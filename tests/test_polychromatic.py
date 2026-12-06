@@ -33,17 +33,19 @@ from jax.test_util import check_grads
 from optixstuff.grids import Frame, PixelGrid
 
 import physicaloptix.elements.base as base_module
-import physicaloptix.operators as operators
-import physicaloptix.path as path_module
 from physicaloptix.core import ChromaticTable, Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements import (
+    FocalPlaneMask,
     ModeBasis,
     PhaseScreen,
     SampledOptic,
     SampledPhaseScreen,
+    mask_window,
+    select_mask_transform,
 )
 from physicaloptix.path import OpticalPath, Stage
+from physicaloptix.plan import PlanDomain
 from physicaloptix.polychromatic import PolychromaticPath
 from physicaloptix.sources import PointSource
 from physicaloptix.transforms import Fraunhofer
@@ -53,6 +55,7 @@ NODES = (1800.0, 2400.0)
 RAW_WEIGHTS = (1.0, 3.0)
 DIAMETER_M = 6.5
 NFOCAL = 24
+X64 = jax.config.jax_enable_x64
 
 
 def _grids(pitches_arcsec=None, nodes=NODES):
@@ -392,38 +395,6 @@ def test_saving_named_fields_leaves_value_and_gradient_unchanged():
         )
 
 
-def test_structured_fold_leaves_value_and_every_gradient_unchanged(monkeypatch):
-    """The structured fold (custom JVP, adjoint transpose) is the same function as the
-    plain sequential fold: the value and the gradients with respect to the offset (a
-    phasor leaf), the stop shift (a stage leaf), and the source position and flux (the
-    field entering the path) agree.
-    """
-    adjoint = _loss_fn(False)
-    with monkeypatch.context() as patch:
-        patch.setattr(path_module, "fold", operators.plain_fold)
-        plain = _loss_fn(False)
-        reference = plain(*_POINT)
-        grads_plain = jax.grad(plain, argnums=(0, 1, 2, 3))(*_POINT)
-    np.testing.assert_allclose(
-        adjoint(*_POINT),
-        reference,
-        rtol=(2 * NPUP + 2 * int(np.ceil(np.log2(NFOCAL)))) * eps(reference.dtype),
-        atol=0,
-    )
-    grads_adjoint = jax.grad(adjoint, argnums=(0, 1, 2, 3))(*_POINT)
-    for g_adjoint, g_plain in zip(grads_adjoint, grads_plain, strict=True):
-        scale = jnp.max(jnp.abs(g_plain))
-        assert scale > 0.0
-        np.testing.assert_allclose(
-            g_adjoint,
-            g_plain,
-            rtol=0,
-            atol=float(
-                ulps(2 * (NPUP + NFOCAL) + 2 * int(np.ceil(np.log2(NFOCAL))), scale)
-            ),
-        )
-
-
 def test_shared_leaf_gradient_is_the_sum_of_per_node_gradients():
     """The two-node gradient of the shared offset and shift equals the
     unit-weight-normalized sum of the one-node gradients.
@@ -505,16 +476,19 @@ def test_save_names_are_validated():
     )
 
 
-def test_structured_fold_supports_forward_mode_and_taps_use_the_plain_fold():
-    """Forward mode through the path rule matches the finite-difference slope of the
-    value, and taps and save names are served by the plain fold.
+def test_forward_mode_agrees_with_reverse_mode_and_taps_are_recorded():
+    """The directional derivative of the render equals the inner product of its gradient
+    with the direction (forward against reverse, to the lane tolerance), and a tapped
+    stage is recorded.
     """
     loss = _loss_fn(False)
     offset = _POINT[0]
     tangent = jnp.asarray(np.random.default_rng(5).standard_normal(offset.shape))
     _, forward = jax.jvp(lambda o: loss(o, *_POINT[1:]), (offset,), (tangent,))
     reverse = jax.grad(lambda o: loss(o, *_POINT[1:]))(offset)
-    np.testing.assert_allclose(forward, jnp.vdot(reverse, tangent), rtol=1e-4)
+    np.testing.assert_allclose(
+        forward, jnp.vdot(reverse, tangent), rtol=1e-10 if X64 else 1e-3
+    )
     model = _fold(checkpoint=False)
     _, taps = model.path.at_wavelength(NODES[0]).propagate(
         _entrance(), taps=("lyot_stop",)
@@ -596,44 +570,63 @@ def test_planned_image_matches_the_plain_path_in_value_and_shift_gradient():
     )
 
 
-def test_gauss_newton_product_equals_the_plain_fold(monkeypatch):
-    """``linearize`` then ``linear_transpose`` of the render (the Gauss-Newton product)
-    through the structured fold equals the same product through the plain fold.
+MASK_ROWS = (NPUP // 2 - 3, NPUP // 2 + 3)
+
+
+def _masked(planned, checkpoint=True, save_names=(), free=(), nodes=NODES):
+    """The toy path with a per-node full-band focal mask in front of the shifted stop.
+
+    Most mask rows are constant along x and a few central ones vary, so the plan prunes
+    rows; ``planned`` applies ``plan`` with a shift bound of 2 samples and the stages
+    named in ``free``.
     """
-    sources = _sources()
-    vec = jnp.asarray(np.random.default_rng(7).standard_normal((NPUP, NPUP)))
+    pupil, _ = _grids(nodes=nodes)
+    frame = Frame(nodes[0], DIAMETER_M, "circumscribed")
+    transform = select_mask_transform(
+        pupil, mask_window(pupil, 2, frame=frame), 2, "fft"
+    )
+    n = 2 * NPUP
+    rng = np.random.default_rng(21)
 
-    def product():
-        def render(offset):
-            model = _with_seams(_fold(False), offset, _POINT[1])
-            return model.image(sources[0]).data
+    def mask(k):
+        values = np.ones((n, n)) * rng.uniform(0.5, 1.0, size=(n, 1))
+        values[n // 2 - 3 : n // 2 + 3] = rng.uniform(0.2, 1.0, size=(6, n))
+        return FocalPlaneMask(transform, jnp.asarray(values))
 
-        offset = _POINT[0]
-        _, jvp = jax.linearize(render, offset)
-        return jax.linear_transpose(jvp, offset)(jvp(vec))[0]
+    model = _fold(checkpoint, nodes, (1.0,) * len(nodes))
+    stages = list(model.path.stages)
+    stages.insert(
+        3, Stage("focal_mask", ChromaticTable(tuple(mask(k) for k in nodes), nodes))
+    )
+    model = replace(
+        model, path=OpticalPath(tuple(stages)), save_names=tuple(save_names)
+    )
+    if planned:
+        model = model.plan(PlanDomain(shift_bound_px=2.0, free=free))
+    return model
 
-    got = product()
-    with monkeypatch.context() as patch:
-        patch.setattr(path_module, "fold", operators.plain_fold)
-        want = product()
-    scale = float(jnp.max(jnp.abs(want)))
-    assert scale > 0.0
-    np.testing.assert_allclose(
-        got, want, rtol=0, atol=scale * (1e-10 if jax.config.jax_enable_x64 else 1e-4)
+
+def _set_masks(model, masks):
+    return eqx.tree_at(
+        lambda m: tuple(op.transmission for op in m.path.stage("focal_mask").ops),
+        model,
+        tuple(masks),
     )
 
 
-def _fold_derivative_products(offset, shift, tangents):
-    """Higher-order products of the render through whichever fold is installed.
+def _masks(model):
+    return tuple(op.transmission for op in model.path.stage("focal_mask").ops)
 
-    Returns the batched forward product (vmap of jvp over a batch of drift modes), the
-    second-order product (jvp of jvp), and the gradient of a forward product with
-    respect to the offset and the stop shift (reverse over forward).
-    """
-    sources = _sources()
+
+def _products(make, offset, shift, tangents):
+    """Derivative products of the render of the model ``make()``: the batched forward
+    product (vmap of jvp over drift modes), jvp of jvp, grad of jvp (offset and stop
+    shift), vmap of grad over states, and the Gauss-Newton product (linearize, then
+    linear_transpose)."""
+    source = _sources()[0]
 
     def render(o, s):
-        return _with_seams(_fold(False), o, s).image(sources[0]).data
+        return _with_seams(make(), o, s).image(source).data
 
     def forward(o, s, t):
         return jax.jvp(lambda x: render(x, s), (o,), (t,))[1]
@@ -646,28 +639,176 @@ def _fold_derivative_products(offset, shift, tangents):
     def scalar(o, s):
         return jnp.sum(forward(o, s, tangents[0]) ** 2)
 
-    return batched, second, jax.grad(scalar, argnums=(0, 1))(offset, shift)
+    design = jax.grad(scalar, argnums=(0, 1))(offset, shift)
+    states = jax.vmap(jax.grad(lambda o: jnp.sum(render(o, shift) ** 2)))(
+        offset + 0.1 * tangents
+    )
+    _, lin = jax.linearize(lambda o: render(o, shift), offset)
+    gauss_newton = jax.linear_transpose(lin, offset)(lin(tangents[2]))[0]
+    return batched, second, design, states, gauss_newton
 
 
-def test_higher_order_products_equal_the_plain_fold(monkeypatch):
-    """The field-factor build (vmap of jvp over drift modes), jvp of jvp and grad of jvp
-    (Gauss-Newton and design products) through the structured fold equal the plain fold.
+@pytest.mark.medium
+@pytest.mark.parametrize(
+    "save_names", [(), ("focal_mask", "science_focal")], ids=["recompute", "save_names"]
+)
+def test_planned_masked_path_derivative_products_equal_the_unplanned_definition(
+    save_names,
+):
+    """The planned model with the focal mask (pruned rows, windowed transform),
+    checkpoint on, with and without ``save_names``, has the same derivative products as
+    the unplanned checkpoint-off definition: vmap of jvp over modes, jvp of jvp, grad of
+    jvp, vmap of grad over states and the Gauss-Newton product. This is what the pruned
+    mask's custom JVP, ``jax.checkpoint`` with named saves and the guards must compose
+    to.
     """
     offset, shift = _POINT[0], _POINT[1]
     tangents = jnp.asarray(
         np.random.default_rng(11).standard_normal((3, *offset.shape))
     )
-    got = _fold_derivative_products(offset, shift, tangents)
-    with monkeypatch.context() as patch:
-        patch.setattr(path_module, "fold", operators.plain_fold)
-        want = _fold_derivative_products(offset, shift, tangents)
-    tol = 1e-10 if jax.config.jax_enable_x64 else 1e-3
+    got = _products(lambda: _masked(True, True, save_names), offset, shift, tangents)
+    want = _products(lambda: _masked(False, False), offset, shift, tangents)
+    tol = 1e-10 if X64 else 1e-3
+    names = (
+        "vmap_jvp",
+        "jvp_jvp",
+        "grad_jvp_offset",
+        "grad_jvp_shift",
+        "vmap_grad",
+        "gauss_newton",
+    )
     for name, g, w in zip(
-        ("vmap_jvp", "jvp_jvp", "grad_jvp_offset", "grad_jvp_shift"),
-        jax.tree.leaves(got),
-        jax.tree.leaves(want),
-        strict=True,
+        names, jax.tree.leaves(got), jax.tree.leaves(want), strict=True
     ):
         scale = float(jnp.max(jnp.abs(w)))
         assert scale > 0.0, name
         np.testing.assert_allclose(g, w, rtol=0, atol=scale * tol, err_msg=name)
+
+
+def test_planned_guards_keep_compiled_temp_memory_flat_in_the_node_count():
+    """The planner's run-time guards make no per-node copy of a mask or stop
+    transmission: compiled forward and gradient temp memory of the planned masked model
+    (checkpoint on, nothing saved) is flat from 2 to 4 nodes (the guards were once
+    threaded through the transmission, which kept one copy per node alive).
+    """
+    probe = jax.jit(lambda x: x + 1.0).lower(jnp.ones(2)).compile()
+    if probe.memory_analysis() is None:
+        pytest.skip("this backend's compiled executables give no memory_analysis")
+
+    def temps(n_nodes):
+        nodes = tuple(1800.0 + 100.0 * i for i in range(n_nodes))
+        model = _masked(True, nodes=nodes)
+        sources = _sources((1.0,) * n_nodes)
+
+        def loss(o):
+            return jnp.sum(_with_seams(model, o).image(sources).data ** 2)
+
+        return (
+            _temp_bytes(lambda m: m.image(sources).data, model),
+            _temp_bytes(jax.grad(loss), jnp.zeros((NPUP, NPUP))),
+        )
+
+    few, many = temps(2), temps(4)
+    assert many[0] <= 1.1 * few[0]
+    assert many[1] <= 1.1 * few[1]
+
+
+def _fit_loss(model_planned, model_plain, leaf):
+    """Value and gradient of one loss in a free leaf, planned and unplanned."""
+    probe = jnp.asarray(np.random.default_rng(2).standard_normal((NFOCAL, NFOCAL)))
+
+    def loss(model, value):
+        model = (
+            _set_masks(model, value)
+            if leaf == "mask"
+            else eqx.tree_at(
+                lambda m: m.path.stage("lyot_stop").transmission, model, value
+            )
+        )
+        return jnp.sum(probe * model.image(_sources()).data)
+
+    return (
+        jax.value_and_grad(lambda v: loss(model_planned, v)),
+        jax.value_and_grad(lambda v: loss(model_plain, v)),
+    )
+
+
+def test_a_mask_declared_free_can_be_fitted_for_two_steps():
+    """With the mask declared free the plan keeps its Babinet form: two gradient steps
+    that vary every row (so every constant row varies along x) raise no guard error, and
+    the gradient at each step equals the unplanned one. Undeclared, the same first step
+    raises and names the remedy.
+    """
+    plain = _masked(False)
+    free = _masked(True, free=("focal_mask",))
+    declared = _masked(True)
+    assert all(op.row_plan is None for op in free.path.stage("focal_mask").ops)
+    assert all(op.row_plan is not None for op in declared.path.stage("focal_mask").ops)
+    vg_free, vg_plain = _fit_loss(free, plain, "mask")
+    rng = np.random.default_rng(31)
+    value = _masks(plain)
+    for _ in range(2):
+        got, want = vg_free(value), vg_plain(value)
+        np.testing.assert_allclose(got[0], want[0], rtol=1e-10 if X64 else 1e-4, atol=0)
+        for g, w in zip(got[1], want[1], strict=True):
+            scale = float(jnp.max(jnp.abs(w)))
+            assert scale > 0.0
+            np.testing.assert_allclose(
+                g, w, rtol=0, atol=scale * (1e-9 if X64 else 1e-3)
+            )
+        value = tuple(
+            v - 0.05 * g / jnp.max(jnp.abs(g)) * (1 + 0.1 * rng.random(g.shape))
+            for v, g in zip(value, want[1], strict=True)
+        )
+    vg_declared, _ = _fit_loss(declared, plain, "mask")
+    with pytest.raises(RuntimeError, match="declared free"):
+        vg_declared(value)
+
+
+def test_a_stop_declared_free_can_be_fitted_and_an_undeclared_one_refuses():
+    """A stop declared free is not windowed or frozen: its transmission differentiates
+    to the unplanned gradient, also after a step that fills the whole stop. An
+    undeclared stop refuses under differentiation and the message names the remedy.
+    """
+    plain = _masked(False)
+    free = _masked(True, free=("lyot_stop",))
+    declared = _masked(True)
+    assert free.path.stage("lyot_stop").box is None
+    assert declared.path.stage("lyot_stop").box is not None
+    stop = plain.path.stage("lyot_stop").transmission
+    vg_free, vg_plain = _fit_loss(free, plain, "stop")
+    for value in (stop, stop + 0.2):
+        got, want = vg_free(value), vg_plain(value)
+        np.testing.assert_allclose(got[0], want[0], rtol=1e-10 if X64 else 1e-4, atol=0)
+        scale = float(jnp.max(jnp.abs(want[1])))
+        assert scale > 0.0
+        np.testing.assert_allclose(
+            got[1], want[1], rtol=0, atol=scale * (1e-9 if X64 else 1e-3)
+        )
+    vg_declared, _ = _fit_loss(declared, plain, "stop")
+    with pytest.raises(Exception, match="declared free"):
+        vg_declared(stop)
+
+
+def test_planning_under_a_trace_falls_back_to_the_unplanned_path():
+    """Planning inside a traced function sees no concrete structure, so it falls back to
+    the unplanned stages and gives the unplanned image (plan outside ``jit`` to keep the
+    rewrites).
+    """
+    model = _masked(False)
+    sources = _sources()
+    want = model.image(sources).data
+    got = jax.jit(lambda m: m.plan(PlanDomain(shift_bound_px=2.0)).image(sources).data)(
+        model
+    )
+    scale = float(jnp.max(jnp.abs(want)))
+    np.testing.assert_allclose(got, want, rtol=0, atol=scale * (1e-12 if X64 else 1e-5))
+    assert (
+        all(op.row_plan is None for op in model.plan().path.stage("focal_mask").ops)
+        is False
+    )
+
+
+def test_free_names_must_be_stages_of_the_path():
+    with pytest.raises(ValueError, match="unknown stage"):
+        _masked(False).plan(PlanDomain(free=("no_such_stage",)))

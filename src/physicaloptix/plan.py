@@ -6,20 +6,22 @@ every call, a science sum over the whole pupil. ``plan`` returns a plain
 of a stage, set from structure the stages declare (``core/stage.py``):
 
 - ``prune_mask_rows``: ``FocalPlaneMask.varying_rows`` (rows constant along x) sets the
-  mask's ``row_plan``.
+  mask's ``row_plan``, unless the mask is declared free (``PlanDomain.free``).
 - ``cache_kernels``: an achromatic ``Fraunhofer`` is separable with one fixed kernel
   pair, so it becomes a ``WindowedFraunhofer`` on the whole pupil.
 - ``window_mft``: ``SampledOptic.support_box`` and ``pointwise`` (the field is zero
   outside the product of the stops in front of the MFT) narrow that window, and the
-  stops record the box and the shift bound the window rests on.
+  stops record the box and the shift bound the window rests on. A stop declared free
+  is left out of the walk.
 
 Each rewrite is a function in ``REWRITES``; a generated test checks every entry against
 the unplanned stage. What a plan freezes is guarded when the path is prepared
 (``eqx.error_if``, so also inside ``jit`` and ``grad``): the stop support box, the
 shift bound and the mask row plan. Leaves of frozen structure either differentiate
-exactly (the mask transmission, the stop shift) or refuse (the stop
-transmission). Shift hoisting is not a rewrite: ``OpticalPath.prepare``
-interpolates a shifted stop once for every path.
+exactly (the mask transmission, the stop shift) or refuse (the transmission of a
+stop that fixed a window; declare it free in ``PlanDomain`` to fit it). Shift
+hoisting is not a rewrite: ``OpticalPath.prepare`` interpolates a shifted stop once
+for every path.
 """
 
 import dataclasses
@@ -44,9 +46,14 @@ class PlanDomain:
     Attributes:
         shift_bound_px: Largest shift, in pupil samples along each axis, a shifted
             sampled stop will take. Without it a shifted stop is not windowed.
+        free: Names of the stages whose structure leaves will be fitted (a mask or stop
+            transmission). A free mask keeps its Babinet form (no row plan) and a free
+            stop stays out of the window, so both give the unplanned value and gradient
+            for any value of the leaf. The caller declares it, as for the shift bound.
     """
 
     shift_bound_px: float | None = None
+    free: tuple[str, ...] = ()
 
 
 def _ops(op):
@@ -85,12 +92,13 @@ def _check_shift(optic, bound):
         raise ValueError(f"stop shift {shift} exceeds shift_bound_px {bound}")
 
 
-def _support(stages, i, bound):
+def _support(stages, i, bound, free=()):
     """The pupil window outside which the field in front of ``stages[i]`` is zero.
 
     Walking back over pointwise stages, the intersection of the boxes of the sampled
     optics, a shifted one grown by ``ceil(bound)``. A shifted stop without a bound (or
-    beyond bilinear interpolation) is left out, which only widens the window. Returns
+    beyond bilinear interpolation) and a stop named in ``free`` are left out, which only
+    widens the window. Returns
     ``(window, stops)`` with ``stops`` the ``(stage index, box)`` pairs the window rests
     on, or ``None`` when a box is unknown (a traced stop) or the window is empty.
     """
@@ -102,8 +110,10 @@ def _support(stages, i, bound):
         if not getattr(optics[0], "pointwise", False):
             break
         shifted = _shifted(optics[0])
-        if not isinstance(optics[0], SampledOptic) or (
-            shifted and (bound is None or optics[0].shift_order != 1)
+        if (
+            not isinstance(optics[0], SampledOptic)
+            or stages[k].name in free
+            or (shifted and (bound is None or optics[0].shift_order != 1))
         ):
             continue
         boxes = [o.support_box() for o in optics]
@@ -152,7 +162,12 @@ def prune_mask_rows(stages, domain):
             op.transform, op.transmission, op.plane_in, op.plane_out, row_plan=rows
         )
 
-    return _map(stages, prune)
+    return [
+        stage
+        if stage.name in domain.free
+        else Stage(stage.name, _each(stage.op, prune))
+        for stage in stages
+    ]
 
 
 @_rewrite
@@ -197,7 +212,7 @@ def window_mft(stages, domain):
     for i, stage in enumerate(stages):
         if not isinstance(_ops(stage.op)[0], WindowedFraunhofer):
             continue
-        found = _support(out, i, bound)
+        found = _support(out, i, bound, domain.free)
         if found is None:
             continue
         window, stops = found
@@ -231,9 +246,18 @@ def plan(path, domain=None):
         An ``OpticalPath`` with the same stage names, rewritten.
 
     Raises:
-        ValueError: A concrete stop shift exceeds the domain's shift bound.
+        ValueError: A concrete stop shift exceeds the domain's shift bound, or the
+            domain names a free stage the path does not have.
     """
     domain = PlanDomain() if domain is None else domain
+    unknown = [
+        name for name in domain.free if name not in {s.name for s in path.stages}
+    ]
+    if unknown:
+        raise ValueError(
+            f"PlanDomain.free names unknown stage(s) {unknown}; stages are "
+            f"{[s.name for s in path.stages]}"
+        )
     stages = list(path.stages)
     for rewrite in REWRITES.values():
         stages = rewrite(stages, domain)

@@ -24,7 +24,6 @@ from optixstuff.spectral import spectral_breaks
 
 from physicaloptix.core.chromatic import AbstractChromaticOp
 from physicaloptix.core.stage import apply
-from physicaloptix.operators import fold
 
 
 def _named(field, name):
@@ -209,10 +208,7 @@ class OpticalPath(eqx.Module):
             tapped stage name to the field just after that stage (empty when
             ``taps`` is empty).
 
-        Without ``taps`` and ``save`` the fold is ``operators.fold``: gradients and
-        Gauss-Newton products use the stage adjoints. With either, the stages are
-        applied in turn (the intermediate fields are needed) and ordinary autodiff
-        differentiates them.
+        The stages are applied in turn and ordinary autodiff differentiates them.
         """
         path = self.prepare()
         names = {stage.name for stage in self.stages}
@@ -221,8 +217,6 @@ class OpticalPath(eqx.Module):
             raise ValueError(
                 f"unknown tap name(s) {unknown}; stages are {sorted(names)}"
             )
-        if not taps and not save:
-            return fold(path, field), {}
         tapped = {}
         for stage in path.stages:
             field = apply(stage.op, field)

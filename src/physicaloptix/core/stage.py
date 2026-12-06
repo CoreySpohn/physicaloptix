@@ -14,6 +14,10 @@ phase screen, a shifted stop) and what is done to the output (``|E|^2``). A
   form is cheaper (transforms, masks, sampled optics), and each override is dot-tested;
 - declared structure the planner reads: ``pointwise``, ``support_box``, ``varying_rows``
   and ``separable``.
+
+The adjoints are a tested contract for callers that need ``J^H r`` directly (matrix-free
+control, range finding). The path's own derivatives come from ordinary autodiff of the
+forward maps.
 """
 
 from typing import ClassVar
@@ -24,7 +28,7 @@ import jax.numpy as jnp
 
 from physicaloptix.core.field import Field
 
-__all__ = ["LinearStage", "adjoint_defect", "apply", "declares_adjoint", "inner"]
+__all__ = ["LinearStage", "adjoint_defect", "apply", "inner"]
 
 
 class LinearStage(eqx.Module):
@@ -97,18 +101,6 @@ class LinearStage(eqx.Module):
             Row indices, or ``None`` when the stage has no constant-row structure.
         """
         return None
-
-
-def declares_adjoint(op):
-    """Whether ``op`` has a hand-written ``adjoint`` (not the transposed default).
-
-    Args:
-        op: A stage.
-
-    Returns:
-        True when ``op`` overrides ``LinearStage.adjoint``.
-    """
-    return isinstance(op, LinearStage) and type(op).adjoint is not LinearStage.adjoint
 
 
 def apply(op, field):

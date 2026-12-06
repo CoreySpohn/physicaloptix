@@ -112,6 +112,50 @@ def optional_leaf(value):
     return None if value is None else array_leaf(value)
 
 
+def guarded(x, bad, message):
+    """``x`` after a run-time check, without a copy of ``x``.
+
+    ``eqx.error_if`` returns a new buffer for what it guards, so guarding a large
+    array per node would keep one copy of it per node alive. The check runs on a
+    scalar instead, and an optimization barrier ties that scalar to ``x`` so the check
+    is evaluated before ``x`` is used; the barrier aliases ``x``.
+
+    Args:
+        x: The array to release only if the check passes.
+        bad: Boolean scalar, true when the check fails.
+        message: The error message.
+
+    Returns:
+        ``x`` (the same values; differentiable, batchable).
+    """
+    ok = eqx.error_if(jnp.zeros((), jnp.int32), bad, message)
+    x, _ = jax.lax.optimization_barrier((x, ok))
+    return x
+
+
+def any_by_rows(fn, x, block=64):
+    """``jnp.any(fn(row_index, x))`` evaluated a block of rows at a time.
+
+    A reduction over a large array materializes its elementwise input on CPU; looping
+    over row blocks keeps that temporary at one block.
+
+    Args:
+        fn: ``fn(rows, block) -> bool array``, with ``rows`` the row indices of the
+            block of ``x``.
+        x: Two-dimensional array.
+        block: Rows per block; the whole array at once when it does not divide the rows.
+
+    Returns:
+        Boolean scalar.
+    """
+    n = x.shape[0]
+    rows = jnp.arange(n)
+    if n % block:
+        return jnp.any(fn(rows, x))
+    blocks = (rows.reshape(-1, block), x.reshape(n // block, block, -1))
+    return jnp.any(jax.lax.map(lambda b: jnp.any(fn(*b)), blocks))
+
+
 @jax.custom_jvp
 def _frozen(transmission):
     """The transmission of a stop that fixed a window; it does not differentiate."""
@@ -122,7 +166,8 @@ def _frozen(transmission):
 def _frozen_jvp(primals, tangents):
     raise ValueError(
         "the transmission of a stop whose support fixed a window is frozen by the "
-        "plan; differentiate the unplanned path or plan again"
+        "plan; plan with this stage declared free (PlanDomain(free=(<stage name>,))) "
+        "or differentiate the unplanned path"
     )
 
 
@@ -240,26 +285,45 @@ class SampledOptic(Element):
             A ``SampledOptic`` with the shifted transmission and ``shift_px=None``.
         """
         transmission, shift = self.transmission, self.shift_px
+        checks = []
         if self.box is not None:
             (r0, r1), (c0, c1) = self.box
-            rows = jnp.arange(transmission.shape[0])
-            cols = jnp.arange(transmission.shape[1])
-            inside = ((rows >= r0) & (rows < r1))[:, None]
-            inside = inside & ((cols >= c0) & (cols < c1))[None, :]
             transmission = _frozen(transmission)
-            transmission = eqx.error_if(
-                transmission,
-                jnp.any((transmission != 0) & ~inside),
-                "the stop is nonzero outside the support box its plan windowed on "
-                "(it changed after planning); plan again",
+            checks.append(
+                (
+                    any_by_rows(
+                        lambda rows, t: (
+                            (t != 0)
+                            & ~(
+                                ((rows >= r0) & (rows < r1))[:, None]
+                                & (
+                                    (jnp.arange(t.shape[1]) >= c0)
+                                    & (jnp.arange(t.shape[1]) < c1)
+                                )[None, :]
+                            )
+                        ),
+                        transmission,
+                    ),
+                    "the stop is nonzero outside the support box its plan windowed on "
+                    "(it changed after planning); plan again with this stage declared "
+                    "free",
+                )
             )
         if shift is not None and self.shift_bound_px is not None:
-            shift = eqx.error_if(
-                shift,
-                jnp.any(jnp.abs(shift) > self.shift_bound_px),
-                "the stop shift exceeds the bound its plan windowed on; "
-                "plan again with a larger shift_bound_px",
+            checks.append(
+                (
+                    jnp.any(jnp.abs(shift) > self.shift_bound_px),
+                    "the stop shift exceeds the bound its plan windowed on; "
+                    "plan again with a larger shift_bound_px",
+                )
             )
+        for bad, message in checks:
+            # Thread the check onto the smallest leaf the stop consumes: the shift when
+            # there is one, else the transmission through ``guarded`` (no copy).
+            if shift is not None:
+                shift = eqx.error_if(shift, bad, message)
+            else:
+                transmission = guarded(transmission, bad, message)
         prepared = dataclasses.replace(self, transmission=transmission, shift_px=shift)
         return dataclasses.replace(
             prepared, transmission=prepared.shifted_transmission(), shift_px=None

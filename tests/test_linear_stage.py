@@ -7,13 +7,15 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from conftest import TEST_FRAME
+from hwoutils.numerics import eps
 from hwoutils.testing import ulps
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from optixstuff.grids import PixelGrid
+from optixstuff.spectral import Band, Quadrature
 
 from physicaloptix.core import Field, LinearStage, PlaneKind, adjoint_defect
-from physicaloptix.core.stage import apply
+from physicaloptix.core.stage import apply, inner
 from physicaloptix.elements import (
     CoordinateInversion,
     FocalPlaneMask,
@@ -192,3 +194,91 @@ class TestAdjointContract:
         window = WindowedFraunhofer(base, (rows, cols))
         assert adjoint_defect(base, u, v) < DOT_TOL
         assert adjoint_defect(window, u, v) < DOT_TOL
+
+
+class TestNullAndChromaticFields:
+    """Fails if an adjoint breaks for a field the coronagraph suppresses, or for a
+    chromatic field.
+    """
+
+    @staticmethod
+    def _null_case():
+        """A full-band mask that blocks a central 9 by 9 block of the focal plane, and
+        the input it suppresses most: the singular vector of the mask stage with the
+        smallest singular value (about 3e-6 against a largest of 1)."""
+        pupil = PixelGrid.pupil(16)
+        window = mask_window(pupil, OVERSAMPLE, frame=TEST_FRAME)
+        transform = select_mask_transform(pupil, window, OVERSAMPLE, "fft")
+        n = window.shape[0]
+        values = np.ones((n, n))
+        values[n // 2 - 4 : n // 2 + 5, n // 2 - 4 : n // 2 + 5] = 0.0
+        mask = FocalPlaneMask(transform, jnp.asarray(values))
+        basis = jnp.eye(256, dtype=complex).reshape(256, 16, 16)
+        columns = jax.vmap(
+            lambda d: apply(mask, Field(d, pupil, PlaneKind.PUPIL)).data
+        )(basis)
+        matrix = np.asarray(columns.reshape(256, 256).T, dtype=complex)
+        null = np.linalg.svd(matrix)[2][-1].conj().reshape(16, 16)
+        u = Field(jnp.asarray(null), pupil, PlaneKind.PUPIL)
+        return mask, u, _random_field(pupil, PlaneKind.PUPIL, 9)
+
+    def test_dot_identity_for_a_nulled_input(self, record_property):
+        """The dot identity holds for an input the mask suppresses by about 3e-6.
+
+        The defect is normalized by ``|T u|``, so its roundoff floor is the working
+        epsilon divided by the suppression: the float64 lane is gated at ``64 eps``
+        over the suppression, and the float32 defect is recorded as a measured number
+        (its bound is above 1, so it is a measurement and not a pass).
+        """
+        mask, u, v = self._null_case()
+        t_u = apply(mask, u)
+        suppression = float(
+            jnp.sqrt(jnp.real(inner(t_u, t_u))) / jnp.sqrt(jnp.real(inner(u, u)))
+        )
+        assert suppression < 1e-5
+        defect = float(adjoint_defect(mask, u, v))
+        record_property("nulled_input_defect", defect)
+        record_property("suppression", suppression)
+        if jax.config.jax_enable_x64:
+            assert defect < 64 * float(eps(u.data.real.dtype)) / suppression
+
+    @pytest.mark.parametrize("name", ["fraunhofer", "sampled_optic", "default"])
+    def test_dot_identity_for_a_chromatic_field(self, name):
+        """The adjoint of a stage acting on a three-node chromatic field satisfies the
+        weighted dot identity, for the transform, the sampled optic and the derived
+        default adjoint.
+
+        Args:
+            name: Which stage to test.
+        """
+        pupil = PixelGrid.pupil(12)
+        focal = _focal(9, 0.05)
+        spectrum = Quadrature(
+            (Band(480.0, 520.0),), [[490.0, 500.0, 510.0]], [[10.0, 10.0, 10.0]]
+        )
+        rng = np.random.default_rng(12)
+
+        def chromatic(grid, plane):
+            data = rng.normal(size=(3, *grid.shape)) + 1j * rng.normal(
+                size=(3, *grid.shape)
+            )
+            return Field(jnp.asarray(data), grid, plane, spectrum)
+
+        if name == "sampled_optic":
+            op = SampledOptic(
+                jnp.asarray(rng.uniform(0.0, 1.0, (12, 12))), pupil, PlaneKind.PUPIL
+            )
+            u, v = chromatic(pupil, PlaneKind.PUPIL), chromatic(pupil, PlaneKind.PUPIL)
+        else:
+            op = Fraunhofer(
+                pupil, focal, on_undersampled="record", reference_wavelength_nm=500.0
+            )
+            u, v = chromatic(pupil, PlaneKind.PUPIL), chromatic(focal, PlaneKind.FOCAL)
+        if name == "default":
+            t_u = apply(op, u)
+            t_star_v = LinearStage.adjoint(op, v, template=u)
+            gap = jnp.abs(inner(v, t_u) - inner(t_star_v, u))
+            norm = jnp.sqrt(jnp.real(inner(t_u, t_u)) * jnp.real(inner(v, v)))
+            assert float(gap / norm) < DOT_TOL
+        else:
+            assert float(adjoint_defect(op, u, v)) < DOT_TOL
