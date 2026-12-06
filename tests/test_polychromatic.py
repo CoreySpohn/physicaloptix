@@ -95,7 +95,13 @@ def _entrance():
     )
 
 
-def _fold(checkpoint=True, nodes=NODES, weights=RAW_WEIGHTS, pitches_arcsec=None):
+def _fold(
+    checkpoint=True,
+    nodes=NODES,
+    weights=RAW_WEIGHTS,
+    pitches_arcsec=None,
+    save_names=(),
+):
     pupil, focal = _grids(pitches_arcsec, nodes)
     stages = (
         Stage(
@@ -127,6 +133,7 @@ def _fold(checkpoint=True, nodes=NODES, weights=RAW_WEIGHTS, pitches_arcsec=None
         weights,
         DIAMETER_M,
         checkpoint=checkpoint,
+        save_names=save_names,
     )
 
 
@@ -301,12 +308,12 @@ def test_a_single_source_may_be_passed_bare():
     )
 
 
-def _loss_fn(checkpoint):
+def _loss_fn(checkpoint, save_names=()):
     sources = _sources()
     weights = jnp.asarray(np.random.default_rng(1).standard_normal((NFOCAL, NFOCAL)))
 
     def loss(offset, shift, position, flux):
-        model = _with_seams(_fold(checkpoint), offset, shift)
+        model = _with_seams(_fold(checkpoint, save_names=save_names), offset, shift)
         src = (
             eqx.tree_at(
                 lambda s: (s.position_arcsec, s.flux), sources[0], (position, flux)
@@ -346,6 +353,35 @@ def test_checkpoint_on_and_off_agree_in_value_and_gradient():
         np.testing.assert_allclose(
             g_on,
             g_off,
+            rtol=0,
+            atol=float(
+                ulps(2 * (NPUP + NFOCAL) + 2 * int(np.ceil(np.log2(NFOCAL))), scale)
+            ),
+        )
+
+
+def test_saving_named_fields_leaves_value_and_gradient_unchanged():
+    """Saving the fields at the nonlinear seams replaces their recomputation by the
+    same values, so value and gradient agree with full recomputation to the same bound
+    as checkpointing itself.
+    """
+    saved = _loss_fn(True, ("lyot_stop", "science_focal"))
+    plain = _loss_fn(True)
+    reference = plain(*_POINT)
+    np.testing.assert_allclose(
+        saved(*_POINT),
+        reference,
+        rtol=(2 * NPUP + 2 * int(np.ceil(np.log2(NFOCAL)))) * eps(reference.dtype),
+        atol=0,
+    )
+    grads_saved = jax.grad(saved, argnums=(0, 1, 2, 3))(*_POINT)
+    grads_plain = jax.grad(plain, argnums=(0, 1, 2, 3))(*_POINT)
+    for g_saved, g_plain in zip(grads_saved, grads_plain, strict=True):
+        scale = jnp.max(jnp.abs(g_plain))
+        assert scale > 0.0
+        np.testing.assert_allclose(
+            g_saved,
+            g_plain,
             rtol=0,
             atol=float(
                 ulps(2 * (NPUP + NFOCAL) + 2 * int(np.ceil(np.log2(NFOCAL))), scale)

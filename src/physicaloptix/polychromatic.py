@@ -8,10 +8,9 @@ parameter shared across wavelengths (an OPD offset, a stop shift) is one
 leaf: its gradient is the sum over nodes by construction, not by bookkeeping.
 
 The fold is outer over nodes and inner over sources, one unit of work per
-(node, source), each optionally rematerialized (``eqx.filter_checkpoint``). The
-nodes are the steps of a ``lax.scan`` whose body switches on the node index, so
-the live set of the forward and the backward pass is one node's, however many
-nodes the band has.
+(node, source). The nodes are the steps of a ``lax.scan`` whose body switches
+on the node index, so the live set of the forward and the backward pass is one
+node's, however many nodes the band has.
 """
 
 from dataclasses import replace
@@ -34,10 +33,12 @@ def _floats(values):
     return tuple(float(v) for v in values)
 
 
-def _node_image(path, entrance, source, scale, wavelength_nm, pupil_diameter_m, parity):
+def _node_image(
+    path, entrance, source, scale, wavelength_nm, pupil_diameter_m, parity, save=()
+):
     """Energy image of one source at one node, times ``scale``."""
     field = source.entrance_field(entrance, wavelength_nm, pupil_diameter_m, parity)
-    out, _ = path.at_wavelength(wavelength_nm).propagate(field)
+    out, _ = path.at_wavelength(wavelength_nm).propagate(field, save=save)
     intensity = out.intensity()
     return replace(
         intensity,
@@ -63,8 +64,16 @@ class PolychromaticPath(eqx.Module):
         source_parity: ``(x, y)`` signs applied to source positions before
             the tilt, for paths that reflect an axis (see
             ``PointSource.entrance_field``).
-        checkpoint: Rematerialize each (node, source) unit in the backward
-            pass instead of storing its intermediates.
+        checkpoint: Rematerialize each node in the backward pass (one
+            ``jax.checkpoint`` boundary per scan step) instead of storing its
+            intermediates.
+        save_names: With ``checkpoint``, names of path stages whose output fields the
+            backward pass keeps instead of recomputing (``jax.checkpoint_policies.
+            save_only_these_names``); empty recomputes everything. Saving the
+            ``"focal_mask"`` output (the field entering the Lyot stop) and the
+            ``"science_focal"`` output skips the mask-plane transforms in the
+            recomputation, at one saved field per name, node and source (memory then
+            grows with the node count).
     """
 
     path: OpticalPath
@@ -76,6 +85,7 @@ class PolychromaticPath(eqx.Module):
         static=True, default=(1, 1), converter=tuple
     )
     checkpoint: bool = eqx.field(static=True, default=True)
+    save_names: tuple[str, ...] = eqx.field(static=True, default=(), converter=tuple)
 
     def __check_init__(self):
         """Validate the nodes and weights, and that the path binds at every node."""
@@ -140,7 +150,6 @@ class PolychromaticPath(eqx.Module):
                     f"entries for {n_nodes} nodes"
                 )
         total_weight = sum(self.weights)
-        unit = eqx.filter_checkpoint(_node_image) if self.checkpoint else _node_image
         shortest_nm = min(self.wavelengths_nm)
 
         def scale_of(k, source):
@@ -153,7 +162,7 @@ class PolychromaticPath(eqx.Module):
 
         def node_units(k, path, entrance, sources):
             return [
-                unit(
+                _node_image(
                     path,
                     entrance,
                     source,
@@ -161,6 +170,7 @@ class PolychromaticPath(eqx.Module):
                     self.wavelengths_nm[k],
                     self.pupil_diameter_m,
                     self.source_parity,
+                    self.save_names,
                 )
                 for source in sources
             ]
@@ -223,7 +233,12 @@ class PolychromaticPath(eqx.Module):
             # Recompute each node in the backward pass instead of saving its
             # residuals: without this the scan stacks one full-size residual per
             # node, so backward memory grows with the node count.
-            step = jax.checkpoint(step, policy=jax.checkpoint_policies.nothing_saveable)
+            policy = (
+                jax.checkpoint_policies.save_only_these_names(*self.save_names)
+                if self.save_names
+                else jax.checkpoint_policies.nothing_saveable
+            )
+            step = jax.checkpoint(step, policy=policy)
 
         # One node at a time: the nodes are the steps of a scan, so the live set of the
         # forward and of the backward pass is one node's, not every node's.

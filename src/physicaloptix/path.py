@@ -14,6 +14,8 @@ renderer consumes them directly).
 """
 
 import equinox as eqx
+import jax
+import jax.ad_checkpoint
 import numpy as np
 from optixstuff.spectral import spectral_breaks
 
@@ -128,12 +130,15 @@ class OpticalPath(eqx.Module):
             f"no stage named {name!r}; stages are {[s.name for s in self.stages]}"
         )
 
-    def propagate(self, field, *, taps=()):
+    def propagate(self, field, *, taps=(), save=()):
         """Fold the field through every stage.
 
         Args:
             field: The input field (must match the first stage's plane).
             taps: Static tuple of stage names whose output fields to record.
+            save: Static tuple of stage names whose output fields are tagged
+                with ``jax.ad_checkpoint.checkpoint_name`` (the stage name), for a
+                rematerialization policy that saves only those fields.
 
         Returns:
             ``(field, tapped)``: the output field and a dict mapping each
@@ -152,6 +157,8 @@ class OpticalPath(eqx.Module):
                 field = stage.op.forward(field)
             else:
                 field = stage.op(field)
+            if stage.name in save:
+                field = jax.ad_checkpoint.checkpoint_name(field, stage.name)
             if stage.name in taps:
                 tapped[stage.name] = field
         return field, tapped
