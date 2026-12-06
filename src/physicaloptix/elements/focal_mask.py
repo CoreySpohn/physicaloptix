@@ -9,13 +9,15 @@ MFT (``Fraunhofer``) on any other window.
 """
 
 import equinox as eqx
+import jax.numpy as jnp
 import numpy as np
 from hwoutils.precision import like
 from jaxtyping import Array
 from optixstuff.grids import PixelGrid
 
-from physicaloptix.core import Field, PlaneKind
+from physicaloptix.core import Field, PlaneKind, validate_field
 from physicaloptix.transforms import Fraunhofer, FullBandFraunhofer
+from physicaloptix.transforms.fullband import _ramps
 
 __all__ = [
     "BandLimitedRoundMask",
@@ -112,12 +114,19 @@ class FocalPlaneMask(eqx.Module):
             at one wavelength, so the stage is monochromatic.
         plane_in: Plane of the incoming field (default pupil).
         plane_out: Plane of the returned field (default pupil).
+        row_plan: Indices of the mask rows that vary along x, from
+            ``with_row_pruning``; ``None`` (default) runs the Babinet form on every
+            row. Valid only for the transmission it was classified on.
+        direct: Run ``B[M F E]`` on the full band without row pruning (equal to
+            the Babinet form there, to round-off). Implied by ``row_plan``.
     """
 
     transform: Fraunhofer | FullBandFraunhofer
     transmission: Array
     plane_in: PlaneKind = eqx.field(static=True, default=PlaneKind.PUPIL)
     plane_out: PlaneKind = eqx.field(static=True, default=PlaneKind.PUPIL)
+    row_plan: Array | None = None
+    direct: bool = eqx.field(static=True, default=False)
 
     def spectral_breaks_nm(self) -> np.ndarray:
         """The sampled mask is fixed; its transform supplies any breaks.
@@ -135,6 +144,13 @@ class FocalPlaneMask(eqx.Module):
                 f"transmission shape {self.transmission.shape} does not match "
                 f"the mask-plane window ({npix}, {npix})"
             )
+        if (self.direct or self.row_plan is not None) and not isinstance(
+            self.transform, FullBandFraunhofer
+        ):
+            raise ValueError(
+                "the direct and row-pruned forms need the full-band FFT transform, "
+                f"got {type(self.transform).__name__}"
+            )
 
     def _check_mono(self, field):
         if field.spectrum is not None:
@@ -142,6 +158,84 @@ class FocalPlaneMask(eqx.Module):
                 "FocalPlaneMask is sampled at one wavelength; propagate each "
                 "wavelength through its own path"
             )
+
+    def with_row_pruning(self):
+        """The mask with its constant-along-x rows classified, for the fast call.
+
+        Each row of the sampled transmission is tested once, by exact equality, for
+        being constant along x. On such a row the x transform pair is the identity
+        times that constant, so ``__call__`` transforms along y, scales those rows,
+        and runs the x FFT, mask and inverse FFT only on the rows that vary. The
+        result equals the Babinet form to round-off. ``mask_plane`` is unchanged.
+        The classification belongs to this transmission: build it again after the
+        transmission changes, and do not differentiate with respect to it.
+
+        Returns:
+            A ``FocalPlaneMask`` with ``row_plan`` set.
+
+        Raises:
+            ValueError: The transform is not the full-band FFT, or the
+                transmission is traced.
+        """
+        if not isinstance(self.transform, FullBandFraunhofer):
+            raise ValueError(
+                "row pruning needs the full-band FFT transform, got "
+                f"{type(self.transform).__name__}"
+            )
+        try:
+            values = np.asarray(self.transmission)
+        except Exception as error:
+            raise ValueError(
+                "row pruning classifies the concrete transmission; call it outside jit"
+            ) from error
+        varying = np.flatnonzero(np.any(values != values[:, :1], axis=1))
+        return eqx.tree_at(
+            lambda m: m.row_plan,
+            self,
+            jnp.asarray(varying, dtype=jnp.int32),
+            is_leaf=lambda x: x is None,
+        )
+
+    def varying_rows(self):
+        """Number of mask rows that vary along x (``None`` before pruning).
+
+        Returns:
+            The row count of ``row_plan``, or ``None``.
+        """
+        return None if self.row_plan is None else int(self.row_plan.shape[0])
+
+    def _direct(self, field):
+        """``B[M F E]`` on the full band, with the x passes only on varying rows."""
+        transform = self.transform
+        validate_field(
+            field,
+            plane=transform.plane_in,
+            grid=transform.grid_in,
+            context="FocalPlaneMask",
+        )
+        n = field.data.shape[-1]
+        n_full = self.transmission.shape[-1]
+        pre = jnp.asarray(_ramps(n, n_full)[0], dtype=field.data.dtype)
+        g = field.data * pre[:, None] * pre[None, :]
+        mask = like(self.transmission, field.data)
+        if self.row_plan is None:
+            focal = jnp.fft.fft2(g, s=(n_full, n_full))
+            out = jnp.fft.ifft2(focal * mask)[:n, :n]
+        else:
+            rows = self.row_plan
+            tall = jnp.fft.fft(g, n=n_full, axis=0)
+            z = mask[:, :1] * tall
+            if rows.shape[0]:
+                x_pass = jnp.fft.fft(tall[rows], n=n_full, axis=1)
+                x_pass = jnp.fft.ifft(x_pass * mask[rows], axis=1)[:, :n]
+                z = z.at[rows].set(x_pass, unique_indices=True, indices_are_sorted=True)
+            out = jnp.fft.ifft(z, axis=0)[:n]
+        return Field(
+            data=jnp.conj(pre)[:, None] * jnp.conj(pre)[None, :] * out,
+            grid=field.grid,
+            plane=self.plane_out,
+            spectrum=field.spectrum,
+        )
 
     def mask_plane(self, field):
         """The field just after the mask, on the mask-plane window (focal).
@@ -172,6 +266,8 @@ class FocalPlaneMask(eqx.Module):
             Field at the Lyot plane on the same pupil grid, in the plane_out plane.
         """
         self._check_mono(field)
+        if self.row_plan is not None or self.direct:
+            return self._direct(field)
         focal = self.transform.forward(field)
         perturbation = Field(
             data=focal.data * (self.transmission - like(1.0, focal.data)),
