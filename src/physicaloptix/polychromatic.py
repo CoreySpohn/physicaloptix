@@ -126,6 +126,17 @@ class PolychromaticPath(eqx.Module):
         for wavelength_nm in self.wavelengths_nm:
             self.path.at_wavelength(wavelength_nm)
 
+    def plan(self, **domain):
+        """The model with its path planned; see ``OpticalPath.plan``.
+
+        Args:
+            **domain: Keyword arguments of ``OpticalPath.plan``.
+
+        Returns:
+            A ``PolychromaticPath`` whose path is a ``PlannedPath``.
+        """
+        return replace(self, path=self.path.plan(**domain))
+
     def image(self, sources):
         """The weighted energy image of the sources over all nodes.
 
@@ -162,8 +173,8 @@ class PolychromaticPath(eqx.Module):
                     f"spectral_weights has {source.spectral_weights.shape[0]} "
                     f"entries for {n_nodes} nodes"
                 )
-        # Shifted stops are interpolated once, outside the node and source fold.
-        path = self.path.bind_shifts()
+        self.path.check()
+        path = self.path
         total_weight = sum(self.weights)
         shortest_nm = min(self.wavelengths_nm)
 

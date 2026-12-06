@@ -13,6 +13,8 @@ intermediate fields (which carry their plane tags and grids, so a path
 renderer consumes them directly).
 """
 
+import dataclasses
+
 import equinox as eqx
 import jax
 import jax.ad_checkpoint
@@ -21,13 +23,7 @@ import numpy as np
 from optixstuff.spectral import spectral_breaks
 
 from physicaloptix.core.chromatic import AbstractChromaticOp
-from physicaloptix.elements.base import SampledOptic
-from physicaloptix.transforms import (
-    Fraunhofer,
-    Fresnel,
-    FullBandFraunhofer,
-    WindowedFraunhofer,
-)
+from physicaloptix.transforms import Fraunhofer, Fresnel, FullBandFraunhofer
 
 
 def _named(field, name):
@@ -118,36 +114,35 @@ class OpticalPath(eqx.Module):
         Returns:
             A new ``OpticalPath`` with the same stage names.
         """
-        return OpticalPath(
+        return dataclasses.replace(
+            self,
             stages=tuple(
                 Stage(stage.name, stage.op.at_wavelength(wavelength_nm))
                 if isinstance(stage.op, AbstractChromaticOp)
                 else stage
                 for stage in self.stages
-            )
+            ),
         )
 
-    def bind_shifts(self):
-        """The path with every shifted ``SampledOptic`` stage's shift applied once.
+    def check(self):
+        """Raise when a leaf the plan froze has changed (no-op for a plain path)."""
 
-        Each ``SampledOptic`` with a ``shift_px`` is replaced by
-        ``SampledOptic.bind_shift()``, so a fold over many wavelength nodes and
-        sources interpolates the stop once instead of once per node and source. The
-        output is unchanged, and the shifted transmission stays differentiable with
-        respect to ``shift_px`` of this path (the bound stage is computed from it).
-        Stages without a shift are kept.
+    def plan(self, *, shift_bound_px=None):
+        """The path with the exact rewrites applied, from declared structure.
+
+        See :func:`physicaloptix.plan.plan`.
+
+        Args:
+            shift_bound_px: Largest shift, in pupil samples along each axis, any shifted
+                sampled stop will be asked to take; needed to window the science MFT
+                on a shifted stop.
 
         Returns:
-            A new ``OpticalPath`` with the same stage names.
+            A ``PlannedPath`` with the same stage names.
         """
-        return OpticalPath(
-            stages=tuple(
-                Stage(stage.name, stage.op.bind_shift())
-                if isinstance(stage.op, SampledOptic) and stage.op.shift_px is not None
-                else stage
-                for stage in self.stages
-            )
-        )
+        from physicaloptix.plan import plan
+
+        return plan(self, shift_bound_px=shift_bound_px)
 
     def stage(self, name):
         """The op of the stage called ``name``.
@@ -191,6 +186,7 @@ class OpticalPath(eqx.Module):
             tapped stage name to the field just after that stage (empty when
             ``taps`` is empty).
         """
+        self.check()
         names = {stage.name for stage in self.stages}
         unknown = [t for t in taps if t not in names]
         if unknown:
@@ -199,9 +195,7 @@ class OpticalPath(eqx.Module):
             )
         tapped = {}
         for stage in self.stages:
-            if isinstance(
-                stage.op, Fraunhofer | Fresnel | FullBandFraunhofer | WindowedFraunhofer
-            ):
+            if isinstance(stage.op, Fraunhofer | Fresnel | FullBandFraunhofer):
                 field = stage.op.forward(field)
             else:
                 field = stage.op(field)

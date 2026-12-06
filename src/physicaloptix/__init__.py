@@ -79,6 +79,7 @@ from physicaloptix.multichannel import (
     ncpa_differential_opd,
 )
 from physicaloptix.path import OpticalPath, Stage
+from physicaloptix.plan import PlannedPath
 from physicaloptix.polychromatic import PolychromaticPath
 from physicaloptix.robustness import (
     SensitivityBudget,
@@ -134,6 +135,7 @@ __all__ = [
     "PhaseScreen",
     "Photometry",
     "PlaneKind",
+    "PlannedPath",
     "PointSource",
     "PolychromaticPath",
     "QuadratureAudit",

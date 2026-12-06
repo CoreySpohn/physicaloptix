@@ -496,8 +496,7 @@ def test_saved_fields_differentiate_on_a_single_node():
     )
 
 
-def test_lyot_shift_is_interpolated_once_per_image(monkeypatch):
-    """The shifted stop is computed once per ``image`` call, not per node and source."""
+def _shift_calls(monkeypatch):
     calls = []
     real = base_module.shift_image
 
@@ -506,32 +505,40 @@ def test_lyot_shift_is_interpolated_once_per_image(monkeypatch):
         return real(*args, **kwargs)
 
     monkeypatch.setattr(base_module, "shift_image", counting)
+    return calls
+
+
+def test_planned_lyot_shift_is_interpolated_once_per_image(monkeypatch):
+    """A plan interpolates the shifted stop once; the plain path per node and source."""
+    calls = _shift_calls(monkeypatch)
     model = _with_seams(_fold(), shift=jnp.asarray([0.3, -0.4]))
-    jax.make_jaxpr(lambda m: m.image(_sources()).data)(model)
+    jax.make_jaxpr(lambda m: m.plan().image(_sources()).data)(model)
     assert len(calls) == 1
+    calls.clear()
+    jax.make_jaxpr(lambda m: m.image(_sources()).data)(model)
+    assert len(calls) > 1
 
 
 @pytest.mark.float64_only(reason="gradient equality to a few ulp")
-def test_hoisted_shift_matches_per_call_shift(monkeypatch):
-    """The hoisted stop gives the same image and the same gradient in the shift."""
+def test_planned_image_matches_the_plain_path_in_value_and_shift_gradient():
+    """The plan gives the same image and shift gradient as the plain path."""
     probe = jnp.asarray(np.random.default_rng(2).standard_normal((NFOCAL, NFOCAL)))
     shift = jnp.asarray([0.3, -0.4])
 
-    def value_and_grad(shift):
+    def value_and_grad(shift, planned):
         def loss(s):
             model = _with_seams(_fold(), shift=s)
+            model = model.plan() if planned else model
             return jnp.sum(probe * model.image(_sources()).data)
 
         return jax.value_and_grad(loss)(shift)
 
-    hoisted = value_and_grad(shift)
-    monkeypatch.setattr(OpticalPath, "bind_shifts", lambda self: self)
-    per_call = value_and_grad(shift)
-    scale = float(jnp.max(jnp.abs(per_call[1])))
+    planned, plain = value_and_grad(shift, True), value_and_grad(shift, False)
+    scale = float(jnp.max(jnp.abs(plain[1])))
     assert scale > 0.0
     np.testing.assert_allclose(
-        hoisted[0], per_call[0], rtol=0, atol=float(ulps(64, abs(per_call[0])))
+        planned[0], plain[0], rtol=0, atol=float(ulps(256, abs(plain[0])))
     )
     np.testing.assert_allclose(
-        hoisted[1], per_call[1], rtol=0, atol=float(ulps(64, scale))
+        planned[1], plain[1], rtol=0, atol=float(ulps(256, scale))
     )

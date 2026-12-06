@@ -1,8 +1,7 @@
 """Element base contract and the sampled (ingested-array) optic."""
 
-import dataclasses
 from abc import abstractmethod
-from typing import Self
+from typing import ClassVar, Self
 
 import equinox as eqx
 import jax
@@ -25,9 +24,12 @@ class Element(eqx.Module):
 
     Attributes:
         plane: Plane the element acts in; incoming fields are validated against it.
+        pointwise: Structure declaration: the element multiplies the field by a finite
+            array, so zeros of the field stay zeros (the planner windows on this).
     """
 
     plane: eqx.AbstractVar[PlaneKind]
+    pointwise: ClassVar[bool] = False
 
     def __call__(self, field):
         """Apply the element to a field.
@@ -138,6 +140,7 @@ class SampledOptic(Element):
             ``+x`` moves the content to larger column index and ``+y`` to
             larger row index. ``None`` (default) applies no shift.
         shift_order: Interpolation order of the shift (static).
+        pointwise: True: the element multiplies the field by a finite array.
     """
 
     transmission: Array = eqx.field(converter=_amplitude_leaf)
@@ -145,6 +148,7 @@ class SampledOptic(Element):
     plane: PlaneKind = eqx.field(static=True)
     shift_px: Array | None = eqx.field(default=None, converter=optional_float_leaf)
     shift_order: int = eqx.field(static=True, default=1)
+    pointwise = True
 
     def spectral_breaks_nm(self) -> np.ndarray:
         """The fixed spatial transmission has no wavelength breaks.
@@ -185,18 +189,21 @@ class SampledOptic(Element):
             )
         return transmission
 
-    def bind_shift(self):
-        """The same optic with the shift applied once and removed.
-
-        A caller that applies the optic many times at one shift (every wavelength
-        node and source) computes the interpolation once here and passes the bound
-        optic instead; the product with a field is unchanged.
+    def support_box(self):
+        """Structure declaration: the bounding box of the nonzero transmission.
 
         Returns:
-            A ``SampledOptic`` with the shifted transmission and ``shift_px=None``.
+            ``((row0, row1), (col0, col1))`` half-open, ignoring any shift, or ``None``
+            for a traced or all-zero transmission.
         """
-        return dataclasses.replace(
-            self, transmission=self.shifted_transmission(), shift_px=None
+        if isinstance(self.transmission, jax.core.Tracer):
+            return None
+        stop = np.asarray(self.transmission) != 0
+        if not stop.any():
+            return None
+        return tuple(
+            (int(hits[0]), int(hits[-1]) + 1)
+            for hits in (np.flatnonzero(stop.any(axis=a)) for a in (1, 0))
         )
 
     def __call__(self, field):
