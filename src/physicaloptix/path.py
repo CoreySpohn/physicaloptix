@@ -20,6 +20,7 @@ import numpy as np
 from optixstuff.spectral import spectral_breaks
 
 from physicaloptix.core.chromatic import AbstractChromaticOp
+from physicaloptix.elements.base import SampledOptic
 from physicaloptix.transforms import Fraunhofer, Fresnel, FullBandFraunhofer
 
 
@@ -98,6 +99,28 @@ class OpticalPath(eqx.Module):
             stages=tuple(
                 Stage(stage.name, stage.op.at_wavelength(wavelength_nm))
                 if isinstance(stage.op, AbstractChromaticOp)
+                else stage
+                for stage in self.stages
+            )
+        )
+
+    def bind_shifts(self):
+        """The path with every shifted ``SampledOptic`` stage's shift applied once.
+
+        Each ``SampledOptic`` with a ``shift_px`` is replaced by
+        ``SampledOptic.bind_shift()``, so a fold over many wavelength nodes and
+        sources interpolates the stop once instead of once per node and source. The
+        output is unchanged, and the shifted transmission stays differentiable with
+        respect to ``shift_px`` of this path (the bound stage is computed from it).
+        Stages without a shift are kept.
+
+        Returns:
+            A new ``OpticalPath`` with the same stage names.
+        """
+        return OpticalPath(
+            stages=tuple(
+                Stage(stage.name, stage.op.bind_shift())
+                if isinstance(stage.op, SampledOptic) and stage.op.shift_px is not None
                 else stage
                 for stage in self.stages
             )

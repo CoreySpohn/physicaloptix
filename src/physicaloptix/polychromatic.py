@@ -149,6 +149,8 @@ class PolychromaticPath(eqx.Module):
                     f"spectral_weights has {source.spectral_weights.shape[0]} "
                     f"entries for {n_nodes} nodes"
                 )
+        # Shifted stops are interpolated once, outside the node and source fold.
+        path = self.path.bind_shifts()
         total_weight = sum(self.weights)
         shortest_nm = min(self.wavelengths_nm)
 
@@ -181,7 +183,7 @@ class PolychromaticPath(eqx.Module):
         total_shape = None
         for k, wavelength_nm in enumerate(self.wavelengths_nm):
             for image in eqx.filter_eval_shape(
-                node_units, k, self.path, self.entrance, tuple(sources)
+                node_units, k, path, self.entrance, tuple(sources)
             ):
                 grid = image.grid
                 if grid.unit != "arcsec":
@@ -223,7 +225,7 @@ class PolychromaticPath(eqx.Module):
                 k,
                 [accumulate(j) for j in range(n_nodes)],
                 total,
-                self.path,
+                path,
                 self.entrance,
                 tuple(sources),
             )

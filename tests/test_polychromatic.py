@@ -32,6 +32,7 @@ from hwoutils.testing import ulps
 from jax.test_util import check_grads
 from optixstuff.grids import Frame, PixelGrid
 
+import physicaloptix.elements.base as base_module
 from physicaloptix.core import ChromaticTable, Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements import (
@@ -456,3 +457,44 @@ def test_validation():
         model.image(())
     with pytest.raises(ValueError, match="spectral_weights"):
         model.image((PointSource([0.0, 0.0], spectral_weights=[1.0, 1.0, 1.0]),))
+
+
+def test_lyot_shift_is_interpolated_once_per_image(monkeypatch):
+    """The shifted stop is computed once per ``image`` call, not per node and source."""
+    calls = []
+    real = base_module.shift_image
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(base_module, "shift_image", counting)
+    model = _with_seams(_fold(), shift=jnp.asarray([0.3, -0.4]))
+    jax.make_jaxpr(lambda m: m.image(_sources()).data)(model)
+    assert len(calls) == 1
+
+
+@pytest.mark.float64_only(reason="gradient equality to a few ulp")
+def test_hoisted_shift_matches_per_call_shift(monkeypatch):
+    """The hoisted stop gives the same image and the same gradient in the shift."""
+    probe = jnp.asarray(np.random.default_rng(2).standard_normal((NFOCAL, NFOCAL)))
+    shift = jnp.asarray([0.3, -0.4])
+
+    def value_and_grad(shift):
+        def loss(s):
+            model = _with_seams(_fold(), shift=s)
+            return jnp.sum(probe * model.image(_sources()).data)
+
+        return jax.value_and_grad(loss)(shift)
+
+    hoisted = value_and_grad(shift)
+    monkeypatch.setattr(OpticalPath, "bind_shifts", lambda self: self)
+    per_call = value_and_grad(shift)
+    scale = float(jnp.max(jnp.abs(per_call[1])))
+    assert scale > 0.0
+    np.testing.assert_allclose(
+        hoisted[0], per_call[0], rtol=0, atol=float(ulps(64, abs(per_call[0])))
+    )
+    np.testing.assert_allclose(
+        hoisted[1], per_call[1], rtol=0, atol=float(ulps(64, scale))
+    )
