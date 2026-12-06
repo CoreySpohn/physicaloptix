@@ -15,7 +15,7 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.epoch import Epoch
 from hwoutils.numerics import COARSEST
-from hwoutils.precision import float_dtype, like
+from hwoutils.precision import float_dtype, like, precision_of
 from jaxtyping import Array
 from optixstuff import FocalResponse, LinearSpeckleField
 from optixstuff.grids import PixelGrid
@@ -163,7 +163,7 @@ def telescope_peak(field, grid_out):
     Returns:
         The peak intensity density as a float.
     """
-    transform = Fraunhofer(field.grid, grid_out)
+    transform = Fraunhofer(field.grid, grid_out, dtype=precision_of(field.data))
     return float(jnp.max(transform.forward(field).intensity().data))
 
 

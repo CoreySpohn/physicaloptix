@@ -22,7 +22,12 @@ from optixstuff.spectral import spectral_breaks
 
 from physicaloptix.core.chromatic import AbstractChromaticOp
 from physicaloptix.elements.base import SampledOptic
-from physicaloptix.transforms import Fraunhofer, Fresnel, FullBandFraunhofer
+from physicaloptix.transforms import (
+    Fraunhofer,
+    Fresnel,
+    FullBandFraunhofer,
+    WindowedFraunhofer,
+)
 
 
 def _named(field, name):
@@ -194,7 +199,9 @@ class OpticalPath(eqx.Module):
             )
         tapped = {}
         for stage in self.stages:
-            if isinstance(stage.op, Fraunhofer | Fresnel | FullBandFraunhofer):
+            if isinstance(
+                stage.op, Fraunhofer | Fresnel | FullBandFraunhofer | WindowedFraunhofer
+            ):
                 field = stage.op.forward(field)
             else:
                 field = stage.op(field)

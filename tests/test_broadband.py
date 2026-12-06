@@ -169,8 +169,12 @@ class TestFixedAngularPropagation:
         native = Fraunhofer(
             grid_in=pupil_field.grid, grid_out=PixelGrid.focal(96, 0.5, TEST_FRAME)
         ).forward(pupil_field)
+        want = np.asarray(native.data)
         np.testing.assert_allclose(
-            np.asarray(out.data[0]), np.asarray(native.data), atol=1e-13
+            np.asarray(out.data[0]),
+            want,
+            rtol=0,
+            atol=float(ulps(4 * NPUP, np.abs(want).max())),
         )
 
     def test_planet_sits_at_fixed_angle(self, pupil_field, band, angular_prop):
@@ -274,8 +278,12 @@ class TestFixedAngularPropagation:
         native = Fraunhofer(
             grid_in=pupil_field.grid, grid_out=PixelGrid.focal(96, 0.5, TEST_FRAME)
         ).forward(pupil_field)
+        want = np.asarray(native.data)
         np.testing.assert_allclose(
-            np.asarray(out.data), np.asarray(native.data), atol=1e-15
+            np.asarray(out.data),
+            want,
+            rtol=0,
+            atol=float(ulps(4 * NPUP, np.abs(want).max())),
         )
 
 

@@ -77,7 +77,7 @@ def cmft_fwd_kernels(f, ky, kx, dx, precision=None):
         Complex focal field, shape ``(..., nfoc, nfoc)``.
     """
     f = jnp.asarray(f)
-    ky, kx = ky.astype(f.dtype), kx.astype(f.dtype)
+    ky, kx = like(ky, f), like(kx, f)
     return like(dx, f) ** 2 * _matmul(_matmul(ky, f, precision), kx.T, precision)
 
 

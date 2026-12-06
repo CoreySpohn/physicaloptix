@@ -1,10 +1,13 @@
-"""Exact speedups: row-pruned focal mask, cached science MFT, separable phasors.
+"""Exact speedups: row-pruned focal mask, cached and windowed MFT, separable phasors.
 
-Each fast form is compared with the operator it replaces on generic inputs (an
+The fast forms are the behavior, not options. Each is compared with the operator it
+replaces (the Babinet form of a mask built under ``jit``, where its transmission is
+traced and cannot be classified; the uncached ``cmft_fwd``) on generic inputs (an
 asymmetric aperture, a mask built from a half-plane, a strip, boxes and a varying
 core), by forward value, real-pairing adjoint and autodiff.
 """
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -15,6 +18,7 @@ from jax.test_util import check_grads
 from optixstuff.grids import PixelGrid
 
 from physicaloptix.core import Field, PlaneKind
+from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements import (
     FocalPlaneMask,
     SampledOptic,
@@ -23,7 +27,13 @@ from physicaloptix.elements import (
     select_mask_transform,
 )
 from physicaloptix.sources import PointSource
-from physicaloptix.transforms import Fraunhofer, fullband
+from physicaloptix.transforms import (
+    Fraunhofer,
+    FullBandFraunhofer,
+    WindowedFraunhofer,
+    cmft_fwd,
+    fullband,
+)
 
 ADJOINT_TOL = 1e-11 if jax.config.jax_enable_x64 else 1e-5
 needs_x64 = pytest.mark.skipif(
@@ -44,16 +54,30 @@ def _mask(n_full, seed=0):
     return t
 
 
-def _stage(row_pruning, direct=False, seed=0):
+def _window_and_transform(kind="fft"):
     pupil = PixelGrid.pupil(NPUP)
     window = mask_window(pupil, OVERSAMPLE, frame=TEST_FRAME)
-    transform = select_mask_transform(pupil, window, OVERSAMPLE, "fft")
-    stage = FocalPlaneMask(
-        transform=transform,
-        transmission=jnp.asarray(_mask(window.shape[0], seed)),
-        direct=direct,
-    )
-    return pupil, (stage.with_row_pruning() if row_pruning else stage)
+    return pupil, window, select_mask_transform(pupil, window, OVERSAMPLE, kind)
+
+
+def _babinet(transform, pupil):
+    """The Babinet form: the mask is built under ``jit`` from a traced transmission."""
+
+    @jax.jit
+    def apply(data, transmission):
+        mask = FocalPlaneMask(transform, transmission)
+        assert mask.row_plan is None
+        return mask(Field(data, pupil, PlaneKind.PUPIL)).data
+
+    return apply
+
+
+def _stage(seed=0):
+    """The pruned mask (concrete transmission) and the Babinet reference."""
+    pupil, window, transform = _window_and_transform()
+    transmission = jnp.asarray(_mask(window.shape[0], seed))
+    stage = FocalPlaneMask(transform=transform, transmission=transmission)
+    return pupil, stage, _babinet(transform, pupil)
 
 
 def _field(pupil, seed=1):
@@ -63,48 +87,62 @@ def _field(pupil, seed=1):
 
 
 class TestRowPrunedMask:
-    """Fails if the direct full-band form or the constant-row split differs from
-    the Babinet form beyond round-off, if its adjoint or derivatives break, or if
-    the classification miscounts the rows that vary along x.
+    """Fails if the pruned full-band form differs from the Babinet form beyond
+    round-off, if its adjoint or derivatives break, if the classification miscounts
+    the rows that vary along x, or if a plan outlives the transmission it was made
+    for without an error.
     """
 
     def test_row_classification_is_exact(self):
         """Only rows whose samples differ along x are marked as varying."""
-        _, pruned = _stage(True)
+        _, pruned, _ = _stage()
         values = _mask(NPUP * OVERSAMPLE)
         expected = np.flatnonzero(np.any(values != values[:, :1], axis=1))
         np.testing.assert_array_equal(np.asarray(pruned.row_plan), expected)
         assert pruned.varying_rows() == len(expected) == 6
 
-    @pytest.mark.parametrize("variant", ["direct", "pruned"])
-    def test_forward_equals_babinet(self, variant):
-        """Both fast forms reproduce ``E + B[(M - 1) F E]`` to round-off.
-
-        Args:
-            variant: ``direct`` (no row split) or ``pruned``.
-        """
-        pupil, reference = _stage(False)
-        _, fast = _stage(variant == "pruned", direct=variant == "direct")
+    def test_forward_equals_babinet(self):
+        """The pruned form reproduces ``E + B[(M - 1) F E]`` to round-off."""
+        pupil, pruned, babinet = _stage()
         field = _field(pupil)
-        old, new = reference(field).data, fast(field).data
+        old = babinet(field.data, pruned.transmission)
+        new = pruned(field).data
         n_ops = 8 * NPUP * OVERSAMPLE
         np.testing.assert_allclose(
             new, old, rtol=0, atol=float(ulps(n_ops, np.abs(old).max()))
         )
         assert new.shape == old.shape
 
+    def test_traced_transmission_keeps_the_babinet_form(self):
+        """A mask built under ``jit`` has no row plan, and the MFT has none ever."""
+        _, window, transform = _window_and_transform("mft")
+        stage = FocalPlaneMask(transform, jnp.asarray(_mask(window.shape[0])))
+        assert not isinstance(transform, FullBandFraunhofer)
+        assert stage.row_plan is None
+        assert stage.varying_rows() is None
+
     def test_mask_plane_is_unchanged(self):
-        """``mask_plane`` keeps the full operator after pruning."""
-        pupil, reference = _stage(False)
-        _, pruned = _stage(True)
+        """``mask_plane`` is the full operator on a pruned mask."""
+        pupil, pruned, _ = _stage()
+        transform = pruned.transform
+
+        @jax.jit
+        def reference(data, transmission):
+            mask = FocalPlaneMask(transform, transmission)
+            return mask.mask_plane(Field(data, pupil, PlaneKind.PUPIL)).data
+
         field = _field(pupil)
-        np.testing.assert_array_equal(
-            pruned.mask_plane(field).data, reference.mask_plane(field).data
+        want = reference(field.data, pruned.transmission)
+        np.testing.assert_allclose(
+            pruned.mask_plane(field).data,
+            want,
+            rtol=0,
+            atol=float(ulps(8 * NPUP * OVERSAMPLE, np.abs(want).max())),
         )
 
     def test_real_pairing_adjoint(self):
         """``Re<v, T u> = Re<T^H v, u>`` for the linear pruned stage."""
-        pupil, pruned = _stage(True)
+        pupil, pruned, _ = _stage()
         rng = np.random.default_rng(3)
         u = jnp.asarray(
             rng.normal(size=(NPUP, NPUP)) + 1j * rng.normal(size=(NPUP, NPUP))
@@ -127,7 +165,7 @@ class TestRowPrunedMask:
     @needs_x64
     def test_autodiff_through_all_modes(self):
         """grad, jvp, linearize and linear_transpose agree with finite differences."""
-        pupil, pruned = _stage(True)
+        pupil, pruned, _ = _stage()
         base = _field(pupil).data
         weight = jnp.asarray(np.random.default_rng(5).uniform(0.5, 1.5, base.shape))
 
@@ -147,64 +185,173 @@ class TestRowPrunedMask:
             lin(tangent), jnp.vdot(back, tangent), rtol=1e-10, atol=0
         )
 
-    def test_pruning_needs_the_full_band_fft(self):
-        """The MFT transform has no row structure to exploit."""
-        pupil = PixelGrid.pupil(NPUP)
-        window = mask_window(pupil, OVERSAMPLE, frame=TEST_FRAME)
-        stage = FocalPlaneMask(
-            transform=select_mask_transform(pupil, window, OVERSAMPLE, "mft"),
-            transmission=jnp.asarray(_mask(window.shape[0])),
+    def test_stale_plan_raises(self):
+        """A new varying row set by ``tree_at`` makes the call raise."""
+        pupil, pruned, _ = _stage()
+        other = jnp.asarray(_mask(NPUP * OVERSAMPLE)).at[20, 3].set(0.5)
+        stale = eqx.tree_at(lambda m: m.transmission, pruned, other)
+        with pytest.raises(ValueError, match="row plan"):
+            stale(_field(pupil))
+
+    def test_with_transmission_classifies_again(self):
+        """``with_transmission`` re-classifies, and the result equals Babinet."""
+        pupil, pruned, babinet = _stage()
+        other = jnp.asarray(_mask(NPUP * OVERSAMPLE)).at[20, 3].set(0.5)
+        fresh = pruned.with_transmission(other)
+        assert fresh.varying_rows() == pruned.varying_rows() + 1
+        field = _field(pupil)
+        want = babinet(field.data, other)
+        np.testing.assert_allclose(
+            fresh(field).data,
+            want,
+            rtol=0,
+            atol=float(ulps(8 * NPUP * OVERSAMPLE, np.abs(want).max())),
         )
-        with pytest.raises(ValueError, match="full-band"):
-            stage.with_row_pruning()
+
+    def test_plan_listing_extra_rows_is_still_valid(self):
+        """A transmission that lost a varying row (for example after a precision
+        cast) keeps working with the older, larger plan.
+        """
+        pupil, pruned, babinet = _stage()
+        flat = np.asarray(pruned.transmission).copy()
+        flat[17:20, :] = flat[17:20, :1]
+        fewer = eqx.tree_at(lambda m: m.transmission, pruned, jnp.asarray(flat))
+        field = _field(pupil)
+        want = babinet(field.data, jnp.asarray(flat))
+        np.testing.assert_allclose(
+            fewer(field).data,
+            want,
+            rtol=0,
+            atol=float(ulps(8 * NPUP * OVERSAMPLE, np.abs(want).max())),
+        )
 
 
-class TestCachedScienceMft:
-    """Fails if a precomputed kernel or a pupil box changes the forward MFT, or if
-    a boxed transform pretends to be adjoint.
+def _science_setup():
+    pupil = PixelGrid.pupil(64)
+    focal = PixelGrid.regular((20, 20), 0.03, "arcsec").to_lod(
+        TEST_FRAME.reference_wavelength_nm, TEST_FRAME
+    )
+    base = Fraunhofer(pupil, focal, on_undersampled="record")
+    rng = np.random.default_rng(1)
+    data = np.zeros((64, 64), complex)
+    data[10:50, 6:40] = rng.normal(size=(40, 34)) + 1j * rng.normal(size=(40, 34))
+    return pupil, base, Field(jnp.asarray(data), pupil, PlaneKind.PUPIL)
+
+
+class TestCachedMft:
+    """Fails if the kernel built at construction changes the forward MFT, loses the
+    adjoint, or is built for a chromatic transform.
     """
 
-    @staticmethod
-    def _setup():
-        pupil = PixelGrid.pupil(64)
-        focal = PixelGrid.regular((20, 20), 0.03, "arcsec").to_lod(
-            TEST_FRAME.reference_wavelength_nm, TEST_FRAME
+    def test_forward_equals_uncached_cmft(self):
+        """The cached kernel forward equals ``cmft_fwd`` on the same coordinates."""
+        pupil, base, field = _science_setup()
+        plain = cmft_fwd(
+            field.data, grid_axis(pupil), jnp.asarray(grid_axis(base.grid_out))
         )
-        base = Fraunhofer(pupil, focal, on_undersampled="record")
-        rng = np.random.default_rng(1)
-        data = np.zeros((64, 64), complex)
-        data[10:50, 6:40] = rng.normal(size=(40, 34)) + 1j * rng.normal(size=(40, 34))
-        return pupil, base, Field(jnp.asarray(data), pupil, PlaneKind.PUPIL)
+        np.testing.assert_allclose(
+            base.forward(field).data,
+            plain,
+            rtol=0,
+            atol=float(ulps(4 * 64, np.abs(plain).max())),
+        )
 
-    @pytest.mark.parametrize("support", [None, ((10, 50), (6, 40)), ((8, 52), (4, 44))])
-    def test_forward_equals_plain(self, support):
-        """The cached and boxed forward equals the plain forward when the field is
-        zero outside the box.
+    def test_backward_is_the_adjoint_pair(self):
+        """The cached forward and the backward keep the fixed-grid adjoint pairing."""
+        pupil, base, field = _science_setup()
+        rng = np.random.default_rng(4)
+        v = Field(
+            jnp.asarray(rng.normal(size=(20, 20)) + 1j * rng.normal(size=(20, 20))),
+            base.grid_out,
+            PlaneKind.FOCAL,
+        )
+        lhs = base.grid_out.pixel_area * jnp.vdot(base.forward(field).data, v.data)
+        rhs = pupil.pixel_area * jnp.vdot(field.data, base.backward(v).data)
+        np.testing.assert_allclose(lhs, rhs, rtol=100 * float(ulps(1, 1.0)), atol=0)
+
+    def test_matmul_precision_option_runs_and_defaults_to_none(self):
+        """The recorded option is accepted and leaves float64 results unchanged."""
+        pupil, base, field = _science_setup()
+        assert base.matmul_precision is None
+        high = Fraunhofer(
+            pupil,
+            base.grid_out,
+            on_undersampled="record",
+            matmul_precision=jax.lax.Precision.HIGHEST,
+        )
+        want = base.forward(field).data
+        np.testing.assert_allclose(
+            high.forward(field).data,
+            want,
+            rtol=0,
+            atol=float(ulps(4 * 64, np.abs(want).max())),
+        )
+
+    def test_kernel_follows_the_requested_precision(self):
+        """A builder's ``dtype`` sets the kernel precision, not the process."""
+        pupil, base, _ = _science_setup()
+        single = Fraunhofer(
+            pupil, base.grid_out, on_undersampled="record", dtype=np.float32
+        )
+        assert single.kernel.dtype == np.complex64
+        assert WindowedFraunhofer(single, ((0, 64), (0, 64))).kernel_y.dtype == (
+            np.complex64
+        )
+
+    def test_chromatic_reference_has_no_cached_kernel(self):
+        """A reference wavelength makes the kernel depend on the wavelength."""
+        pupil, base, _ = _science_setup()
+        chromatic = Fraunhofer(
+            pupil,
+            base.grid_out,
+            on_undersampled="record",
+            reference_wavelength_nm=500.0,
+        )
+        assert chromatic.kernel is None
+        assert base.kernel is not None
+
+
+class TestWindowedMft:
+    """Fails if a pupil window changes the forward MFT of a field that is zero
+    outside it, if the type grows a backward, or if its adjoint or gradient break.
+    """
+
+    @pytest.mark.parametrize("window", [((10, 50), (6, 40)), ((8, 52), (4, 44))])
+    def test_forward_equals_full_sum(self, window):
+        """The windowed forward equals the full forward when the field is zero
+        outside the window.
 
         Args:
-            support: Pupil box ``((row0, row1), (col0, col1))`` or ``None``.
+            window: Pupil window ``((row0, row1), (col0, col1))``.
         """
-        _, base, field = self._setup()
+        _, base, field = _science_setup()
         plain = base.forward(field).data
-        fast = base.cached(support).forward(field).data
+        fast = WindowedFraunhofer(base, window).forward(field).data
         np.testing.assert_allclose(
             fast, plain, rtol=0, atol=float(ulps(4 * 64, np.abs(plain).max()))
         )
 
-    def test_boxed_backward_is_refused_and_plain_backward_kept(self):
-        """A box makes the transform forward-only; a plain cache keeps the adjoint."""
-        _, base, field = self._setup()
-        focal = base.forward(field)
-        np.testing.assert_array_equal(
-            base.cached().backward(focal).data, base.backward(focal).data
+    def test_content_outside_the_window_is_dropped(self):
+        """A field with content outside the window loses exactly that content."""
+        pupil, base, field = _science_setup()
+        window = ((10, 40), (6, 30))
+        cropped = np.zeros((64, 64), complex)
+        cropped[10:40, 6:30] = np.asarray(field.data)[10:40, 6:30]
+        want = base.forward(Field(jnp.asarray(cropped), pupil, PlaneKind.PUPIL)).data
+        got = WindowedFraunhofer(base, window).forward(field).data
+        np.testing.assert_allclose(
+            got, want, rtol=0, atol=float(ulps(4 * 64, np.abs(want).max()))
         )
-        with pytest.raises(ValueError, match="forward-only"):
-            base.cached(((10, 50), (6, 40))).backward(focal)
+
+    def test_is_forward_only(self):
+        """There is no ``backward`` to mistake for the restricted forward's adjoint."""
+        _, base, _ = _science_setup()
+        assert not hasattr(WindowedFraunhofer(base, ((10, 50), (6, 40))), "backward")
 
     def test_adjoint_and_gradient(self):
-        """The cached forward has the real-pairing adjoint and exact derivatives."""
-        pupil, base, field = self._setup()
-        fast = base.cached(((10, 50), (6, 40)))
+        """The windowed forward has the real-pairing adjoint and exact derivatives."""
+        pupil, base, field = _science_setup()
+        fast = WindowedFraunhofer(base, ((10, 50), (6, 40)))
         rng = np.random.default_rng(2)
         v = jnp.asarray(rng.normal(size=(20, 20)) + 1j * rng.normal(size=(20, 20)))
 
@@ -228,34 +375,19 @@ class TestCachedScienceMft:
                 rtol=1e-6,
             )
 
-    def test_matmul_precision_option_runs_and_defaults_to_none(self):
-        """The recorded option is accepted and leaves float64 results unchanged."""
-        pupil, base, field = self._setup()
-        assert base.matmul_precision is None
-        high = Fraunhofer(
+    def test_refuses_a_chromatic_transform_and_a_bad_window(self):
+        """The window is for the achromatic transform and must lie in the grid."""
+        pupil, base, _ = _science_setup()
+        chromatic = Fraunhofer(
             pupil,
             base.grid_out,
             on_undersampled="record",
-            matmul_precision=jax.lax.Precision.HIGHEST,
+            reference_wavelength_nm=500.0,
         )
-        want = base.forward(field).data
-        np.testing.assert_allclose(
-            high.forward(field).data,
-            want,
-            rtol=0,
-            atol=float(ulps(4 * 64, np.abs(want).max())),
-        )
-
-    def test_chromatic_reference_refuses_the_cache(self):
-        """Kernel caching is for the achromatic transform."""
-        pupil, base, _ = self._setup()
         with pytest.raises(ValueError, match="achromatic"):
-            Fraunhofer(
-                pupil,
-                base.grid_out,
-                on_undersampled="record",
-                reference_wavelength_nm=500.0,
-            ).cached()
+            WindowedFraunhofer(chromatic, ((0, 64), (0, 64)))
+        with pytest.raises(ValueError, match="outside"):
+            WindowedFraunhofer(base, ((10, 70), (0, 64)))
 
 
 class TestPhasorChain:
@@ -314,7 +446,7 @@ def test_ramps_cancel_to_roundoff(n, n_full):
     arguments reduced in integer arithmetic keep the residual at a few ulp however
     large the index product ``(k - c_full)(j - c_n)`` grows.
     """
-    pre, post, bwd_in, bwd_out = fullband._ramps(n, n_full)
+    pre, post, bwd_in, bwd_out = fullband.ramps(n, n_full)
     c_n, c_full = (n - 1) / 2, (n_full - 1) / 2
     for ramp in (pre, post, bwd_in, bwd_out):
         np.testing.assert_allclose(np.abs(ramp), 1.0, rtol=0, atol=4e-16)
