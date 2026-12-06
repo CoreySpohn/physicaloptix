@@ -16,12 +16,30 @@ renderer consumes them directly).
 import equinox as eqx
 import jax
 import jax.ad_checkpoint
+import jax.numpy as jnp
 import numpy as np
 from optixstuff.spectral import spectral_breaks
 
 from physicaloptix.core.chromatic import AbstractChromaticOp
 from physicaloptix.elements.base import SampledOptic
 from physicaloptix.transforms import Fraunhofer, Fresnel, FullBandFraunhofer
+
+
+def _named(field, name):
+    """``field`` with its samples tagged ``name`` for a save-only-these-names policy.
+
+    A complex array is tagged as its real and imaginary parts: rematerialization
+    inserts a ``reduce_precision`` on every saved residual, and that primitive does
+    not accept complex dtypes, which fails when the scan around the node folds to
+    a single step.
+    """
+    data = field.data
+    if jnp.iscomplexobj(data):
+        tag = jax.ad_checkpoint.checkpoint_name
+        data = jax.lax.complex(tag(data.real, name), tag(data.imag, name))
+    else:
+        data = jax.ad_checkpoint.checkpoint_name(data, name)
+    return eqx.tree_at(lambda f: f.data, field, data)
 
 
 class Stage(eqx.Module):
@@ -181,7 +199,7 @@ class OpticalPath(eqx.Module):
             else:
                 field = stage.op(field)
             if stage.name in save:
-                field = jax.ad_checkpoint.checkpoint_name(field, stage.name)
+                field = _named(field, stage.name)
             if stage.name in taps:
                 tapped[stage.name] = field
         return field, tapped

@@ -459,6 +459,31 @@ def test_validation():
         model.image((PointSource([0.0, 0.0], spectral_weights=[1.0, 1.0, 1.0]),))
 
 
+def test_saved_fields_differentiate_on_a_single_node():
+    """A one-node band with saved complex fields differentiates (no complex
+    ``reduce_precision`` on the residual) and matches full recomputation.
+    """
+    probe = jnp.asarray(np.random.default_rng(3).standard_normal((NFOCAL, NFOCAL)))
+
+    def grad(save_names):
+        def loss(offset):
+            model = _with_seams(
+                _fold(nodes=(NODES[0],), weights=(1.0,), save_names=save_names),
+                offset=offset,
+            )
+            return jnp.sum(probe * model.image(_sources()[:1]).data)
+
+        return jax.grad(loss)(_POINT[0])
+
+    saved = grad(("lyot_stop", "science_focal"))
+    plain = grad(())
+    scale = jnp.max(jnp.abs(plain))
+    assert scale > 0.0
+    np.testing.assert_allclose(
+        saved, plain, rtol=0, atol=float(ulps(2 * (NPUP + NFOCAL), scale))
+    )
+
+
 def test_lyot_shift_is_interpolated_once_per_image(monkeypatch):
     """The shifted stop is computed once per ``image`` call, not per node and source."""
     calls = []
