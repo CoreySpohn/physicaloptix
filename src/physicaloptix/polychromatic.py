@@ -73,7 +73,8 @@ class PolychromaticPath(eqx.Module):
             ``"focal_mask"`` output (the field entering the Lyot stop) and the
             ``"science_focal"`` output skips the mask-plane transforms in the
             recomputation, at one saved field per name, node and source (memory then
-            grows with the node count).
+            grows with the node count). Every name must be a stage of ``path``, and
+            setting names with ``checkpoint=False`` raises.
     """
 
     path: OpticalPath
@@ -110,6 +111,18 @@ class PolychromaticPath(eqx.Module):
             raise ValueError(f"source_parity must be (x, y), got {self.source_parity}")
         if self.entrance.spectrum is not None:
             raise ValueError("the entrance field must be monochromatic")
+        if self.save_names:
+            if not self.checkpoint:
+                raise ValueError(
+                    f"save_names {self.save_names} only apply with checkpoint=True; "
+                    "without a checkpoint the backward pass keeps every field"
+                )
+            stage_names = [stage.name for stage in self.path.stages]
+            unknown = [n for n in self.save_names if n not in stage_names]
+            if unknown:
+                raise ValueError(
+                    f"unknown save_names {unknown}; stages are {stage_names}"
+                )
         for wavelength_nm in self.wavelengths_nm:
             self.path.at_wavelength(wavelength_nm)
 

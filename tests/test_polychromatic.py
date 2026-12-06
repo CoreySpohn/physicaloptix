@@ -459,6 +459,18 @@ def test_validation():
         model.image((PointSource([0.0, 0.0], spectral_weights=[1.0, 1.0, 1.0]),))
 
 
+def test_save_names_are_validated():
+    """An unknown stage name, or names without a checkpoint, are errors."""
+    with pytest.raises(ValueError, match="unknown save_names"):
+        _fold(save_names=("no_such_stage",))
+    with pytest.raises(ValueError, match="checkpoint=True"):
+        _fold(checkpoint=False, save_names=("science_focal",))
+    assert _fold(save_names=("lyot_stop", "science_focal")).save_names == (
+        "lyot_stop",
+        "science_focal",
+    )
+
+
 def test_saved_fields_differentiate_on_a_single_node():
     """A one-node band with saved complex fields differentiates (no complex
     ``reduce_precision`` on the residual) and matches full recomputation.
