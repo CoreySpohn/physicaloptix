@@ -254,7 +254,7 @@ class TestNullAndChromaticFields:
         pupil = PixelGrid.pupil(12)
         focal = _focal(9, 0.05)
         spectrum = Quadrature(
-            (Band(480.0, 520.0),), [[490.0, 500.0, 510.0]], [[10.0, 10.0, 10.0]]
+            (Band(480.0, 520.0),), [[490.0, 500.0, 510.0]], [[1.0, 3.0, 6.0]]
         )
         rng = np.random.default_rng(12)
 

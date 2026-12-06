@@ -7,6 +7,10 @@ adjoint of the planned forward. The stamps are tested separately: a plan refuses
 concrete leaf no longer satisfies what it froze, and does not when the structure holds.
 """
 
+import os
+import subprocess
+import sys
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -286,6 +290,57 @@ class TestStamps:
         want = jax.grad(lambda s: loss(path, s))(shift)
         got = jax.grad(lambda s: loss(planned, s))(shift)
         np.testing.assert_allclose(got, want, rtol=1e-9 if X64 else 1e-3)
+
+    @pytest.mark.parametrize("kind", ["mask", "stop"])
+    def test_a_stale_plan_is_poisoned_when_errors_return_nan(self, kind):
+        """Under ``EQX_ON_ERROR=nan`` (errors do not raise) a stale plan returns NaN
+        instead of a plausible wrong value, for both the mask row plan and the stop box.
+        The checks guard a float scalar, because that mode poisons only inexact arrays
+        (an integer index comes back as its maximum, a silent wrong gather). Equinox
+        reads the variable at import, so the check runs in a child process.
+
+        Args:
+            kind: Which planned leaf goes stale.
+        """
+        script = f"""
+import sys
+import equinox as eqx
+import jax.numpy as jnp
+import numpy as np
+from test_exact_speed import TestStamps, _apply, _case_window_mft
+from physicaloptix.plan import plan
+
+if {kind!r} == "mask":
+    _, planned, grid = TestStamps._mask_plan()
+    values = np.asarray(planned.stage("mask").transmission).copy()
+    flat = np.flatnonzero(np.all(values == values[:, :1], axis=1))[0]
+    values[flat, 3] += 0.25
+    stale = eqx.tree_at(
+        lambda p: p.stage("mask").transmission, planned, jnp.asarray(values)
+    )
+else:
+    path, grid, domain = _case_window_mft(np.random.default_rng(3))
+    planned = plan(path, domain)
+    stop = planned.stage("stop").transmission
+    stale = eqx.tree_at(
+        lambda p: p.stage("stop").transmission, planned, jnp.ones_like(stop)
+    )
+data = jnp.ones(grid.shape, complex)
+bad, good = _apply(stale, grid)(data), _apply(planned, grid)(data)
+assert bool(jnp.all(jnp.isnan(bad))), "stale plan not poisoned"
+assert bool(jnp.all(jnp.isfinite(good))), "valid plan poisoned"
+print("poisoned")
+"""
+        env = dict(os.environ, EQX_ON_ERROR="nan")
+        env["PYTHONPATH"] = os.pathsep.join(sys.path)
+        run = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert "poisoned" in run.stdout, run.stderr[-2000:]
 
     def test_a_differentiated_stop_transmission_is_refused(self):
         """The transmission of a stop that fixed a window does not differentiate."""

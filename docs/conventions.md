@@ -439,6 +439,21 @@ All coronagraph image methods take a target `PixelGrid`. Scalar performance
 methods take `time_d`; speckle methods take `elapsed_s`, seconds on the field's
 own clock, and visualization `times_s` are passed to them unchanged.
 
+## Planning a path for a fit
+
+`model.plan(PlanDomain(shift_bound_px=..., free=(...)))` rewrites a path for the values it holds
+at planning time: it prunes the rows of a focal-plane mask that never vary along x, and
+bounds the box of a sampled stop. The rewrites are valid only while the planned arrays stay
+inside that support, so each planned stage carries a run-time guard that returns NaN (or
+raises, by the Equinox error mode) when an array has left it.
+
+A stage that a fit varies must be declared in `free`, a tuple of stage names: the planner
+leaves those stages unrewritten and assumes nothing about them in the support walk. An
+undeclared stage that is edited after planning trips its guard, and differentiating through
+a frozen stage raises with the name to declare. Unknown names raise `ValueError`.
+Planning inside `jit` sees no concrete values, so it sets nothing and the path runs
+unplanned; plan outside `jit`.
+
 ## PROPER-style operations
 
 `physicaloptix.proper` holds the operations of the PROPER propagation

@@ -177,6 +177,10 @@ class FocalPlaneMask(LinearStage):
             that vary along x; ``None`` (default) is the Babinet form on every row. Rows
             outside the plan must stay constant along x: ``prepare`` raises when a row
             outside it varies.
+        guard: Set by ``prepare``: a float scalar that is zero when the row plan
+            holds. It is added to the output, so the check is evaluated before the
+            result is used, and an error mode that returns NaN instead of raising
+            poisons the result.
     """
 
     transform: Fraunhofer | FullBandFraunhofer
@@ -184,6 +188,7 @@ class FocalPlaneMask(LinearStage):
     plane_in: PlaneKind = eqx.field(static=True)
     plane_out: PlaneKind = eqx.field(static=True)
     row_plan: Array | None
+    guard: Array | None
 
     def __init__(
         self,
@@ -192,6 +197,7 @@ class FocalPlaneMask(LinearStage):
         plane_in=PlaneKind.PUPIL,
         plane_out=PlaneKind.PUPIL,
         row_plan=None,
+        guard=None,
     ):
         """Build the mask.
 
@@ -202,12 +208,14 @@ class FocalPlaneMask(LinearStage):
             plane_out: Plane of the returned field.
             row_plan: Indices of the rows that vary along x (full-band FFT only), or
                 ``None`` for the Babinet form.
+            guard: The check scalar ``prepare`` sets; leave unset.
         """
         self.transform = transform
         self.transmission = transmission
         self.plane_in = plane_in
         self.plane_out = plane_out
         self.row_plan = None if row_plan is None else jnp.asarray(row_plan, jnp.int32)
+        self.guard = None if guard is None else jnp.asarray(guard)
 
     def spectral_breaks_nm(self) -> np.ndarray:
         """The sampled mask is fixed; its transform supplies any breaks.
@@ -258,8 +266,8 @@ class FocalPlaneMask(LinearStage):
         x the error is raised by ``eqx.error_if`` at run time.
 
         Returns:
-            The mask, its row plan threaded through the check (a small index vector, so
-            no per-node copy of the transmission is made).
+            The mask with ``guard`` set from the check (a scalar, so no per-node copy
+            of the transmission is made).
         """
         if self.row_plan is None:
             return self
@@ -268,13 +276,20 @@ class FocalPlaneMask(LinearStage):
             lambda idx, t: jnp.any(t != t[:, :1], axis=1) & ~rows[idx],
             self.transmission,
         )
-        row_plan = eqx.error_if(
-            self.row_plan,
+        guard = eqx.error_if(
+            jnp.zeros((), self.transmission.real.dtype),
             outside,
             "a mask row outside the row plan varies along x (the transmission "
             "changed after planning); plan again with this stage declared free",
         )
-        return eqx.tree_at(lambda m: m.row_plan, self, row_plan)
+        return FocalPlaneMask(
+            self.transform,
+            self.transmission,
+            self.plane_in,
+            self.plane_out,
+            self.row_plan,
+            guard,
+        )
 
     def _direct(self, field):
         """``B[M F E]`` on the full band, with the x passes only on varying rows."""
@@ -291,6 +306,8 @@ class FocalPlaneMask(LinearStage):
         g = field.data * pre[:, None] * pre[None, :]
         mask = like(self.transmission, field.data)
         out = _pruned_apply(g, mask, self.row_plan)
+        if self.guard is not None:
+            out = out + self.guard.astype(out.real.dtype)
         return Field(
             data=jnp.conj(pre)[:, None] * jnp.conj(pre)[None, :] * out,
             grid=field.grid,

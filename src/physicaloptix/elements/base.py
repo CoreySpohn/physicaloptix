@@ -112,27 +112,6 @@ def optional_leaf(value):
     return None if value is None else array_leaf(value)
 
 
-def guarded(x, bad, message):
-    """``x`` after a run-time check, without a copy of ``x``.
-
-    ``eqx.error_if`` returns a new buffer for what it guards, so guarding a large
-    array per node would keep one copy of it per node alive. The check runs on a
-    scalar instead, and an optimization barrier ties that scalar to ``x`` so the check
-    is evaluated before ``x`` is used; the barrier aliases ``x``.
-
-    Args:
-        x: The array to release only if the check passes.
-        bad: Boolean scalar, true when the check fails.
-        message: The error message.
-
-    Returns:
-        ``x`` (the same values; differentiable, batchable).
-    """
-    ok = eqx.error_if(jnp.zeros((), jnp.int32), bad, message)
-    x, _ = jax.lax.optimization_barrier((x, ok))
-    return x
-
-
 def any_by_rows(fn, x, block=64):
     """``jnp.any(fn(row_index, x))`` evaluated a block of rows at a time.
 
@@ -196,6 +175,10 @@ class SampledOptic(Element):
         shift_px: Optional ``(x, y)`` shift in samples, shape ``(2,)``;
             ``+x`` moves the content to larger column index and ``+y`` to
             larger row index. ``None`` (default) applies no shift.
+        guard: Set by ``prepare`` on a stop with a support box and no shift: a float
+            scalar that is zero when the box holds. It is added to the output, so the
+            check is evaluated before the result is used, and an error mode that
+            returns NaN instead of raising poisons the result.
         shift_order: Interpolation order of the shift (static).
         box: Mode set by ``plan``: the support box a window was derived from, ``None``
             (default) when none was. ``prepare`` raises when the transmission is nonzero
@@ -211,6 +194,7 @@ class SampledOptic(Element):
     grid: PixelGrid
     plane: PlaneKind = eqx.field(static=True)
     shift_px: Array | None = eqx.field(default=None, converter=optional_float_leaf)
+    guard: Array | None = eqx.field(default=None, converter=optional_float_leaf)
     shift_order: int = eqx.field(static=True, default=1)
     box: tuple | None = eqx.field(static=True, default=None)
     shift_bound_px: float | None = eqx.field(static=True, default=None)
@@ -255,6 +239,16 @@ class SampledOptic(Element):
             )
         return transmission
 
+    def _guarded(self, data):
+        """Add the check scalar of ``prepare`` to ``data``.
+
+        The scalar is zero, or NaN after a failed check under an error mode that does
+        not raise.
+        """
+        if self.guard is None:
+            return data
+        return data + self.guard.astype(data.real.dtype)
+
     def support_box(self):
         """Structure declaration: the bounding box of the nonzero transmission.
 
@@ -284,7 +278,7 @@ class SampledOptic(Element):
         Returns:
             A ``SampledOptic`` with the shifted transmission and ``shift_px=None``.
         """
-        transmission, shift = self.transmission, self.shift_px
+        transmission, shift, guard = self.transmission, self.shift_px, self.guard
         checks = []
         if self.box is not None:
             (r0, r1), (c0, c1) = self.box
@@ -318,13 +312,19 @@ class SampledOptic(Element):
                 )
             )
         for bad, message in checks:
-            # Thread the check onto the smallest leaf the stop consumes: the shift when
-            # there is one, else the transmission through ``guarded`` (no copy).
+            # Thread the check onto a small float leaf the stop consumes: the shift
+            # when there is one, else a scalar guard (neither copies the transmission).
             if shift is not None:
                 shift = eqx.error_if(shift, bad, message)
             else:
-                transmission = guarded(transmission, bad, message)
-        prepared = dataclasses.replace(self, transmission=transmission, shift_px=shift)
+                guard = eqx.error_if(
+                    jnp.zeros((), transmission.real.dtype) if guard is None else guard,
+                    bad,
+                    message,
+                )
+        prepared = dataclasses.replace(
+            self, transmission=transmission, shift_px=shift, guard=guard
+        )
         return dataclasses.replace(
             prepared, transmission=prepared.shifted_transmission(), shift_px=None
         )
@@ -342,7 +342,7 @@ class SampledOptic(Element):
         """
         validate_field(field, plane=self.plane, grid=self.grid, context="SampledOptic")
         return Field(
-            data=field.data * jnp.conj(self.shifted_transmission()),
+            data=self._guarded(field.data * jnp.conj(self.shifted_transmission())),
             grid=field.grid,
             plane=field.plane,
             spectrum=field.spectrum,
@@ -361,7 +361,7 @@ class SampledOptic(Element):
         validate_field(field, plane=self.plane, grid=self.grid, context="SampledOptic")
         transmission = self.shifted_transmission()
         return Field(
-            data=field.data * transmission,
+            data=self._guarded(field.data * transmission),
             grid=field.grid,
             plane=field.plane,
             spectrum=field.spectrum,

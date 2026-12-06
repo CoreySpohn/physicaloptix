@@ -686,10 +686,15 @@ def test_planned_masked_path_derivative_products_equal_the_unplanned_definition(
 
 
 def test_planned_guards_keep_compiled_temp_memory_flat_in_the_node_count():
-    """The planner's run-time guards make no per-node copy of a mask or stop
+    """The planner's run-time guards keep no per-node copy of a mask or stop
     transmission: compiled forward and gradient temp memory of the planned masked model
-    (checkpoint on, nothing saved) is flat from 2 to 4 nodes (the guards were once
-    threaded through the transmission, which kept one copy per node alive).
+    (checkpoint on, nothing saved) is flat from 2 to 4 nodes.
+
+    Basis of the 1.1 bound, measured as the temp ratio of 4 nodes over 2 nodes (float64,
+    this toy model): guards on a scalar leaf, forward 1.004 and gradient 1.003; guards
+    threaded through the full transmission array, forward 1.32 and gradient 1.004.
+    The forward ratio discriminates, and 1.1 sits between the two with room for
+    compiler noise on either side.
     """
     probe = jax.jit(lambda x: x + 1.0).lower(jnp.ones(2)).compile()
     if probe.memory_analysis() is None:
@@ -791,22 +796,31 @@ def test_a_stop_declared_free_can_be_fitted_and_an_undeclared_one_refuses():
 
 
 def test_planning_under_a_trace_falls_back_to_the_unplanned_path():
-    """Planning inside a traced function sees no concrete structure, so it falls back to
-    the unplanned stages and gives the unplanned image (plan outside ``jit`` to keep the
-    rewrites).
+    """Planning inside a traced function sees no concrete structure, so the plan sets no
+    row plan and no stop box (checked on the stages built inside the trace) and the
+    image equals the unplanned one; planned outside the trace the same model does get
+    both (plan outside ``jit`` to keep the rewrites).
     """
     model = _masked(False)
     sources = _sources()
+    domain = PlanDomain(shift_bound_px=2.0)
+
+    def run(m):
+        planned = m.plan(domain)
+        unplanned = (
+            all(op.row_plan is None for op in planned.path.stage("focal_mask").ops),
+            planned.path.stage("lyot_stop").box is None,
+        )
+        return planned.image(sources).data, jnp.asarray(unplanned)
+
+    got, unplanned = jax.jit(run)(model)
+    assert bool(jnp.all(unplanned))
     want = model.image(sources).data
-    got = jax.jit(lambda m: m.plan(PlanDomain(shift_bound_px=2.0)).image(sources).data)(
-        model
-    )
     scale = float(jnp.max(jnp.abs(want)))
     np.testing.assert_allclose(got, want, rtol=0, atol=scale * (1e-12 if X64 else 1e-5))
-    assert (
-        all(op.row_plan is None for op in model.plan().path.stage("focal_mask").ops)
-        is False
-    )
+    concrete = model.plan(domain)
+    assert any(op.row_plan is not None for op in concrete.path.stage("focal_mask").ops)
+    assert concrete.path.stage("lyot_stop").box is not None
 
 
 def test_free_names_must_be_stages_of_the_path():
