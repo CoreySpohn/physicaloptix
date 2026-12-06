@@ -30,6 +30,7 @@ import warnings
 
 import equinox as eqx
 import jax
+import jax.numpy as jnp
 import numpy as np
 from hwoutils.precision import like
 from optixstuff.grids import PixelGrid
@@ -37,7 +38,12 @@ from optixstuff.grids import PixelGrid
 from physicaloptix.core import Field, PlaneKind, validate_field
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.diagnostics import mft_sampling_parameter
-from physicaloptix.transforms.cmft import cmft_bwd, cmft_fwd
+from physicaloptix.transforms.cmft import (
+    cmft_bwd,
+    cmft_fwd,
+    cmft_fwd_kernels,
+    kernel_fwd,
+)
 
 
 class Fraunhofer(eqx.Module):
@@ -63,6 +69,12 @@ class Fraunhofer(eqx.Module):
             1 mean the kernel is undersampled.
         reference_wavelength_nm: Reference wavelength in nanometers of the fixed angular
             output grid, or None when the output grid is in lambda/D at each wavelength.
+        matmul_precision: ``jax.lax.Precision`` of the MFT matrix products, or None
+            for the backend default.
+        kernel_y: Precomputed forward row kernel from ``cached``, or None.
+        kernel_x: Precomputed forward column kernel from ``cached``, or None.
+        support: ``((row0, row1), (col0, col1))`` pupil box the cached forward sums
+            over, or None for the whole grid.
     """
 
     grid_in: PixelGrid
@@ -72,6 +84,10 @@ class Fraunhofer(eqx.Module):
     on_undersampled: str = eqx.field(static=True)
     sampling_parameter: float = eqx.field(static=True)
     reference_wavelength_nm: float | None = eqx.field(static=True)
+    matmul_precision: jax.lax.Precision | None = eqx.field(static=True)
+    kernel_y: jax.Array | None
+    kernel_x: jax.Array | None
+    support: tuple | None = eqx.field(static=True)
 
     def __init__(
         self,
@@ -83,6 +99,9 @@ class Fraunhofer(eqx.Module):
         on_undersampled="warn",
         reference_wavelength_nm=None,
         low_nm=None,
+        matmul_precision=None,
+        support=None,
+        cache_kernels=False,
     ):
         """Build the propagator and evaluate its sampling gate.
 
@@ -100,6 +119,15 @@ class Fraunhofer(eqx.Module):
             low_nm: Optional blue end of the band for the
                 construction-time sampling gate (the scaled kernel is
                 densest there); defaults to the reference wavelength.
+            matmul_precision: Optional ``jax.lax.Precision`` for the matrix products
+                (default None: the backend's).
+            support: Optional ``((row0, row1), (col0, col1))`` pupil box; the forward
+                transform then sums over that box only, which is exact when the
+                field is zero outside it. Needs ``cache_kernels`` semantics and
+                disables ``backward``.
+            cache_kernels: Precompute the forward kernels (float64, cast to the field
+                dtype at call). Only for the achromatic transform
+                (``reference_wavelength_nm=None``) acting on monochromatic fields.
         """
         if on_undersampled not in ("raise", "warn", "record"):
             raise ValueError(
@@ -113,6 +141,25 @@ class Fraunhofer(eqx.Module):
         self.reference_wavelength_nm = (
             None if reference_wavelength_nm is None else float(reference_wavelength_nm)
         )
+        self.matmul_precision = matmul_precision
+        self.support = None
+        self.kernel_y = None
+        self.kernel_x = None
+        if cache_kernels or support is not None:
+            if self.reference_wavelength_nm is not None:
+                raise ValueError(
+                    "kernel caching and a pupil support are for the achromatic "
+                    "transform; drop reference_wavelength_nm"
+                )
+            x = grid_axis(grid_in)
+            u = grid_axis(grid_out)
+            if support is None:
+                rows, cols = (0, x.shape[0]), (0, x.shape[0])
+            else:
+                rows, cols = (tuple(int(v) for v in axis) for axis in support)
+                self.support = (rows, cols)
+            self.kernel_y = jnp.asarray(kernel_fwd(x[rows[0] : rows[1]], u))
+            self.kernel_x = jnp.asarray(kernel_fwd(x[cols[0] : cols[1]], u))
         gate_coords = grid_axis(grid_out)
         if self.reference_wavelength_nm is not None and low_nm:
             gate_coords = gate_coords * (self.reference_wavelength_nm / float(low_nm))
@@ -129,6 +176,28 @@ class Fraunhofer(eqx.Module):
                 raise ValueError(message)
             if on_undersampled == "warn":
                 warnings.warn(message, stacklevel=2)
+
+    def cached(self, support=None):
+        """The same transform with its forward kernels precomputed.
+
+        Args:
+            support: Optional ``((row0, row1), (col0, col1))`` pupil box the forward
+                sum is restricted to (exact when the field vanishes outside it).
+
+        Returns:
+            A ``Fraunhofer`` on the same grids; with a support, ``backward`` raises.
+        """
+        return Fraunhofer(
+            self.grid_in,
+            self.grid_out,
+            plane_in=self.plane_in,
+            plane_out=self.plane_out,
+            on_undersampled=self.on_undersampled,
+            reference_wavelength_nm=self.reference_wavelength_nm,
+            matmul_precision=self.matmul_precision,
+            support=support,
+            cache_kernels=True,
+        )
 
     def spectral_breaks_nm(self) -> np.ndarray:
         """Fourier propagation varies smoothly with wavelength.
@@ -160,10 +229,24 @@ class Fraunhofer(eqx.Module):
         x = grid_axis(self.grid_in)
         u = like(grid_axis(self.grid_out), field.data)
         scaling = self._chromatic_scaling(field)
-        if scaling is None:
-            data = cmft_fwd(field.data, x, u)
+        if scaling is None and self.kernel_y is not None:
+            pupil = field.data
+            if self.support is not None:
+                (r0, r1), (c0, c1) = self.support
+                pupil = pupil[..., r0:r1, c0:c1]
+            data = cmft_fwd_kernels(
+                pupil,
+                self.kernel_y,
+                self.kernel_x,
+                x[1] - x[0],
+                self.matmul_precision,
+            )
+        elif scaling is None:
+            data = cmft_fwd(field.data, x, u, precision=self.matmul_precision)
         else:
-            data = jax.vmap(lambda d, s: cmft_fwd(d, x, u * s) * s)(field.data, scaling)
+            data = jax.vmap(
+                lambda d, s: cmft_fwd(d, x, u * s, precision=self.matmul_precision) * s
+            )(field.data, scaling)
         return Field(
             data=data,
             grid=self.grid_out,
@@ -195,13 +278,20 @@ class Fraunhofer(eqx.Module):
         validate_field(
             field, plane=self.plane_out, grid=self.grid_out, context="Fraunhofer"
         )
+        if self.support is not None:
+            raise ValueError(
+                "a Fraunhofer with a pupil support is forward-only; its backward "
+                "would not be the adjoint of the restricted forward"
+            )
         x = grid_axis(self.grid_in)
         u = like(grid_axis(self.grid_out), field.data)
         scaling = self._chromatic_scaling(field)
         if scaling is None:
-            data = cmft_bwd(field.data, x, u)
+            data = cmft_bwd(field.data, x, u, precision=self.matmul_precision)
         else:
-            data = jax.vmap(lambda d, s: cmft_bwd(d, x, u * s) / s)(field.data, scaling)
+            data = jax.vmap(
+                lambda d, s: cmft_bwd(d, x, u * s, precision=self.matmul_precision) / s
+            )(field.data, scaling)
         return Field(
             data=data,
             grid=self.grid_in,
