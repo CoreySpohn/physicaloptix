@@ -11,6 +11,7 @@ wavelength projects every slice onto one fixed angular grid.
 import dataclasses
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 from hwoutils.conversions import arcsec_to_lambda_d
 from hwoutils.leaves import as_float_leaf
@@ -223,9 +224,13 @@ class PointSource(eqx.Module):
             like(pupil_diameter_m, entrance.data),
         )
         px, py = like(parity, entrance.data) * lod
-        phase = px * x[jnp.newaxis, :] + py * x[:, jnp.newaxis]
+        # The tilt is separable, so two length-n phasors replace an n x n exponential.
+        phase_x = (2.0 * jnp.pi) * px * x
+        phase_y = (2.0 * jnp.pi) * py * x
+        phasor_x = jax.lax.complex(jnp.cos(phase_x), jnp.sin(phase_x))
+        phasor_y = jax.lax.complex(jnp.cos(phase_y), jnp.sin(phase_y))
         return Field(
-            data=entrance.data * jnp.exp(2j * jnp.pi * phase),
+            data=entrance.data * phasor_y[:, jnp.newaxis] * phasor_x[jnp.newaxis, :],
             grid=entrance.grid,
             plane=entrance.plane,
             spectrum=entrance.spectrum,

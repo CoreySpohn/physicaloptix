@@ -13,13 +13,35 @@ intermediate fields (which carry their plane tags and grids, so a path
 renderer consumes them directly).
 """
 
+import dataclasses
+
 import equinox as eqx
+import jax
+import jax.ad_checkpoint
+import jax.numpy as jnp
 import numpy as np
 from optixstuff.spectral import spectral_breaks
 
 from physicaloptix.core.chromatic import AbstractChromaticOp
+from physicaloptix.core.stage import apply
 from physicaloptix.elements.base import AbstractCommandableElement
-from physicaloptix.transforms import Fraunhofer, Fresnel, FullBandFraunhofer
+
+
+def _named(field, name):
+    """``field`` with its samples tagged ``name`` for a save-only-these-names policy.
+
+    A complex array is tagged as its real and imaginary parts: rematerialization
+    inserts a ``reduce_precision`` on every saved residual, and that primitive does
+    not accept complex dtypes, which fails when the scan around the node folds to
+    a single step.
+    """
+    data = field.data
+    if jnp.iscomplexobj(data):
+        tag = jax.ad_checkpoint.checkpoint_name
+        data = jax.lax.complex(tag(data.real, name), tag(data.imag, name))
+    else:
+        data = jax.ad_checkpoint.checkpoint_name(data, name)
+    return eqx.tree_at(lambda f: f.data, field, data)
 
 
 class Stage(eqx.Module):
@@ -46,9 +68,11 @@ class OpticalPath(eqx.Module):
 
     Attributes:
         stages: Tuple of Stage objects applied in order.
+        prepared: True once ``prepare`` has run (static).
     """
 
     stages: tuple
+    prepared: bool = eqx.field(static=True, default=False)
 
     def __check_init__(self):
         """Reject duplicate names and plane-inconsistent chains at build."""
@@ -93,13 +117,14 @@ class OpticalPath(eqx.Module):
         Returns:
             A new ``OpticalPath`` with the same stage names.
         """
-        return OpticalPath(
+        return dataclasses.replace(
+            self,
             stages=tuple(
                 Stage(stage.name, stage.op.at_wavelength(wavelength_nm))
                 if isinstance(stage.op, AbstractChromaticOp)
                 else stage
                 for stage in self.stages
-            )
+            ),
         )
 
     def _stage_index(self, name):
@@ -120,6 +145,46 @@ class OpticalPath(eqx.Module):
         raise KeyError(
             f"no stage named {name!r}; stages are {[s.name for s in self.stages]}"
         )
+
+    def prepare(self):
+        """The path ready for repeated calls: each stage's ``prepare`` applied once.
+
+        A shifted stop is interpolated once instead of at every node and source, and the
+        guards of a plan (``eqx.error_if``: shift bound, support box, mask row plan) run
+        once. The output is unchanged, the shifted transmission stays differentiable in
+        ``shift_px``, and ``propagate`` prepares an unprepared path itself, so only a
+        caller that propagates many times needs to call this.
+
+        Returns:
+            An ``OpticalPath`` with the same stage names and ``prepared`` set.
+        """
+        if self.prepared:
+            return self
+        return dataclasses.replace(
+            self,
+            stages=tuple(
+                Stage(
+                    stage.name, getattr(stage.op, "prepare", lambda op=stage.op: op)()
+                )
+                for stage in self.stages
+            ),
+            prepared=True,
+        )
+
+    def plan(self, domain=None):
+        """The path with the exact rewrites applied, from declared structure.
+
+        See :func:`physicaloptix.plan.plan`.
+
+        Args:
+            domain: A ``PlanDomain``; ``None`` is the default domain (no shift bound).
+
+        Returns:
+            An ``OpticalPath`` with the same stage names.
+        """
+        from physicaloptix.plan import plan
+
+        return plan(self, domain)
 
     def stage(self, name):
         """The op of the stage called ``name``.
@@ -180,18 +245,24 @@ class OpticalPath(eqx.Module):
             ),
         )
 
-    def propagate(self, field, *, taps=()):
+    def propagate(self, field, *, taps=(), save=()):
         """Fold the field through every stage.
 
         Args:
             field: The input field (must match the first stage's plane).
             taps: Static tuple of stage names whose output fields to record.
+            save: Static tuple of stage names whose output fields are tagged
+                with ``jax.ad_checkpoint.checkpoint_name`` (the stage name), for a
+                rematerialization policy that saves only those fields.
 
         Returns:
             ``(field, tapped)``: the output field and a dict mapping each
             tapped stage name to the field just after that stage (empty when
             ``taps`` is empty).
+
+        The stages are applied in turn and ordinary autodiff differentiates them.
         """
+        path = self.prepare()
         names = {stage.name for stage in self.stages}
         unknown = [t for t in taps if t not in names]
         if unknown:
@@ -199,11 +270,10 @@ class OpticalPath(eqx.Module):
                 f"unknown tap name(s) {unknown}; stages are {sorted(names)}"
             )
         tapped = {}
-        for stage in self.stages:
-            if isinstance(stage.op, Fraunhofer | Fresnel | FullBandFraunhofer):
-                field = stage.op.forward(field)
-            else:
-                field = stage.op(field)
+        for stage in path.stages:
+            field = apply(stage.op, field)
+            if stage.name in save:
+                field = _named(field, stage.name)
             if stage.name in taps:
                 tapped[stage.name] = field
         return field, tapped

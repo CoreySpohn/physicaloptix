@@ -58,3 +58,15 @@ class CoordinateInversion(Element):
         return Field(
             data=data, grid=field.grid, plane=field.plane, spectrum=field.spectrum
         )
+
+    def adjoint(self, field, template=None):
+        """The adjoint of the reflection, which is the reflection (symmetric).
+
+        Args:
+            field: Field in the element plane on the element grid.
+            template: Unused; the adjoint is direct.
+
+        Returns:
+            The reflected field.
+        """
+        return self(field)

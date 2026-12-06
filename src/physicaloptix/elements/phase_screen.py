@@ -4,6 +4,7 @@ import dataclasses
 from typing import Self
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.constants import two_pi
@@ -39,12 +40,14 @@ class PhaseScreen(AbstractCommandableElement, AbstractChromaticOp, AbstractSurfa
         wavelength_nm: Wavelength in nanometers used to convert the OPD of a
             monochromatic field.
         plane: Plane the screen acts in.
+        pointwise: True: the element multiplies the field by a finite array.
     """
 
     basis: ModeBasis
     grid: PixelGrid
     wavelength_nm: float = eqx.field(static=True)
     plane: PlaneKind = eqx.field(static=True)
+    pointwise = True
 
     def __init__(self, basis, grid, *, wavelength_nm, plane=PlaneKind.PUPIL):
         """Build a phase screen from an OPD mode basis on a grid.
@@ -122,7 +125,7 @@ class PhaseScreen(AbstractCommandableElement, AbstractChromaticOp, AbstractSurfa
         else:
             wavelengths = field.spectrum.nodes_nm[0, :, None, None]
         phase = (opd / like(wavelengths, field.data)) * two_pi
-        phasor = jnp.exp(1j * phase)
+        phasor = jax.lax.complex(jnp.cos(phase), jnp.sin(phase))
         return Field(
             data=field.data * phasor,
             grid=field.grid,
@@ -166,12 +169,14 @@ class SampledPhaseScreen(Element, AbstractChromaticOp):
         plane: The plane the screen acts in (default pupil).
         wavelength_nm: Wavelength for a monochromatic field, or ``None`` while
             unbound.
+        pointwise: True: the element multiplies the field by a finite array.
     """
 
     opd_nm: Array = eqx.field(converter=as_float_leaf)
     grid: PixelGrid
     plane: PlaneKind = eqx.field(static=True, default=PlaneKind.PUPIL)
     wavelength_nm: float | None = eqx.field(static=True, default=None)
+    pointwise = True
 
     def __check_init__(self):
         """Validate that the OPD map matches the grid."""
@@ -226,7 +231,7 @@ class SampledPhaseScreen(Element, AbstractChromaticOp):
         else:
             wavelengths = field.spectrum.nodes_nm[0, :, None, None]
         phase = (self.opd_nm / like(wavelengths, self.opd_nm)) * two_pi
-        phasor = jnp.exp(1j * phase)
+        phasor = jax.lax.complex(jnp.cos(phase), jnp.sin(phase))
         return Field(
             data=field.data * phasor,
             grid=field.grid,

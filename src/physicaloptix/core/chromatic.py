@@ -10,6 +10,7 @@ wavelength node.
 """
 
 import abc
+import dataclasses
 
 import equinox as eqx
 
@@ -104,6 +105,15 @@ class ChromaticTable(AbstractChromaticOp):
             f"wavelength {wavelength_nm} nm is not a table node; "
             f"nodes are {self.wavelengths_nm}"
         )
+
+    def prepare(self):
+        """The table with ``prepare`` applied to every op that has one.
+
+        Returns:
+            A ``ChromaticTable`` of the prepared ops.
+        """
+        ops = tuple(getattr(op, "prepare", lambda op=op: op)() for op in self.ops)
+        return dataclasses.replace(self, ops=ops)
 
     def __call__(self, field):
         """Refuse to act: the table must be bound to a wavelength first.

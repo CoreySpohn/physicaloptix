@@ -28,12 +28,12 @@ from hwoutils.numerics import COARSEST
 from hwoutils.precision import complex_of
 from optixstuff.grids import PixelGrid
 
-from physicaloptix.core import Field, PlaneKind, validate_field
+from physicaloptix.core import Field, LinearStage, PlaneKind, validate_field
 from physicaloptix.diagnostics import fresnel_sampling_parameter
 from physicaloptix.transforms._phase import _spatial_cycles, _split_host
 
 
-class Fresnel(eqx.Module):
+class Fresnel(LinearStage):
     """Same-grid near-field propagation by the angular-spectrum transfer function.
 
     ``forward`` maps a ``plane_in`` field on ``grid`` to ``plane_out`` on the
@@ -371,3 +371,26 @@ class Fresnel(eqx.Module):
             plane=self.plane_in,
             spectrum=field.spectrum,
         )
+
+    def apply(self, field):
+        """The forward map, :meth:`forward`.
+
+        Args:
+            field: Field in plane_in.
+
+        Returns:
+            Field in plane_out.
+        """
+        return self.forward(field)
+
+    def adjoint(self, field, template=None):
+        """The adjoint of :meth:`forward`, which is :meth:`backward` (unitary).
+
+        Args:
+            field: Field in plane_out on the propagation grid, mono or chromatic.
+            template: Unused; the adjoint is direct.
+
+        Returns:
+            Field in plane_in on the same grid, propagated by -distance_m.
+        """
+        return self.backward(field)

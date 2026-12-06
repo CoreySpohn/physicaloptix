@@ -23,20 +23,42 @@ import jax.numpy as jnp
 import numpy as np
 from optixstuff.grids import Frame, PixelGrid
 
-from physicaloptix.core import Field, PlaneKind, validate_field
+from physicaloptix.core import Field, LinearStage, PlaneKind, validate_field
 
 
-def _ramps(n, n_full):
-    """The three unit-modulus phase vectors of the forward and backward maps."""
-    j = np.arange(n)
-    k = np.arange(n_full)
-    c_n = (n - 1) / 2
-    c_full = (n_full - 1) / 2
-    pre = np.exp(2j * np.pi * c_full * j / n_full)
-    post = np.exp(-2j * np.pi * c_n * (c_full - k) / n_full)
-    bwd_in = np.exp(-2j * np.pi * c_n * k / n_full)
-    bwd_out = np.exp(2j * np.pi * c_n * c_full / n_full) * np.exp(
-        -2j * np.pi * c_full * j / n_full
+def _cycle(num, den):
+    """``exp(2j pi num / den)`` with the integer ``num`` reduced modulo ``den`` first.
+
+    The phase argument stays below one turn, so the rounding of the product with
+    ``2 pi`` does not grow with the sample index.
+    """
+    return np.exp(2j * np.pi * ((num % den) / den))
+
+
+def ramps(n, n_full):
+    """The three unit-modulus phase vectors of the forward and backward maps.
+
+    ``2 c_n = n - 1`` and ``2 c_full = n_full - 1`` are integers, so every phase
+    is an exact integer fraction of a turn that is reduced in integer arithmetic.
+
+    Args:
+        n: Pupil samples along one axis.
+        n_full: Full-band samples along one axis.
+
+    Returns:
+        The complex128 vectors ``(pre, post, bwd_in, bwd_out)``: ``pre`` (length ``n``)
+        and ``post`` (``n_full``) wrap the forward FFT; ``bwd_in`` (``n_full``) and
+        ``bwd_out`` (``n``) wrap the backward one.
+    """
+    j = np.arange(n, dtype=np.int64)
+    k = np.arange(n_full, dtype=np.int64)
+    twice_n = n - 1
+    twice_full = n_full - 1
+    pre = _cycle(twice_full * j, 2 * n_full)
+    post = _cycle(-twice_n * (twice_full - 2 * k), 4 * n_full)
+    bwd_in = _cycle(-twice_n * k, 2 * n_full)
+    bwd_out = _cycle(twice_n * twice_full, 4 * n_full) * _cycle(
+        -twice_full * j, 2 * n_full
     )
     return pre, post, bwd_in, bwd_out
 
@@ -53,7 +75,7 @@ def fft_fwd(f, n_full):
         multiply by ``dx**2`` to get ``cmft_fwd``.
     """
     n = f.shape[-1]
-    pre, post, _, _ = _ramps(n, n_full)
+    pre, post, _, _ = ramps(n, n_full)
     pre = jnp.asarray(pre, dtype=f.dtype)
     post = jnp.asarray(post, dtype=f.dtype)
     g = f * pre[:, None] * pre[None, :]
@@ -73,14 +95,14 @@ def fft_bwd(h, n):
         ``du**2`` to get ``cmft_bwd``.
     """
     n_full = h.shape[-1]
-    _, _, bwd_in, bwd_out = _ramps(n, n_full)
+    _, _, bwd_in, bwd_out = ramps(n, n_full)
     bwd_in = jnp.asarray(bwd_in, dtype=h.dtype)
     bwd_out = jnp.asarray(bwd_out, dtype=h.dtype)
     g = jnp.fft.ifft2(h * bwd_in[:, None] * bwd_in[None, :]) * n_full**2
     return bwd_out[:, None] * bwd_out[None, :] * g[:n, :n]
 
 
-class FullBandFraunhofer(eqx.Module):
+class FullBandFraunhofer(LinearStage):
     """``Fraunhofer`` pupil <-> full-band focal propagation by zero-padded FFT.
 
     Same ``forward`` / ``backward`` contract as ``Fraunhofer`` without a
@@ -182,3 +204,26 @@ class FullBandFraunhofer(eqx.Module):
             plane=self.plane_in,
             spectrum=field.spectrum,
         )
+
+    def apply(self, field):
+        """The forward map, :meth:`forward`.
+
+        Args:
+            field: Field in plane_in.
+
+        Returns:
+            Field in plane_out.
+        """
+        return self.forward(field)
+
+    def adjoint(self, field, template=None):
+        """The weighted adjoint of :meth:`forward`, which is :meth:`backward`.
+
+        Args:
+            field: Monochromatic field in plane_out on the full-band focal grid.
+            template: Unused; the adjoint is direct.
+
+        Returns:
+            Field in plane_in on grid_in.
+        """
+        return self.backward(field)

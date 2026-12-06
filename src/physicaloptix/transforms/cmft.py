@@ -43,7 +43,45 @@ def _spacing(axis, samples):
     return like(b - a, samples)
 
 
-def cmft_fwd(f, x, u, ux=None):
+def _matmul(a, b, precision):
+    """``a @ b``, with an explicit matmul precision when one is given."""
+    if precision is None:
+        return a @ b
+    return jnp.matmul(a, b, precision=precision)
+
+
+def kernel_fwd(x, u):
+    """The forward kernel ``exp(-2j pi u x^T)`` on host coordinates, complex128.
+
+    Args:
+        x: 1D pupil coordinates in pupil diameters (host).
+        u: 1D focal coordinates in lambda/D (host).
+
+    Returns:
+        NumPy array, shape ``(len(u), len(x))``.
+    """
+    return np.exp(-2j * np.pi * np.outer(np.asarray(u, float), np.asarray(x, float)))
+
+
+def cmft_fwd_kernels(f, ky, kx, dx, precision=None):
+    """``dx**2 * ky @ f @ kx.T`` with the kernels given, cast to the field dtype.
+
+    Args:
+        f: Complex pupil field, shape ``(..., m, p)``.
+        ky: Row kernel, shape ``(nfoc, m)``.
+        kx: Column kernel, shape ``(nfoc, p)``.
+        dx: Pupil sample spacing in pupil diameters.
+        precision: Optional ``jax.lax.Precision`` for the matrix products.
+
+    Returns:
+        Complex focal field, shape ``(..., nfoc, nfoc)``.
+    """
+    f = jnp.asarray(f)
+    ky, kx = like(ky, f), like(kx, f)
+    return like(dx, f) ** 2 * _matmul(_matmul(ky, f, precision), kx.T, precision)
+
+
+def cmft_fwd(f, x, u, ux=None, precision=None):
     """Continuous-FT MFT: pupil field f(x) -> focal field F(u).
 
     Args:
@@ -51,6 +89,8 @@ def cmft_fwd(f, x, u, ux=None):
         x: 1D pupil coordinates in pupil diameters.
         u: 1D row focal coordinates in lambda/D.
         ux: Optional independent column focal coordinates; defaults to ``u``.
+        precision: Optional ``jax.lax.Precision`` for the matrix products
+            (default: the backend's).
 
     Returns:
         Complex focal field, shape ``(..., len(u), len(u))``, or
@@ -61,16 +101,18 @@ def cmft_fwd(f, x, u, ux=None):
     x, u = like(x, f), like(u, f)
     k = jnp.exp(-2j * jnp.pi * jnp.outer(u, x))  # (nfoc, npup)
     kx = k if ux is None else jnp.exp(-2j * jnp.pi * jnp.outer(like(ux, f), x))
-    return dx**2 * (k @ f @ kx.T)
+    return dx**2 * _matmul(_matmul(k, f, precision), kx.T, precision)
 
 
-def cmft_bwd(field, x, u):
+def cmft_bwd(field, x, u, precision=None):
     """Adjoint continuous-FT MFT: focal field F(u) -> pupil field f(x).
 
     Args:
         field: Complex focal field, shape ``(..., n, n)`` over ``u``.
         x: 1D pupil coordinates in pupil diameters.
         u: 1D focal coordinates in lambda/D.
+        precision: Optional ``jax.lax.Precision`` for the matrix products
+            (default: the backend's).
 
     Returns:
         Complex pupil field, shape ``(..., len(x), len(x))``.
@@ -79,4 +121,4 @@ def cmft_bwd(field, x, u):
     du = _spacing(u, field)
     x, u = like(x, field), like(u, field)
     k = jnp.exp(2j * jnp.pi * jnp.outer(x, u))  # (npup, nfoc)
-    return du**2 * (k @ field @ k.T)
+    return du**2 * _matmul(_matmul(k, field, precision), k.T, precision)

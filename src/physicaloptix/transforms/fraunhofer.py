@@ -30,17 +30,23 @@ import warnings
 
 import equinox as eqx
 import jax
+import jax.numpy as jnp
 import numpy as np
-from hwoutils.precision import like
+from hwoutils.precision import complex_of, float_dtype, like
 from optixstuff.grids import PixelGrid
 
-from physicaloptix.core import Field, PlaneKind, validate_field
+from physicaloptix.core import Field, LinearStage, PlaneKind, validate_field
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.diagnostics import mft_sampling_parameter
-from physicaloptix.transforms.cmft import cmft_bwd, cmft_fwd
+from physicaloptix.transforms.cmft import (
+    cmft_bwd,
+    cmft_fwd,
+    cmft_fwd_kernels,
+    kernel_fwd,
+)
 
 
-class Fraunhofer(eqx.Module):
+class Fraunhofer(LinearStage):
     """Pupil <-> focal propagation in the dimensionless (achromatic) core.
 
     ``forward`` maps a ``plane_in`` field on ``grid_in`` to ``plane_out`` on
@@ -63,6 +69,10 @@ class Fraunhofer(eqx.Module):
             1 mean the kernel is undersampled.
         reference_wavelength_nm: Reference wavelength in nanometers of the fixed angular
             output grid, or None when the output grid is in lambda/D at each wavelength.
+        matmul_precision: ``jax.lax.Precision`` of the MFT matrix products, or None
+            for the backend default.
+        separable: Declared structure: the transform is a product of row and column
+            kernels.
     """
 
     grid_in: PixelGrid
@@ -72,6 +82,8 @@ class Fraunhofer(eqx.Module):
     on_undersampled: str = eqx.field(static=True)
     sampling_parameter: float = eqx.field(static=True)
     reference_wavelength_nm: float | None = eqx.field(static=True)
+    matmul_precision: jax.lax.Precision | None = eqx.field(static=True)
+    separable = True
 
     def __init__(
         self,
@@ -83,6 +95,7 @@ class Fraunhofer(eqx.Module):
         on_undersampled="warn",
         reference_wavelength_nm=None,
         low_nm=None,
+        matmul_precision=None,
     ):
         """Build the propagator and evaluate its sampling gate.
 
@@ -100,6 +113,8 @@ class Fraunhofer(eqx.Module):
             low_nm: Optional blue end of the band for the
                 construction-time sampling gate (the scaled kernel is
                 densest there); defaults to the reference wavelength.
+            matmul_precision: Optional ``jax.lax.Precision`` for the matrix products
+                (default None: the backend's).
         """
         if on_undersampled not in ("raise", "warn", "record"):
             raise ValueError(
@@ -113,6 +128,7 @@ class Fraunhofer(eqx.Module):
         self.reference_wavelength_nm = (
             None if reference_wavelength_nm is None else float(reference_wavelength_nm)
         )
+        self.matmul_precision = matmul_precision
         gate_coords = grid_axis(grid_out)
         if self.reference_wavelength_nm is not None and low_nm:
             gate_coords = gate_coords * (self.reference_wavelength_nm / float(low_nm))
@@ -161,9 +177,11 @@ class Fraunhofer(eqx.Module):
         u = like(grid_axis(self.grid_out), field.data)
         scaling = self._chromatic_scaling(field)
         if scaling is None:
-            data = cmft_fwd(field.data, x, u)
+            data = cmft_fwd(field.data, x, u, precision=self.matmul_precision)
         else:
-            data = jax.vmap(lambda d, s: cmft_fwd(d, x, u * s) * s)(field.data, scaling)
+            data = jax.vmap(
+                lambda d, s: cmft_fwd(d, x, u * s, precision=self.matmul_precision) * s
+            )(field.data, scaling)
         return Field(
             data=data,
             grid=self.grid_out,
@@ -199,12 +217,189 @@ class Fraunhofer(eqx.Module):
         u = like(grid_axis(self.grid_out), field.data)
         scaling = self._chromatic_scaling(field)
         if scaling is None:
-            data = cmft_bwd(field.data, x, u)
+            data = cmft_bwd(field.data, x, u, precision=self.matmul_precision)
         else:
-            data = jax.vmap(lambda d, s: cmft_bwd(d, x, u * s) / s)(field.data, scaling)
+            data = jax.vmap(
+                lambda d, s: cmft_bwd(d, x, u * s, precision=self.matmul_precision) / s
+            )(field.data, scaling)
         return Field(
             data=data,
             grid=self.grid_in,
             plane=self.plane_in,
             spectrum=field.spectrum,
+        )
+
+    def apply(self, field):
+        """The forward map, :meth:`forward`.
+
+        Args:
+            field: Field in plane_in on grid_in, mono or chromatic.
+
+        Returns:
+            Field in plane_out on grid_out with the same spectrum.
+        """
+        return self.forward(field)
+
+    def adjoint(self, field, template=None):
+        """The weighted adjoint of :meth:`forward`, which is :meth:`backward`.
+
+        Args:
+            field: Field in plane_out on grid_out, mono or chromatic.
+            template: Unused; the adjoint is direct.
+
+        Returns:
+            Field in plane_in on grid_in with the same spectrum.
+        """
+        return self.backward(field)
+
+
+class WindowedFraunhofer(LinearStage):
+    """An achromatic ``Fraunhofer`` with cached kernels and a pupil window.
+
+    The forward sum runs over the rows and columns of ``window`` only, with its kernels
+    built once, which is exact when the field is zero outside the window (the product of
+    a field with stops whose support lies inside it) and drops content outside it. The
+    full window is the cached transform alone. The window belongs to the stops in front
+    of it, so ``plan`` derives it from their declared support and the shift bound.
+
+    The adjoint is the conjugate-kernel sum from the focal grid back onto the window,
+    with zeros elsewhere on the pupil grid; it is not an inverse, and it is the adjoint
+    of the restricted forward, not of ``Fraunhofer.backward``.
+
+    Attributes:
+        grid_in: Pupil grid.
+        grid_out: Focal grid.
+        plane_in: Plane of the incoming field.
+        plane_out: Plane of the returned field.
+        window: ``((row0, row1), (col0, col1))`` half-open pupil window, static.
+        matmul_precision: ``jax.lax.Precision`` of the matrix products, or None.
+        kernel_y: Forward row kernel over the window rows.
+        kernel_x: Forward column kernel over the window columns.
+        separable: Declared structure: the transform is a product of row and column
+            kernels.
+        forward: Alias of ``apply``, the restricted forward map.
+    """
+
+    grid_in: PixelGrid
+    grid_out: PixelGrid
+    plane_in: PlaneKind = eqx.field(static=True)
+    plane_out: PlaneKind = eqx.field(static=True)
+    window: tuple = eqx.field(static=True)
+    matmul_precision: jax.lax.Precision | None = eqx.field(static=True)
+    kernel_y: jax.Array
+    kernel_x: jax.Array
+    separable = True
+
+    def __init__(self, transform, window=None, dtype=None):
+        """Restrict an achromatic ``Fraunhofer`` to a pupil window.
+
+        Args:
+            transform: The achromatic ``Fraunhofer`` whose grids, planes and matmul
+                precision are taken (its sampling gate has already run).
+            window: ``((row0, row1), (col0, col1))`` half-open pupil window; ``None`` is
+                the whole grid (cached kernels only).
+            dtype: Real working precision of the kernels (built in float64 on the host);
+                ``None`` is the active float precision.
+
+        Raises:
+            ValueError: The transform has a reference wavelength, or the window is
+                empty or outside the grid.
+        """
+        if getattr(transform, "reference_wavelength_nm", None) is not None:
+            raise ValueError(
+                "a pupil window is for the achromatic transform; drop "
+                "reference_wavelength_nm"
+            )
+        x = grid_axis(transform.grid_in)
+        n_rows, n_cols = transform.grid_in.shape
+        window = ((0, n_rows), (0, n_cols)) if window is None else window
+        rows, cols = (tuple(int(v) for v in axis) for axis in window)
+        for (lo, hi), n in ((rows, n_rows), (cols, n_cols)):
+            if not 0 <= lo < hi <= n:
+                raise ValueError(
+                    f"window {window} is empty or outside the {(n_rows, n_cols)} "
+                    "pupil samples"
+                )
+        u = grid_axis(transform.grid_out)
+        self.grid_in = transform.grid_in
+        self.grid_out = transform.grid_out
+        self.plane_in = transform.plane_in
+        self.plane_out = transform.plane_out
+        self.window = (rows, cols)
+        self.matmul_precision = transform.matmul_precision
+        real = np.dtype(float_dtype() if dtype is None else dtype)
+        complex_dtype = complex_of(real)
+        self.kernel_y = jnp.asarray(
+            kernel_fwd(x[rows[0] : rows[1]], u).astype(complex_dtype)
+        )
+        self.kernel_x = (
+            self.kernel_y
+            if rows == cols and n_rows == n_cols
+            else jnp.asarray(kernel_fwd(x[cols[0] : cols[1]], u).astype(complex_dtype))
+        )
+
+    def spectral_breaks_nm(self) -> np.ndarray:
+        """Fourier propagation varies smoothly with wavelength.
+
+        Returns:
+            Empty array.
+        """
+        return np.empty(0)
+
+    def apply(self, field):
+        """Propagate ``plane_in`` -> ``plane_out`` summing over the window only.
+
+        Args:
+            field: Field in plane_in on grid_in.
+
+        Returns:
+            Field in plane_out on grid_out with the same spectrum.
+        """
+        validate_field(
+            field, plane=self.plane_in, grid=self.grid_in, context="WindowedFraunhofer"
+        )
+        x = grid_axis(self.grid_in)
+        (r0, r1), (c0, c1) = self.window
+        data = cmft_fwd_kernels(
+            field.data[..., r0:r1, c0:c1],
+            self.kernel_y,
+            self.kernel_x,
+            x[1] - x[0],
+            self.matmul_precision,
+        )
+        return Field(
+            data=data,
+            grid=self.grid_out,
+            plane=self.plane_out,
+            spectrum=field.spectrum,
+        )
+
+    forward = apply
+
+    def adjoint(self, field, template=None):
+        """The weighted adjoint of :meth:`apply`: zero outside the pupil window.
+
+        Args:
+            field: Field in plane_out on grid_out.
+            template: Unused; the adjoint is direct.
+
+        Returns:
+            Field in plane_in on grid_in, nonzero only inside the window.
+        """
+        validate_field(
+            field,
+            plane=self.plane_out,
+            grid=self.grid_out,
+            context="WindowedFraunhofer",
+        )
+        u = grid_axis(self.grid_out)
+        du = like(u[1] - u[0], field.data)
+        ky = jnp.conj(like(self.kernel_y, field.data))
+        kx = jnp.conj(like(self.kernel_x, field.data))
+        window = du**2 * (ky.T @ field.data @ kx)
+        (r0, r1), (c0, c1) = self.window
+        n_rows, n_cols = self.grid_in.shape
+        data = jnp.pad(window, ((r0, n_rows - r1), (c0, n_cols - c1)))
+        return Field(
+            data=data, grid=self.grid_in, plane=self.plane_in, spectrum=field.spectrum
         )

@@ -21,11 +21,11 @@ import numpy as np
 from jaxtyping import Array
 from optixstuff.grids import PixelGrid
 
-from physicaloptix.core import Field, PlaneKind, validate_field
+from physicaloptix.core import Field, LinearStage, PlaneKind, validate_field
 from physicaloptix.transforms.cmft import cmft_bwd, cmft_fwd
 
 
-class ZernikeWavefrontSensor(eqx.Module):
+class ZernikeWavefrontSensor(LinearStage):
     """The Zernike wavefront sensor as a pupil-to-pupil operator.
 
     Build with :meth:`build`; the runtime propagates a pupil field to the focal
