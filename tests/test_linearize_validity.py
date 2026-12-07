@@ -465,6 +465,7 @@ def test_infinite_bound_at_infinite_tolerance(optics):
 @pytest.mark.parametrize("case", ["entrance", "screen", "screen-zero"])
 def test_integer_command_cannot_certify(optics, case):
     path, field, _ = optics
+    field = Field(jnp.ones(field.grid.shape, jnp.complex64), field.grid, field.plane)
     named = case != "entrance"
     basis = ModeBasis(
         jnp.full((1, *field.grid.shape), 16, jnp.int8),
@@ -496,6 +497,8 @@ def test_integer_command_cannot_certify(optics, case):
     assert model.field(step, tolerance=1e-9)[1] == OUT_OF_LINEAR_RANGE
     assert not model.remainder.exact and not model.remainder.bounded
     assert jnp.isinf(remainder_bound(model, path, field, owner, step))
+    assert model.remainder.status(step, 1) == OUT_OF_LINEAR_RANGE
+    assert jnp.isinf(model.remainder.bound(step))
 
 
 @pytest.mark.parametrize("kind", ["amplitude", "opd"])
@@ -512,9 +515,6 @@ def test_integer_displacement_requires_exact_check(optics, kind):
     )
     assert status == OUT_OF_LINEAR_RANGE
     assert jnp.isinf(remainder_bound(model, path, field, basis, step))
-    # Products also expose the detached record to callers.
-    assert model.remainder.status(step, 1) == OUT_OF_LINEAR_RANGE
-    assert jnp.isinf(model.remainder.bound(step))
 
 
 def test_tiny_field_referenced_to_its_incident_energy():

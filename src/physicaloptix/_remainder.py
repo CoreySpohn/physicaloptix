@@ -15,7 +15,7 @@ from hwoutils.provenance import (
     stamp_tree,
     stamp_words,
 )
-from optixstuff import OUT_OF_LINEAR_RANGE, LinearRemainder
+from optixstuff import LinearRemainder
 from optixstuff.linear_remainder import _l2_norm
 
 from physicaloptix.core.stage import (
@@ -27,47 +27,7 @@ from physicaloptix.elements import DispersiveScreen, ModeBasis, PhaseScreen
 from physicaloptix.path import OpticalPath
 
 
-def _proposal_status(record, eps, tolerance):
-    """Check a displacement against a finite bound in floating command arithmetic."""
-    eps = jnp.asarray(eps)
-    if record is None or not jnp.issubdtype(eps.dtype, jnp.floating):
-        return jnp.full(eps.shape[:-1], OUT_OF_LINEAR_RANGE, jnp.int32)
-    bound = record.bound(eps)
-    accepted = jnp.isfinite(bound) & (record.exact | (bound <= tolerance))
-    return jnp.where(accepted, jnp.int32(0), jnp.int32(OUT_OF_LINEAR_RANGE))
-
-
-class _CommandRemainder(LinearRemainder):
-    """Optical field bound for a real floating-point command displacement."""
-
-    def bound(self, eps):
-        """Bound each proposal with the command dtype used by the exact map.
-
-        Args:
-            eps: Displacements with a trailing mode axis.
-
-        Returns:
-            Relative field-error bounds, or infinity for unsupported arithmetic.
-        """
-        eps = jnp.asarray(eps)
-        if not jnp.issubdtype(eps.dtype, jnp.floating):
-            return jnp.full(eps.shape[:-1], inf, self.scale.dtype)
-        return super().bound(eps)
-
-    def status(self, eps, tolerance):
-        """Check a proposal using the same validity rule as the optical model.
-
-        Args:
-            eps: Displacements with a trailing mode axis.
-            tolerance: Maximum allowed relative field error.
-
-        Returns:
-            An int32 validity word per proposal.
-        """
-        return _proposal_status(self, eps, tolerance)
-
-
-class _AffineCommandRemainder(_CommandRemainder):
+class _AffineCommandRemainder(LinearRemainder):
     """Exact affine propagation can be established without an operator norm.
 
     Attributes:
@@ -228,7 +188,8 @@ def _record(
     peak = jnp.max(jnp.abs(field.data), axis=(-2, -1))
     valid_reference = bool(jnp.all((peak > 0) & jnp.isfinite(peak)))
     empty = jnp.empty((0, 0), dtype=field.data.real.dtype)
-    record_type = _AffineCommandRemainder if law == "affine" else _CommandRemainder
+    exact_affine = law == "affine" and linear_path and valid_reference
+    record_type = _AffineCommandRemainder if exact_affine else LinearRemainder
     return record_type(
         command_law=law,
         bounded=bounded and valid_reference,
@@ -242,7 +203,7 @@ def _record(
         probe_errors=empty,
         suggested_radius=0.0,
         exceedance_upper=1.0,
-        **({"linear_path": linear_path and valid_reference} if law == "affine" else {}),
+        **({"linear_path": True} if exact_affine else {}),
     )
 
 

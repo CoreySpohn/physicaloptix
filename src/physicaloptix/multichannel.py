@@ -23,6 +23,7 @@ from optixstuff import LinearRemainder
 from optixstuff.grids import PixelGrid
 
 from physicaloptix._remainder import (
+    _AffineCommandRemainder,
     _field_linear,
     _path_gain,
     _preserves_spectrum,
@@ -126,7 +127,7 @@ def _channel_record(trunk_record, system, branch):
         )
     center = stamp_tree((trunk_record.center, port, branch))
     affine_facts = {}
-    if trunk_record.command_law == "affine":
+    if isinstance(trunk_record, _AffineCommandRemainder):
         affine_facts["linear_path"] = (
             builtin_system
             and trunk_record.exact

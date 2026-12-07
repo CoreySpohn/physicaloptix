@@ -148,7 +148,10 @@ def _piston_channel(trunk_gain, port_gain, branch_gain, amplitude):
         return OpticalPath((Stage("stop", optic),))
 
     split = BeamSplitter(
-        t=jnp.float32(port_gain), r=np.sqrt(1 - port_gain**2), grid=grid, plane=plane
+        t=jnp.float32(port_gain),
+        r=jnp.float32(np.sqrt(1 - port_gain**2)),
+        grid=grid,
+        plane=plane,
     )
     system = OpticalSystem(
         stop_path(trunk_gain),

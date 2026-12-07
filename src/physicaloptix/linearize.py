@@ -72,7 +72,6 @@ from physicaloptix._remainder import (
     _field_linear,
     _input_record,
     _phase_factor,
-    _proposal_status,
     _row_gain,
     _stage_record,
     _unverified_record,
@@ -220,8 +219,14 @@ class Linearization(eqx.Module):
         value = self.e_nom + jnp.einsum("m,...myx->...yx", safe_eps, safe_g)
         if unverified == "allow":
             status = jnp.int32(0)
+        elif self.remainder is None or not jnp.issubdtype(eps.dtype, jnp.floating):
+            status = jnp.int32(OUT_OF_LINEAR_RANGE)
         else:
-            status = _proposal_status(self.remainder, safe_eps, tolerance)
+            bound = self.remainder.bound(safe_eps)
+            accepted = jnp.isfinite(bound) & (
+                self.remainder.exact | (bound <= tolerance)
+            )
+            status = jnp.where(accepted, jnp.int32(0), jnp.int32(OUT_OF_LINEAR_RANGE))
         real_command = jnp.all(jnp.imag(eps) == 0)
         if self.remainder is not None:
             low, high = self.remainder.wavelength_domain_nm
