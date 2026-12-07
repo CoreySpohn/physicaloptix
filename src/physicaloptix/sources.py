@@ -13,8 +13,10 @@ import dataclasses
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
+from hwoutils import correlate_separable
 from hwoutils.conversions import arcsec_to_lambda_d
-from hwoutils.leaves import as_float_leaf
+from hwoutils.leaves import as_float_leaf, is_concrete
 from hwoutils.precision import like
 from jaxtyping import Array
 from optixstuff.grids import Image, Measure, footprint_overlap, integrate_footprints
@@ -237,10 +239,45 @@ class PointSource(eqx.Module):
         )
 
 
-def integrate_detector_pixels(image, oversample):
+def _kernel_taps(weights, dtype):
+    """Check one axis of a charge-spread kernel before it is applied.
+
+    Args:
+        weights: Centered cross-correlation weights on the oversampled grid.
+        dtype: Floating dtype of the image the weights will multiply.
+
+    Returns:
+        The floating-point vector in its supplied precision.
+
+    Raises:
+        ValueError: The weights are not an odd-length floating-point vector or
+            their concrete sum, rounded to ``dtype``, differs from unity by more
+            than the rounding of that many taps.
+    """
+    concrete = is_concrete(weights)
+    taps = np.asarray(weights) if concrete else jnp.asarray(weights)
+    if (
+        taps.ndim != 1
+        or taps.size % 2 != 1
+        or not jnp.issubdtype(taps.dtype, jnp.floating)
+    ):
+        raise ValueError("each kernel must be an odd-length 1D floating-point array")
+    if concrete and not np.isclose(
+        np.sum(np.asarray(taps, dtype=dtype), dtype=float),
+        1.0,
+        atol=taps.size * jnp.finfo(dtype).eps,
+        rtol=0,
+    ):
+        raise ValueError("each kernel must have unit sum in the image precision")
+    return taps
+
+
+def integrate_detector_pixels(
+    image, oversample, *, kernel=None, shift_px=None
+) -> Image:
     """Integrate an oversampled energy image over detector pixels, once.
 
-    Each detector pixel is the sum of its ``oversample x oversample``
+    By default each detector pixel is the sum of its ``oversample x oversample``
     samples: with samples at the sub-pixel centers and values that are
     fractions of energy per sample, this is the composite midpoint rule for
     the pixel integral (error falling as ``oversample**-2``) and the
@@ -258,14 +295,28 @@ def integrate_detector_pixels(image, oversample):
             ``oversample``, as returned by a band-image builder or an
             explicitly constructed energy Image.
         oversample: Samples per detector pixel along each axis.
+        kernel: Optional pair of odd-length, unit-sum floating-point vectors
+            ``(ky, kx)`` on the oversampled grid. They are cross-correlated
+            with the zero-padded image before integration. Concrete weights
+            must sum to one after rounding to the image precision, so float32
+            weights on a float64 image are refused; traced weights are not
+            checked.
+        shift_px: Optional ``(dy, dx)`` content displacement in detector pixels.
+            Positive values move content down and right, as in ``shift_image``.
+            The collecting footprints sample the opposite displacement, with
+            zero flux beyond the image. Grid centers and overlap geometry are
+            built on the host, so the shift must be concrete.
 
     Returns:
-        The cell-integrated Image on the coarser detector grid, retaining quantity.
+        The cell-integrated Image on the nominal detector grid, retaining the
+        quantity and frame. Registration leaves the reported center nominal.
         Coarsening a band-limited source declares linear reconstruction;
         oversample=1 retains its declaration, as do other reconstructions.
 
     Raises:
-        ValueError: The image is not square 2D or does not tile into pixels.
+        ValueError: The input is not a square cell-integrated Image that tiles
+            into pixels, the kernel is invalid, or the shift is not a concrete
+            pair of finite real numbers.
     """
     source = image
     if not isinstance(source, Image) or source.measure != Measure.integral():
@@ -286,8 +337,40 @@ def integrate_detector_pixels(image, oversample):
         center_y=(source.grid.center_y + 0.5) / oversample - 0.5,
         basis=tuple(tuple(v * oversample for v in row) for row in source.grid.basis),
     )
-    collected = integrate_footprints(source, footprint_overlap(source.grid, grid))
+    if kernel is not None:
+        try:
+            ky, kx = kernel
+        except (TypeError, ValueError) as exc:
+            raise ValueError("kernel must be a pair (ky, kx)") from exc
+        data = jnp.asarray(image, dtype=jnp.result_type(image, 1.0))
+        source = dataclasses.replace(
+            source,
+            data=correlate_separable(
+                data, _kernel_taps(ky, data.dtype), _kernel_taps(kx, data.dtype)
+            ),
+        )
+    footprints = grid
+    if shift_px is not None:
+        if not is_concrete(shift_px):
+            raise ValueError("shift_px must be concrete for host footprint geometry")
+        shift = np.asarray(shift_px)
+        if (
+            shift.shape != (2,)
+            or not (
+                jnp.issubdtype(shift.dtype, jnp.floating)
+                or jnp.issubdtype(shift.dtype, jnp.integer)
+            )
+            or not np.all(np.isfinite(shift))
+        ):
+            raise ValueError("shift_px must be a pair of finite real numbers (dy, dx)")
+        dy, dx = map(float, shift)
+        # Pixel coordinates subtract the grid center, so increasing it samples
+        # farther up/left in the source and moves the content down/right.
+        footprints = dataclasses.replace(
+            grid, center_x=grid.center_x + dx, center_y=grid.center_y + dy
+        )
+    collected = integrate_footprints(source, footprint_overlap(source.grid, footprints))
     reconstruction = source.reconstruction
     if oversample > 1 and reconstruction == "band_limited":
         reconstruction = "linear"
-    return dataclasses.replace(collected, reconstruction=reconstruction)
+    return dataclasses.replace(collected, grid=grid, reconstruction=reconstruction)
