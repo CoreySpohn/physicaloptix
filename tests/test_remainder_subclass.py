@@ -4,8 +4,7 @@ import jax
 import jax.numpy as jnp
 import pytest
 from conftest import EPOCH, TEST_FRAME
-from optixstuff import FocalResponse as BaseFocalResponse
-from optixstuff import Image, LinearRemainder, LinearSpeckleField
+from optixstuff import LinearRemainder, LinearSpeckleField
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 from optixstuff.testing import check_record_subclass
@@ -15,12 +14,7 @@ from physicaloptix.core import Field, PlaneKind
 from physicaloptix.elements import ModeBasis
 from physicaloptix.linearize import linearize
 from physicaloptix.path import OpticalPath
-from physicaloptix.speckle import (
-    AnalyticSpeckleField,
-    ChromaticAnalyticSpeckleField,
-    FocalResponse,
-    SpeckleImage,
-)
+from physicaloptix.speckle import AnalyticSpeckleField, ChromaticAnalyticSpeckleField
 
 
 @pytest.fixture(scope="module")
@@ -43,10 +37,8 @@ def records():
     return {
         _CommandRemainder: _CommandRemainder(**base),
         _AffineCommandRemainder: _AffineCommandRemainder(**base, linear_path=True),
-        FocalResponse: chromatic.response,
         AnalyticSpeckleField: mono,
         ChromaticAnalyticSpeckleField: chromatic,
-        SpeckleImage: mono.realize(wavelength_nm=nodes[0]),
     }
 
 
@@ -55,10 +47,8 @@ def records():
     [
         (_CommandRemainder, LinearRemainder),
         (_AffineCommandRemainder, LinearRemainder),
-        (FocalResponse, BaseFocalResponse),
         (AnalyticSpeckleField, LinearSpeckleField),
         (ChromaticAnalyticSpeckleField, LinearSpeckleField),
-        (SpeckleImage, Image),
     ],
 )
 def test_record_subclasses_add_fields_by_keyword(records, cls, base):

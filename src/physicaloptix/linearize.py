@@ -57,7 +57,13 @@ from hwoutils.provenance import (
     warn_unverified,
 )
 from jaxtyping import Array
-from optixstuff import NONFINITE, OUT_OF_LINEAR_RANGE, LinearRemainder, l2_norm
+from optixstuff import (
+    NONFINITE,
+    OUT_OF_LINEAR_RANGE,
+    FocalResponse,
+    LinearRemainder,
+    l2_norm,
+)
 from optixstuff.grids import PixelGrid
 
 from physicaloptix._remainder import (
@@ -78,7 +84,7 @@ from physicaloptix._remainder import (
 )
 from physicaloptix.command import command_response
 from physicaloptix.core import Field
-from physicaloptix.speckle import FocalResponse, SpeckleProcess
+from physicaloptix.speckle import SpeckleProcess
 
 
 class _JittableMethod:

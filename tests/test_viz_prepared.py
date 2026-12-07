@@ -42,7 +42,9 @@ def _times(n=4):
 def _cube_from(field, times):
     return np.stack(
         [
-            np.asarray(field.realize(wavelength_nm=500.0, elapsed_s=float(t)).data)
+            np.asarray(
+                field.realize(wavelength_nm=500.0, elapsed_s=float(t)).image.data
+            )
             for t in times
         ]
     )
@@ -144,15 +146,17 @@ class _FakeCube:
 
     def realize(self, *, wavelength_nm, elapsed_s=0.0):
         y, x = np.ogrid[:SPECKLE_NPIX, :SPECKLE_NPIX]
+        from optixstuff import SpeckleRealization
         from optixstuff.grids import Image, Measure
 
-        return Image(
+        image = Image(
             1e-9 * (1.0 + 0.5 * np.sin(elapsed_s)) * (1.0 + x + 3.0 * y),
             speckle_grid((SPECKLE_NPIX, SPECKLE_NPIX)),
             (),
             Measure.integral(),
             "stellar_flux_fraction",
         )
+        return SpeckleRealization(image, 0)
 
 
 # --- declared sample semantics ------------------------------------------------
@@ -505,7 +509,7 @@ def test_chromatic_field_uses_the_requested_node_floor():
     )
     sequence = prepare_speckles(field, times_s=_times(2), wavelength_nm=500.0)
     expected = (
-        field.realize(wavelength_nm=500.0).data
+        field.realize(wavelength_nm=500.0).image.data
         + np.abs(field.response.e_nom[0]) ** 2
         * field.grid.pixel_area
         / field.response.input_energy[0]
@@ -734,7 +738,8 @@ def test_preparation_uses_returned_image_coordinates(protocol_fake, monkeypatch)
     original = protocol_fake.realize
 
     def realize(**kwargs):
-        return replace(original(**kwargs), grid=grid)
+        realization = original(**kwargs)
+        return replace(realization, image=replace(realization.image, grid=grid))
 
     monkeypatch.setattr(protocol_fake, "realize", realize)
     sequence = prepare_speckles(

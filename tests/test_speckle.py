@@ -14,7 +14,7 @@ from hwoutils.constants import d2s, s2d
 from hwoutils.epoch import Epoch
 from hwoutils.numerics import roundoff
 from hwoutils.testing import PeakUlps, precision_pair, stored_reference, ulps
-from optixstuff import FocalResponse
+from optixstuff import OUT_OF_LINEAR_RANGE, FocalResponse
 from optixstuff.grids import Measure
 from scipy.integrate import quad
 from scipy.stats import norm
@@ -168,7 +168,7 @@ class TestSpeckleProcess:
         assert field.epoch_d == proc.epoch_d
         time_d = field.epoch_d + 10.0 * s2d
         elapsed = field.elapsed_s(time_d)
-        m = field.realize(wavelength_nm=1000.0, elapsed_s=elapsed).data
+        m = field.realize(wavelength_nm=1000.0, elapsed_s=elapsed).image.data
         assert m.shape == (_DIMS, _DIMS)
         # Day subtraction at epoch 2 has <4e-11 s roundoff; the phase
         # error at this test's frequencies is below 1e-12 radians.
@@ -525,7 +525,7 @@ class TestMoments:
                 lambda k: (
                     proc.draw(k, renormalize=False)
                     .realize(wavelength_nm=1000.0, elapsed_s=0.0)
-                    .data
+                    .image.data
                 )
             )(keys)
 
@@ -557,7 +557,7 @@ class TestMoments:
         def ensemble(keys):
             def one(key):
                 field = proc.draw(key, renormalize=True)
-                delta = field.realize(wavelength_nm=1000.0, elapsed_s=0.0).data
+                delta = field.realize(wavelength_nm=1000.0, elapsed_s=0.0).image.data
                 return delta, field.coefficients(elapsed_s=0.0), field.amplitudes
 
             return jax.vmap(one)(keys)
@@ -642,7 +642,7 @@ class TestMoments:
         def ensemble(keys):
             def one(key):
                 field = proc.draw(key, renormalize=True)
-                delta = field.realize(wavelength_nm=1000.0, elapsed_s=0.0).data
+                delta = field.realize(wavelength_nm=1000.0, elapsed_s=0.0).image.data
                 return delta, field.coefficients(elapsed_s=0.0)
 
             return jax.vmap(one)(keys)
@@ -878,18 +878,26 @@ class TestFluxFractionNormalization:
         t = 10.0
         g_eps = jnp.tensordot(sp.coefficients(elapsed_s=t), sp.response.G, axes=1)
         expected = jnp.abs(g_eps) ** 2 * sp.grid.pixel_area / sp.response.input_energy
-        got = sp.realize(wavelength_nm=1000.0, elapsed_s=t).data
+        got = sp.realize(wavelength_nm=1000.0, elapsed_s=t).image.data
         np.testing.assert_allclose(
             np.asarray(got), np.asarray(expected), rtol=0, atol=1e-15
         )
 
     def test_peak_contrast_is_the_rescaled_view(self):
+        """Fails if the contrast map drops the realization's word or rescales wrongly.
+
+        A response with no remainder record is unbounded: its word is the range
+        bit, and without the word every sample is NaN.
+        """
         sp = _field(coherent=True)
-        frac = sp.realize(wavelength_nm=1000.0, elapsed_s=5.0).data
+        frac = sp.realize(wavelength_nm=1000.0, elapsed_s=5.0).image.data
         peak = 0.7  # any caller-supplied telescope peak intensity density
-        contrast = sp.peak_contrast(
-            telescope_peak=peak, wavelength_nm=1000.0, elapsed_s=5.0
+        contrast, status = sp.peak_contrast(
+            telescope_peak=peak, wavelength_nm=1000.0, elapsed_s=5.0, return_status=True
         )
+        assert status == OUT_OF_LINEAR_RANGE
+        masked = sp.peak_contrast(telescope_peak=peak, wavelength_nm=1000.0)
+        assert jnp.all(jnp.isnan(masked))
         np.testing.assert_allclose(
             np.asarray(contrast),
             np.asarray(frac * sp.response.input_energy / (sp.grid.pixel_area * peak)),
@@ -967,7 +975,9 @@ class TestChromaticProcess:
         )
         node = process.draw(jax.random.PRNGKey(0)).at_wavelength(1000.0)
         coeff = node.coefficients(elapsed_s=0.0)[0]
-        halo = node.realize(wavelength_nm=jnp.array([500.0, 1000.0])).data / coeff**2
+        halo = (
+            node.realize(wavelength_nm=jnp.array([500.0, 1000.0])).image.data / coeff**2
+        )
         np.testing.assert_allclose(halo, 9.0, rtol=0, atol=ulps(8, halo.dtype.type(9)))
 
     def test_draw_interpolates_complex_amplitudes(self):
@@ -997,16 +1007,18 @@ class TestChromaticProcess:
         eps = field.coefficients(elapsed_s=0.0)
         expected0 = jnp.abs(jnp.tensordot(eps, g[0], axes=1)) ** 2
         np.testing.assert_allclose(
-            field.realize(wavelength_nm=500.0).data, expected0, rtol=0, atol=1e-12
+            field.realize(wavelength_nm=500.0).image.data, expected0, rtol=0, atol=1e-12
         )
         expected510 = jnp.abs(jnp.tensordot(eps, 0.8 * g[0] + 0.2 * g[1], axes=1)) ** 2
         np.testing.assert_allclose(
-            field.realize(wavelength_nm=510.0).data,
+            field.realize(wavelength_nm=510.0).image.data,
             expected510,
             rtol=32 * np.finfo(float).eps,
             atol=0,
         )
-        assert not jnp.allclose(field.realize(wavelength_nm=600.0).data, expected0)
+        assert not jnp.allclose(
+            field.realize(wavelength_nm=600.0).image.data, expected0
+        )
 
     def test_per_channel_input_energy(self):
         """A (w,) input_energy derives per-channel normalizations."""
@@ -1047,8 +1059,8 @@ class TestChromaticProcess:
         f_s = scalar.draw(jax.random.PRNGKey(1))
         f_v = vector.draw(jax.random.PRNGKey(1))
         np.testing.assert_allclose(
-            f_v.realize(wavelength_nm=600.0).data,
-            f_s.realize(wavelength_nm=600.0).data / 4.0,
+            f_v.realize(wavelength_nm=600.0).image.data,
+            f_s.realize(wavelength_nm=600.0).image.data / 4.0,
             rtol=0,
             atol=1e-12,
         )
@@ -1213,7 +1225,7 @@ class TestSeamIdentity:
             jnp.broadcast_to(jnp.asarray(lin.input_energy), wavelengths.shape)
         )
         for w, wl in enumerate(wavelengths):
-            delta = field.realize(wavelength_nm=float(wl), elapsed_s=0.0).data
+            delta = field.realize(wavelength_nm=float(wl), elapsed_s=0.0).image.data
             direct = (
                 (
                     2 * jnp.real(jnp.conj(nominal.data[w]) * increment.data[w])
@@ -1332,10 +1344,16 @@ class TestCrossBandMoments:
         def sample(key):
             f = proc.draw(key, renormalize=False)
             d0 = jnp.stack(
-                [f.realize(wavelength_nm=v, elapsed_s=0.0).data for v in self._WLS]
+                [
+                    f.realize(wavelength_nm=v, elapsed_s=0.0).image.data
+                    for v in self._WLS
+                ]
             )
             d1 = jnp.stack(
-                [f.realize(wavelength_nm=v, elapsed_s=tau).data for v in self._WLS]
+                [
+                    f.realize(wavelength_nm=v, elapsed_s=tau).image.data
+                    for v in self._WLS
+                ]
             )
             return d0, d1
 
@@ -1632,7 +1650,10 @@ class TestCrossBandViews:
         def sample(key):
             f = proc.draw(key, renormalize=False)
             d = jnp.stack(
-                [f.realize(wavelength_nm=v, elapsed_s=0.0).data for v in self._WLS]
+                [
+                    f.realize(wavelength_nm=v, elapsed_s=0.0).image.data
+                    for v in self._WLS
+                ]
             )
             return d[:, 0, jnp.array([3, 9])]  # (w, 2)
 
@@ -1907,22 +1928,26 @@ def test_shared_law_matches_density_parent_formula(record_property):
     shared = ox.LinearSpeckleField.realize(
         field, wavelength_nm=500.0, elapsed_s=seconds
     )
-    np.testing.assert_array_equal(image.data, shared.data)
+    np.testing.assert_array_equal(image.image.data, shared.image.data)
     np.testing.assert_allclose(
-        image.data,
+        image.image.data,
         parent,
         rtol=0,
         atol=ulps(32, jnp.max(jnp.abs(parent))),
     )
-    assert image.grid == grid
-    assert image.measure == Measure.integral()
-    assert image.quantity == "stellar_flux_fraction"
+    assert image.image.grid == grid
+    assert image.image.measure == Measure.integral()
+    assert image.image.quantity == "stellar_flux_fraction"
     np.testing.assert_array_equal(field.response.G, g)
     record_property("parent_pixel", float(parent[0, 0]))
-    record_property("shared_pixel", float(image.data[0, 0]))
-    record_property("max_abs_difference", float(np.max(np.abs(image.data - parent))))
+    record_property("shared_pixel", float(image.image.data[0, 0]))
+    record_property(
+        "max_abs_difference", float(np.max(np.abs(image.image.data - parent)))
+    )
     # The inherited law stays traceable and differentiable through this synthesis.
-    fn = jax.jit(lambda t: field.realize(wavelength_nm=500.0, elapsed_s=t).data.sum())
+    fn = jax.jit(
+        lambda t: field.realize(wavelength_nm=500.0, elapsed_s=t).image.data.sum()
+    )
     np.testing.assert_allclose(
         fn(seconds), np.sum(parent), rtol=0, atol=ulps(40, jnp.sum(jnp.abs(parent)))
     )
@@ -1976,8 +2001,8 @@ def test_synthesis_clock_origin_and_time_axes():
             np.abs(np.asarray(actual) - expected), ulps(8, scale.astype(actual.dtype))
         )
     image = shifted.realize(wavelength_nm=jnp.array([500.0, 1000.0]), elapsed_s=offsets)
-    assert image.data.shape == (2, 3, _DIMS, _DIMS)
-    assert image.leading_axes == ("wavelength", "time_0")
+    assert image.image.data.shape == (2, 3, _DIMS, _DIMS)
+    assert image.image.leading_axes == ("wavelength", "time_0")
 
 
 @pytest.mark.parametrize("chromatic", [False, True], ids=["analytic", "chromatic"])
@@ -2044,7 +2069,7 @@ def test_fields_run_on_their_own_clock(chromatic, precision):
     assert type(anchored).elapsed_s is AbstractSpeckleField.elapsed_s
     coefficients = eqx.filter_jit(lambda f, t: f.coefficients(elapsed_s=t))
     realize = eqx.filter_jit(
-        lambda f, t: f.realize(wavelength_nm=wavelength_nm, elapsed_s=t).data
+        lambda f, t: f.realize(wavelength_nm=wavelength_nm, elapsed_s=t).image.data
     )
     eps = float(np.finfo(precision).eps)
     times = np.array([0.0, 7.1, 130.3])
@@ -2060,9 +2085,9 @@ def test_fields_run_on_their_own_clock(chromatic, precision):
         compiled = coefficients(zero, t)
         np.testing.assert_array_equal(coefficients(anchored, t), compiled)
         np.testing.assert_array_less(np.abs(compiled - eager), 8 * eps * scale)
-        image = zero.realize(wavelength_nm=wavelength_nm, elapsed_s=t).data
+        image = zero.realize(wavelength_nm=wavelength_nm, elapsed_s=t).image.data
         np.testing.assert_array_equal(
-            anchored.realize(wavelength_nm=wavelength_nm, elapsed_s=t).data, image
+            anchored.realize(wavelength_nm=wavelength_nm, elapsed_s=t).image.data, image
         )
         compiled_image = realize(zero, t)
         np.testing.assert_array_equal(realize(anchored, t), compiled_image)
@@ -2157,10 +2182,10 @@ def test_broadened_equals_explicit_node_sum():
         quadrature = Quadrature.build((Band(500, 550), Band(550, 600)), field, order=3)
         image = field.broadened(quadrature=quadrature, elapsed_s=times)
         for actual, nodes, weights in zip(
-            image.data, quadrature.nodes_nm, quadrature.weights(), strict=True
+            image.image.data, quadrature.nodes_nm, quadrature.weights(), strict=True
         ):
             slices = [
-                field.realize(wavelength_nm=node, elapsed_s=times).data
+                field.realize(wavelength_nm=node, elapsed_s=times).image.data
                 for node in nodes
             ]
             expected = (
@@ -2177,19 +2202,20 @@ def test_broadened_equals_explicit_node_sum():
             assert np.all(
                 np.abs(actual - expected) <= ulps(1, budget.astype(actual.dtype))
             )
-        assert image.grid == field.grid
-        assert image.leading_axes == ("band", "time_0")
+        assert image.image.grid == field.grid
+        assert image.image.leading_axes == ("band", "time_0")
         average = field.realize_average(wavelength_nm=550.0, exposure_s=4.0, n_sub=2)
         midpoints = np.array([1.0, 3.0])
         slices = [
-            field.realize(wavelength_nm=550.0, elapsed_s=t).data for t in midpoints
+            field.realize(wavelength_nm=550.0, elapsed_s=t).image.data
+            for t in midpoints
         ]
         expected = sum(slices) / 2
         node_scale = _realization_roundoff_scale(field, 550.0, midpoints).mean(0)
         budget = 2 * (node_scale + 2 * np.mean(np.abs(slices), axis=0))
         assert np.all(
-            np.abs(average.data - expected)
-            <= ulps(1, budget.astype(average.data.dtype))
+            np.abs(average.image.data - expected)
+            <= ulps(1, budget.astype(average.image.data.dtype))
         )
 
 
@@ -2333,7 +2359,9 @@ def test_data_mask_contract(chromatic):
         return
     mask = np.asarray(mask)
     assert mask.dtype == bool and mask.shape == field.grid.shape
-    data = np.asarray(field.realize(wavelength_nm=wavelength_nm, elapsed_s=3.0).data)
+    data = np.asarray(
+        field.realize(wavelength_nm=wavelength_nm, elapsed_s=3.0).image.data
+    )
     assert np.all(data[..., ~mask] == 0.0)
 
 
@@ -2355,5 +2383,5 @@ def test_one_instant_on_two_epochs_realizes_equally():
     days = np.array([3.25, 4.5, 17.0])
     first = field.realize(wavelength_nm=500.0, elapsed_s=field.elapsed_s(days))
     second = other.realize(wavelength_nm=500.0, elapsed_s=other.elapsed_s(days - shift))
-    assert np.ptp(np.asarray(first.data)) > 0
-    np.testing.assert_array_equal(first.data, second.data)
+    assert np.ptp(np.asarray(first.image.data)) > 0
+    np.testing.assert_array_equal(first.image.data, second.image.data)

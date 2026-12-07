@@ -391,6 +391,14 @@ to retain the pinning cross term.
 `peak_contrast` accepts the telescope peak density and converts it to
 peak-pixel energy using the field's grid.
 
+`realize` returns an `optixstuff.SpeckleRealization`: the image and an int32
+status word per wavelength and time. The response's `remainder` record and
+`tolerance` set the word; a response with no record, built by hand or by a
+linearization asked for none, is unbounded and reports `OUT_OF_LINEAR_RANGE`
+everywhere, and a nonfinite input or pixel reports `NONFINITE`. A consumer
+merges the word into the status of the rates it builds; `peak_contrast`
+returns NaN wherever the word is nonzero unless asked for the word.
+
 Mono fields inherit their basis kind's wavelength law. OPD sensitivities
 scale by reference wavelength divided by wavelength, and fractional-amplitude
 sensitivities are achromatic. Propagated chromatic
@@ -399,7 +407,7 @@ complex `e_nom` and `G` node and input energy. Queries interpolate amplitudes
 linearly with clamped endpoints, then delegate to the shared law. At stored
 nodes the propagated values are exact; between nodes this is an
 interpolation approximation. `broadened(quadrature=..., elapsed_s=...)` returns
-an `Image` of the normalized node sum at fixed native lambda/D coordinates.
+the realization of the normalized node sum at fixed native lambda/D coordinates.
 For detector photometry, resample each node at its wavelength before
 spectral weighting. `coefficients(elapsed_s=...)` returns the coefficients; complex increments can be formed by contracting these with the Jacobian from
 `response.per_pixel()` and applying the wavelength factor. Raw moment kernels are named

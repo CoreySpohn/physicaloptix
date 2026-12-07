@@ -171,15 +171,17 @@ class ProtocolFake:
         # conflation from a correct one.
         self.calls += 1
         y, x = np.ogrid[:SPECKLE_NPIX, :SPECKLE_NPIX]
+        from optixstuff import SpeckleRealization
         from optixstuff.grids import Image, Measure
 
-        return Image(
+        image = Image(
             jnp.asarray(1e-9 * (1.0 + 0.5 * np.sin(elapsed_s)) * (1.0 + x + 3.0 * y)),
             self.grid,
             (),
             Measure.integral(),
             "stellar_flux_fraction",
         )
+        return SpeckleRealization(image, 0)
 
 
 @pytest.fixture

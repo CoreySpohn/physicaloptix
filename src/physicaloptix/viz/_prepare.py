@@ -241,7 +241,7 @@ def _protocol_cube(
     )
 
     def evaluate(t):
-        image = field.realize(wavelength_nm=wavelength_nm, elapsed_s=float(t))
+        image = field.realize(wavelength_nm=wavelength_nm, elapsed_s=float(t)).image
         frame = np.asarray(image.data)
         if floor_map is not None:
             frame = frame + floor_map

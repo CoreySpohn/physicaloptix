@@ -37,7 +37,7 @@ import hwostyle
 import matplotlib.pyplot as plt
 import numpy as np
 from IPython.display import HTML
-from optixstuff import FocalResponse
+from optixstuff import FocalResponse, SpeckleRealization
 
 import eyepiece.mpl as mpl
 from eyepiece.prepared import find_element
@@ -61,8 +61,9 @@ PROFILE = snapshot_profile(
 
 `prepare_speckles` is typed on the speckle-field protocol, not on a concrete
 class: anything with `realize(wavelength_nm=..., elapsed_s=...)` returning an
-{class}`optixstuff.grids.Image` containing `(y, x)` data and its `grid` drives it. The synthetic field below
-follows that protocol. A static pupil phase error behind an ideal
+{class}`optixstuff.SpeckleRealization`, whose `image` holds `(y, x)` data and its `grid`, drives it. The
+figure draws the image; the realization's status word is for the consumers that build rates from it. The
+synthetic field below follows that protocol and, being exact at every time, reports a zero word. A static pupil phase error behind an ideal
 coronagraph sets the deterministic field `e_nom`, and twelve sine ripples
 drift on top of it with periods between half an hour and two hours.
 
@@ -156,9 +157,10 @@ class DriftingSpeckles:
         from optixstuff.grids import Image, Measure
         nominal = np.abs(np.asarray(self.response.e_nom)) ** 2
         delta = (total - nominal) / self.response.input_energy
-        return Image(
+        image = Image(
             delta, self.grid, (), Measure.density("grid"), "stellar_flux_fraction"
         ).integrated()
+        return SpeckleRealization(image, 0)
 
 
 field = DriftingSpeckles()

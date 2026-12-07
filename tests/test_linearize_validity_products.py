@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from conftest import EPOCH, TEST_FRAME
 from hwoutils.testing import ulps
-from optixstuff import NONFINITE, OUT_OF_LINEAR_RANGE
+from optixstuff import NONFINITE, OUT_OF_LINEAR_RANGE, FocalResponse
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 
@@ -21,7 +21,11 @@ from physicaloptix.field_factor import FieldFactor
 from physicaloptix.linearize import linearize
 from physicaloptix.multichannel import linearize_shared
 from physicaloptix.path import OpticalPath, Stage
-from physicaloptix.speckle import AnalyticSpeckleField, SpeckleProcess
+from physicaloptix.speckle import (
+    AnalyticSpeckleField,
+    ChromaticAnalyticSpeckleField,
+    SpeckleProcess,
+)
 from physicaloptix.system import BeamSplitter, Branch, OpticalSystem
 
 
@@ -51,8 +55,7 @@ def test_realization_wavelength_status(
         image.status, [OUT_OF_LINEAR_RANGE, 0, 0, OUT_OF_LINEAR_RANGE]
     )
     assert image.status.dtype == jnp.int32
-    assert image.data.shape == (*wavelengths.shape, *model.grid.shape)
-    np.testing.assert_array_equal(image.density("grid").status, image.status)
+    assert image.image.data.shape == (*wavelengths.shape, *model.grid.shape)
     average = frozen.realize_average(wavelength_nm=wavelengths, exposure_s=1.0, n_sub=2)
     np.testing.assert_array_equal(average.status, image.status)
     _, peak_status = frozen.peak_contrast(
@@ -254,13 +257,13 @@ def test_frozen_piston_status(case):
         average = frozen.realize_average(
             wavelength_nm=500.0, start_elapsed_s=-0.5, exposure_s=2.0, n_sub=2
         )
-        assert average.data.sum() == pytest.approx(np.pi**2 / 2)
+        assert average.image.data.sum() == pytest.approx(np.pi**2 / 2)
         assert average.status == OUT_OF_LINEAR_RANGE
     else:
         image = frozen.realize(wavelength_nm=500.0, elapsed_s=jnp.array([0.0, 1.0]))
         # A phase-only piston conserves exact flux. Its tangent predicts this excess.
         np.testing.assert_allclose(
-            image.data.sum(axis=(-2, -1)), [0.0, np.pi**2], rtol=1e-6
+            image.image.data.sum(axis=(-2, -1)), [0.0, np.pi**2], rtol=1e-6
         )
         np.testing.assert_array_equal(image.status, [0, OUT_OF_LINEAR_RANGE])
 
@@ -318,14 +321,16 @@ def test_affine_image_overflow_status(average):
     snapshot = frozen.realize(wavelength_nm=500)
     if average:
         np.testing.assert_array_max_ulp(
-            snapshot.data, jnp.full(grid.shape, expected), 2
+            snapshot.image.data, jnp.full(grid.shape, expected), 2
         )
         assert snapshot.status == 0
         image = frozen.realize_average(wavelength_nm=500, exposure_s=1, n_sub=8)
     else:
         image = snapshot
-    if jnp.all(jnp.isfinite(image.data)):
-        np.testing.assert_array_max_ulp(image.data, jnp.full(grid.shape, expected), 2)
+    if jnp.all(jnp.isfinite(image.image.data)):
+        np.testing.assert_array_max_ulp(
+            image.image.data, jnp.full(grid.shape, expected), 2
+        )
         assert image.status == 0
     else:
         assert image.status == NONFINITE
@@ -354,3 +359,48 @@ def test_nonfinite_speckle_inputs_set_their_own_bit():
     finite = replace(frozen, amplitudes=jnp.ones((1, 1)))
     assert finite.realize(wavelength_nm=500).status == 0
     assert finite.response.wavelength_status(jnp.nan) == NONFINITE
+
+
+@vv.case("linearization", "code-verification", basis="exact-algebra")
+def test_fields_without_a_remainder_record_are_out_of_range():
+    """Fails if a field whose response has no remainder record reports a valid word.
+
+    The record is what licenses the linear law at a finite displacement, so a
+    response built by hand, or a linearization asked for no record, is
+    unbounded: the monochromatic and the chromatic field report
+    OUT_OF_LINEAR_RANGE at every wavelength and time, including the nodes,
+    and their peak contrast without the word is NaN.
+    """
+    grid = PixelGrid.focal(2, 1.0, TEST_FRAME)
+    field = Field(jnp.ones(grid.shape), grid, PlaneKind.FOCAL)
+    basis = ModeBasis(jnp.ones((1, *grid.shape)), jnp.zeros(1), "amplitude")
+    model = linearize(OpticalPath(()), field, basis, wavelength_nm=500, remainder=None)
+    process = model.to_speckle_process(per_mode_rms=1, knee_hz=1, epoch=EPOCH)
+    assert process.response.remainder is None
+    spectrum = dict(
+        amplitudes=jnp.ones((1, 1)),
+        frequencies_hz=jnp.zeros(1),
+        phases=jnp.zeros((1, 1)),
+    )
+    mono = AnalyticSpeckleField(response=process.response, epoch=EPOCH, **spectrum)
+    words = mono.realize(
+        wavelength_nm=jnp.array([500.0, 600.0]), elapsed_s=jnp.array([0.0, 1.0])
+    ).status
+    np.testing.assert_array_equal(words, [[OUT_OF_LINEAR_RANGE] * 2] * 2)
+    assert jnp.all(jnp.isnan(mono.peak_contrast(telescope_peak=1, wavelength_nm=500)))
+
+    nodes = jnp.array([500.0, 600.0])
+    table = FocalResponse(
+        jnp.ones((2, *grid.shape), jnp.complex64),
+        jnp.ones((2, 1, *grid.shape), jnp.complex64),
+        grid,
+        1.0,
+        500.0,
+        wavelength_law=None,
+    )
+    chromatic = ChromaticAnalyticSpeckleField(
+        response=table, wavelengths_nm=nodes, epoch=EPOCH, **spectrum
+    )
+    np.testing.assert_array_equal(
+        chromatic.realize(wavelength_nm=nodes).status, [OUT_OF_LINEAR_RANGE] * 2
+    )

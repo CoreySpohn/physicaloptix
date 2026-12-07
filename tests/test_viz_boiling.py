@@ -32,7 +32,9 @@ def _times(n=4):
 def _cube_from(field, times):
     return np.stack(
         [
-            np.asarray(field.realize(wavelength_nm=500.0, elapsed_s=float(t)).data)
+            np.asarray(
+                field.realize(wavelength_nm=500.0, elapsed_s=float(t)).image.data
+            )
             for t in times
         ]
     )

@@ -331,7 +331,7 @@ class TestSpeckleBridge:
         assert isinstance(process, SpeckleProcess)
         np.testing.assert_array_equal(np.asarray(process.response.G), np.asarray(lin.G))
         speckle_field = process.draw(jax.random.PRNGKey(0))
-        delta = speckle_field.realize(wavelength_nm=WL_NM, elapsed_s=0.0).data
+        delta = speckle_field.realize(wavelength_nm=WL_NM, elapsed_s=0.0).image.data
         assert delta.shape == lin.e_nom.shape
 
 
@@ -384,7 +384,7 @@ def test_realize_is_flux_fraction_end_to_end(setup):
     process = lin.to_speckle_process(per_mode_rms=0.01, knee_hz=1e-3, epoch=EPOCH)
     drawn = process.draw(jax.random.PRNGKey(0))
     t = 30.0
-    got = drawn.realize(wavelength_nm=WL_NM, elapsed_s=t).data
+    got = drawn.realize(wavelength_nm=WL_NM, elapsed_s=t).image.data
     g_eps = jnp.tensordot(drawn.coefficients(elapsed_s=t), lin.G, axes=1)
     du2 = 0.5**2  # the focal grid's cell area, from the fixture
     e_in = float(field.energy())
@@ -438,7 +438,7 @@ def test_mono_response_matches_perturbed_pupil_at_1000_nm(setup, kind, record_pr
     )
     image = frozen.realize(wavelength_nm=1000.0)
     assert image.status == OUT_OF_LINEAR_RANGE
-    got = image.data
+    got = image.image.data
 
     # The fixture's Fraunhofer has no fixed angular reference: its kernel
     # samples the same native lambda/D coordinates for both wavelengths.
@@ -606,7 +606,7 @@ class TestChromaticLinearize:
             per_mode_rms=0.2, knee_hz=1e-3, coherent=True, epoch=EPOCH
         ).draw(jax.random.PRNGKey(0))
         eps = field.coefficients(elapsed_s=0.0)
-        exact_node = field.realize(wavelength_nm=wavelengths[-1]).data
+        exact_node = field.realize(wavelength_nm=wavelengths[-1]).image.data
         increment = jnp.einsum("m,myx->yx", eps, lin.G[-1])
         parent = (
             2 * jnp.real(jnp.conj(lin.e_nom[-1]) * increment) + jnp.abs(increment) ** 2
@@ -622,7 +622,7 @@ class TestChromaticLinearize:
         reference = replace(
             reference, response=replace(reference.response, wavelength_law="opd")
         )
-        scaled = reference.realize(wavelength_nm=wavelengths[-1]).data
+        scaled = reference.realize(wavelength_nm=wavelengths[-1]).image.data
         relative = float(
             jnp.linalg.norm(exact_node - scaled) / jnp.linalg.norm(exact_node)
         )
