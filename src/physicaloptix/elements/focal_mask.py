@@ -866,7 +866,7 @@ class ParametricFocalMask(AbstractChromaticOp):
         phase = two_pi * (w / like(self.basis.wavelengths_nm[node], w))
         return t * jnp.exp(1j * phase)
 
-    def at_wavelength(self, wavelength_nm) -> FocalPlaneMask:
+    def at_wavelength(self, wavelength_nm):
         """Bind the mask to an exact design wavelength.
 
         Args:
