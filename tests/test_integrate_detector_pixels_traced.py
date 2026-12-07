@@ -78,12 +78,20 @@ def test_vmap_matches_concrete_loop(source):
     np.testing.assert_array_max_ulp(np.asarray(batch), expected, maxulp=4)
 
 
-def test_traced_shift_requires_axis_aligned_map(source):
-    # Scaling 0.7 by three rounds the detector basis. With shear, solving
-    # between these stored bases gives a nonzero off-diagonal map entry.
+def test_traced_shift_on_a_sheared_basis(source):
+    """The detector basis is the source basis scaled, so the map stays diagonal.
+
+    Scaling 0.7 by three rounds the detector basis, which leaves roundoff in the
+    solved map. The traced build treats that as the identity scaling it is.
+    """
     grid = dataclasses.replace(source.grid, basis=((1.0, 1.0), (0.0, 0.7)))
     sheared = dataclasses.replace(source, grid=grid)
-    with pytest.raises(ValueError, match="axis-aligned map"):
-        jax.jit(lambda s: integrate_detector_pixels(sheared, 3, shift_px=s))(
-            jnp.zeros(2)
-        )
+    shift = (0.25, -0.375)
+    expected = integrate_detector_pixels(sheared, 3, shift_px=shift)
+    actual = jax.jit(lambda s: integrate_detector_pixels(sheared, 3, shift_px=s))(
+        jnp.asarray(shift)
+    )
+    assert actual.grid == expected.grid
+    np.testing.assert_array_max_ulp(
+        np.asarray(actual.data), np.asarray(expected.data), maxulp=4
+    )

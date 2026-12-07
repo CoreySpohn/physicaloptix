@@ -305,8 +305,9 @@ def integrate_detector_pixels(
             in detector pixels. A concrete shift must be finite.
             Positive values move content down and right, as in ``shift_image``.
             The collecting footprints sample the opposite displacement, with
-            zero flux beyond the image. A traced shift requires an axis-aligned
-            map between source and detector grids. At pixel-edge alignment,
+            zero flux beyond the image. The detector grid is the source grid
+            scaled by ``oversample``, so a traced shift always builds an
+            axis-aligned map. At pixel-edge alignment,
             autodiff uses the midpoint subgradient. Avoid placing a fit exactly
             at one of these kinks.
 
@@ -319,8 +320,7 @@ def integrate_detector_pixels(
     Raises:
         ValueError: The input is not a square cell-integrated Image that tiles
             into pixels, the kernel is invalid, the shift is not a pair of
-            real numbers, or a concrete shift is nonfinite. For a traced
-            shift, optixstuff raises ValueError if the map is not axis-aligned.
+            real numbers, or a concrete shift is nonfinite.
     """
     source = image
     if not isinstance(source, Image) or source.measure != Measure.integral():
