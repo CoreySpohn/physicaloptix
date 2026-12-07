@@ -5,6 +5,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from conftest import TEST_FRAME
+from hwoutils.testing import ulps
 from optixstuff.grids import GridArray, Image, Measure, PixelGrid
 from optixstuff.spectral import Band, Quadrature
 
@@ -107,6 +109,50 @@ class TestFieldPhysics:
         n_in = int(np.sum(np.abs(np.asarray(field.data)) > 0))
         expected = n_in * field.grid.pixel_area
         np.testing.assert_allclose(float(field.energy()), expected, rtol=1e-12)
+
+    @pytest.mark.parametrize(("size", "exponent"), [(8, -66), (1, 63)])
+    def test_energy_gradient_at_extreme_amplitude(self, size, exponent):
+        grid = PixelGrid.focal(size, 1.0, TEST_FRAME)
+        samples = jnp.full(grid.shape, 2.0**exponent, jnp.float32)
+
+        def energy(data):
+            return Field(data, grid, PlaneKind.FOCAL).energy()
+
+        np.testing.assert_array_equal(
+            jax.jit(jax.grad(energy))(samples), 2 * samples * grid.pixel_area
+        )
+        np.testing.assert_array_equal(
+            energy(samples), jnp.sum(samples**2) * grid.pixel_area
+        )
+
+    def test_energy_on_wavelength_scaled_grid(self):
+        grid = PixelGrid.focal(2, 1.0, TEST_FRAME)
+        samples = jnp.ones(grid.shape)
+        wavelengths = jnp.array([500.0, 501.0])
+        reference = jnp.asarray(4 * grid.to_arcsec(500.0).pixel_area, samples.dtype)
+
+        def energy(wavelength):
+            return Field(samples, grid.to_arcsec(wavelength), PlaneKind.FOCAL).energy()
+
+        # Angular pixel area is quadratic in wavelength.
+        derivative = 2 * reference / 500
+        expected = reference * (wavelengths / 500) ** 2
+        np.testing.assert_allclose(
+            jax.jit(energy)(500.0), reference, rtol=0, atol=ulps(4, reference)
+        )
+        for differentiate in (jax.grad, jax.jacfwd):
+            np.testing.assert_allclose(
+                differentiate(energy)(500.0),
+                derivative,
+                rtol=0,
+                atol=ulps(4, derivative),
+            )
+        np.testing.assert_allclose(
+            jax.vmap(energy)(wavelengths),
+            expected,
+            rtol=0,
+            atol=ulps(4, expected.max()),
+        )
 
     def test_intensity_mono(self):
         field = disk_field()

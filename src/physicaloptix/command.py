@@ -23,15 +23,27 @@ class CommandResponse(eqx.Module):
     Attributes:
         element: The commandable element whose command is differentiated.
         field: Field at the input of the element, propagated once at construction.
+            For a custom propagator, the field entering the full owner.
         downstream: Optical path or system that carries the element output onward; a
             system is forked at its trunk.
+        stage_name: For a custom propagator, the command name in the full owner.
     """
 
     element: AbstractCommandableElement
     field: Field
     downstream: OpticalPath | OpticalSystem
+    stage_name: str | None = eqx.field(static=True, default=None)
 
     def _propagate(self, command: Array) -> Field | dict[str, Field]:
+        if self.stage_name is not None:
+            commands = {self.stage_name: command}
+            owner = self.downstream
+            updated = (
+                owner.with_commands(trunk=commands)
+                if isinstance(owner, OpticalSystem)
+                else owner.with_commands(commands)
+            )
+            return updated.propagate(self.field)[0]
         field = apply(self.element.with_command(command), self.field)
         return self.downstream.propagate(field)[0]
 
@@ -115,6 +127,10 @@ def command_response(
     element = path.stages[index].op
     if not isinstance(element, AbstractCommandableElement):
         raise TypeError(f"stage {stage!r} does not expose an optical command")
+    if type(path) is not OpticalPath or (
+        system is not None and type(system) is not OpticalSystem
+    ):
+        return CommandResponse(element, field, path_or_system, stage_name=stage)
     before = OpticalPath(path.stages[:index])
     after = OpticalPath(path.stages[index + 1 :])
     downstream = (

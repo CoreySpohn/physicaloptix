@@ -42,6 +42,9 @@ class Fresnel(LinearStage):
     handled per ``on_undersampled`` ("raise", "warn", or "record").
 
     Attributes:
+        field_linear: The transfer function multiplies the Fourier field.
+        preserves_spectrum: The stage keeps the incident spectrum.
+        norm_bound: Propagating modes preserve energy and evanescent modes decay.
         grid: Propagation grid shared by the input and output fields.
         plane_in: Plane the input field must be in.
         plane_out: Plane the output field is tagged with.
@@ -57,6 +60,9 @@ class Fresnel(LinearStage):
             1 mean the transfer function is undersampled.
     """
 
+    field_linear = True
+    preserves_spectrum = True
+    norm_bound = 1.0
     grid: PixelGrid
     plane_in: PlaneKind = eqx.field(static=True)
     plane_out: PlaneKind = eqx.field(static=True)

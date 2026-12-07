@@ -19,6 +19,7 @@ inventing a fictitious sensing field.
 """
 
 import warnings
+from typing import ClassVar
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -31,6 +32,11 @@ from optixstuff.grids import PixelGrid
 from optixstuff.spectral import spectral_breaks
 
 from physicaloptix.core import Field, PlaneKind, validate_field
+from physicaloptix.core.stage import (
+    is_field_linear,
+    preserves_spectrum,
+    stage_norm_bound,
+)
 from physicaloptix.elements.base import _amplitude_leaf
 from physicaloptix.path import OpticalPath, Stage, _planes
 
@@ -47,6 +53,8 @@ class BeamSplitter(eqx.Module):
     grid, no propagation.
 
     Attributes:
+        field_linear: The two ports multiply the same incident field by fixed maps.
+        preserves_spectrum: The ports keep the incident spectrum.
         t: Amplitude transmission, scalar (), spatial (y, x), or spectral-spatial
             (nlam, y, x). None for a dichroic.
         r: Amplitude reflection, same rank rules. None for a dichroic.
@@ -60,6 +68,8 @@ class BeamSplitter(eqx.Module):
             rejects as a Stage; always True.
     """
 
+    field_linear: ClassVar[bool] = True
+    preserves_spectrum: ClassVar[bool] = True
     t: Array | None
     r: Array | None
     wavelengths_nm: Array | None
@@ -68,6 +78,13 @@ class BeamSplitter(eqx.Module):
     plane: PlaneKind = eqx.field(static=True)
     on_violation: str = eqx.field(static=True, default="raise")
     multi_output: bool = eqx.field(static=True, default=True)
+
+    @property
+    def norm_bound(self):
+        """Gain into the direct sum of the two port energy spaces."""
+        if self.t is None:
+            return 1.0
+        return jnp.max(jnp.hypot(jnp.abs(self.t), jnp.abs(self.r)))
 
     def __init__(
         self,
@@ -351,12 +368,45 @@ class SplitterPort(eqx.Module):
     not computed.
 
     Attributes:
+        field_linear: A port projection keeps the splitter's linearity.
+        preserves_spectrum: The port keeps the incident spectrum.
         split: The two-port splitter being viewed.
         port: Port kept, 'transmit' or 'reflect'.
     """
 
+    field_linear: ClassVar[bool] = True
+    preserves_spectrum: ClassVar[bool] = True
     split: BeamSplitter
     port: str = eqx.field(static=True)
+
+    def _field_linearity_valid(self):
+        """A port projection preserves the splitter's declared field linearity."""
+        return is_field_linear(self.split) and preserves_spectrum(self.split)
+
+    @property
+    def norm_bound(self):
+        """Peak amplitude sent to this port over its pixels and wavelengths."""
+        if type(self.split) is not BeamSplitter:
+            return None
+        transmit = self.port == "transmit"
+        if self.split.t is None:
+            table = self.split.transmit_table
+            return jnp.sqrt(jnp.max(table if transmit else 1.0 - table))
+        return jnp.max(jnp.abs(self.split.t if transmit else self.split.r))
+
+    def norm_bound_at(self, spectrum):
+        """Bound this port using the splitter's field spectrum.
+
+        Args:
+            spectrum: Field spectrum, or None for a monochromatic field.
+
+        Returns:
+            The port gain bound, or None for a custom splitter without a bound.
+        """
+        if type(self.split) is BeamSplitter:
+            return self.norm_bound
+        # Projection onto one port has gain one in the direct sum of output spaces.
+        return stage_norm_bound(self.split, spectrum)
 
     def spectral_breaks_nm(self) -> np.ndarray:
         """Use the same wavelength breaks as the two-port splitter.

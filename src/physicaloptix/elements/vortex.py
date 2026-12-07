@@ -47,7 +47,7 @@ from jaxtyping import Array
 from optixstuff.grids import PixelGrid
 
 from physicaloptix.core import Field, LinearStage, PlaneKind, validate_field
-from physicaloptix.transforms.cmft import cmft_bwd, cmft_fwd
+from physicaloptix.transforms.cmft import cmft_bwd, cmft_fwd, cmft_norm_bound
 
 
 def _hann_symmetric(n):
@@ -196,6 +196,8 @@ class MultiScaleVortex(LinearStage):
     leaves and the runtime is :func:`vortex_forward`.
 
     Attributes:
+        field_linear: The output is a sum of linear masked propagations.
+        preserves_spectrum: The stage keeps the incident spectrum.
         pupil_coords: 1D pupil coordinates in pupil diameters.
         levels: Tuple of (focal coordinates, mask) pairs, one per level of the ladder;
             coordinates are in lambda/D.
@@ -204,11 +206,22 @@ class MultiScaleVortex(LinearStage):
         plane_out: Plane of the returned field (pupil).
     """
 
+    field_linear = True
+    preserves_spectrum = True
     pupil_coords: Array
     levels: tuple
     grid: PixelGrid
     plane_in: PlaneKind = eqx.field(static=True)
     plane_out: PlaneKind = eqx.field(static=True)
+
+    @property
+    def norm_bound(self):
+        """Triangle bound for the coherent sum of masked MFT round trips."""
+        return sum(
+            cmft_norm_bound(self.pupil_coords, u) ** 2
+            * jnp.max(jnp.abs(mask.astype(jnp.result_type(mask, 0.0))))
+            for u, mask in self.levels
+        )
 
     def spectral_breaks_nm(self) -> np.ndarray:
         """The fixed vortex mask has no wavelength breaks.

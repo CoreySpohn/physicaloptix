@@ -14,6 +14,7 @@ from hwoutils.provenance import StampMismatchError, UnverifiedWarning
 from hwoutils.testbudget.compiles import compile_count, install
 from hwoutils.testing import ulps
 from jax.test_util import check_grads
+from optixstuff import OUT_OF_LINEAR_RANGE
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 
@@ -431,7 +432,9 @@ def test_mono_response_matches_perturbed_pupil_at_1000_nm(setup, kind, record_pr
     frozen = AnalyticSpeckleField(
         process.response, jnp.ones((1, 1)), jnp.zeros(1), jnp.zeros((1, 1)), epoch=EPOCH
     )
-    got = frozen.realize(wavelength_nm=1000.0).data
+    image = frozen.realize(wavelength_nm=1000.0)
+    assert image.status == OUT_OF_LINEAR_RANGE
+    got = image.data
 
     # The fixture's Fraunhofer has no fixed angular reference: its kernel
     # samples the same native lambda/D coordinates for both wavelengths.
@@ -1066,14 +1069,9 @@ class TestPerturbationStage:
             np.asarray(lin_fwd.G[0]), np.asarray(lin_fwd.G[-1]), atol=1e-6
         )
 
-    def test_linearity_residual_rejects_stage_route(self):
-        """linearity_residual only knows the input-plane perturbed_map;
-        silently checking a perturbation_stage Linearization against it
-        would validate the wrong nonlinear map (a false pass)."""
+    def test_linearity_residual_uses_stage_command(self):
+        """The stage residual follows the command at its optical plane."""
         path, field = _train_and_field()
-        stage_basis = path.stages[
-            [s.name for s in path.stages].index("q_drift")
-        ].op.basis
         lin = linearize(
             path,
             field,
@@ -1081,8 +1079,14 @@ class TestPerturbationStage:
             method="jacfwd",
             perturbation_stage="q_drift",
         )
-        with pytest.raises(NotImplementedError):
-            linearity_residual(lin, path, field, stage_basis, 1e-3)
+        eps = jnp.array([0.5, -0.2])
+        expected = path.with_commands({"q_drift": path.stage("q_drift").command + eps})
+        delta = expected.propagate(field)[0].data - (
+            lin.e_nom + jnp.einsum("m,myx->yx", eps, lin.G)
+        )
+        assert linearity_residual(lin, path, field, None, eps) == pytest.approx(
+            float(jnp.linalg.norm(delta) / jnp.linalg.norm(field.data))
+        )
 
 
 class TestLinearizeStages:
@@ -1106,8 +1110,8 @@ class TestLinearizeStages:
 
     def test_merged_linearization_is_marked_as_stage_route(self):
         """Every linearize_stages output is stage-route by construction, so
-        it must carry a truthy perturbation_stage (the linearity_residual
-        guard keys on this) and no coherent merged dispersion table."""
+        it must identify the perturbed stages and their separate command
+        laws without assigning a common dispersion table."""
         path, field = _train_and_field()
         lin, _ = linearize_stages(
             path, field, ("p_drift", "q_drift"), wavelength_nm=500.0
@@ -1115,17 +1119,19 @@ class TestLinearizeStages:
         assert lin.perturbation_stage == "p_drift,q_drift"
         assert lin.dispersion is None
 
-    def test_linearity_residual_rejects_merged_stage_route(self):
-        """The single-stage guard (f9cda5d) must also fire on a merged
-        linearize_stages output -- a hand-stacked basis plus this
-        Linearization would otherwise silently check the wrong map."""
+    def test_linearity_residual_uses_joint_stage_commands(self):
+        """A merged model must perturb both physical stages together."""
         path, field = _train_and_field()
         lin, _ = linearize_stages(
             path, field, ("p_drift", "q_drift"), wavelength_nm=500.0
         )
-        basis = path.stages[0].op.basis  # any basis; the guard fires first
-        with pytest.raises(NotImplementedError):
-            linearity_residual(lin, path, field, basis, 1e-3)
+        eps = jnp.array([1.0, -0.25, 0.5, 0.3])
+        commands = {"p_drift": eps[:2], "q_drift": eps[2:]}
+        exact = path.with_commands(commands).propagate(field)[0].data
+        delta = exact - (lin.e_nom + jnp.einsum("m,myx->yx", eps, lin.G))
+        assert linearity_residual(lin, path, field, None, eps) == pytest.approx(
+            float(jnp.linalg.norm(delta) / jnp.linalg.norm(field.data))
+        )
 
 
 @vv.case("airy-fraunhofer", "code-verification", basis="spike")

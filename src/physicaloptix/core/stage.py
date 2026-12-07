@@ -1,9 +1,9 @@
 """The linear-stage contract of the optical train.
 
-Every stage of an ``OpticalPath`` is linear in the field: ``E_out = L_n ... L_1 E_in``.
-What is not linear is how the operators depend on their leaves (``exp(i phi)`` in a
-phase screen, a shifted stop) and what is done to the output (``|E|^2``). A
-``LinearStage`` states three things about itself:
+Built-in optical operators are linear in the field: ``E_out = L_n ... L_1 E_in``.
+Their dependence on optical parameters can be nonlinear. Each concrete operator
+declares field linearity and its energy-norm gain for finite-displacement bounds.
+A ``LinearStage`` also states:
 
 - the forward map, ``apply`` (the element's ``__call__``, or a propagator's
   ``forward``);
@@ -28,19 +28,41 @@ import jax.numpy as jnp
 
 from physicaloptix.core.field import Field
 
-__all__ = ["LinearStage", "adjoint_defect", "apply", "inner", "prepare"]
+__all__ = [
+    "LinearStage",
+    "adjoint_defect",
+    "apply",
+    "inner",
+    "is_field_linear",
+    "prepare",
+    "stage_norm_bound",
+]
 
 
 class LinearStage(eqx.Module):
     """A stage that is linear in the field, with its adjoint and declared structure.
 
     Attributes:
+        field_linear: Literal class Boolean declaring linearity in the field at
+            fixed optical parameters. Concrete stages opt in explicitly.
+        preserves_spectrum: Set this literal class Boolean to True only if the
+            stage retains the incident spectrum and each output wavelength
+            plane depends solely on the input plane at the same node. A stage
+            that mixes or reorders wavelength data must leave it undeclared
+            or set it to False, even if it returns the original spectrum.
+        norm_bound: Upper bound on the induced norm for fields weighted by the
+            square root of their grid cell area. For a spectrum-preserving
+            stage the bound must hold at every node individually. A property
+            may evaluate it from the current leaves. None means undeclared.
         pointwise: Declared structure: the stage multiplies the field by a finite array,
             so zeros of the field stay zeros.
         separable: Declared structure: the stage is a product of one transform per axis
             (a cacheable, windowable kernel pair).
     """
 
+    field_linear: ClassVar[bool] = False
+    preserves_spectrum: ClassVar[bool] = False
+    norm_bound: ClassVar[float | None] = None
     pointwise: ClassVar[bool] = False
     separable: ClassVar[bool] = False
 
@@ -101,6 +123,55 @@ class LinearStage(eqx.Module):
             Row indices, or ``None`` when the stage has no constant-row structure.
         """
         return None
+
+
+def is_field_linear(op):
+    """Read the field-linearity declaration from the concrete stage class.
+
+    A subclass can change the forward law, including through a helper used in
+    an inherited forward method. Each implementation therefore opts in itself.
+
+    Args:
+        op: The stage operator.
+
+    Returns:
+        True if the stage explicitly declares a field-linear forward.
+    """
+    if vars(type(op)).get("field_linear") is not True:
+        return False
+    valid = getattr(op, "_field_linearity_valid", None)
+    return valid is None or valid()
+
+
+def preserves_spectrum(op):
+    """Read the concrete declaration of independent propagation at each node.
+
+    Args:
+        op: The stage or path to inspect.
+
+    Returns:
+        True when the concrete class explicitly promises to keep the spectral
+        metadata and map each input wavelength plane to its own output plane
+        without mixing, reordering or relabeling the data.
+    """
+    return vars(type(op)).get("preserves_spectrum") is True
+
+
+def stage_norm_bound(op, spectrum=None):
+    """Read the concrete stage's energy-norm bound for a field spectrum.
+
+    Args:
+        op: The stage operator.
+        spectrum: Input field spectrum, or None for a monochromatic field.
+
+    Returns:
+        A scalar upper bound, or None for an undeclared gain.
+    """
+    if not is_field_linear(op) or "norm_bound" not in vars(type(op)):
+        return None
+    if "norm_bound_at" in vars(type(op)):
+        return op.norm_bound_at(spectrum)
+    return op.norm_bound
 
 
 def apply(op, field):

@@ -19,6 +19,7 @@ from jaxtyping import Array
 from optixstuff.grids import PixelGrid
 
 from physicaloptix.core import Field, LinearStage, PlaneKind, validate_field
+from physicaloptix.core.stage import is_field_linear, stage_norm_bound
 from physicaloptix.elements.base import any_by_rows, stage_label
 from physicaloptix.transforms import Fraunhofer, FullBandFraunhofer
 from physicaloptix.transforms.fullband import ramps
@@ -168,6 +169,8 @@ class FocalPlaneMask(LinearStage):
     round-off, and differentiating with respect to the transmission is exact.
 
     Attributes:
+        field_linear: The mask and both transforms are linear in the field.
+        preserves_spectrum: The stage keeps the incident spectrum.
         transform: The Fraunhofer (MFT) or FullBandFraunhofer (FFT) pair, pupil grid ->
             mask-plane window.
         transmission: Mask amplitude transmission on the window, (n, n), rows y; sampled
@@ -184,12 +187,45 @@ class FocalPlaneMask(LinearStage):
             poisons the result.
     """
 
+    field_linear = True
+    preserves_spectrum = True
     transform: Fraunhofer | FullBandFraunhofer
     transmission: Array
     plane_in: PlaneKind = eqx.field(static=True)
     plane_out: PlaneKind = eqx.field(static=True)
     row_plan: Array | None
     guard: Array | None
+
+    def _field_linearity_valid(self):
+        """Both directions of the built-in Fourier pair are field-linear."""
+        return type(self.transform) in (Fraunhofer, FullBandFraunhofer) and (
+            self.guard is None
+            or (
+                not isinstance(self.guard, jax.core.Tracer)
+                and self.guard.shape == ()
+                and self.guard.item() == 0
+            )
+        )
+
+    @property
+    def norm_bound(self):
+        """Energy gain bound for the masked full band or the Babinet sum."""
+        if not is_field_linear(self):
+            return None
+        transmission = self.transmission
+        magnitude = jnp.max(
+            jnp.abs(transmission.astype(jnp.result_type(transmission, 0.0)))
+        )
+        if type(self.transform) is FullBandFraunhofer:
+            return magnitude
+        gain = stage_norm_bound(self.transform)
+        # For C = F / sqrt(p), [sqrt(I-C* C), C] is an isometry.
+        # Compressing diag(I, M) by it gives I+C*(M-I)C. The Babinet map
+        # is p times this compression plus (1-p)I.
+        p = jnp.maximum(1.0, gain**2)
+        compression = p * jnp.maximum(1.0, magnitude)
+        babinet = 1.0 + gain**2 * jnp.max(jnp.abs(self.transmission - 1.0))
+        return jnp.minimum(compression + (p - 1.0), babinet)
 
     def __init__(
         self,
@@ -387,15 +423,18 @@ class FocalPlaneMask(LinearStage):
         if self.row_plan is not None:
             return self._direct(field)
         focal = self.transform.forward(field)
+        full_band = type(self.transform) is FullBandFraunhofer
+        transmission = self.transmission
+        multiplier = transmission if full_band else transmission - like(1.0, focal.data)
         perturbation = Field(
-            data=focal.data * (self.transmission - like(1.0, focal.data)),
+            data=focal.data * multiplier,
             grid=focal.grid,
             plane=focal.plane,
             spectrum=focal.spectrum,
         )
         returned = self.transform.backward(perturbation)
         return Field(
-            data=field.data + returned.data,
+            data=returned.data if full_band else field.data + returned.data,
             grid=field.grid,
             plane=self.plane_out,
             spectrum=field.spectrum,

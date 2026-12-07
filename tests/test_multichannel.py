@@ -1,10 +1,14 @@
 """Tests for the shared-trunk multi-channel linearization."""
 
+import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from conftest import TEST_FRAME
+from hwoutils.constants import two_pi
 from hwoutils.testing import ulps
+from optixstuff import OUT_OF_LINEAR_RANGE
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 
@@ -131,7 +135,134 @@ def _channel_jacobian(system, field, name, screen_stage):
     ).G
 
 
+def _piston_system(trunk_gain, port_gain, branch_gain, amplitude):
+    """Transmit a uniform field and a one-radian piston through two stops."""
+    grid = PixelGrid.pupil(2)
+    plane = PlaneKind.PUPIL
+    field = Field(jnp.full(grid.shape, amplitude, jnp.complex64), grid, plane)
+    basis = ModeBasis(
+        jnp.ones((1, *grid.shape), jnp.float32), jnp.zeros(1, jnp.float32)
+    )
+
+    def stop_path(gain):
+        optic = SampledOptic(jnp.full(grid.shape, gain, jnp.float32), grid, plane)
+        return OpticalPath((Stage("stop", optic),))
+
+    split = BeamSplitter(
+        t=jnp.float32(port_gain),
+        r=jnp.float32(np.sqrt(1 - port_gain**2)),
+        grid=grid,
+        plane=plane,
+    )
+    system = OpticalSystem(
+        stop_path(trunk_gain),
+        split,
+        (Branch("sci", "transmit", stop_path(branch_gain)),),
+    )
+    return system, field, basis
+
+
 class TestLinearizeShared:
+    def test_compensating_channel_gains_bound_piston(self):
+        """The three transmissions give a net gain of one half for every pixel."""
+        system, field, basis = _piston_system(2.0**-64, 2.0**-64, 2.0**127, 2.0**40)
+        channel = linearize_shared(system, field, wavelength_nm=two_pi, basis=basis)[
+            "sci"
+        ]
+        record = channel.remainder
+        eps = jnp.array([0.1], jnp.float32)
+        phase = float(eps[0])
+        residual = 0.5 * abs(np.exp(1j * phase) - 1 - 1j * phase)
+        assert not record.bounded or record.path_gain >= 0.5
+        assert record.bound(eps) >= residual
+        assert record.status(eps, tolerance=0) == OUT_OF_LINEAR_RANGE
+
+    @pytest.mark.parametrize("owner", ["trunk", "branch", "splitter"])
+    def test_traced_transmission_preserves_piston_tangent(self, owner):
+        system, field, basis = _piston_system(1.0, 1.0, 1.0, 1.0)
+
+        def slope(transmission):
+            if owner == "splitter":
+                varied = eqx.tree_at(
+                    lambda s: (s.split.t, s.split.r),
+                    system,
+                    (transmission, jnp.sqrt(1 - transmission**2)),
+                )
+            else:
+
+                def stop(s):
+                    path = s.trunk if owner == "trunk" else s.branches[0].path
+                    return path.stages[0].op.transmission
+
+                varied = eqx.tree_at(
+                    stop, system, jnp.full(field.grid.shape, transmission)
+                )
+            channel = linearize_shared(
+                varied, field, wavelength_nm=two_pi, basis=basis
+            )["sci"]
+            record = channel.remainder
+            return channel.g_shared[0, 0, 0].imag, record is not None and record.bounded
+
+        transmissions = jnp.array([0.25, 0.5], jnp.float32)
+        tangents, bounded = jax.vmap(slope)(transmissions)
+        np.testing.assert_array_equal(tangents, transmissions)
+        assert not jnp.any(bounded)
+        # At one radian per command unit, the piston tangent is i * transmission.
+        for derivative in (jax.grad, jax.jacfwd):
+            assert derivative(lambda t: slope(t)[0])(transmissions[0]) == 1
+
+    @pytest.mark.parametrize("named", [False, True])
+    def test_traced_calibration_arm_keeps_science_record(self, named):
+        """A calibration phase cannot change the transmitted piston response.
+
+        Args:
+            named: Whether the piston is a named trunk screen.
+        """
+        grid = PixelGrid.pupil(2)
+        plane = PlaneKind.PUPIL
+        field = Field(jnp.ones(grid.shape), grid, plane)
+        basis = ModeBasis(jnp.ones((1, *grid.shape)), jnp.zeros(1))
+        screen = PhaseScreen(basis, grid, wavelength_nm=two_pi)
+        empty = OpticalPath(())
+        trunk = OpticalPath((Stage("piston", screen),)) if named else empty
+        split = BeamSplitter.energy(0.5, grid=grid, plane=plane)
+        args = {"shared_stage": "piston"} if named else {"basis": basis}
+        step = jnp.array([0.1])
+
+        def science_piston(coefficient):
+            calibration = OpticalPath(
+                (Stage("screen", screen.with_command(coefficient[None])),)
+            )
+            system = OpticalSystem(
+                trunk,
+                split,
+                (
+                    Branch("sci", "transmit", empty),
+                    Branch("cal", "reflect", calibration),
+                ),
+            )
+            model = linearize_shared(system, field, wavelength_nm=two_pi, **args)
+            science = model["sci"]
+            record = science.remainder
+            bound = (
+                record.bound(step) if record is not None and record.bounded else jnp.inf
+            )
+            return science.g_shared[0, 0, 0], bound, model["cal"].remainder is None
+
+        tangents, bounds, calibration_unverified = jax.vmap(science_piston)(
+            jnp.array([0.25, 0.5])
+        )
+        amplitude = np.sqrt(0.5)
+        np.testing.assert_allclose(
+            tangents, 1j * amplitude, atol=ulps(4, tangents[0].imag), rtol=0
+        )
+        assert jnp.all(jnp.isfinite(bounds))
+        expected_bound = 0.5 * amplitude * float(step[0]) ** 2
+        np.testing.assert_allclose(
+            bounds, expected_bound, atol=ulps(4, bounds[0]), rtol=0
+        )
+        assert jnp.all(calibration_unverified)
+
     def test_entrance_screen_matches_jacfwd_per_channel(self):
         """Fails if a chunked trunk derivative differs from either channel path.
 

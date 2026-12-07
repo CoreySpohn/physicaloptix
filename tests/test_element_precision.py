@@ -13,6 +13,7 @@ from optixstuff.spectral import Band, Quadrature
 
 from physicaloptix.coatings import multilayer_response, sellmeier, thickness_kernel
 from physicaloptix.core import Field, PlaneKind
+from physicaloptix.core.stage import stage_norm_bound
 from physicaloptix.elements import (
     DispersiveScreen,
     FocalPlaneMask,
@@ -26,6 +27,7 @@ from physicaloptix.elements import (
     select_mask_transform,
 )
 from physicaloptix.elements.vortex import vortex_forward
+from physicaloptix.transforms import FullBandFraunhofer
 
 
 def _check(fn, args, n_ops):
@@ -251,6 +253,31 @@ def test_dispersive_wavelength_midpoint(pupil, query, precision):
         )
     if precision == np.float64 and query == "host":
         assert_precision_closed(forward, *args)
+
+
+@pytest.mark.parametrize("kind", ["sampled", "focal", "dot", "vortex"])
+def test_integer_minimum_transmission_gain(kind):
+    grid = PixelGrid.pupil(2)
+    plane = PlaneKind.PUPIL
+    mask = jnp.array([[-128, 0], [0, 0]], dtype=jnp.int8)
+    axis = jnp.array([-0.25, 0.25])
+    focal = jnp.array([-0.5, 0.5])
+    if kind == "sampled":
+        op = SampledOptic(mask, grid, plane)
+        incident = np.array([[1, 0], [0, 0]])
+    else:
+        if kind == "focal":
+            op = FocalPlaneMask(FullBandFraunhofer(grid, TEST_FRAME, 1), mask)
+        elif kind == "dot":
+            op = ZernikeWavefrontSensor(axis, focal, mask, grid, plane, plane)
+        else:
+            op = MultiScaleVortex(axis, ((focal, mask),), grid, plane, plane)
+        # The inverse Fourier wave of the sole active focal pixel attains the norm.
+        incident = np.exp(-1j * np.pi * (np.asarray(axis)[:, None] + np.asarray(axis)))
+    field = Field(jnp.asarray(incident), grid, plane)
+    measured = jnp.sqrt(op(field).energy() / field.energy())
+    np.testing.assert_allclose(measured, 128, rtol=1e-6)
+    assert 128 <= stage_norm_bound(op) * (1 + 1e-6)
 
 
 @pytest.mark.parametrize("complex_coefficient", ["b", "c"])

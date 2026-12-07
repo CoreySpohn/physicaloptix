@@ -43,6 +43,8 @@ class DispersiveScreen(AbstractCommandableElement, AbstractChromaticOp):
     kind-agnostic.
 
     Attributes:
+        field_linear: The chromatic response multiplies each incident sample.
+        preserves_spectrum: The stage keeps the incident spectrum.
         basis: Mode basis whose coefficients are the command and whose modes carry the
             spatial maps.
         kernel: Complex dispersion table D_k, shape (m, n_table).
@@ -53,12 +55,25 @@ class DispersiveScreen(AbstractCommandableElement, AbstractChromaticOp):
         plane: Plane the screen acts in.
     """
 
+    field_linear = True
+    preserves_spectrum = True
     basis: ModeBasis
     kernel: Array
     table_wavelengths_nm: Array
     grid: PixelGrid
     wavelength_nm: float = eqx.field(static=True)
     plane: PlaneKind = eqx.field(static=True)
+
+    @property
+    def norm_bound(self):
+        """Peak amplitude over all pixels and wavelength interpolation intervals."""
+
+        # The real log-response at each pixel is piecewise linear in wavelength.
+        def peak(kernel):
+            response = jnp.tensordot(self.command * kernel, self.basis.B, axes=1)
+            return jnp.max(jnp.real(response))
+
+        return jnp.exp(jnp.max(jax.lax.map(peak, self.kernel.T)))
 
     def __init__(
         self,

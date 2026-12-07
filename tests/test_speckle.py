@@ -17,6 +17,8 @@ from hwoutils.testing import PeakUlps, precision_pair, stored_reference, ulps
 from optixstuff import FocalResponse
 from optixstuff.grids import Measure
 from scipy.integrate import quad
+from scipy.stats import norm
+from test_error_budget_registry import register
 
 from physicaloptix import AnalyticSpeckleField
 from physicaloptix.core import Field
@@ -398,7 +400,13 @@ class TestTemporalKernel:
         eps = jax.vmap(two_times)(keys)  # (N, 1 + n_lags, m)
         measured = jnp.mean(eps[:, :1] * eps[:, 1:], axis=0) / proc.per_mode_rms**2
         predicted = proc.autocorrelation(lags)  # (m, n_lags)
-        assert jnp.allclose(measured.T, predicted, atol=0.03)
+        # Unit-variance Gaussian modes: the product of two samples with
+        # correlation rho has variance 1 + rho^2. The level is shared by cells.
+        decision = register("speckle autocorrelation", tails=2, level=1e-4)
+        z = norm.isf(decision.tail_level / predicted.size)
+        n = eps.shape[0]
+        tolerance = z * jnp.sqrt((1.0 + predicted.T**2) / n)
+        assert jnp.all(jnp.abs(measured.T - predicted) <= tolerance)
 
     def test_equal_time_statistics_are_unchanged(self):
         """The line weights are normalized to the per-mode rms, so changing
@@ -1896,8 +1904,10 @@ def test_shared_law_matches_density_parent_formula(record_property):
     )
     image = field.realize(wavelength_nm=500.0, elapsed_s=seconds)
     assert isinstance(field, ox.LinearSpeckleField)
-    assert AnalyticSpeckleField.realize is ox.LinearSpeckleField.realize
-    assert AnalyticSpeckleField.broadened is ox.LinearSpeckleField.broadened
+    shared = ox.LinearSpeckleField.realize(
+        field, wavelength_nm=500.0, elapsed_s=seconds
+    )
+    np.testing.assert_array_equal(image.data, shared.data)
     np.testing.assert_allclose(
         image.data,
         parent,

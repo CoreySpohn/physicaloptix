@@ -11,6 +11,7 @@ wavelength node.
 
 import abc
 import dataclasses
+from typing import ClassVar
 
 import equinox as eqx
 
@@ -52,10 +53,14 @@ class ChromaticTable(AbstractChromaticOp):
     has been bound with ``OpticalPath.at_wavelength``.
 
     Attributes:
+        field_linear: An unbound table must be replaced by its node operator.
+        norm_bound: An unbound table has no declared gain.
         ops: The per-node ops, all acting between the same planes.
         wavelengths_nm: Node wavelengths in nanometers, one per op, distinct.
     """
 
+    field_linear: ClassVar[bool] = False
+    norm_bound: ClassVar[float | None] = None
     ops: tuple
     wavelengths_nm: tuple[float, ...] = eqx.field(static=True, converter=tuple)
 

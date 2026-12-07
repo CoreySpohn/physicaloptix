@@ -50,6 +50,50 @@ def _matmul(a, b, precision):
     return jnp.matmul(a, b, precision=precision)
 
 
+def cmft_norm_bound(x, u):
+    """Bound the two-dimensional MFT gain in the cell-area weighted norm.
+
+    Compare its one-dimensional kernel to a rectangular submatrix of a
+    DFT. Centering either coordinate axis only changes unitary phase factors.
+    Each entry's perturbation is bounded by its phase difference, and the
+    Frobenius norm bounds the spectral norm of the perturbation. This costs
+    linear time in the coordinate counts, including for a nonconjugate grid.
+
+    Args:
+        x: Input coordinates in pupil diameters.
+        u: Output coordinates in lambda/D.
+
+    Returns:
+        Upper bound on the induced MFT norm, also valid for its adjoint.
+    """
+    xp = jnp if isinstance(x, jax.Array) or isinstance(u, jax.Array) else np
+    x = xp.asarray(x, dtype=xp.result_type(x, 0.0))
+    u = xp.asarray(u, dtype=xp.result_type(u, 0.0))
+    n, m = len(x), len(u)
+    dx, du = x[1] - x[0], u[1] - u[0]
+    step_x, step_u = (x[-1] - x[0]) / (n - 1), (u[-1] - u[0]) / (m - 1)
+    q = xp.abs(step_x * step_u)
+    period = xp.maximum(1.0, xp.rint(1.0 / xp.where(q > 0, q, 1.0)))
+    i, j = xp.arange(n) - n // 2, xp.arange(m) - m // 2
+    xc, uc = x - x[n // 2], u - u[m // 2]
+    # |xc*uc - sign(step_x*step_u)*i*j/period|, bounded on the full grid.
+    x_error = xp.max(xp.abs(xc - step_x * i))
+    u_error = xp.max(xp.abs(uc - step_u * j))
+    phase_cycles = (
+        x_error * xp.max(xp.abs(uc))
+        + xp.abs(step_x) * (n // 2) * u_error
+        + xp.abs(q - 1.0 / period) * (n // 2) * (m // 2)
+    )
+    frobenius = np.sqrt(float(n * m))
+    # Beyond one period, each DFT row or column is repeated at most ceil(k/N)
+    # times, increasing the associated sampling norm by its square root.
+    dft_norm = xp.sqrt(period * xp.ceil(n / period) * xp.ceil(m / period))
+    kernel_bound = xp.minimum(
+        frobenius, dft_norm + 2.0 * np.pi * frobenius * phase_cycles
+    )
+    return xp.abs(dx * du) * kernel_bound**2
+
+
 def kernel_fwd(x, u):
     """The forward kernel ``exp(-2j pi u x^T)`` on host coordinates, complex128.
 

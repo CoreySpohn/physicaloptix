@@ -193,6 +193,8 @@ class SampledOptic(Element):
     returns the unshifted transmission exactly.
 
     Attributes:
+        field_linear: Multiplication by the fixed shifted transmission is linear.
+        preserves_spectrum: The stage keeps the incident spectrum.
         transmission: Transmission array, ``(n, n)`` on ``grid``.
         grid: The grid the transmission was sampled on.
         plane: The plane the optic acts in.
@@ -218,6 +220,8 @@ class SampledOptic(Element):
         pointwise: Declared structure: the stage multiplies sample by sample.
     """
 
+    field_linear = True
+    preserves_spectrum = True
     transmission: Array = eqx.field(converter=_amplitude_leaf)
     grid: PixelGrid
     plane: PlaneKind = eqx.field(static=True)
@@ -230,6 +234,18 @@ class SampledOptic(Element):
     shift_bound_px: float | None = eqx.field(static=True, default=None, kw_only=True)
     shift_applied: bool = eqx.field(static=True, default=False, kw_only=True)
     pointwise = True
+
+    def _field_linearity_valid(self):
+        return self.guard is None or (
+            not isinstance(self.guard, jax.core.Tracer)
+            and self.guard.shape == ()
+            and self.guard.item() == 0
+        )
+
+    @property
+    def norm_bound(self):
+        """Largest amplitude of the transmission after interpolation of any shift."""
+        return jnp.max(jnp.abs(self.shifted_transmission()))
 
     def spectral_breaks_nm(self) -> np.ndarray:
         """The fixed spatial transmission has no wavelength breaks.

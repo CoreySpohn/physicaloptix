@@ -5,6 +5,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils.testing import ulps
+from scipy import stats
+from test_error_budget_registry import register
 
 from physicaloptix.field_factor import (
     FieldFactor,
@@ -42,7 +44,10 @@ def test_field_draws(field, record_property):
         abs(t.var(ddof=1) - var) / np.sqrt(k4 / n + 2 * var**2 / (n - 1)),
     ]
     record_property("standard_errors", errors)
-    assert max(errors) < 4
+    mean_test = register("field draw mean", tails=2, level=1e-4)
+    variance_test = register("field draw variance", tails=2, level=1e-4)
+    assert errors[0] < stats.norm.isf(mean_test.tail_level)
+    assert errors[1] < stats.norm.isf(variance_test.tail_level)
 
 
 def test_dense_covariance(field, record_property):
@@ -145,8 +150,12 @@ def test_incoherent_shared_latent():
         samples += intensity @ (w * np.asarray(ff.pixel_area) / float(ff.input_energy))
     mean, var, _, k4 = np.asarray(cumulants(combined))
     variance_se = np.sqrt(k4 / n + 2 * var**2 / (n - 1))
-    assert abs(samples.mean() - mean) < 4 * np.sqrt(var / n)
-    assert abs(samples.var(ddof=1) - var) < 4 * variance_se
+    mean_test = register("field factor mean", tails=2, level=1e-4)
+    variance_test = register("field factor variance", tails=2, level=1e-4)
+    z_mean = stats.norm.isf(mean_test.tail_level)
+    z_variance = stats.norm.isf(variance_test.tail_level)
+    assert abs(samples.mean() - mean) < z_mean * np.sqrt(var / n)
+    assert abs(samples.var(ddof=1) - var) < z_variance * variance_se
     independent_variance = cumulants(first, 2)[1] + cumulants(second, 2)[1]
     assert abs(samples.var(ddof=1) - independent_variance) > 10 * variance_se
 

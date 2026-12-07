@@ -114,6 +114,9 @@ class FullBandFraunhofer(LinearStage):
     Nyquist-complete.
 
     Attributes:
+        field_linear: Padding, phase ramps and the FFT are linear.
+        preserves_spectrum: The stage keeps the incident spectrum.
+        norm_bound: The full conjugate-grid transform preserves the energy norm.
         grid_in: Pupil-side grid.
         frame: Primary frame defining the focal lambda/D unit.
         oversample: Integer focal samples per ``1 / (n * dx)`` of the band
@@ -122,6 +125,9 @@ class FullBandFraunhofer(LinearStage):
         plane_out: Plane the output field is tagged with.
     """
 
+    field_linear = True
+    preserves_spectrum = True
+    norm_bound = 1.0
     grid_in: PixelGrid
     frame: Frame = eqx.field(static=True)
     oversample: int = eqx.field(static=True)
@@ -129,7 +135,9 @@ class FullBandFraunhofer(LinearStage):
     plane_out: PlaneKind = eqx.field(static=True, default=PlaneKind.FOCAL)
 
     def __check_init__(self):
-        """Require an integer oversample of at least one."""
+        """Require a square pupil and a positive integer oversample."""
+        if self.grid_in.shape[0] != self.grid_in.shape[1]:
+            raise ValueError("FullBandFraunhofer requires a square pupil grid")
         if (
             isinstance(self.oversample, bool)
             or not isinstance(self.oversample, int | np.integer)
