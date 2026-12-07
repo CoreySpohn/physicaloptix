@@ -54,6 +54,31 @@ def test_command_response_jvp_has_correct_tangent_derivative(mono_field, opd_bas
     )
 
 
+@pytest.mark.float64_only(reason="exact comparison with the propagated derivative")
+def test_command_response_runs_the_stage_apply_contract(mono_field, opd_basis):
+    """Fails if the command route calls the commanded element directly: a screen whose
+    ``apply`` doubles the field must give the Jacobian of ``path.propagate``, which
+    folds stages through ``apply``.
+    """
+
+    class Doubling(PhaseScreen):
+        def apply(self, field):
+            out = super().apply(field)
+            return eqx.tree_at(lambda f: f.data, out, 2.0 * out.data)
+
+    screen = Doubling(opd_basis, mono_field.grid, wavelength_nm=WL_NM)
+    path = OpticalPath(stages=(Stage("screen", screen),))
+    tangent = jnp.array([0.5, -1.0, 0.75, 1.5])
+    command = screen.command
+
+    def propagated(c):
+        return path.with_commands({"screen": c}).propagate(mono_field)[0].data
+
+    want = jax.jvp(propagated, (command,), (tangent,))[1]
+    got = command_response(path, mono_field, "screen").jvp(tangent)
+    np.testing.assert_allclose(got, want, rtol=1e-12, atol=0)
+
+
 @pytest.fixture
 def setup():
     npup = 24

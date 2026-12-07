@@ -12,13 +12,14 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import like
 from jax.custom_derivatives import SymbolicZero
 from jaxtyping import Array
 from optixstuff.grids import PixelGrid
 
 from physicaloptix.core import Field, LinearStage, PlaneKind, validate_field
-from physicaloptix.elements.base import any_by_rows
+from physicaloptix.elements.base import any_by_rows, stage_label
 from physicaloptix.transforms import Fraunhofer, FullBandFraunhofer
 from physicaloptix.transforms.fullband import ramps
 
@@ -259,11 +260,15 @@ class FocalPlaneMask(LinearStage):
             return None
         return _varying_rows(self.transmission)
 
-    def prepare(self):
+    def prepare(self, name=None):
         """The mask with its row plan checked, for repeated calls.
 
         Runs inside ``jit`` and under ``grad``: when a row outside the plan varies along
         x the error is raised by ``eqx.error_if`` at run time.
+
+        Args:
+            name: The stage name in its path, so an error names the stage to declare
+                free.
 
         Returns:
             The mask with ``guard`` set from the check (a scalar, so no per-node copy
@@ -277,10 +282,11 @@ class FocalPlaneMask(LinearStage):
             self.transmission,
         )
         guard = eqx.error_if(
-            jnp.zeros((), self.transmission.real.dtype),
+            as_float_leaf(0.0),
             outside,
             "a mask row outside the row plan varies along x (the transmission "
-            "changed after planning); plan again with this stage declared free",
+            f"changed after planning); plan again with {stage_label(name)} declared "
+            "free",
         )
         return FocalPlaneMask(
             self.transform,
@@ -348,10 +354,22 @@ class FocalPlaneMask(LinearStage):
         Returns:
             Field on the same pupil grid, in the plane_in plane.
         """
+        validate_field(
+            field,
+            plane=self.plane_out,
+            grid=self.transform.grid_in,
+            context="FocalPlaneMask.adjoint",
+        )
         conjugate = eqx.tree_at(
             lambda mask: mask.transmission, self, jnp.conj(self.transmission)
         )
-        out = conjugate(field)
+        entering = Field(
+            data=field.data,
+            grid=field.grid,
+            plane=self.transform.plane_in,
+            spectrum=field.spectrum,
+        )
+        out = conjugate(entering)
         return Field(
             data=out.data, grid=out.grid, plane=self.plane_in, spectrum=out.spectrum
         )

@@ -39,6 +39,7 @@ from physicaloptix.core import Field, LinearStage, PlaneKind, validate_field
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.diagnostics import mft_sampling_parameter
 from physicaloptix.transforms.cmft import (
+    _matmul,
     cmft_bwd,
     cmft_fwd,
     cmft_fwd_kernels,
@@ -396,10 +397,15 @@ class WindowedFraunhofer(LinearStage):
         du = like(u[1] - u[0], field.data)
         ky = jnp.conj(like(self.kernel_y, field.data))
         kx = jnp.conj(like(self.kernel_x, field.data))
-        window = du**2 * (ky.T @ field.data @ kx)
+        window = du**2 * _matmul(
+            _matmul(ky.T, field.data, self.matmul_precision),
+            kx,
+            self.matmul_precision,
+        )
         (r0, r1), (c0, c1) = self.window
         n_rows, n_cols = self.grid_in.shape
-        data = jnp.pad(window, ((r0, n_rows - r1), (c0, n_cols - c1)))
+        leading = ((0, 0),) * (window.ndim - 2)
+        data = jnp.pad(window, (*leading, (r0, n_rows - r1), (c0, n_cols - c1)))
         return Field(
             data=data, grid=self.grid_in, plane=self.plane_in, spectrum=field.spectrum
         )

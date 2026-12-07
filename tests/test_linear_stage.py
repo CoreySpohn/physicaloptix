@@ -48,6 +48,19 @@ def _focal(m, pitch_arcsec):
     )
 
 
+def _dot_generals(jaxpr):
+    """Every ``dot_general`` equation of a jaxpr, including those in nested jaxprs."""
+    found = []
+    for eqn in jaxpr.eqns:
+        if eqn.primitive.name == "dot_general":
+            found.append(eqn)
+        for value in eqn.params.values():
+            inner_jaxpr = getattr(value, "jaxpr", value)
+            if hasattr(inner_jaxpr, "eqns"):
+                found.extend(_dot_generals(inner_jaxpr))
+    return found
+
+
 def _contract_ops():
     """Every stage that declares an adjoint, on grids of unequal size and cell area.
 
@@ -68,6 +81,18 @@ def _contract_ops():
     pruned[:3] = 0.0
     pruned[10:13, 8:20] = 0.3 * np.exp(0.7j)
     pruned[17:20, 12:19] = complex_mask[17:20, 12:19]
+    unplanned_mask = FocalPlaneMask(
+        select_mask_transform(
+            pupil, mask_window(pupil, OVERSAMPLE, frame=TEST_FRAME), OVERSAMPLE
+        ),
+        jnp.asarray(pruned),
+    )
+    pruned_mask = FocalPlaneMask(
+        unplanned_mask.transform,
+        unplanned_mask.transmission,
+        row_plan=unplanned_mask.varying_rows(),
+    )
+    assert 0 < pruned_mask.row_plan.shape[0] < 24
     optic = SampledOptic(
         jnp.asarray(
             rng.uniform(0.0, 1.0, (12, 12)) * np.exp(1j * rng.uniform(size=(12, 12)))
@@ -111,12 +136,7 @@ def _contract_ops():
             PlaneKind.PUPIL,
         ),
         "mask_pruned_fft": (
-            FocalPlaneMask(
-                select_mask_transform(
-                    pupil, mask_window(pupil, OVERSAMPLE, frame=TEST_FRAME), OVERSAMPLE
-                ),
-                jnp.asarray(pruned),
-            ),
+            pruned_mask,
             pupil,
             PlaneKind.PUPIL,
             pupil,
@@ -164,6 +184,49 @@ class TestAdjointContract:
             atol=float(ulps(4 * 64, np.abs(derived).max())),
         )
         assert apply(op, u).grid is not None
+
+    def test_windowed_adjoint_accepts_a_chromatic_field(self):
+        """The adjoint of the windowed transform pads only the pupil axes, so a field
+        with a leading node axis satisfies the weighted dot identity."""
+        pupil = PixelGrid.pupil(12)
+        focal = _focal(9, 0.05)
+        op = WindowedFraunhofer(
+            Fraunhofer(pupil, focal, on_undersampled="record"), ((2, 11), (1, 8))
+        )
+        rng = np.random.default_rng(8)
+        spectrum = Quadrature(
+            (Band(480.0, 520.0),), [[490.0, 500.0, 510.0]], [[1.0, 3.0, 6.0]]
+        )
+
+        def chromatic(grid, plane):
+            shape = (3, *grid.shape)
+            data = rng.normal(size=shape) + 1j * rng.normal(size=shape)
+            return Field(jnp.asarray(data), grid, plane, spectrum)
+
+        u, v = chromatic(pupil, PlaneKind.PUPIL), chromatic(focal, PlaneKind.FOCAL)
+        assert adjoint_defect(op, u, v) < DOT_TOL
+
+    def test_windowed_forward_and_adjoint_run_at_the_declared_matmul_precision(self):
+        """CPU results do not show the precision, so the jaxpr does: every matrix
+        product of the forward and of the adjoint carries the declared precision."""
+        pupil = PixelGrid.pupil(12)
+        focal = _focal(9, 0.05)
+        base = Fraunhofer(
+            pupil,
+            focal,
+            on_undersampled="record",
+            matmul_precision=jax.lax.Precision.HIGHEST,
+        )
+        op = WindowedFraunhofer(base, ((2, 11), (1, 8)))
+        u = _random_field(pupil, PlaneKind.PUPIL, 1)
+        v = _random_field(focal, PlaneKind.FOCAL, 2)
+        for fn, field in (
+            (lambda d: op.apply(Field(d, pupil, PlaneKind.PUPIL)).data, u),
+            (lambda d: op.adjoint(Field(d, focal, PlaneKind.FOCAL)).data, v),
+        ):
+            dots = _dot_generals(jax.make_jaxpr(fn)(field.data).jaxpr)
+            assert dots
+            assert all(e.params["precision"] is not None for e in dots)
 
     @settings(max_examples=15, deadline=None)
     @given(
@@ -239,6 +302,7 @@ class TestNullAndChromaticFields:
         defect = float(adjoint_defect(mask, u, v))
         record_property("nulled_input_defect", defect)
         record_property("suppression", suppression)
+        assert np.isfinite(defect)
         if jax.config.jax_enable_x64:
             assert defect < 64 * float(eps(u.data.real.dtype)) / suppression
 

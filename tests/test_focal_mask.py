@@ -139,6 +139,38 @@ class TestFullBandMaskStage:
             atol=float(ulps(4 * (15 + 45), np.abs(grads["mft"]).max())),
         )
 
+    def test_row_plan_guard_of_an_integer_mask_is_a_float_scalar(self):
+        """A binary mask given as integers still gets a float guard, the only kind the
+        NaN error mode can poison."""
+        pupil = PixelGrid.pupil(16)
+        window = mask_window(pupil, 2, frame=TEST_FRAME)
+        transform = select_mask_transform(pupil, window, 2, "fft")
+        n = window.shape[0]
+        values = np.ones((n, n), int)
+        values[n // 2 - 2 : n // 2 + 2, n // 2 - 3 : n // 2 + 3] = 0
+        rows = np.flatnonzero(np.any(values != values[:, :1], axis=1))
+        mask = FocalPlaneMask(transform, jnp.asarray(values), row_plan=rows)
+        assert jnp.issubdtype(mask.prepare().guard.dtype, jnp.floating)
+
+    def test_adjoint_takes_a_field_of_the_output_plane(self):
+        """The adjoint of a stage whose planes differ consumes the output plane and
+        returns the input plane."""
+        pupil = PixelGrid.pupil(16)
+        window = mask_window(pupil, 2, frame=TEST_FRAME)
+        transform = select_mask_transform(pupil, window, 2, "fft")
+        mask = FocalPlaneMask(
+            transform,
+            jnp.ones(window.shape),
+            plane_in=PlaneKind.PUPIL,
+            plane_out=PlaneKind.INTERMEDIATE,
+        )
+        field = Field(jnp.ones(pupil.shape, complex), pupil, PlaneKind.PUPIL)
+        out = mask(field)
+        assert out.plane is PlaneKind.INTERMEDIATE
+        assert mask.adjoint(out).plane is PlaneKind.PUPIL
+        with pytest.raises(ValueError, match="plane"):
+            mask.adjoint(field)
+
     def test_auto_picks_fft_on_the_full_band_and_mft_on_a_window(self):
         pupil = PixelGrid.pupil(16)
         full = mask_window(pupil, 2, frame=TEST_FRAME)

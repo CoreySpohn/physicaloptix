@@ -6,7 +6,7 @@ import jax.numpy as jnp
 from jax.typing import ArrayLike
 from jaxtyping import Array
 
-from physicaloptix.core import Field
+from physicaloptix.core import Field, apply
 from physicaloptix.elements.base import AbstractCommandableElement
 from physicaloptix.path import OpticalPath
 from physicaloptix.system import OpticalSystem
@@ -16,8 +16,9 @@ class CommandResponse(eqx.Module):
     """A field derivative at the selected element's current command.
 
     The field at the element's input is propagated once at construction.
-    Each derivative runs the commanded element and the downstream optics
-    through their ordinary propagation, sharing the trunk in a forked system.
+    Each derivative runs the commanded element (through its stage ``apply``) and the
+    downstream optics through their ordinary propagation, sharing the trunk in a
+    forked system.
 
     Attributes:
         element: The commandable element whose command is differentiated.
@@ -31,7 +32,7 @@ class CommandResponse(eqx.Module):
     downstream: OpticalPath | OpticalSystem
 
     def _propagate(self, command: Array) -> Field | dict[str, Field]:
-        field = self.element.with_command(command)(self.field)
+        field = apply(self.element.with_command(command), self.field)
         return self.downstream.propagate(field)[0]
 
     def jvp(self, tangent: ArrayLike) -> Array | dict[str, Array]:
