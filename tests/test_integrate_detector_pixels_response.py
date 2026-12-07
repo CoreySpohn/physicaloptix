@@ -147,6 +147,13 @@ def test_cubic_shift_after_collection(registration_errors, record_property):
     record_property("cubic_max_error", error)
     record_property("cubic_to_footprint", error / registration_errors[-1])
     assert error > 10 * registration_errors[-1]
+    # The mutant must still register in the right direction and by the right
+    # amount: nearer the exact result than leaving the image unshifted.
+    unshifted = np.max(abs(_interior(plain.data) - expected))
+    reversed_shift = shift_image(plain.data, *(-np.array(SHIFT_PX)), order=3)
+    reversed_error = np.max(abs(_interior(reversed_shift) - expected))
+    assert error < unshifted / 2
+    assert error < reversed_error / 2
 
 
 @vv.case("detector-pixel-cutoff", "code-verification", basis="monte-carlo")
@@ -242,6 +249,31 @@ def test_default_pixels_match_original_formula(q, reconstruction):
     assert shifted.tree_flatten()[1] == actual.tree_flatten()[1]
 
 
+@vv.regression
+def test_default_pixels_are_exact_block_sums():
+    """Integer-valued samples make block sums exact in every summation order.
+
+    The oracle is a NumPy reshape-and-sum, so the default route cannot drift
+    with the footprint collector it calls.
+    """
+    q = 3
+    data = np.arange(12 * 12, dtype=float).reshape(12, 12)
+    expected = data.reshape(4, q, 4, q).sum(axis=(1, 3))
+    actual = np.asarray(integrate_detector_pixels(as_image(data), q).data)
+    assert actual.tobytes() == expected.astype(actual.dtype).tobytes()
+
+
+@pytest.mark.float64_only(reason="a float32 kernel on a float64 image needs x64")
+def test_kernel_is_checked_in_image_precision():
+    """Float32 weights sum to 1 + 1e-8 once applied to a float64 image."""
+    taps = np.array([0.1, 0.8, 0.1], dtype=np.float32)
+    source = as_image(np.eye(5))
+    single = dataclasses.replace(source, data=jnp.asarray(source.data, jnp.float32))
+    integrate_detector_pixels(single, 1, kernel=(taps, np.ones(1, np.float32)))
+    with pytest.raises(ValueError, match="image precision"):
+        integrate_detector_pixels(source, 1, kernel=(taps, np.ones(1)))
+
+
 @pytest.mark.parametrize(
     "kernel",
     [
@@ -307,3 +339,11 @@ def test_whole_pixel_shift_matches_shift_image(q, shift):
     np.testing.assert_array_max_ulp(
         np.asarray(registered), np.asarray(expected), maxulp=4
     )
+
+
+def test_bfloat16_shift_is_a_real_displacement():
+    source = as_image(np.eye(4))
+    shift = jnp.asarray([0.0, 1.0], dtype=jnp.bfloat16)
+    result = integrate_detector_pixels(source, 1, shift_px=shift)
+    expected = integrate_detector_pixels(source, 1, shift_px=(0.0, 1.0))
+    np.testing.assert_array_equal(np.asarray(result.data), np.asarray(expected.data))
