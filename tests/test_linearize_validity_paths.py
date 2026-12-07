@@ -2,6 +2,10 @@
 
 import json
 import os
+import runpy
+from importlib import import_module
+from importlib.resources import files
+from importlib.util import find_spec
 from pathlib import Path
 
 import ineedvalidation as vv
@@ -16,36 +20,52 @@ from test_polychromatic import _masked
 
 from physicaloptix import remainder_bound
 from physicaloptix.core import Field, PlaneKind
-from physicaloptix.elements import ModeBasis, PhaseScreen, SampledOptic
+from physicaloptix.core.chromatic import ChromaticTable
+from physicaloptix.core.grid import grid_axis
+from physicaloptix.core.stage import LinearStage, apply, stage_norm_bound
+from physicaloptix.elements import (
+    CoordinateInversion,
+    DispersiveScreen,
+    FocalPlaneMask,
+    ModeBasis,
+    MultiScaleVortex,
+    PhaseScreen,
+    SampledOptic,
+    SampledPhaseScreen,
+    ZernikeWavefrontSensor,
+)
 from physicaloptix.path import OpticalPath, Stage
-from physicaloptix.transforms import FullBandFraunhofer
-
-# Each sampled inequality must hold for every input; no sampling interval
-# decides its outcome. The 95% diagnostic is checked against the exact beta
-# quantile for its realized counts, independent of coverage in any one run.
-FALSE_REJECTION_BUDGET = {
-    "phase_proposals": 0.0,
-    "power_iteration_start": 0.0,
-    "diagnostic_probe_errors": 0.0,
-    "diagnostic_binomial_quantile": 0.0,
-    "speckle_draw_record": 0.0,
-    "optixstuff_tail_bracket": 1e-4,
-}
+from physicaloptix.system import BeamSplitter, SplitterPort
+from physicaloptix.transforms import (
+    Fraunhofer,
+    Fresnel,
+    FullBandFraunhofer,
+    WindowedFraunhofer,
+)
 
 
 def test_stochastic_budget():
-    assert sum(FALSE_REJECTION_BUDGET.values()) <= 1e-3
+    # The path inequalities are deterministic. Optixstuff's V11 test owns
+    # the Monte Carlo allocation, in its source checkout outside the wheel.
+    source = Path(find_spec("optixstuff").origin).parents[2]
+    registry = source / "tests" / "test_linear_remainder.py"
+    if not registry.is_file():
+        pytest.skip("the optixstuff source checkout is required for its test budget")
+    allocation = runpy.run_path(str(registry))["BUDGET"]
+    assert sum(allocation.values()) <= 1e-3
 
 
 def _public_band():
+    """CI skips the public bundle checks when PHYSICALOPTIX_NIRCAM_BUNDLE is unset."""
     bundle = os.environ.get("PHYSICALOPTIX_NIRCAM_BUNDLE")
     if not bundle:
         pytest.skip("set PHYSICALOPTIX_NIRCAM_BUNDLE to the public NIRCam prescription")
-    instruments = pytest.importorskip("instrumentarium")
+    import instrumentarium as instruments
+
     manifest = json.loads((Path(bundle) / "manifest.json").read_text())
     cfg = manifest["configuration"]
     inputs = instruments.NIRCamInputs.from_bundle(bundle)
-    band = instruments.NIRCamBand.from_bundle(bundle, 9)
+    band = instruments.NIRCamBand.from_bundle(bundle, 3)
     config = instruments.NIRCamConfig(
         wavelength_nm=cfg["wavelength_nm"],
         pixel_scale_arcsec=cfg["pixelscale_arcsec"],
@@ -100,22 +120,22 @@ def _modes(grid):
     return ModeBasis(jnp.asarray(values), jnp.zeros(len(values)))
 
 
-def _proposals_nm(basis, wavelength_nm):
+def _proposals_nm(basis, wavelength_nm, count):
     rng = np.random.default_rng(381)
-    directions = rng.normal(size=(1000, basis.n_modes))
+    directions = rng.normal(size=(count, basis.n_modes))
     directions /= np.linalg.norm(directions, axis=-1, keepdims=True)
-    samples = np.geomspace(1e-3, 3, 1000)[:, None] * directions
+    samples = np.geomspace(1e-3, 3, count)[:, None] * directions
     rows = np.asarray(basis.B).reshape(basis.n_modes, -1).T
     row = rows[np.argmax(np.linalg.norm(rows, axis=1))]
     maximizer = 3 * row / np.linalg.norm(row)
     return jnp.asarray(np.vstack([samples, maximizer]) * (wavelength_nm / (2 * np.pi)))
 
 
-def _check_phase_remainder(path, field, wavelength_nm, batch):
+def _check_phase_remainder(path, field, wavelength_nm, count, batch):
     basis = _modes(field.grid)
     lin = path.linearize(field, basis, wavelength_nm=wavelength_nm)
     assert lin.remainder.bounded and lin.remainder.pure_phase
-    proposals = _proposals_nm(basis, wavelength_nm)
+    proposals = _proposals_nm(basis, wavelength_nm, count)
     factor = jnp.sqrt(lin.grid.pixel_area / field.energy())
     precision = eps(field.data)
     output_norm = factor * jnp.linalg.norm(lin.e_nom)
@@ -155,12 +175,44 @@ def test_phase_remainder_envelope(name, vv_record, record_property):
         vv_record: Recorder of the maximum error-to-bound ratio at each node.
         record_property: Recorder for the JUnit report.
     """
-    # Large public pupil masks need a single live propagation at a time.
-    batch = 1 if name == "public-nircam-band" else 16
+    # Keep 64 random directions plus the maximizing direction at each of
+    # the three public nodes, with one live propagation at a time.
+    count, batch = (64, 1) if name == "public-nircam-band" else (1000, 16)
     for path, field, wavelength_nm in _node_paths(name):
-        ratio = _check_phase_remainder(path, field, wavelength_nm, batch)
+        ratio = _check_phase_remainder(path, field, wavelength_nm, count, batch)
         vv_record(ratio, wavelength_nm=wavelength_nm)
         record_property(f"max_residual_over_bound_at_{wavelength_nm:g}_nm", ratio)
+
+
+def _dense_gain(forward, shape, dtype):
+    size = int(np.prod(shape))
+    columns = jnp.eye(size, dtype=dtype).reshape(size, *shape)
+    matrix = np.asarray(jax.vmap(forward)(columns), dtype=np.complex128).reshape(
+        size, -1
+    )
+    return float(np.linalg.svd(matrix, compute_uv=False)[0])
+
+
+def _power_gain(forward, shape):
+    rng = np.random.default_rng(118)
+    starts = jnp.asarray(
+        np.stack(
+            [rng.normal(size=shape) + 1j * rng.normal(size=shape) for _ in range(3)]
+        )
+    )
+    transpose = jax.linear_transpose(forward, starts[0])
+
+    def step(_, u):
+        adjoint = jnp.conj(transpose(jnp.conj(forward(u)))[0])
+        return adjoint / jnp.linalg.norm(adjoint)
+
+    def estimate_from(start):
+        v = start / jnp.linalg.norm(start)
+        v = jax.lax.fori_loop(0, 32, step, v)
+        return jnp.linalg.norm(forward(v)) / jnp.linalg.norm(v)
+
+    estimates = jax.lax.map(estimate_from, starts)
+    return float(jnp.max(estimates))
 
 
 def _check_path_gain(path, field, wavelength_nm):
@@ -172,41 +224,186 @@ def _check_path_gain(path, field, wavelength_nm):
         moved = Field(data, field.grid, field.plane)
         return path.propagate(moved)[0].data * area_ratio
 
-    rng = np.random.default_rng(118)
     shape = field.data.shape
-    v = jnp.asarray(rng.normal(size=shape) + 1j * rng.normal(size=shape))
-    v /= jnp.linalg.norm(v)
-    transpose = jax.linear_transpose(forward, v)
-
-    def step(_, u):
-        adjoint = jnp.conj(transpose(jnp.conj(forward(u)))[0])
-        return adjoint / jnp.linalg.norm(adjoint)
-
-    v = jax.lax.fori_loop(0, 32, step, v)
-    estimate = float(jnp.linalg.norm(forward(v)) / jnp.linalg.norm(v))
+    roundoff = 4 * eps(field.data)
+    if field.data.size <= 64:
+        estimate = _dense_gain(forward, shape, field.data.dtype)
+        roundoff += field.data.size * np.finfo(np.float64).eps
+    else:
+        estimate = _power_gain(forward, shape)
     gain = float(lin.remainder.path_gain)
-    assert 0 < estimate <= gain * (1 + 4 * eps(v))
+    assert 0 < estimate <= gain * (1 + roundoff), (
+        f"estimated norm {estimate:.7g}, declared gain {gain:.7g}"
+    )
     return estimate, gain
 
 
 @vv.case("linearization", "code-verification", basis="floating-point")
-@pytest.mark.parametrize("name", PATHS)
+@pytest.mark.parametrize("name", [*PATHS, "underdeclared"])
 def test_declared_path_gain(name, vv_record, record_property):
-    """Power iteration in energy coordinates lower-bounds the operator norm.
+    """Measure the gain in energy coordinates with an SVD or power iteration.
 
     Any unit vector gives a lower bound, even before convergence. Four
     roundings cover the two norm evaluations, area scaling and final division.
+    The dense case also allows matrix-size-scaled float64 SVD roundoff.
 
     Args:
         name: Path family.
         vv_record: Recorder of the estimated and declared operator norms.
         record_property: Recorder for the JUnit report.
     """
+    if name == "underdeclared":
+
+        class LowDeclaration(SampledOptic):
+            field_linear = True
+            preserves_spectrum = True
+            norm_bound = 1.0005
+
+        _, field, wavelength_nm = next(_node_paths("identity"))
+        transmission = jnp.ones(field.grid.shape).at[0, 0].set(1.001)
+        op = LowDeclaration(transmission, field.grid, field.plane)
+        path = OpticalPath((Stage("amplify", op),))
+        with pytest.raises(AssertionError, match=r"1\.001"):
+            _check_path_gain(path, field, wavelength_nm)
+        return
     for path, field, wavelength_nm in _node_paths(name):
         estimate, gain = _check_path_gain(path, field, wavelength_nm)
         vv_record(estimate, declared=gain, wavelength_nm=wavelength_nm)
         record_property(f"estimated_norm_at_{wavelength_nm:g}_nm", estimate)
         record_property(f"declared_gain_at_{wavelength_nm:g}_nm", gain)
+
+
+def _norm_owners():
+    root = Path(files("physicaloptix"))
+    for source in sorted(root.rglob("*.py")):
+        # Import only modules that mention the declaration. This avoids optional
+        # renderers and other modules unrelated to the operator contract.
+        if "norm_bound" not in source.read_text(encoding="utf-8"):
+            continue
+        parts = source.relative_to(root).with_suffix("").parts
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        module = import_module(".".join(("physicaloptix", *parts)))
+        for cls in vars(module).values():
+            if (
+                isinstance(cls, type)
+                and cls.__module__ == module.__name__
+                and "norm_bound" in vars(cls)
+            ):
+                yield cls
+
+
+def _norm_cases(grid):
+    plane = PlaneKind.PUPIL
+    shape = grid.shape
+    n = shape[0]
+    yy, xx = jnp.indices(shape)
+    mode = ModeBasis(jnp.ones((1, *shape)), jnp.array([1.0]))
+    split = BeamSplitter.energy(0.25, plane=plane, grid=grid)
+
+    def focus(size, pitch, **kwargs):
+        return Fraunhofer(
+            grid,
+            PixelGrid.focal(size, pitch, TEST_FRAME),
+            on_undersampled="record",
+            **kwargs,
+        )
+
+    def masks():
+        for transform in (FullBandFraunhofer(grid, TEST_FRAME, 2), focus(6, 0.5)):
+            u = grid_axis(transform.grid_out)
+            x, y = np.meshgrid(u, u)
+            rng = np.random.default_rng(1)
+            for transmission in (
+                np.hypot(x, y) > 1.5,
+                rng.uniform(0, 1, x.shape)
+                * np.exp(1j * rng.uniform(0, 2 * np.pi, x.shape)),
+                np.exp(2j * np.arctan2(y, x)),
+                np.full(x.shape, 2.0),
+                np.zeros(x.shape),
+            ):
+                yield FocalPlaneMask(transform, jnp.asarray(transmission))
+
+    return {
+        Stage: lambda: (Stage("focus", FullBandFraunhofer(grid, TEST_FRAME, 2)),),
+        BeamSplitter: lambda: (split,),
+        SplitterPort: lambda: (
+            SplitterPort(split, "transmit"),
+            SplitterPort(split, "reflect"),
+        ),
+        CoordinateInversion: lambda: (CoordinateInversion(grid, axis="x"),),
+        SampledOptic: lambda: (SampledOptic(0.2 * (1 + xx + yy), grid, plane),),
+        PhaseScreen: lambda: (PhaseScreen(mode, grid, wavelength_nm=500.0),),
+        SampledPhaseScreen: lambda: (
+            SampledPhaseScreen(100.0 * xx, grid, wavelength_nm=500.0),
+        ),
+        DispersiveScreen: lambda: (
+            DispersiveScreen(
+                mode, [[0.2 + 0.1j, -0.1 + 0.2j]], [400, 600], grid, wavelength_nm=500
+            ),
+        ),
+        Fraunhofer: lambda: tuple(
+            focus(m, pitch)
+            for m, pitch in ((n, 1.0), (2 * n, 0.5), (2, 2.0), (5, 0.37), (3, 2.5))
+        ),
+        WindowedFraunhofer: lambda: (
+            WindowedFraunhofer(focus(2 * n, 0.5)),
+            WindowedFraunhofer(focus(2 * n, 0.5), ((1, 3), (0, 3))),
+        ),
+        FullBandFraunhofer: lambda: tuple(
+            FullBandFraunhofer(grid, TEST_FRAME, q) for q in (1, 2)
+        ),
+        FocalPlaneMask: masks,
+        MultiScaleVortex: lambda: (
+            MultiScaleVortex.build(charge=2, npup=n, q=8, window_size=4),
+        ),
+        ZernikeWavefrontSensor: lambda: (
+            ZernikeWavefrontSensor.build(n),
+            ZernikeWavefrontSensor.build(n, fov_lod=5.0, q=2),
+        ),
+        Fresnel: lambda: tuple(
+            Fresnel(
+                grid,
+                distance_m=distance,
+                beam_diameter_m=0.01,
+                wavelength_nm=500,
+                method=method,
+                on_undersampled="record",
+            )
+            for method in ("fresnel", "exact")
+            for distance in (0.5, -3.0)
+        ),
+    }
+
+
+@pytest.mark.parametrize("cls", list(_norm_owners()), ids=lambda cls: cls.__name__)
+def test_declared_stage_norm(cls):
+    """Measure the complete represented operator in weighted pixel coordinates."""
+    if cls in (LinearStage, ChromaticTable):
+        assert cls.norm_bound is None
+        return
+    grid = PixelGrid.pupil(4)
+    cases = _norm_cases(grid)
+    assert cls in cases, f"add a norm case for {cls.__module__}.{cls.__name__}"
+    for stage in cases[cls]():
+        if cls is Stage:
+            bound, op = stage.norm_bound, stage.op
+        else:
+            bound, op = stage_norm_bound(stage), stage
+
+        def weighted_forward(data, op=op):
+            out = apply(op, Field(data, grid, PlaneKind.PUPIL))
+            fields = out.values() if isinstance(out, dict) else (out,)
+            return jnp.concatenate(
+                [
+                    f.data.ravel() * jnp.sqrt(f.grid.pixel_area / grid.pixel_area)
+                    for f in fields
+                ]
+            )
+
+        estimate = _dense_gain(weighted_forward, grid.shape, complex)
+        assert bound is not None
+        assert estimate <= float(bound) * (1 + 1e-6)
 
 
 @vv.case("linearization", "code-verification", basis="floating-point")

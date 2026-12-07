@@ -62,6 +62,7 @@ class Fraunhofer(LinearStage):
 
     Attributes:
         field_linear: The MFT is linear on each wavelength slice.
+        preserves_spectrum: The stage keeps the incident spectrum.
         grid_in: Input (pupil-side) grid, in pupil diameters.
         grid_out: Output (focal-side) grid, in lambda/D.
         plane_in: Plane the input field must be in.
@@ -79,6 +80,7 @@ class Fraunhofer(LinearStage):
     """
 
     field_linear = True
+    preserves_spectrum = True
     grid_in: PixelGrid
     grid_out: PixelGrid
     plane_in: PlaneKind = eqx.field(static=True)
@@ -294,6 +296,7 @@ class WindowedFraunhofer(LinearStage):
 
     Attributes:
         field_linear: The crop and the two cached matrix products are linear.
+        preserves_spectrum: The stage keeps the incident spectrum.
         grid_in: Pupil grid.
         grid_out: Focal grid.
         plane_in: Plane of the incoming field.
@@ -308,6 +311,7 @@ class WindowedFraunhofer(LinearStage):
     """
 
     field_linear = True
+    preserves_spectrum = True
     grid_in: PixelGrid
     grid_out: PixelGrid
     plane_in: PlaneKind = eqx.field(static=True)

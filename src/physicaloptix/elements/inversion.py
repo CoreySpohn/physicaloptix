@@ -18,6 +18,7 @@ class CoordinateInversion(Element):
 
     Attributes:
         field_linear: Axis reversal permutes the incident samples.
+        preserves_spectrum: The stage keeps the incident spectrum.
         norm_bound: A permutation preserves the energy norm.
         grid: Grid the field must be sampled on.
         axis: Axis along which the field is reflected: 'y' reverses rows, 'x' reverses
@@ -26,6 +27,7 @@ class CoordinateInversion(Element):
     """
 
     field_linear = True
+    preserves_spectrum = True
     norm_bound = 1.0
     grid: PixelGrid
     axis: str = eqx.field(static=True, default="y")

@@ -32,7 +32,11 @@ from optixstuff.grids import PixelGrid
 from optixstuff.spectral import spectral_breaks
 
 from physicaloptix.core import Field, PlaneKind, validate_field
-from physicaloptix.core.stage import is_field_linear, stage_norm_bound
+from physicaloptix.core.stage import (
+    is_field_linear,
+    preserves_spectrum,
+    stage_norm_bound,
+)
 from physicaloptix.elements.base import _amplitude_leaf
 from physicaloptix.path import OpticalPath, Stage, _planes
 
@@ -50,6 +54,7 @@ class BeamSplitter(eqx.Module):
 
     Attributes:
         field_linear: The two ports multiply the same incident field by fixed maps.
+        preserves_spectrum: The ports keep the incident spectrum.
         t: Amplitude transmission, scalar (), spatial (y, x), or spectral-spatial
             (nlam, y, x). None for a dichroic.
         r: Amplitude reflection, same rank rules. None for a dichroic.
@@ -64,6 +69,7 @@ class BeamSplitter(eqx.Module):
     """
 
     field_linear: ClassVar[bool] = True
+    preserves_spectrum: ClassVar[bool] = True
     t: Array | None
     r: Array | None
     wavelengths_nm: Array | None
@@ -362,17 +368,20 @@ class SplitterPort(eqx.Module):
     not computed.
 
     Attributes:
+        field_linear: A port projection keeps the splitter's linearity.
+        preserves_spectrum: The port keeps the incident spectrum.
         split: The two-port splitter being viewed.
         port: Port kept, 'transmit' or 'reflect'.
     """
 
+    field_linear: ClassVar[bool] = True
+    preserves_spectrum: ClassVar[bool] = True
     split: BeamSplitter
     port: str = eqx.field(static=True)
 
-    @property
-    def field_linear(self):
+    def _field_linearity_valid(self):
         """A port projection preserves the splitter's declared field linearity."""
-        return is_field_linear(self.split)
+        return is_field_linear(self.split) and preserves_spectrum(self.split)
 
     @property
     def norm_bound(self):

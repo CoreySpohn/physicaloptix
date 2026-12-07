@@ -210,13 +210,18 @@ class Linearization(eqx.Module):
         if unverified not in ("reject", "allow"):
             raise ValueError("unverified must be 'reject' or 'allow'")
         eps = jnp.asarray(eps)
-        value = self._prediction(eps)
+        finite_eps = jnp.all(jnp.isfinite(eps))
+        finite_g = jnp.isfinite(self.G)
+        # Reverse mode must never multiply a masked cotangent by NaN.
+        safe_eps = jnp.where(finite_eps, eps, 0)
+        safe_g = jnp.where(finite_g, self.G, 0)
+        value = self.e_nom + jnp.einsum("m,...myx->...yx", safe_eps, safe_g)
         if unverified == "allow":
             status = jnp.int32(0)
         elif self.remainder is None:
             status = jnp.int32(OUT_OF_LINEAR_RANGE)
         else:
-            status = self.remainder.status(eps, tolerance)
+            status = self.remainder.status(safe_eps, tolerance)
         real_command = jnp.all(jnp.imag(eps) == 0)
         if self.remainder is not None:
             low, high = self.remainder.wavelength_domain_nm
@@ -227,9 +232,9 @@ class Linearization(eqx.Module):
             )
             inside = jnp.all((low <= waves) & (waves <= high))
             status = jnp.where(inside, status, jnp.int32(OUT_OF_LINEAR_RANGE))
-        finite = jnp.isfinite(value)
+        finite = finite_eps & jnp.all(finite_g, axis=-3) & jnp.isfinite(value)
         status = jnp.where(
-            real_command & jnp.all(finite) & jnp.all(jnp.isfinite(eps)),
+            real_command & jnp.all(finite),
             status,
             jnp.int32(OUT_OF_LINEAR_RANGE),
         )

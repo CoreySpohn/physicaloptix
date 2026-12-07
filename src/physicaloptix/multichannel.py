@@ -22,13 +22,22 @@ from jaxtyping import Array
 from optixstuff import LinearRemainder
 from optixstuff.grids import PixelGrid
 
-from physicaloptix._remainder import _field_linear, _path_gain, _stage_record
+from physicaloptix._remainder import (
+    _field_linear,
+    _path_gain,
+    _preserves_spectrum,
+    _stage_record,
+)
 from physicaloptix.command import command_response
-from physicaloptix.core.stage import is_field_linear, stage_norm_bound
+from physicaloptix.core.stage import (
+    is_field_linear,
+    preserves_spectrum,
+    stage_norm_bound,
+)
 from physicaloptix.elements import PhaseScreen
 from physicaloptix.linearize import _replace_data, linearize
 from physicaloptix.path import OpticalPath
-from physicaloptix.system import SplitterPort
+from physicaloptix.system import OpticalSystem, SplitterPort
 
 
 class ChannelLinearization(eqx.Module):
@@ -126,6 +135,7 @@ def linearize_shared(
     if (shared_stage is None) == (basis is None):
         raise ValueError("provide exactly one of shared_stage or basis")
 
+    builtin_system = type(system) is OpticalSystem
     if shared_stage is not None:
         response = command_response(system, field, shared_stage)
         outputs = response._propagate(response.element.command)
@@ -136,15 +146,20 @@ def linearize_shared(
     else:
         # An explicitly supplied entrance basis is a perturbation of the
         # input field. Reuse the single-path linearization.
+        trunk_path = system.trunk if builtin_system else OpticalPath(())
         trunk = linearize(
-            system.trunk,
+            trunk_path,
             field,
             basis,
             wavelength_nm=wavelength_nm,
             chunk_size=chunk_size,
         )
-        trunk_out, _ = system.trunk.propagate(field)
-        downstream = eqx.tree_at(lambda s: s.trunk, system, OpticalPath(()))
+        trunk_out, _ = trunk_path.propagate(field)
+        downstream = (
+            eqx.tree_at(lambda s: s.trunk, system, OpticalPath(()))
+            if builtin_system
+            else system
+        )
         outputs, _ = downstream.propagate(trunk_out)
         kind = trunk.kind
         trunk_record = trunk.remainder
@@ -155,7 +170,9 @@ def linearize_shared(
 
         push = through_channels
         if not (
-            is_field_linear(system.split)
+            builtin_system
+            and is_field_linear(system.split)
+            and preserves_spectrum(system.split)
             and all(_field_linear(branch.path) for branch in system.branches)
         ):
             _, push = jax.linearize(through_channels, trunk_out.data)
@@ -169,15 +186,22 @@ def linearize_shared(
         port = SplitterPort(system.split, branch.port)
         port_gain = stage_norm_bound(port)
         bounded, gain = _path_gain(branch.path)
-        bounded = trunk_record.bounded and bounded and port_gain is not None
+        bounded = (
+            builtin_system
+            and trunk_record.bounded
+            and bounded
+            and port_gain is not None
+        )
         gain = trunk_record.path_gain * port_gain * gain if bounded else jnp.inf
         center = stamp_tree((trunk_record.center, port, branch))
         affine_facts = {}
         if trunk_record.command_law == "affine":
             affine_facts["linear_path"] = (
-                trunk_record.exact
+                builtin_system
+                and trunk_record.exact
                 and is_field_linear(port)
                 and _field_linear(branch.path)
+                and _preserves_spectrum(branch.path)
             )
         record = replace(
             trunk_record,

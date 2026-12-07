@@ -9,6 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from conftest import TEST_FRAME
 from hwoutils.provenance import StampMismatchError
 from hwoutils.testing import ulps
 from optixstuff import OUT_OF_LINEAR_RANGE
@@ -31,6 +32,7 @@ from physicaloptix import (
     remainder_bound,
 )
 from physicaloptix.sources import broadcast_to_spectrum
+from physicaloptix.transforms import Fraunhofer
 
 
 @pytest.fixture
@@ -44,6 +46,7 @@ def optics():
 class Difference(eqx.Module):
     plane: ClassVar = PlaneKind.PUPIL
     field_linear: ClassVar = True
+    preserves_spectrum: ClassVar[bool] = True
     norm_bound: ClassVar = 1.0
 
     def __call__(self, field):
@@ -79,18 +82,36 @@ def test_amplitude_law(optics):
 
 
 @vv.case("linearization", "code-verification", basis="exact-algebra")
-def test_undeclared_stage_uses_derivative(optics):
+@pytest.mark.parametrize("stage_kind", ["undeclared", "method", "guard"])
+def test_undeclared_stage_uses_derivative(optics, stage_kind):
     _, field, basis = optics
-    path = OpticalPath((Stage("square", Square()),))
+    expected = 2j * basis.B
+    if stage_kind == "method":
+
+        class MethodFlag(Square):
+            def field_linear(self):
+                return False
+
+        op = MethodFlag()
+    elif stage_kind == "guard":
+        op = SampledOptic(
+            jnp.zeros(field.grid.shape), field.grid, field.plane, guard=jnp.array(1.0)
+        )
+        expected = jnp.zeros_like(expected)
+    else:
+        op = Square()
+    path = OpticalPath((Stage("optic", op),))
     lin = linearize(path, field, basis, wavelength_nm=2 * np.pi, method="analytic")
     assert lin.method in ("jvp", "jacfwd")
     assert not lin.remainder.bounded
-    np.testing.assert_allclose(
-        lin.G, 2j * basis.B, rtol=0, atol=ulps(4, abs(lin.G).max())
-    )
+    np.testing.assert_allclose(lin.G, expected, rtol=0, atol=ulps(4, jnp.asarray(2.0)))
     for model in [lin, linearize(path, field, basis, wavelength_nm=10, remainder=None)]:
         assert model.field(jnp.zeros(1), tolerance=1)[1] == OUT_OF_LINEAR_RANGE
         assert model.field(jnp.zeros(1), tolerance=1, unverified="allow")[1] == 0
+    amplitude = ModeBasis(basis.B, basis.coeffs, "amplitude")
+    affine = linearize(path, field, amplitude, wavelength_nm=500)
+    assert not affine.remainder.exact
+    assert affine.field(jnp.array([0.1]), tolerance=0)[1] == OUT_OF_LINEAR_RANGE
 
 
 @vv.case("linearization", "code-verification", basis="exact-algebra")
@@ -136,7 +157,7 @@ def test_dark_output_stage_order_and_intensity(optics, record_property):
 def test_field_lanes_and_checked_error(optics):
     path, field, basis = optics
     lin = linearize(path, field, basis, wavelength_nm=2 * np.pi)
-    proposals = jnp.array([[0.1], [2.0], [0.0]])
+    proposals = jnp.array([[0.1], [2.0], [0.0], [jnp.inf], [jnp.nan]])
     tolerance = 0.1
 
     def evaluate(eps):
@@ -147,17 +168,30 @@ def test_field_lanes_and_checked_error(optics):
     np.testing.assert_array_equal(direct, predicted[0])
     assert word == words[0]
     assert jnp.all(jnp.isfinite(predicted))
-    np.testing.assert_array_equal(words, [0, OUT_OF_LINEAR_RANGE, 0])
+    np.testing.assert_array_equal(
+        words, [0, OUT_OF_LINEAR_RANGE, 0, OUT_OF_LINEAR_RANGE, OUT_OF_LINEAR_RANGE]
+    )
 
     def summed(eps):
         return evaluate(eps)[0][0, 0].imag
 
     grad = jax.grad(summed)
     batched = jax.jit(jax.vmap(grad))(proposals)
-    np.testing.assert_array_equal(batched[0], grad(proposals[0]))
+    # A unit-amplitude sample under a unit piston in radians has tangent +i.
+    np.testing.assert_array_equal(grad(proposals[0]), [1.0])
+    np.testing.assert_array_equal(batched[jnp.array([0, 3, 4])], [[1.0], [0.0], [0.0]])
     selected_grad = jax.jit(jax.grad(lambda x: jax.vmap(evaluate)(x)[0][0, 0, 0].imag))
-    np.testing.assert_array_equal(selected_grad(proposals)[0], grad(proposals[0]))
-    assert jnp.all(jnp.isfinite(batched[0]))
+    np.testing.assert_array_equal(selected_grad(proposals), [[1.0], [0], [0], [0], [0]])
+
+    def selected_pixel(g):
+        model = replace(lin, G=g)
+        pixels, _ = jax.vmap(lambda step: model.field(step, tolerance=tolerance))(
+            proposals[jnp.array([0, 4])]
+        )
+        return pixels[0, 0, 0].imag
+
+    expected_g = jnp.zeros_like(lin.G).at[0, 0, 0].set(-0.1j)
+    np.testing.assert_array_equal(jax.grad(selected_pixel)(lin.G), expected_g)
     np.testing.assert_array_equal(
         lin.checked_field(proposals[0], tolerance=tolerance), predicted[0]
     )
@@ -165,10 +199,6 @@ def test_field_lanes_and_checked_error(optics):
         lin.checked_field(proposals[1], tolerance=tolerance)
     relabeled = replace(lin, wavelength_nm=500.0)
     assert relabeled.field(proposals[0], tolerance=tolerance)[1] == OUT_OF_LINEAR_RANGE
-    for invalid in [jnp.inf, jnp.nan]:
-        value, status = evaluate(jnp.array([invalid]))
-        assert jnp.all(jnp.isfinite(value))
-        assert status == OUT_OF_LINEAR_RANGE
 
 
 @vv.case("linearization", "code-verification", basis="exact-algebra")
@@ -287,6 +317,7 @@ def test_affine_path_without_norm_bound(optics):
 
     class Linear(Difference):
         field_linear: ClassVar = True
+        preserves_spectrum: ClassVar[bool] = True
         norm_bound: ClassVar = None
 
     path = OpticalPath((Stage("difference", Linear()),))
@@ -299,19 +330,91 @@ def test_affine_path_without_norm_bound(optics):
 
 
 @vv.case("linearization", "code-verification", basis="exact-algebra")
-def test_path_override_needs_its_own_declaration(optics):
+@pytest.mark.parametrize(
+    "override", ["entrance-path", "entrance-basis", "named-path", "named-basis"]
+)
+def test_path_override_needs_its_own_declaration(optics, override):
     _, field, mode = optics
 
     class SquaringPath(OpticalPath):
         def propagate(self, field):
-            return Square()(field), {}
+            output, taps = super().propagate(field)
+            return Square()(output), taps
 
-    path = SquaringPath(())
-    basis = ModeBasis(mode.B, mode.coeffs, "amplitude")
-    lin = linearize(path, field, basis, wavelength_nm=500)
-    assert lin.remainder.command_law == "affine"
+    class TenfoldBasis(ModeBasis):
+        def opd(self):
+            return 10 * super().opd()
+
+    if override == "entrance-path":
+        path = SquaringPath(())
+        basis = ModeBasis(mode.B, mode.coeffs, "amplitude")
+        lin = linearize(path, field, basis, wavelength_nm=500)
+        expected = 2 * basis.B
+    elif override == "entrance-basis":
+        basis = TenfoldBasis(mode.B, mode.coeffs, "amplitude")
+        lin = linearize(OpticalPath(()), field, basis, wavelength_nm=500)
+        expected = basis.B
+    else:
+        basis_type, path_type, slope = (
+            (ModeBasis, SquaringPath, 2)
+            if override == "named-path"
+            else (TenfoldBasis, OpticalPath, 10)
+        )
+        basis = basis_type(jnp.ones_like(mode.B), mode.coeffs)
+        wavelength = 2 * np.pi
+        screen = PhaseScreen(basis, field.grid, wavelength_nm=wavelength)
+        path = path_type((Stage("phase", screen),))
+        lin = linearize(
+            path, field, wavelength_nm=wavelength, perturbation_stage="phase"
+        )
+        expected = slope * 1j * basis.B
+        exact, _ = path.with_commands({"phase": jnp.array([0.1])}).propagate(field)
+        np.testing.assert_allclose(exact.data, np.exp(0.1j * slope), rtol=1e-6)
+    assert not lin.remainder.bounded
     assert not lin.remainder.exact
-    np.testing.assert_array_equal(lin.G, 2 * basis.B)
+    np.testing.assert_allclose(lin.G, expected, rtol=1e-6, atol=0)
+    assert lin.field(jnp.array([0.1]), tolerance=0.01)[1] == OUT_OF_LINEAR_RANGE
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_spectrum_override_is_unbounded(optics, named):
+    _, field, mode = optics
+    blue = Quadrature.monochromatic(250.0)
+
+    class ShiftSpectrum(eqx.Module):
+        plane: ClassVar = PlaneKind.PUPIL
+        field_linear: ClassVar[bool] = True
+        norm_bound: ClassVar[float] = 1.0
+
+        def __call__(self, field):
+            return eqx.tree_at(lambda f: f.spectrum, field, blue)
+
+    red = Quadrature.monochromatic(500.0)
+    basis = ModeBasis(jnp.ones_like(mode.B), mode.coeffs)
+    if named:
+        screen = PhaseScreen(basis, field.grid, wavelength_nm=500.0)
+        output = Stage("screen", screen)
+        args = {"perturbation_stage": "screen"}
+    else:
+        transform = Fraunhofer(
+            field.grid,
+            PixelGrid.focal(2, 1.0, TEST_FRAME),
+            reference_wavelength_nm=500.0,
+            on_undersampled="record",
+        )
+        output = Stage("focus", transform)
+        data = jnp.array([[1.0, -1.0], [-1.0, 1.0]])
+        field = eqx.tree_at(lambda f: f.data, field, data)
+        args = {"basis": basis}
+    field = broadcast_to_spectrum(field, red)
+    path = OpticalPath((Stage("shift", ShiftSpectrum()), output))
+    exact, _ = path.propagate(field)
+    if not named:
+        np.testing.assert_allclose(
+            jnp.sqrt(exact.energy() / field.energy()), 4, rtol=1e-6
+        )
+    lin = linearize(path, field, wavelengths_nm=red.nodes_nm[0], **args)
+    assert not lin.remainder.bounded
     assert lin.field(jnp.ones(1), tolerance=1)[1] == OUT_OF_LINEAR_RANGE
 
 

@@ -193,6 +193,9 @@ class TestFullBandMaskStage:
             )
         with pytest.raises(ValueError, match="oversample"):
             FullBandFraunhofer(pupil, TEST_FRAME, 0)
+        rectangular = PixelGrid.regular((1, 4), 1, "pupil_diameter")
+        with pytest.raises(ValueError, match="square"):
+            FullBandFraunhofer(rectangular, TEST_FRAME, 4)
         with pytest.raises(ValueError, match="no sample"):
             mask_window(pupil, 2, extent_lod=0.1, frame=TEST_FRAME)
 

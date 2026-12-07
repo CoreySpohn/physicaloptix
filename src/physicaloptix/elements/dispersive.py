@@ -44,6 +44,7 @@ class DispersiveScreen(AbstractCommandableElement, AbstractChromaticOp):
 
     Attributes:
         field_linear: The chromatic response multiplies each incident sample.
+        preserves_spectrum: The stage keeps the incident spectrum.
         basis: Mode basis whose coefficients are the command and whose modes carry the
             spatial maps.
         kernel: Complex dispersion table D_k, shape (m, n_table).
@@ -55,6 +56,7 @@ class DispersiveScreen(AbstractCommandableElement, AbstractChromaticOp):
     """
 
     field_linear = True
+    preserves_spectrum = True
     basis: ModeBasis
     kernel: Array
     table_wavelengths_nm: Array

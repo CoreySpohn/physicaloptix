@@ -34,6 +34,7 @@ class ZernikeWavefrontSensor(LinearStage):
 
     Attributes:
         field_linear: Both transforms and multiplication by the phase dot are linear.
+        preserves_spectrum: The stage keeps the incident spectrum.
         pupil_coords: 1D pupil coordinates in pupil diameters.
         focal_u: 1D focal coordinates in lambda/D.
         dot: Complex phase-dot transmission on the focal grid.
@@ -43,6 +44,7 @@ class ZernikeWavefrontSensor(LinearStage):
     """
 
     field_linear = True
+    preserves_spectrum = True
     pupil_coords: Array
     focal_u: Array
     dot: Array
@@ -54,7 +56,8 @@ class ZernikeWavefrontSensor(LinearStage):
     def norm_bound(self):
         """Bound for the forward MFT, phase dot and weighted adjoint MFT."""
         gain = cmft_norm_bound(self.pupil_coords, self.focal_u)
-        return gain**2 * jnp.max(jnp.abs(self.dot))
+        dot = self.dot.astype(jnp.result_type(self.dot, 0.0))
+        return gain**2 * jnp.max(jnp.abs(dot))
 
     def spectral_breaks_nm(self) -> np.ndarray:
         """The fixed phase mask has no wavelength breaks.

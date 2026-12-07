@@ -153,7 +153,8 @@ def test_channel_record_includes_splitter_gain(mono_field, opd_basis, named):
 
 
 @vv.case("linearization", "code-verification", basis="floating-point")
-def test_nonlinear_branch_differentiates_at_nominal(mono_field, opd_basis):
+@pytest.mark.parametrize("override", ["branch", "system"])
+def test_nonlinear_branch_differentiates_at_nominal(mono_field, opd_basis, override):
     """Squaring doubles the fractional phase slope, up to its arithmetic roundoff."""
 
     class Square(eqx.Module):
@@ -162,17 +163,30 @@ def test_nonlinear_branch_differentiates_at_nominal(mono_field, opd_basis):
         def __call__(self, field):
             return eqx.tree_at(lambda f: f.data, field, field.data**2)
 
-    split = BeamSplitter.energy(0.25, plane=mono_field.plane, grid=mono_field.grid)
-    system = OpticalSystem(
-        OpticalPath(()),
-        split,
-        (Branch("square", "reflect", OpticalPath((Stage("detector", Square()),))),),
-    )
-    channel = linearize_shared(system, mono_field, wavelength_nm=500, basis=opd_basis)[
+    class SquaringSystem(OpticalSystem):
+        def propagate(self, field, *, taps=()):
+            outputs, saved = super().propagate(field, taps=taps)
+            return {name: Square()(out) for name, out in outputs.items()}, saved
+
+    empty = OpticalPath(())
+    if override == "branch":
+        split = BeamSplitter.energy(0.25, plane=mono_field.plane, grid=mono_field.grid)
+        path = OpticalPath((Stage("detector", Square()),))
+        system = OpticalSystem(empty, split, (Branch("square", "reflect", path),))
+        basis = opd_basis
+        expected = -0.25 * mono_field.data**2 * (4j * np.pi / 500) * basis.B
+    else:
+        grid = PixelGrid.pupil(2)
+        mono_field = Field(jnp.ones(grid.shape), grid, PlaneKind.PUPIL)
+        split = BeamSplitter.energy(0.0, plane=mono_field.plane, grid=grid)
+        system = SquaringSystem(empty, split, (Branch("square", "transmit", empty),))
+        basis = ModeBasis(jnp.ones((1, *grid.shape)), jnp.zeros(1), "amplitude")
+        expected = jnp.full_like(basis.B, 2)
+    channel = linearize_shared(system, mono_field, wavelength_nm=500, basis=basis)[
         "square"
     ]
     assert not channel.remainder.bounded
-    expected = -0.25 * mono_field.data**2 * (4j * np.pi / 500) * opd_basis.B
+    assert not channel.remainder.exact
     np.testing.assert_allclose(
         channel.g_shared, expected, atol=ulps(6, abs(expected).max()), rtol=0
     )

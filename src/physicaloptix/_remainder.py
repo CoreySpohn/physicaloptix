@@ -18,8 +18,12 @@ from hwoutils.provenance import (
 from optixstuff import LinearRemainder
 from optixstuff.linear_remainder import _l2_norm
 
-from physicaloptix.core.stage import is_field_linear, stage_norm_bound
-from physicaloptix.elements import DispersiveScreen, PhaseScreen
+from physicaloptix.core.stage import (
+    is_field_linear,
+    preserves_spectrum,
+    stage_norm_bound,
+)
+from physicaloptix.elements import DispersiveScreen, ModeBasis, PhaseScreen
 from physicaloptix.path import OpticalPath
 
 
@@ -71,9 +75,15 @@ def _field_linear(path):
     return is_field_linear(path)
 
 
+def _preserves_spectrum(path):
+    if type(path) is OpticalPath:
+        return all(preserves_spectrum(s.op) for s in path.stages)
+    return preserves_spectrum(path)
+
+
 def _path_gain(path, spectrum=None, *, dtype=None, extra_gains=()):
     """Sum log gains on the host and round the upper bound into the record."""
-    if not _field_linear(path):
+    if not (_field_linear(path) and _preserves_spectrum(path)):
         return False, inf
     operators = (s.op for s in path.stages) if type(path) is OpticalPath else (path,)
     bounds = [stage_norm_bound(op, spectrum) for op in operators]
@@ -194,7 +204,12 @@ def _record(
 def _input_record(path, field, basis, plan):
     mono = plan.wavelengths_nm is None
     law = "affine" if mono and basis.kind == "amplitude" else "exponential"
-    bounded, gain = _path_gain(path, field.spectrum, dtype=field.data.real.dtype)
+    known_basis = type(basis) is ModeBasis
+    bounded, gain = (
+        _path_gain(path, field.spectrum, dtype=field.data.real.dtype)
+        if known_basis
+        else (False, inf)
+    )
     wavelengths = jnp.asarray(plan.wavelength_nm) if mono else plan.wavelengths_nm
     return _record(
         law,
@@ -206,12 +221,14 @@ def _input_record(path, field, basis, plan):
         jnp.ones(basis.n_modes, field.data.real.dtype),
         basis.B,
         plan.factors,
-        linear_path=_field_linear(path),
+        linear_path=known_basis and _field_linear(path) and _preserves_spectrum(path),
     )
 
 
 def _stage_factors(element, field):
     if type(element) not in (PhaseScreen, DispersiveScreen):
+        return None
+    if type(element.basis) is not ModeBasis:
         return None
     wavelengths = (
         element.wavelength_nm if field.spectrum is None else field.spectrum.nodes_nm[0]
@@ -234,7 +251,11 @@ def _stage_record(path, field, response, wavelength_nm, wavelengths_nm=None):
     element = response.element
     factors = _stage_factors(element, response.field)
     bounded, gain = False, inf
-    if factors is not None:
+    if (
+        response.stage_name is None
+        and _preserves_spectrum(path)
+        and factors is not None
+    ):
         # The fixed prefix acts on this illumination. Normalize per node
         # because a derived response may select just one wavelength.
         incident = _l2_norm(field.data, axis=(-2, -1))

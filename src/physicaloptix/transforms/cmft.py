@@ -67,6 +67,8 @@ def cmft_norm_bound(x, u):
         Upper bound on the induced MFT norm, also valid for its adjoint.
     """
     xp = jnp if isinstance(x, jax.Array) or isinstance(u, jax.Array) else np
+    x = xp.asarray(x, dtype=xp.result_type(x, 0.0))
+    u = xp.asarray(u, dtype=xp.result_type(u, 0.0))
     n, m = len(x), len(u)
     dx, du = x[1] - x[0], u[1] - u[0]
     step_x, step_u = (x[-1] - x[0]) / (n - 1), (u[-1] - u[0]) / (m - 1)

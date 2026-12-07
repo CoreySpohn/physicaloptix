@@ -17,6 +17,7 @@ from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.diagnostics import mft_sampling_parameter
 from physicaloptix.transforms import Fraunhofer, cmft_bwd, cmft_fwd
+from physicaloptix.transforms.cmft import cmft_norm_bound
 
 
 def _rng_field(rng, n):
@@ -24,6 +25,14 @@ def _rng_field(rng, n):
 
 
 class TestCmftPair:
+    @pytest.mark.parametrize("array", [np.asarray, jnp.asarray], ids=["host", "device"])
+    def test_integer_spacing_norm(self, array):
+        axis = array([0, 16], dtype=np.int8)
+        # Every Fourier exponent is an integer number of turns. The all-ones
+        # two-dimensional kernel has singular value 4 before area weighting.
+        expected = 4 * 16 * 16
+        assert cmft_norm_bound(axis, axis) >= expected
+
     def test_independent_focal_axes(self):
         """The direct DFT has sixteen terms plus phase and weight roundoff.
 

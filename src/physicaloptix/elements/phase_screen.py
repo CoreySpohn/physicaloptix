@@ -35,6 +35,7 @@ class PhaseScreen(AbstractCommandableElement, AbstractChromaticOp, AbstractSurfa
 
     Attributes:
         field_linear: Each field sample is multiplied by a fixed phasor.
+        preserves_spectrum: The stage keeps the incident spectrum.
         norm_bound: The unit-modulus phasor preserves the energy norm.
         basis: Mode basis whose coefficients are the command; the OPD map is in
             nanometers.
@@ -46,6 +47,7 @@ class PhaseScreen(AbstractCommandableElement, AbstractChromaticOp, AbstractSurfa
     """
 
     field_linear = True
+    preserves_spectrum = True
     norm_bound = 1.0
     basis: ModeBasis
     grid: PixelGrid
@@ -169,6 +171,7 @@ class SampledPhaseScreen(Element, AbstractChromaticOp):
 
     Attributes:
         field_linear: Each field sample is multiplied by a fixed phasor.
+        preserves_spectrum: The stage keeps the incident spectrum.
         norm_bound: The unit-modulus phasor preserves the energy norm.
         opd_nm: OPD map in nanometers, ``(n, n)`` on ``grid``.
         grid: The plane grid the map and the incoming field live on.
@@ -179,6 +182,7 @@ class SampledPhaseScreen(Element, AbstractChromaticOp):
     """
 
     field_linear = True
+    preserves_spectrum = True
     norm_bound = 1.0
     opd_nm: Array = eqx.field(converter=as_float_leaf)
     grid: PixelGrid

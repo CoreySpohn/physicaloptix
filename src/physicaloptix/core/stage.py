@@ -43,8 +43,10 @@ class LinearStage(eqx.Module):
     """A stage that is linear in the field, with its adjoint and declared structure.
 
     Attributes:
-        field_linear: Whether the forward map is linear in the incident field at
+        field_linear: Literal class Boolean declaring linearity in the field at
             fixed optical parameters. Concrete stages opt in explicitly.
+        preserves_spectrum: Literal class Boolean declaring that the stage
+            preserves the incident spectrum, including the wavelength nodes.
         norm_bound: Upper bound on the induced norm for fields weighted by the
             square root of their grid cell area. A property may evaluate the
             bound from the current leaves. None means no bound was declared.
@@ -55,6 +57,7 @@ class LinearStage(eqx.Module):
     """
 
     field_linear: ClassVar[bool] = False
+    preserves_spectrum: ClassVar[bool] = False
     norm_bound: ClassVar[float | None] = None
     pointwise: ClassVar[bool] = False
     separable: ClassVar[bool] = False
@@ -130,7 +133,22 @@ def is_field_linear(op):
     Returns:
         True if the stage explicitly declares a field-linear forward.
     """
-    return "field_linear" in vars(type(op)) and bool(op.field_linear)
+    if vars(type(op)).get("field_linear") is not True:
+        return False
+    valid = getattr(op, "_field_linearity_valid", None)
+    return valid is None or valid()
+
+
+def preserves_spectrum(op):
+    """Read the concrete stage's declaration of spectrum preservation.
+
+    Args:
+        op: The stage or path to inspect.
+
+    Returns:
+        True only when the concrete class literally declares True.
+    """
+    return vars(type(op)).get("preserves_spectrum") is True
 
 
 def stage_norm_bound(op, spectrum=None):

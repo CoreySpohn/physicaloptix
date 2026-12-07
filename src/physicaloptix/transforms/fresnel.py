@@ -43,6 +43,7 @@ class Fresnel(LinearStage):
 
     Attributes:
         field_linear: The transfer function multiplies the Fourier field.
+        preserves_spectrum: The stage keeps the incident spectrum.
         norm_bound: Propagating modes preserve energy and evanescent modes decay.
         grid: Propagation grid shared by the input and output fields.
         plane_in: Plane the input field must be in.
@@ -60,6 +61,7 @@ class Fresnel(LinearStage):
     """
 
     field_linear = True
+    preserves_spectrum = True
     norm_bound = 1.0
     grid: PixelGrid
     plane_in: PlaneKind = eqx.field(static=True)
