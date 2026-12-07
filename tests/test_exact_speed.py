@@ -394,44 +394,43 @@ class TestStamps:
         got = jax.grad(lambda s: loss(planned, s))(shift)
         np.testing.assert_allclose(got, want, rtol=1e-9 if X64 else 1e-3)
 
-    @pytest.mark.parametrize("kind", ["mask", "stop"])
-    def test_a_stale_plan_is_poisoned_when_errors_return_nan(self, kind):
+    def test_a_stale_plan_is_poisoned_when_errors_return_nan(self):
         """Under ``EQX_ON_ERROR=nan`` (errors do not raise) a stale plan returns NaN
         instead of a plausible wrong value, for both the mask row plan and the stop box.
         The checks guard a float scalar, because that mode poisons only inexact arrays
         (an integer index comes back as its maximum, a silent wrong gather). Equinox
-        reads the variable at import, so the check runs in a child process.
-
-        Args:
-            kind: Which planned leaf goes stale.
+        reads the variable at import, so the check runs in one child process that
+        goes stale in both leaves (one process, not one per leaf, to pay the import
+        once).
         """
-        script = f"""
-import sys
+        script = """
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 from test_exact_speed import TestStamps, _apply, _case_window_mft
 from physicaloptix.plan import plan
 
-if {kind!r} == "mask":
-    _, planned, grid = TestStamps._mask_plan()
-    values = np.asarray(planned.stage("mask").transmission).copy()
-    flat = np.flatnonzero(np.all(values == values[:, :1], axis=1))[0]
-    values[flat, 3] += 0.25
-    stale = eqx.tree_at(
-        lambda p: p.stage("mask").transmission, planned, jnp.asarray(values)
-    )
-else:
-    path, grid, domain = _case_window_mft(np.random.default_rng(3))
-    planned = plan(path, domain)
-    stop = planned.stage("stop").transmission
-    stale = eqx.tree_at(
-        lambda p: p.stage("stop").transmission, planned, jnp.ones_like(stop)
-    )
-data = jnp.ones(grid.shape, complex)
-bad, good = _apply(stale, grid)(data), _apply(planned, grid)(data)
-assert bool(jnp.all(jnp.isnan(bad))), "stale plan not poisoned"
-assert bool(jnp.all(jnp.isfinite(good))), "valid plan poisoned"
+_, planned, grid = TestStamps._mask_plan()
+values = np.asarray(planned.stage("mask").transmission).copy()
+flat = np.flatnonzero(np.all(values == values[:, :1], axis=1))[0]
+values[flat, 3] += 0.25
+stale = eqx.tree_at(
+    lambda p: p.stage("mask").transmission, planned, jnp.asarray(values)
+)
+path, stop_grid, domain = _case_window_mft(np.random.default_rng(3))
+stop_planned = plan(path, domain)
+stop = stop_planned.stage("stop").transmission
+stop_stale = eqx.tree_at(
+    lambda p: p.stage("stop").transmission, stop_planned, jnp.ones_like(stop)
+)
+for kind, bad_model, good_model, g in (
+    ("mask", stale, planned, grid),
+    ("stop", stop_stale, stop_planned, stop_grid),
+):
+    data = jnp.ones(g.shape, complex)
+    bad, good = _apply(bad_model, g)(data), _apply(good_model, g)(data)
+    assert bool(jnp.all(jnp.isnan(bad))), kind + ": stale plan not poisoned"
+    assert bool(jnp.all(jnp.isfinite(good))), kind + ": valid plan poisoned"
 print("poisoned")
 """
         env = dict(os.environ, EQX_ON_ERROR="nan")
