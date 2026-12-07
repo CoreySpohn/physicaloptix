@@ -4,6 +4,7 @@ import importlib.util
 import os
 from pathlib import Path
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -34,6 +35,15 @@ if importlib.util.find_spec("hwoutils.leaves_contract") is not None:
 settings.register_profile("quick", max_examples=25, deadline=None)
 settings.register_profile("nightly", max_examples=200, deadline=None)
 settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "quick"))
+
+# Each xdist worker reads and writes its own subdirectory of the compile cache,
+# so no worker sees another's partially written entries. Serial runs keep the root.
+_cache_root = os.environ.get("JAX_COMPILATION_CACHE_DIR")
+if _cache_root and os.environ.get("PYTEST_XDIST_WORKER"):
+    jax.config.update(
+        "jax_compilation_cache_dir",
+        str(Path(_cache_root) / os.environ["PYTEST_XDIST_WORKER"]),
+    )
 
 # Pin tests to CPU for determinism. Builder runs can opt into GPU separately.
 set_platform("cpu")

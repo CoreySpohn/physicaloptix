@@ -33,7 +33,7 @@ env:
   PYTHONHASHSEED: "0"
 
 jobs:
-  # Memory-bound tests run in a single process; do not add xdist workers.
+  # The quick tier runs on two xdist workers, one file at a time (loadfile).
   quick:
     name: Quick tier (py${{ matrix.python-version }}, ${{ matrix.precision }})
     if: github.event_name != 'workflow_dispatch' || inputs.tier != 'slow'
@@ -84,6 +84,28 @@ jobs:
       - name: Check types (advisory)
         continue-on-error: true
         run: ty check src/physicaloptix
+
+      # loadfile can assign a file to the other worker on the next run. Seed
+      # both worker directories from the restored cache; writes stay isolated.
+      - name: Seed both workers from the restored JAX cache
+        run: |
+          python3 - <<'PY'
+          import os
+          import shutil
+          from pathlib import Path
+
+          root = Path(os.environ["JAX_COMPILATION_CACHE_DIR"])
+          workers = [root / name for name in ("gw0", "gw1")]
+          for worker in workers:
+              worker.mkdir(parents=True, exist_ok=True)
+          for entry in root.glob("*-cache"):
+              if not entry.is_file():
+                  continue
+              for worker in workers:
+                  destination = worker / entry.name
+                  if not destination.exists():
+                      shutil.copyfile(entry, destination)
+          PY
 
       - name: Quick tier
         run: |
