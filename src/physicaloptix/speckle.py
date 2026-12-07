@@ -20,6 +20,7 @@ from hwoutils.numerics import COARSEST
 from hwoutils.precision import float_dtype, like
 from jaxtyping import Array
 from optixstuff import (
+    NONFINITE,
     FocalResponse,
     LinearRemainder,
     LinearSpeckleField,
@@ -263,9 +264,10 @@ class AnalyticSpeckleField(LinearSpeckleField):
         Returns:
             Delta map referenced to the telescope peak (dimensionless contrast), on the
             grid of the response. With return_status, the pair of the map
-            and its status word. Without the word, every sample with a nonzero
-            word is NaN; a response with no remainder record has a nonzero word
-            everywhere.
+            and its status word, which adds NONFINITE where the peak or a
+            contrast pixel is not finite. Without the word, every sample with
+            a nonzero word is NaN; a response with no remainder record has a
+            nonzero word everywhere.
         """
         realization = self.realize(wavelength_nm=wavelength_nm, elapsed_s=elapsed_s)
         contrast = (
@@ -273,9 +275,14 @@ class AnalyticSpeckleField(LinearSpeckleField):
             * self.response.input_energy
             / (telescope_peak * self.grid.pixel_area)
         )
+        finite = jnp.all(jnp.isfinite(contrast), axis=(-2, -1))
+        finite &= jnp.isfinite(telescope_peak)
+        status = realization.status | jnp.where(
+            finite, jnp.int32(0), jnp.int32(NONFINITE)
+        )
         if return_status:
-            return contrast, realization.status
-        valid = realization.status[..., None, None] == 0
+            return contrast, status
+        valid = status[..., None, None] == 0
         return jnp.where(valid, contrast, jnp.nan)
 
 

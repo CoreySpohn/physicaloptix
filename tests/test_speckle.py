@@ -2093,10 +2093,17 @@ def test_fields_run_on_their_own_clock(chromatic, precision):
         np.testing.assert_array_equal(realize(anchored, t), compiled_image)
         floor = 64 * eps * np.max(np.abs(image))
         np.testing.assert_allclose(compiled_image, image, rtol=0, atol=floor)
-    peak = dict(telescope_peak=2.0, wavelength_nm=wavelength_nm, elapsed_s=7.0)
-    np.testing.assert_array_equal(
-        anchored.peak_contrast(**peak), zero.peak_contrast(**peak)
+    peak = dict(
+        telescope_peak=2.0,
+        wavelength_nm=wavelength_nm,
+        elapsed_s=7.0,
+        return_status=True,
     )
+    anchored_map, anchored_word = anchored.peak_contrast(**peak)
+    zero_map, zero_word = zero.peak_contrast(**peak)
+    assert np.all(np.isfinite(zero_map)) and np.ptp(np.asarray(zero_map)) > 0
+    np.testing.assert_array_equal(anchored_map, zero_map)
+    np.testing.assert_array_equal(anchored_word, zero_word)
     with pytest.raises(TypeError):
         anchored.coefficients(1.0)
     with pytest.raises(TypeError):

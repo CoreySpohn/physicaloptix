@@ -502,7 +502,8 @@ def prepare_speckles(
 
     Args:
         field_or_cube: A speckle field implementing ``realize(wavelength_nm=,
-            elapsed_s=) -> Image`` with its own grid; or a
+            elapsed_s=) -> SpeckleRealization`` with its own grid (the image is
+            drawn; its status word is not read); or a
             precomputed ``(n_t, y, x)`` array (a ``numpy.ma.MaskedArray``'s
             mask is captured as validity). A field is evaluated once per
             epoch into one allocated cube; a bare array is borrowed as given

@@ -341,7 +341,9 @@ def test_nonfinite_speckle_inputs_set_their_own_bit():
 
     A staged fit relinearizes on a pure range word, so a broken input must carry
     only NONFINITE: a NaN amplitude reaches the command check and the pixels,
-    and a NaN wavelength reaches the domain check and the pixels.
+    and a NaN wavelength reaches the domain check and the pixels. An infinite,
+    NaN or zero telescope peak gives a nonfinite contrast map, flagged the same
+    way.
     """
     grid = PixelGrid.focal(2, 1.0, TEST_FRAME)
     field = Field(jnp.ones(grid.shape), grid, PlaneKind.FOCAL)
@@ -358,7 +360,12 @@ def test_nonfinite_speckle_inputs_set_their_own_bit():
     assert frozen.realize(wavelength_nm=500).status == NONFINITE
     finite = replace(frozen, amplitudes=jnp.ones((1, 1)))
     assert finite.realize(wavelength_nm=500).status == 0
-    assert finite.response.wavelength_status(jnp.nan) == NONFINITE
+    assert finite.realize(wavelength_nm=jnp.nan).status == NONFINITE
+    for peak in (jnp.inf, jnp.nan, 0.0):
+        _, word = finite.peak_contrast(
+            telescope_peak=peak, wavelength_nm=500, return_status=True
+        )
+        assert word == NONFINITE, peak
 
 
 @vv.case("linearization", "code-verification", basis="exact-algebra")
@@ -402,5 +409,11 @@ def test_fields_without_a_remainder_record_are_out_of_range():
         response=table, wavelengths_nm=nodes, epoch=EPOCH, **spectrum
     )
     np.testing.assert_array_equal(
-        chromatic.realize(wavelength_nm=nodes).status, [OUT_OF_LINEAR_RANGE] * 2
+        chromatic.realize(
+            wavelength_nm=jnp.array([500.0, 550.0, 600.0]),
+            elapsed_s=jnp.array([0.0, 1.0]),
+        ).status,
+        [[OUT_OF_LINEAR_RANGE] * 2] * 3,
     )
+    contrast = chromatic.peak_contrast(telescope_peak=1, wavelength_nm=550.0)
+    assert jnp.all(jnp.isnan(contrast))
