@@ -1,13 +1,23 @@
-"""Shared detector moments and differentiable reparameterized sampling."""
+"""Gaussian detector draws through physicaloptix rate inputs."""
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from optixstuff import FramePlan, Rates
+from hwoutils.epoch import Epoch
+from optixstuff import (
+    Exposure,
+    ExposureData,
+    FramePlan,
+    GaussianDetector,
+    Image,
+    Measure,
+    Pointing,
+    Rates,
+)
 from optixstuff.spectral import Band
 
-from physicaloptix.detector import ReparameterizedDetector
+BAND = Band(500, 500)
 
 
 def test_draw_moments():
@@ -17,7 +27,7 @@ def test_draw_moments():
     variance, with Gaussian variance SE sqrt(2/(N-1)). Six cells give a
     normal-tail family false rejection probability below 3e-8.
     """
-    detector = ReparameterizedDetector(
+    detector = GaussianDetector(
         pixel_scale_arcsec=0.01,
         shape=(1, 3),
         qe=0.7,
@@ -49,7 +59,7 @@ def test_draw_rate_gradient():
     Central difference h=1e-4 on an order-one rate scale; rtol=1e-7 bounds
     second-order truncation plus float64 cancellation, with a fixed seed 0.
     """
-    detector = ReparameterizedDetector(
+    detector = GaussianDetector(
         pixel_scale_arcsec=0.01, shape=(2, 2), read_noise_e_rms=3.0
     )
     plan = FramePlan(1.5, 2)
@@ -73,27 +83,17 @@ def test_draw_rate_gradient():
     np.testing.assert_allclose(grad, finite, rtol=1e-7, atol=0)
 
 
-def test_photon_counting_is_refused():
-    """The Gaussian draw cannot be scored with the Poisson density.
-
-    Fails if construction accepts photon_counting=True.
-    """
-    with pytest.raises(ValueError, match="photon_counting"):
-        ReparameterizedDetector(
-            pixel_scale_arcsec=0.01, shape=(1, 3), photon_counting=True
-        )
-
-
 @pytest.mark.float64_only(reason="float64 Gaussian log-density reference")
 def test_log_prob_is_the_gaussian_density_of_the_draws():
     """The draw moments match the Gaussian that log_prob scores.
 
     Monte Carlo: 2e5 draws, fixed key 0, five standard errors on the mean and
-    on the variance (Gaussian variance SE sqrt(2/(N-1))). log_prob equals the
-    hand Gaussian density at the observed counts to 1e-10 (float64
-    arithmetic on the same mean and variance).
+    on the variance (Gaussian variance SE sqrt(2/(N-1))). log_prob of a bound
+    exposure equals the Gaussian density summed over pixels, computed here
+    from the moments with numpy, to 1e-10 (float64 arithmetic on the same
+    mean and variance).
     """
-    detector = ReparameterizedDetector(
+    detector = GaussianDetector(
         pixel_scale_arcsec=0.01,
         shape=(1, 3),
         qe=0.7,
@@ -101,9 +101,7 @@ def test_log_prob_is_the_gaussian_density_of_the_draws():
         clock_induced_charge_e_per_pixel_frame=0.1,
         read_noise_e_rms=2.0,
     )
-    rates = Rates(
-        (Band(500, 500),), "electron", star_leakage=jnp.array([[[0.1, 10.0, 1000.0]]])
-    )
+    rates = Rates((BAND,), "electron", star_leakage=jnp.array([[[0.1, 10.0, 1000.0]]]))
     plan = FramePlan(2.0, 3)
     mean, variance = detector.mean_and_variance(rates, plan)
     n = 200_000
@@ -115,10 +113,23 @@ def test_log_prob_is_the_gaussian_density_of_the_draws():
         np.abs(draws.var(axis=0, ddof=1) - variance)
         < 5 * variance * np.sqrt(2 / (n - 1))
     )
-    observed = mean + 1.3 * jnp.sqrt(variance)
-    expected = -0.5 * (
-        jnp.log(2 * jnp.pi * variance) + (observed - mean) ** 2 / variance
+    mean, variance = np.asarray(mean), np.asarray(variance)
+    observed = mean + 1.3 * np.sqrt(variance)
+    exposure = Exposure(
+        0.0, Pointing(0.0), plan, epoch=Epoch(), instrument="detector", bands=(BAND,)
     )
+    data = ExposureData(
+        Image(
+            jnp.asarray(observed),
+            detector.grid,
+            ("band",),
+            Measure.integral(),
+            detector.observable,
+        ),
+        exposure,
+    )
+    observation = detector.bind(data, plan)
+    expected = np.sum(-0.5 * (np.log(2 * np.pi * variance) + 1.3**2))
     np.testing.assert_allclose(
-        detector.log_prob(observed, rates, plan), expected, rtol=1e-10, atol=0
+        detector.log_prob(observation, rates), expected, rtol=1e-10, atol=0
     )
