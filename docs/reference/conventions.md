@@ -454,8 +454,15 @@ returns its propagated point densities per grid unit squared. The stellar and of
 `emit_yip` return point densities per grid unit squared. Their FITS values
 are centre samples multiplied by the cell area. Sky transmission maps
 use `measure=Measure.intensive()`, `quantity="transmission"`, and no area factor.
-`integrate_detector_pixels` takes and returns a per-pixel `Image`, preserving
-its quantity. `plot_field` accepts these Images directly.
+`integrate_detector_pixels` takes and returns a cell-integrated `Image`,
+preserving its quantity. Its optional `kernel=(ky, kx)` cross-correlates the
+oversampled charge with unit-sum axis kernels before pixel integration.
+`shift_px=(dy, dx)` registers the content in detector pixels. Positive values
+move content down and right by collecting from footprints displaced up and
+left. The returned grid reports the nominal detector center. Footprint
+geometry requires concrete shifts. Both operations use zero flux outside the
+frame, so charge is conserved when the spread and shifted support stays inside.
+`plot_field` accepts these Images directly.
 
 Construct `PathCoronagraph.from_path` with `pupil`,
 `reference_wavelength_nm`, and `max_separation_lod`, the largest separation at which
