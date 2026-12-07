@@ -221,12 +221,8 @@ def test_constant_lane_leaves_a_batch_finite():
     logp = jax.jit(jax.vmap(saddlepoint_logsf))(batch, t)
     grad = jax.jit(jax.vmap(jax.grad(saddlepoint_logsf, argnums=1)))(batch, t)
     loop = jnp.stack([saddlepoint_logsf(c, x) for c, x in zip(lanes, t, strict=True)])
-    loop_grad = jnp.stack(
-        [
-            jax.grad(saddlepoint_logsf, argnums=1)(c, x)
-            for c, x in zip(lanes, t, strict=True)
-        ]
-    )
+    slope = jax.jit(jax.grad(saddlepoint_logsf, argnums=1))
+    loop_grad = jnp.stack([slope(c, x) for c, x in zip(lanes, t, strict=True)])
     assert logp[1] == 0 and grad[1] == 0
     assert jnp.all(jnp.isfinite(grad))
     ok = jnp.array([0, 2])
@@ -319,7 +315,8 @@ def test_transforms(record_property):
     assert jnp.all(error <= ulps(64, eager))
     # vmap of the gradient equals a loop of gradients.
     slope = jax.grad(saddlepoint_logsf, argnums=1)
-    looped = jnp.stack([slope(c, x) for x in t])
+    # One compiled gradient per point; an eager loop would retrace the solver each call.
+    looped = jnp.stack([jax.jit(slope)(c, x) for x in t])
     batched = jax.vmap(slope, (None, 0))(c, t)
     assert jnp.all(abs(batched - looped) <= ulps(64, looped))
 

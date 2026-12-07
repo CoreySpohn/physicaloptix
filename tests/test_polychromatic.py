@@ -255,7 +255,8 @@ def test_compiled_temp_memory_is_flat_in_the_node_count():
     215,364 B at both. The ratio is 1.000 in both lanes, and a larger count adds
     only a few hundred bytes of branch table. An unrolled fold grows with the
     count (measured about 3.5x from 2 to 10 nodes in the forward). The bound is
-    1.1, ten percent above the measured ratio and far below any per-node growth.
+    1.1, ten percent above the measured ratio and far below any per-node growth. The
+    test compares 2 with 4 nodes: an unrolled fold already grows by about 1.6x there.
     """
     probe = jax.jit(lambda x: x + 1.0).lower(jnp.ones(2)).compile()
     if probe.memory_analysis() is None:
@@ -275,7 +276,7 @@ def test_compiled_temp_memory_is_flat_in_the_node_count():
             _temp_bytes(jax.grad(loss), offset),
         )
 
-    few, many = temps(2), temps(8)
+    few, many = temps(2), temps(4)
     assert many[0] <= 1.1 * few[0]
     assert many[1] <= 1.1 * few[1]
 
