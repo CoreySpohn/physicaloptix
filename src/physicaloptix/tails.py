@@ -201,7 +201,7 @@ def saddlepoint_sf(contraction: StatisticContraction, threshold: Array) -> Array
 
     The Lugannani-Rice formula is a first-order asymptotic approximation with
     no error bound. Its accuracy is stated only for the cases measured here, as
-    the relative error |sf / exact - 1| in percent at three survival
+    the absolute relative error ``abs(sf / exact - 1)`` in percent at three survival
     probabilities. With T = c + b.a + a.M.a, the eigenvalues of M and the
     linear coefficients in their eigenbasis define each case. "gamma-n" is n
     unit eigenvalues and no linear part (exact reference: regularized
