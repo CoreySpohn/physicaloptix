@@ -2,7 +2,6 @@
 
 from dataclasses import dataclass
 from enum import Enum
-from math import frexp
 
 import jax
 import jax.numpy as jnp
@@ -145,17 +144,8 @@ class Field(GridArray):
             area: a scalar for a mono field and one value per wavelength node for a
             chromatic field.
         """
-        # A plane can have normal total power even when each sample's square
-        # underflows. Scaling by a power of two preserves the significands.
-        real, imag = self.data.real, self.data.imag
-        peak = jnp.max(jnp.maximum(abs(real), abs(imag)), axis=(-2, -1), keepdims=True)
-        _, exponent = jnp.frexp(jax.lax.stop_gradient(peak))
-        scaled_power = jnp.ldexp(real, -exponent) ** 2 + jnp.ldexp(imag, -exponent) ** 2
-        area, area_exponent = frexp(self.grid.pixel_area)
-        return jnp.ldexp(
-            jnp.sum(scaled_power, axis=(-2, -1)) * area,
-            2 * exponent[..., 0, 0] + area_exponent,
-        )
+        abs2 = self.data.real**2 + self.data.imag**2
+        return jnp.sum(abs2, axis=(-2, -1)) * self.grid.pixel_area
 
 
 def validate_field(field, *, plane, grid, context):

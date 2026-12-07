@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from conftest import EPOCH, TEST_FRAME
+from hwoutils.constants import two_pi
 from hwoutils.provenance import StampMismatchError
 from hwoutils.testing import ulps
 from optixstuff import OUT_OF_LINEAR_RANGE
@@ -418,7 +419,7 @@ def test_spectrum_override_is_unbounded(optics, named):
     assert lin.field(jnp.ones(1), tolerance=1)[1] == OUT_OF_LINEAR_RANGE
 
 
-@pytest.mark.parametrize("transform", ["grad", "jacfwd", "vmap"])
+@pytest.mark.parametrize("transform", ["grad", "jacfwd", "vmap", "jit"])
 def test_transformed_stop_transmission(optics, transform):
     _, field, basis = optics
 
@@ -436,8 +437,30 @@ def test_transformed_stop_transmission(optics, transform):
         tangents, words = jax.vmap(slope)(values)
         np.testing.assert_allclose(tangents, values)
         np.testing.assert_array_equal(words, [OUT_OF_LINEAR_RANGE] * 2)
+    elif transform == "jit":
+        tangent, word = jax.jit(slope)(0.5)
+        assert tangent == pytest.approx(0.5)
+        assert word == OUT_OF_LINEAR_RANGE
+        assert jax.jit(jax.grad(lambda t: slope(t)[0]))(0.5) == pytest.approx(1)
     else:
         assert getattr(jax, transform)(lambda t: slope(t)[0])(0.5) == pytest.approx(1)
+
+
+def test_traced_incident_field_and_wavelength(optics):
+    path, field, basis = optics
+
+    def slope(amplitude, wavelength):
+        incident = Field(amplitude * field.data, field.grid, field.plane)
+        model = linearize(path, incident, basis, wavelength_nm=wavelength)
+        return model.G[0, 0, 0].imag, model.remainder is None
+
+    # A unit OPD gives i * amplitude * 2*pi / wavelength at the first pixel.
+    tangent, unverified = jax.jit(slope)(0.5, two_pi)
+    assert unverified and tangent == pytest.approx(0.5)
+    derivative = jax.grad(lambda a, w: slope(a, w)[0], argnums=(0, 1))
+    da, dw = jax.jit(derivative)(0.5, two_pi)
+    assert da == pytest.approx(1)
+    assert dw == pytest.approx(-0.5 / two_pi)
 
 
 @pytest.mark.parametrize("chunk_size", [None, 1])
@@ -460,6 +483,42 @@ def test_infinite_bound_at_infinite_tolerance(optics):
     )
     assert jnp.isinf(model.remainder.bound(step))
     assert model.field(step, tolerance=jnp.inf)[1] == OUT_OF_LINEAR_RANGE
+
+
+@pytest.mark.parametrize("kind", ["amplitude", "opd"])
+def test_entrance_ignores_integer_center(optics, kind):
+    path, field, _ = optics
+    basis = ModeBasis(jnp.ones((1, 2, 2), jnp.float32), jnp.zeros(1, jnp.int8), kind)
+    model = linearize(path, field, basis, wavelength_nm=two_pi)
+    eps = jnp.array([0.125], jnp.float32)
+    bound = remainder_bound(model, path, field, basis, eps)
+    error = abs(np.expm1(0.125j) - 0.125j) if kind == "opd" else 0
+    if kind == "amplitude":
+        assert model.remainder.exact and bound == 0
+    assert error <= bound <= 0.008
+    assert model.field(eps, tolerance=0.008)[1] == 0
+
+
+@pytest.mark.parametrize("kind", ["amplitude", "opd"])
+def test_nonfinite_record_displacements(optics, kind):
+    path, field, _ = optics
+    # Both the affine law and a zero phase mode have zero error for finite commands.
+    modes = jnp.full((1, 2, 2), float(kind == "amplitude"), jnp.float32)
+    basis = ModeBasis(modes, jnp.zeros(1, modes.dtype), kind)
+    model = linearize(path, field, basis, wavelength_nm=500)
+    steps = jnp.array([[0.0], [jnp.nan], [jnp.inf]], jnp.float32)
+
+    @jax.jit
+    def evaluate(eps):
+        owner_bounds = jax.vmap(
+            lambda e: remainder_bound(model, path, field, basis, e)
+        )(eps)
+        return model.remainder.status(eps, 0), model.remainder.bound(eps), owner_bounds
+
+    words, detached, owner = evaluate(steps)
+    np.testing.assert_array_equal(words, [0, OUT_OF_LINEAR_RANGE, OUT_OF_LINEAR_RANGE])
+    np.testing.assert_array_equal(detached, [0, np.inf, np.inf])
+    np.testing.assert_array_equal(owner, [0, np.inf, np.inf])
 
 
 @pytest.mark.parametrize("case", ["entrance", "screen", "screen-zero"])
@@ -514,6 +573,8 @@ def test_integer_displacement_requires_exact_check(optics, kind):
         pixels, expected, rtol=0, atol=ulps(2, abs(expected).max())
     )
     assert status == OUT_OF_LINEAR_RANGE
+    assert model.remainder.status(step, 1) == OUT_OF_LINEAR_RANGE
+    assert jnp.isinf(model.remainder.bound(step))
     assert jnp.isinf(remainder_bound(model, path, field, basis, step))
 
 

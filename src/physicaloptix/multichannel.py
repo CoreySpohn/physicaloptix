@@ -17,6 +17,7 @@ from dataclasses import replace
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from hwoutils.leaves import is_concrete
 from hwoutils.provenance import stamp_tree, stamp_words
 from jaxtyping import Array
 from optixstuff import LinearRemainder
@@ -28,6 +29,7 @@ from physicaloptix._remainder import (
     _path_gain,
     _preserves_spectrum,
     _stage_record,
+    _stored_energy,
 )
 from physicaloptix.command import command_response
 from physicaloptix.core.stage import (
@@ -70,12 +72,11 @@ class MultiChannelLinearization(eqx.Module):
 
     Attributes:
         channels: One ``ChannelLinearization`` per branch.
-        wavelength_nm: Design wavelength of the phase factor.
+        wavelength_nm: Design wavelength of the phase factor, or NaN when traced.
         kind: The shared basis kind (``"opd"`` or ``"amplitude"``).
-        input_energy: Total energy of the shared entrance field
-            (``field.energy()``) -- one photometric reference for every
-            channel; each channel pairs it with its own ``grid``
-            to convert density amplitudes into per-pixel amplitudes.
+        input_energy: Total incident power shared by the channels. Each channel
+            uses its output pixel area to convert density to per-pixel power.
+            Traced input samples or pixel areas give NaN in this static metadata.
     """
 
     channels: tuple
@@ -103,18 +104,19 @@ class MultiChannelLinearization(eqx.Module):
         raise KeyError(f"unknown channel {name!r}; channels are {self.names}")
 
 
-def _channel_record(trunk_record, system, branch):
+def _channel_record(trunk_record, system, branch, dtype):
     """Extend a concrete trunk's remainder bound through one splitter port.
 
     Args:
         trunk_record: The trunk remainder, or None for a traced trunk.
         system: The forked optical system.
         branch: The branch whose record is being built.
+        dtype: Working precision for the optical path gain.
 
     Returns:
         The channel remainder, or None if the trunk has no record.
     """
-    if trunk_record is None:
+    if trunk_record is None or not is_concrete(system):
         return None
     port = SplitterPort(system.split, branch.port)
     builtin_system = type(system) is OpticalSystem
@@ -122,7 +124,7 @@ def _channel_record(trunk_record, system, branch):
     if builtin_system and trunk_record.bounded:
         bounded, gain = _path_gain(
             branch.path,
-            dtype=trunk_record.path_gain.dtype,
+            dtype=dtype,
             extra_gains=(trunk_record.path_gain, stage_norm_bound(port)),
         )
     center = stamp_tree((trunk_record.center, port, branch))
@@ -138,7 +140,7 @@ def _channel_record(trunk_record, system, branch):
     return replace(
         trunk_record,
         bounded=bounded,
-        path_gain=gain,
+        path_gain=jnp.asarray(gain, trunk_record.path_gain.dtype),
         **affine_facts,
         center=stamp_words((("center", center),))[0],
     )
@@ -184,7 +186,14 @@ def linearize_shared(
         blocks = response.materialize(chunk_size)
         kind = response.element.command_kind
         trunk_response = replace(response, downstream=response.downstream.trunk)
-        trunk_record = _stage_record(system.trunk, field, trunk_response, wavelength_nm)
+        trunk_record = None
+        if is_concrete(
+            system, field, field.grid.pixel_area, outputs, blocks, wavelength_nm
+        ):
+            trunk_record = _stage_record(
+                system.trunk, field, trunk_response, wavelength_nm
+            )
+        input_energy = _stored_energy(field)
     else:
         # An explicitly supplied entrance basis is a perturbation of the
         # input field. Reuse the single-path linearization.
@@ -205,6 +214,7 @@ def linearize_shared(
         outputs, _ = downstream.propagate(trunk_out)
         kind = trunk.kind
         trunk_record = trunk.remainder
+        input_energy = trunk.input_energy
 
         def through_channels(data):
             fields, _ = downstream.propagate(_replace_data(trunk_out, data))
@@ -231,14 +241,18 @@ def linearize_shared(
                 e_nom=outputs[branch.name].data,
                 g_shared=blocks[branch.name],
                 grid=outputs[branch.name].grid,
-                remainder=_channel_record(trunk_record, system, branch),
+                remainder=_channel_record(
+                    trunk_record, system, branch, field.data.real.dtype
+                ),
             )
         )
     return MultiChannelLinearization(
         channels=tuple(channels),
-        wavelength_nm=float(wavelength_nm),
+        wavelength_nm=float(wavelength_nm)
+        if is_concrete(wavelength_nm)
+        else float("nan"),
         kind=kind,
-        input_energy=float(field.energy()),
+        input_energy=input_energy,
     )
 
 

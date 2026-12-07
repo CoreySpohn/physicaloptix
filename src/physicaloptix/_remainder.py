@@ -1,12 +1,13 @@
 """Analytic error certificates for single-plane optical commands."""
 
 from decimal import MAX_EMAX, MIN_EMIN, ROUND_CEILING, Context, Decimal, localcontext
-from math import inf, isfinite, prod
+from math import frexp, inf, isfinite, nan, prod
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 from hwoutils.constants import two_pi
+from hwoutils.leaves import as_float_leaf, is_concrete
 from hwoutils.provenance import (
     UNKNOWN,
     build_stamps,
@@ -15,7 +16,7 @@ from hwoutils.provenance import (
     stamp_tree,
     stamp_words,
 )
-from optixstuff import LinearRemainder
+from optixstuff import OUT_OF_LINEAR_RANGE, LinearRemainder
 from optixstuff.linear_remainder import _l2_norm
 
 from physicaloptix.core.stage import (
@@ -27,7 +28,41 @@ from physicaloptix.elements import DispersiveScreen, ModeBasis, PhaseScreen
 from physicaloptix.path import OpticalPath
 
 
-class _AffineCommandRemainder(LinearRemainder):
+class _CommandRemainder(LinearRemainder):
+    """Field-error certificate for finite real floating-point commands."""
+
+    def bound(self, eps):
+        """Bound the relative error of each command.
+
+        Args:
+            eps: Physical displacements of shape (..., m).
+
+        Returns:
+            Relative error bounds, infinite for inadmissible displacements.
+        """
+        eps = jnp.asarray(eps)
+        if not jnp.issubdtype(eps.dtype, jnp.floating):
+            return jnp.full(eps.shape[:-1], jnp.inf, dtype=self.scale.dtype)
+        return jnp.where(
+            jnp.all(jnp.isfinite(eps), axis=-1), super().bound(eps), jnp.inf
+        )
+
+    def status(self, eps, tolerance):
+        """Check the error bound for each command.
+
+        Args:
+            eps: Physical displacements of shape (..., m).
+            tolerance: Maximum allowed relative field error.
+
+        Returns:
+            Int32 range-status words for each displacement.
+        """
+        bound = self.bound(eps)
+        accepted = jnp.isfinite(bound) & (self.exact | (bound <= tolerance))
+        return jnp.where(accepted, jnp.int32(0), jnp.int32(OUT_OF_LINEAR_RANGE))
+
+
+class _AffineCommandRemainder(_CommandRemainder):
     """Exact affine propagation can be established without an operator norm.
 
     Attributes:
@@ -40,6 +75,26 @@ class _AffineCommandRemainder(LinearRemainder):
     def exact(self):
         """Whether the entire propagated command law is affine."""
         return self.linear_path
+
+
+def _stored_energy(field):
+    """Return per-plane incident power for the photometric reference."""
+    pixel_area = field.grid.pixel_area
+    if not is_concrete(field.data, pixel_area):
+        # Static photometric metadata is unavailable during this trace.
+        return nan if field.spectrum is None else (nan,) * field.data.shape[0]
+    # A representable plane energy can have unrepresentable sample squares.
+    with jax.ensure_compile_time_eval():
+        real, imag = field.data.real, field.data.imag
+        peak = jnp.max(jnp.maximum(abs(real), abs(imag)), axis=(-2, -1), keepdims=True)
+        _, exponent = jnp.frexp(peak)
+        power = jnp.ldexp(real, -exponent) ** 2 + jnp.ldexp(imag, -exponent) ** 2
+        area, area_exponent = frexp(pixel_area)
+        energy = jnp.ldexp(
+            jnp.sum(power, axis=(-2, -1)) * area,
+            2 * exponent[..., 0, 0] + area_exponent,
+        )
+    return tuple(map(float, energy)) if energy.ndim else float(energy)
 
 
 def _phase_factor(wavelength_nm):
@@ -89,7 +144,7 @@ def _path_gain(path, spectrum=None, *, dtype=None, extra_gains=()):
     bounds = [stage_norm_bound(op, spectrum) for op in operators]
     gains = []
     for bound in (*bounds, *extra_gains):
-        if bound is None or jnp.ndim(bound):
+        if bound is None or jnp.ndim(bound) or not is_concrete(bound):
             return False, inf
         value = float(bound)
         if not isfinite(value) or value < 0:
@@ -122,6 +177,8 @@ def _path_gain(path, spectrum=None, *, dtype=None, extra_gains=()):
         if not low <= upper <= high:
             return False, inf
         gain = jnp.asarray(float(upper), dtype)
+        if not is_concrete(gain):
+            return False, inf
         if Decimal.from_float(float(gain)) < upper:
             gain = jnp.nextafter(gain, jnp.asarray(inf, dtype))
     return bool(jnp.isfinite(gain)), gain
@@ -187,36 +244,37 @@ def _record(
     # Each node can become the sole photometric reference of a product.
     peak = jnp.max(jnp.abs(field.data), axis=(-2, -1))
     valid_reference = bool(jnp.all((peak > 0) & jnp.isfinite(peak)))
-    empty = jnp.empty((0, 0), dtype=field.data.real.dtype)
+    # Keep the wavelength endpoints and row norm at their computed precision.
+    domain = as_float_leaf(jnp.array([jnp.min(wavelengths), jnp.max(wavelengths)]))
+    dtype = jnp.result_type(scale.dtype, domain.dtype, jnp.asarray(row).dtype)
+    empty = jnp.empty((0, 0), dtype)
     exact_affine = law == "affine" and linear_path and valid_reference
-    record_type = _AffineCommandRemainder if exact_affine else LinearRemainder
+    record_type = _AffineCommandRemainder if exact_affine else _CommandRemainder
     return record_type(
         command_law=law,
         bounded=bounded and valid_reference,
         pure_phase=bool(pure_phase),
-        path_gain=jnp.asarray(gain, dtype=scale.dtype),
-        row_gain=row,
-        scale=scale,
-        wavelength_domain_nm=jnp.array([jnp.min(wavelengths), jnp.max(wavelengths)]),
+        path_gain=jnp.asarray(gain, dtype),
+        row_gain=jnp.asarray(row, dtype),
+        scale=jnp.asarray(scale, dtype),
+        wavelength_domain_nm=domain.astype(dtype),
         center=center,
         probe_radii=empty,
         probe_errors=empty,
-        suggested_radius=0.0,
-        exceedance_upper=1.0,
+        suggested_radius=jnp.zeros((), dtype),
+        exceedance_upper=jnp.ones((), dtype),
         **({"linear_path": True} if exact_affine else {}),
     )
 
 
-def _floating_basis(basis):
-    return type(basis) is ModeBasis and all(
-        jnp.issubdtype(array.dtype, jnp.floating) for array in (basis.B, basis.coeffs)
-    )
+def _floating_modes(basis):
+    return type(basis) is ModeBasis and jnp.issubdtype(basis.B.dtype, jnp.floating)
 
 
 def _input_record(path, field, basis, plan):
     mono = plan.wavelengths_nm is None
     law = "affine" if mono and basis.kind == "amplitude" else "exponential"
-    known_basis = _floating_basis(basis)
+    known_basis = _floating_modes(basis)
     bounded, gain = (
         _path_gain(path, field.spectrum, dtype=field.data.real.dtype)
         if known_basis
@@ -240,7 +298,9 @@ def _input_record(path, field, basis, plan):
 def _stage_factors(element, field):
     if type(element) not in (PhaseScreen, DispersiveScreen):
         return None
-    if not _floating_basis(element.basis):
+    if not _floating_modes(element.basis) or not jnp.issubdtype(
+        element.command.dtype, jnp.floating
+    ):
         return None
     wavelengths = (
         element.wavelength_nm if field.spectrum is None else field.spectrum.nodes_nm[0]

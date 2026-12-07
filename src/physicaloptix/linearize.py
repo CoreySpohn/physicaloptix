@@ -41,6 +41,7 @@ independent across wavelength bands (no cross-band coupling is modeled).
 
 from dataclasses import replace
 from functools import update_wrapper
+from typing import NamedTuple
 
 import equinox as eqx
 import jax
@@ -74,6 +75,7 @@ from physicaloptix._remainder import (
     _phase_factor,
     _row_gain,
     _stage_record,
+    _stored_energy,
     _unverified_record,
 )
 from physicaloptix.command import command_response
@@ -131,7 +133,8 @@ class Linearization(eqx.Module):
         G: Complex sensitivity ``d(E_focal)/d(mode)``, shape ``(m, y, x)``
             mono or ``(w, m, y, x)`` chromatic.
         wavelength_nm: The recorded design wavelength; per-band phase
-            factors come from ``wavelengths_nm`` when chromatic.
+            factors come from ``wavelengths_nm`` when chromatic. A traced
+            design wavelength is recorded as NaN.
         method: The method that actually ran (``auto`` resolves before this
             is recorded).
         kind: The basis kind the columns were built from (``"opd"`` or
@@ -139,13 +142,10 @@ class Linearization(eqx.Module):
         grid: The actual output grid, including its Frame, on which
             ``e_nom`` and ``G`` are sampled. A
             speckle field built from this product carries its true plate scale.
-        input_energy: Total energy of the input field at the plane the
-            linearization was built from (``field.energy()``): the
-            pre-coronagraph photometric reference that, with
-            ``grid``, converts intensity densities to per-pixel
-            flux fractions. A scalar for a mono field, or one value per
-            wavelength band (``field.energy()`` is per-band for a chromatic
-            field) as a tuple.
+        input_energy: Total incident power used with the output pixel area
+            to convert intensity density to flux fraction. A scalar for a
+            mono field or a tuple of powers for a chromatic field. Traced
+            input samples or pixel areas give NaN in this static metadata.
         wavelengths_nm: Channel wavelengths, shape ``(w,)``, for a chromatic
             linearization; ``None`` for a mono one.
         dispersion: The resolved per-mode, per-wavelength complex factor
@@ -470,7 +470,7 @@ def _perturbed_run(path, field, basis, wavelength_nm, factors):
     return run
 
 
-class _Plan(eqx.Module):
+class _Plan(NamedTuple):
     """The validated arguments of one ``linearize`` call.
 
     Attributes:
@@ -483,12 +483,12 @@ class _Plan(eqx.Module):
         stage: Name of the perturbed stage, or None for input-plane injection.
     """
 
-    wavelength_nm: float = eqx.field(static=True)
+    wavelength_nm: float | Array
     wavelengths_nm: Array | None
-    method: str = eqx.field(static=True)
-    chunk_size: int | None = eqx.field(static=True)
+    method: str
+    chunk_size: int | None
     factors: Array | None
-    stage: str | None = eqx.field(static=True)
+    stage: str | None
 
     @property
     def chromatic_factors(self):
@@ -534,7 +534,9 @@ def _check_linearize_args(
             raise ValueError("wavelengths_nm must match field.spectrum.nodes_nm[0]")
         wavelengths_nm = jnp.asarray(wavelengths_nm, dtype=field.data.real.dtype)
         if wavelength_nm is None:
-            wavelength_nm = float(wavelengths_nm[0])
+            wavelength_nm = wavelengths_nm[0]
+            if is_concrete(wavelength_nm):
+                wavelength_nm = float(wavelength_nm)
     else:
         if field.spectrum is not None:
             raise ValueError(
@@ -642,18 +644,18 @@ def _assemble(plan, field, e_nom_field, g, kind, basis=None):
     """Normalize the column layout and record the provenance of the product."""
     # All three methods produce a leading mode axis; under the chromatic map
     # that is (m, w, y, x), normalized here to the documented (w, m, y, x).
-    if plan.wavelengths_nm is None:
-        input_energy = float(field.energy())
-    else:
+    input_energy = _stored_energy(field)
+    if plan.wavelengths_nm is not None:
         g = jnp.moveaxis(g, 1, 0)
-        input_energy = tuple(float(e) for e in field.energy())
     # The stage route ignores dispersion (the stage's own per-wavelength physics
     # runs unchanged), so no derived table describes what was applied: the plan
     # holds no factors there and the product records None.
     return Linearization(
         e_nom=e_nom_field.data,
         G=g,
-        wavelength_nm=float(plan.wavelength_nm),
+        wavelength_nm=float(plan.wavelength_nm)
+        if is_concrete(plan.wavelength_nm)
+        else np.nan,
         method=plan.method,
         kind=kind,
         grid=e_nom_field.grid,
@@ -771,7 +773,7 @@ def linearize(
     # finite-displacement use while leaving the optical map differentiable.
     if remainder is None:
         return result
-    if not is_concrete(path, field, basis, result):
+    if not is_concrete(path, field, field.grid.pixel_area, basis, plan, result):
         if remainder == "bound+probe":
             raise ValueError("probe measurements require concrete owners")
         return result
@@ -881,8 +883,8 @@ def linearize_stages(
         first.remainder,
         bounded=False,
         pure_phase=False,
-        path_gain=np.inf,
-        row_gain=np.inf,
+        path_gain=jnp.full_like(first.remainder.path_gain, jnp.inf),
+        row_gain=jnp.full_like(first.remainder.row_gain, jnp.inf),
         scale=jnp.concatenate([part.remainder.scale for part in parts]),
         center=_center(path, field, stage_names),
     )
@@ -962,7 +964,7 @@ def _checked_nominal(linearization, path, field, basis):
             labels=["basis"],
         )
     )
-    energy = np.asarray(field.energy(), dtype=np.float64)
+    energy = np.asarray(_stored_energy(field), dtype=np.float64)
     built_energy = np.asarray(linearization.input_energy, dtype=np.float64)
     if energy.shape != built_energy.shape or not np.all(same(energy, built_energy)):
         raise ValueError(
@@ -1110,7 +1112,7 @@ def remainder_bound(linearization, path, field, basis, eps):
     if labels:
         return jnp.asarray(jnp.inf, field.data.real.dtype)
     if record.exact:
-        return jnp.zeros((), field.data.real.dtype)
+        return record.bound(eps)
     modes, factors = _command_basis(linearization, path, field, basis)
     # Form z first so the chromatic case never materializes (m,w,y,x).
     z = jnp.einsum("m,m...,myx->...yx", eps, factors, modes)
@@ -1128,7 +1130,7 @@ def remainder_bound(linearization, path, field, basis, eps):
         jnp.ones(1, z.real.dtype),
         pure_phase=record.pure_phase,
     )
-    return jnp.where(jnp.all(jnp.imag(jnp.asarray(eps)) == 0), bound, jnp.inf)
+    return jnp.where(jnp.all(jnp.isfinite(eps)), bound, jnp.inf)
 
 
 def measure_remainder(
