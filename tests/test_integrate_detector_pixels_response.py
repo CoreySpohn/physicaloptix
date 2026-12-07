@@ -49,7 +49,7 @@ def test_interior_charge_is_conserved(diffuse, shift, record_property):
     total = np.sum(np.asarray(source.data), dtype=float)
     error = abs(np.sum(np.asarray(result.data), dtype=float) - total)
     error_ulps = error / np.spacing(result.data.dtype.type(total))
-    record_property("total_charge_error_ulps", error_ulps)
+    record_property("total_charge_error_ulps", float(error_ulps))
     assert error_ulps <= 8
 
 
@@ -78,7 +78,7 @@ def test_generalized_footprint_weights(shift, record_property):
     expected = weights @ np.asarray(source.data).ravel()
     actual = integrate_detector_pixels(source, q, kernel=(ky, kx), shift_px=shift)
     relative = np.max(abs(np.asarray(actual.data).ravel() / expected - 1))
-    record_property("max_relative_error", relative)
+    record_property("max_relative_error", float(relative))
     assert relative <= 1e-13
 
 
@@ -131,7 +131,7 @@ def test_shifted_footprint_convergence(registration_errors, record_property):
     """Fit the maximum-error order across all four subpixel edge phases."""
     order = -np.polyfit(np.log2([2, 4, 8, 16]), np.log2(registration_errors), 1)[0]
     record_property("max_errors", registration_errors.tolist())
-    record_property("observed_order", order)
+    record_property("observed_order", float(order))
     assert np.all(np.diff(registration_errors) < 0)
     assert order >= 1.9
 
@@ -144,8 +144,8 @@ def test_cubic_shift_after_collection(registration_errors, record_property):
     cubic = shift_image(plain.data, *SHIFT_PX, order=3)
     expected = _interior(_mode_integrals(PERIOD, 1, SHIFT_PX))
     error = np.max(abs(_interior(cubic) - expected))
-    record_property("cubic_max_error", error)
-    record_property("cubic_to_footprint", error / registration_errors[-1])
+    record_property("cubic_max_error", float(error))
+    record_property("cubic_to_footprint", float(error / registration_errors[-1]))
     assert error > 10 * registration_errors[-1]
     # The mutant must still register in the right direction and by the right
     # amount: nearer the exact result than leaving the image unshifted.
@@ -186,7 +186,7 @@ def test_above_cutoff_power(record_property):
         ("coupling", coupled),
     ):
         fraction = share(_interior(image))
-        record_property(name, fraction)
+        record_property(name, float(fraction))
         assert fraction < 1e-20
 
     signal = _interior(plain.data)
@@ -208,8 +208,8 @@ def test_above_cutoff_power(record_property):
     assert (numerator + denominator) / (1 - denominator) <= 0.05
     response = np.random.default_rng(0).normal(0, sigma, signal.shape)
     measured = share(signal * (1 + response))
-    record_property("white_expected", expected)
-    record_property("white_measured", measured)
+    record_property("white_expected", float(expected))
+    record_property("white_measured", float(measured))
     assert abs(measured / expected - 1) <= 0.05
 
 

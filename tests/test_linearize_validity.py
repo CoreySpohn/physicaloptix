@@ -262,7 +262,7 @@ def test_probe_physical_radii_and_counts(optics, record_property):
     assert 0 < k < count
     upper = 1.0 if k == count else beta.ppf(0.95, k + 1, count - k)
     record_property("holdout_exceedances", k)
-    record_property("upper_95", upper)
+    record_property("upper_95", float(upper))
     np.testing.assert_allclose(
         record.exceedance_upper, upper, atol=ulps(2, record.exceedance_upper), rtol=0
     )

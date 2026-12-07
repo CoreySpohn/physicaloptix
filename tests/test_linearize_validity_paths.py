@@ -172,7 +172,9 @@ def test_phase_remainder_envelope(name, vv_record, record_property):
     for path, field, wavelength_nm in _node_paths(name):
         ratio = _check_phase_remainder(path, field, wavelength_nm, count, batch)
         vv_record(ratio, wavelength_nm=wavelength_nm)
-        record_property(f"max_residual_over_bound_at_{wavelength_nm:g}_nm", ratio)
+        record_property(
+            f"max_residual_over_bound_at_{wavelength_nm:g}_nm", float(ratio)
+        )
 
 
 def _dense_gain(forward, shape, dtype):
@@ -268,8 +270,8 @@ def test_declared_path_gain(name, vv_record, record_property):
     for path, field, wavelength_nm in _node_paths(name):
         estimate, gain = _check_path_gain(path, field, wavelength_nm)
         vv_record(estimate, declared=gain, wavelength_nm=wavelength_nm)
-        record_property(f"estimated_norm_at_{wavelength_nm:g}_nm", estimate)
-        record_property(f"declared_gain_at_{wavelength_nm:g}_nm", gain)
+        record_property(f"estimated_norm_at_{wavelength_nm:g}_nm", float(estimate))
+        record_property(f"declared_gain_at_{wavelength_nm:g}_nm", float(gain))
 
 
 def _norm_owners():

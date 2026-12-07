@@ -43,7 +43,7 @@ def test_field_draws(field, record_property):
         abs(t.mean() - mean) / np.sqrt(var / n),
         abs(t.var(ddof=1) - var) / np.sqrt(k4 / n + 2 * var**2 / (n - 1)),
     ]
-    record_property("standard_errors", errors)
+    record_property("standard_errors", [float(e) for e in errors])
     mean_test = register("field draw mean", tails=2, level=1e-4)
     variance_test = register("field draw variance", tails=2, level=1e-4)
     assert errors[0] < stats.norm.isf(mean_test.tail_level)
@@ -185,5 +185,5 @@ def test_cgf_derivatives(field, record_property):
         cgf = jax.grad(cgf)
         derivatives.append(cgf(0.0))
     error = np.max(np.abs(np.asarray([derivatives, cumulants(c)]) / expected - 1))
-    record_property("max_relative_error", error)
+    record_property("max_relative_error", float(error))
     assert error < 1e-10
