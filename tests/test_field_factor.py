@@ -8,6 +8,7 @@ from hwoutils.testing import ulps
 
 from physicaloptix.field_factor import (
     FieldFactor,
+    StatisticContraction,
     contract,
     contract_incoherent,
     cumulants,
@@ -24,7 +25,6 @@ def field():
     return FieldFactor(e, f), jnp.asarray(rng.uniform(-0.25, 1, 64))
 
 
-@pytest.mark.slow(reason="100000 realizations of a 64-pixel field")
 def test_field_draws(field, record_property):
     ff, weights = field
     c = contract(ff, weights)
@@ -74,15 +74,33 @@ def test_quadratic_share(field, record_property):
 def test_zero_rank_refusal():
     with pytest.raises(ValueError, match="rank zero"):
         FieldFactor(jnp.ones(5), jnp.zeros((5, 0)))
+    with pytest.raises(ValueError, match="rank zero"):
+        StatisticContraction(1.0, jnp.zeros(0), jnp.zeros((0, 0)))
 
 
-@pytest.mark.parametrize("weights", [[0, 0], [1, 0]])
-def test_constant_statistic(weights):
-    ff = FieldFactor([2, 1], [[0], [1j]])
-    c = contract(ff, weights)
-    np.testing.assert_array_equal(cumulants(c), [4 * weights[0], 0, 0, 0])
-    with pytest.raises(RuntimeError, match="statistic is constant"):
-        quadratic_share(c)
+@pytest.mark.parametrize(
+    ("m", "b", "expected"),
+    [([[1.0]], [1.0], 2 / 3), ([[2.0, 1.0], [1.0, -1.0]], [0.5, -2.0], None)],
+)
+def test_quadratic_share_from_cumulants(m, b, expected):
+    # The quadratic variance is kappa_2 - b.b, so the share follows from the
+    # cumulants. With M = [[1]] and b = [1]: variance 2 + 1, share 2 / 3.
+    c = StatisticContraction(0.3, jnp.array(b), jnp.array(m))
+    kappa_2 = cumulants(c, 2)[1]
+    from_cumulants = (kappa_2 - c.linear @ c.linear) / kappa_2
+    if expected is not None:
+        assert abs(quadratic_share(c) - expected) <= ulps(8, expected)
+    assert abs(quadratic_share(c) - from_cumulants) <= ulps(8, from_cumulants)
+
+
+@pytest.mark.parametrize("kind", ["zero weights", "zero root"])
+def test_constant_statistic(kind):
+    ff = FieldFactor([2, 1], [[0], [1j]] if kind == "zero weights" else [[0], [0]])
+    c = contract(ff, [0, 0] if kind == "zero weights" else [1, 1])
+    expected = 0 if kind == "zero weights" else 5
+    np.testing.assert_array_equal(cumulants(c), [expected, 0, 0, 0])
+    assert jnp.isnan(quadratic_share(c))
+    assert jnp.isnan(jax.jit(quadratic_share)(c))
 
 
 @pytest.mark.parametrize("rotation_rate", [0.0, 0.5])
