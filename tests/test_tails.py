@@ -247,7 +247,7 @@ def test_mixed_monte_carlo(record_property):
         a = rng.normal(size=(50_000, 4))
         hits += np.count_nonzero(np.sum(a * (lam * a + beta), axis=1) > x)
     p = hits / n
-    record_property("hits", hits)
+    record_property("hits", int(hits))
     record_property("saddlepoint_sf", float(predicted))
     # The stored n = 4 mixed error at 1e-3 plus the inversion error of x.
     allowance = TABLE_MARGIN * MIXED[4][0][0] + MIXED[4][1][0]
