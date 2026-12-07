@@ -12,21 +12,34 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils import leaves
+from hwoutils.constants import two_pi
 from hwoutils.leaves import as_float_leaf
-from hwoutils.precision import like
+from hwoutils.precision import float_dtype, like
 from jax.custom_derivatives import SymbolicZero
 from jaxtyping import Array
 from optixstuff.grids import PixelGrid
 
-from physicaloptix.core import Field, LinearStage, PlaneKind, validate_field
+from physicaloptix.core import (
+    AbstractChromaticOp,
+    ChromaticTable,
+    Field,
+    LinearStage,
+    PlaneKind,
+    validate_field,
+)
 from physicaloptix.core.stage import is_field_linear, stage_norm_bound
-from physicaloptix.elements.base import any_by_rows, stage_label
+from physicaloptix.elements.base import any_by_rows, optional_float_leaf, stage_label
 from physicaloptix.transforms import Fraunhofer, FullBandFraunhofer
 from physicaloptix.transforms.fullband import ramps
 
 __all__ = [
     "BandLimitedRoundMask",
     "FocalPlaneMask",
+    "MaskBasis",
+    "MaskModes",
+    "ParametricFocalMask",
+    "mask_basis",
     "mask_window",
     "select_mask_transform",
 ]
@@ -515,3 +528,401 @@ class BandLimitedRoundMask(eqx.Module):
                     inside &= value < hi
             t[inside] = amplitude
         return t
+
+
+class MaskModes(eqx.Module):
+    """Compact angular basis for fractional amplitude and optical path difference.
+
+    Attributes:
+        half_width_arcsec: Half width of the square support about the mask center.
+        radial: Number of even radial cubic splines.
+        tensor_per_axis: Number of cubic splines on each Cartesian axis.
+        radial_extent_arcsec: Outer radius of the radial modes. Defaults to the
+            half width of the square.
+        opd: Include an optical path difference in nanometers.
+    """
+
+    half_width_arcsec: float = eqx.field(static=True, converter=float)
+    radial: int = eqx.field(static=True, default=8)
+    tensor_per_axis: int = eqx.field(static=True, default=10)
+    radial_extent_arcsec: float | None = eqx.field(
+        static=True, default=None, converter=lambda v: None if v is None else float(v)
+    )
+    opd: bool = eqx.field(static=True, default=False, converter=bool)
+
+    def __check_init__(self):
+        """Require nonnegative counts, nonempty support and a contained radial disk."""
+        for name in ("radial", "tensor_per_axis"):
+            count = getattr(self, name)
+            if not isinstance(count, (int, np.integer)) or count < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+        if self.radial == self.tensor_per_axis == 0:
+            raise ValueError("at least one mask mode is required")
+        if not (np.isfinite(self.half_width_arcsec) and self.half_width_arcsec > 0):
+            raise ValueError("half_width_arcsec must be finite and positive")
+        if self.radial_extent_arcsec is not None and not (
+            0 < self.radial_extent_arcsec <= self.half_width_arcsec
+        ):
+            raise ValueError("radial_extent_arcsec must lie in (0, half_width_arcsec]")
+
+
+class MaskBasis(eqx.Module):
+    """Fixed angular modes sampled independently on each wavelength grid.
+
+    The first radial coefficients multiply the circular modes. Tensor index
+    ``radial + ky * tensor_per_axis + kx`` pairs row spline ``ky`` with column
+    spline ``kx``. Each underlying continuous spline has unit peak. Immutable
+    host tables keep all samples outside the differentiable pytree leaves.
+
+    Attributes:
+        modes: Choice of angular functions.
+        center_arcsec: Mask center in (x, y) order.
+        wavelengths_nm: Wavelength of each sampling grid in nanometers.
+        rows: Sorted row indices on which any mode has nonzero support per node.
+    """
+
+    modes: MaskModes = eqx.field(static=True)
+    center_arcsec: tuple[float, float] = eqx.field(static=True)
+    wavelengths_nm: tuple[float, ...] = eqx.field(static=True)
+    _radial: "leaves.HostTable" = eqx.field(static=True)
+    _tensor_y: "leaves.HostTable" = eqx.field(static=True)
+    _tensor_x: "leaves.HostTable" = eqx.field(static=True)
+    rows: tuple[tuple[int, ...], ...] = eqx.field(static=True)
+
+    def __init__(
+        self, modes, center_arcsec, wavelengths_nm, radial, tensor_y, tensor_x, rows
+    ):
+        """Store fixed samples and declared support for a set of angular grids.
+
+        Args:
+            modes: Basis definition shared by all nodes.
+            center_arcsec: Mask center in (x, y) order.
+            wavelengths_nm: Wavelength of each grid in nanometers.
+            radial: Radial maps with axes (node, mode, row, column).
+            tensor_y: Row factors with axes (node, mode, row).
+            tensor_x: Column factors with axes (node, mode, column).
+            rows: Indices of rows with any nonzero mode at each node.
+        """
+        self.modes = modes
+        self.center_arcsec = tuple(center_arcsec)
+        self.wavelengths_nm = tuple(wavelengths_nm)
+        self._radial = leaves.HostTable(radial)
+        self._tensor_y = leaves.HostTable(tensor_y)
+        self._tensor_x = leaves.HostTable(tensor_x)
+        self.rows = tuple(tuple(indices) for indices in rows)
+
+    def __check_init__(self):
+        """Validate the table axes and the declared support of the stored samples."""
+        wavelengths = self.wavelengths_nm
+        if not all(np.isfinite(w) and w > 0 for w in wavelengths):
+            raise ValueError("wavelengths_nm must be finite and positive")
+        radial, tensor_y, tensor_x = self.radial, self.tensor_y, self.tensor_x
+        for name, samples, ndim, count in (
+            ("radial", radial, 4, self.modes.radial),
+            ("tensor_y", tensor_y, 3, self.modes.tensor_per_axis),
+            ("tensor_x", tensor_x, 3, self.modes.tensor_per_axis),
+        ):
+            if samples.ndim != ndim:
+                raise ValueError(f"{name} sample shape must have {ndim} dimensions")
+            if samples.shape[0] != len(wavelengths):
+                raise ValueError(f"{name} node count must match wavelengths_nm")
+            if samples.shape[1] != count:
+                raise ValueError(f"{name} mode count must match MaskModes")
+        n = radial.shape[-1]
+        if not radial.shape[-2] == tensor_y.shape[-1] == tensor_x.shape[-1] == n:
+            raise ValueError("radial and tensor samples must share a square window")
+        if len(self.rows) != len(wavelengths):
+            raise ValueError("rows must have one entry per node")
+        for q, (declared, active) in enumerate(
+            zip(self.rows, _sampled_rows(radial, tensor_y, tensor_x), strict=True)
+        ):
+            if any(
+                isinstance(i, bool)
+                or not isinstance(i, (int, np.integer))
+                or not 0 <= i < n
+                for i in declared
+            ):
+                raise ValueError(f"rows for node {q} must contain in-range integers")
+            if tuple(sorted(set(declared))) != declared:
+                raise ValueError(f"rows for node {q} must be sorted and unique")
+            missing = set(active).difference(declared)
+            if missing:
+                raise ValueError(
+                    f"rows for node {q} miss active rows {sorted(missing)}"
+                )
+
+    @property
+    def radial(self) -> np.ndarray:
+        """Read-only host radial samples with axes (node, mode, row, column)."""
+        return self._radial.values.view()
+
+    @property
+    def tensor_y(self) -> np.ndarray:
+        """Read-only host row spline samples with axes (node, mode, row)."""
+        return self._tensor_y.values.view()
+
+    @property
+    def tensor_x(self) -> np.ndarray:
+        """Read-only host column spline samples with axes (node, mode, column)."""
+        return self._tensor_x.values.view()
+
+    @property
+    def size(self) -> int:
+        """Number of coefficients in one angular map."""
+        return self.modes.radial + self.modes.tensor_per_axis**2
+
+    def map(self, coeffs, node: int) -> Array:
+        """Evaluate a coefficient-weighted map on a node.
+
+        Args:
+            coeffs: Radial and row-major tensor coefficients.
+            node: Concrete Python int indexing the wavelength tuple.
+
+        Returns:
+            Weighted samples in (row, column) order.
+
+        Raises:
+            TypeError: The node index is not a concrete Python int.
+        """
+        if type(node) is not int:
+            raise TypeError("node must be a concrete Python int")
+        coeffs = jnp.asarray(coeffs)
+        nr = self.modes.radial
+        nt = self.modes.tensor_per_axis
+        if nr:
+            radial = jnp.einsum(
+                "r,ryx->yx", coeffs[:nr], like(self.radial[node], coeffs)
+            )
+            if not nt:
+                return radial
+        weights = coeffs[nr:].reshape(nt, nt)
+        by_row = jnp.einsum("ij,jx->ix", weights, like(self.tensor_x[node], coeffs))
+        tensor = jnp.einsum("iy,ix->yx", like(self.tensor_y[node], coeffs), by_row)
+        return radial + tensor if nr else tensor
+
+
+def _sampled_rows(radial, tensor_y, tensor_x):
+    """Rows with a nonzero radial sample or a nonzero tensor product per node."""
+    support = np.any(radial != 0, axis=(1, 3))
+    support |= (
+        np.any(tensor_y != 0, axis=1) & np.any(tensor_x != 0, axis=(1, 2))[:, None]
+    )
+    return tuple(tuple(np.flatnonzero(row).tolist()) for row in support)
+
+
+def _unit_cubic(u):
+    """Centered cubic B-spline of unit knot spacing and unit maximum."""
+    u = np.minimum(np.abs(u), 2.0)
+    return np.where(u <= 1, 1 + 0.75 * u**2 * (u - 2), 0.25 * (2 - u) ** 3)
+
+
+def mask_basis(
+    modes, axes_arcsec, wavelengths_nm, *, center_arcsec=(0.0, 0.0), dtype=None
+) -> MaskBasis:
+    """Sample fixed splines at the pixel centers of each angular grid on the host.
+
+    Args:
+        modes: Angular basis definition.
+        axes_arcsec: One square grid axis per wavelength, in arcseconds.
+        wavelengths_nm: Wavelengths of the grids in nanometers.
+        center_arcsec: Mask center in (x, y) order, in arcseconds.
+        dtype: Float32 or float64 for the stored samples. Defaults to the
+            current working precision. Spline evaluation uses host float64.
+
+    Returns:
+        Sampled basis with separable Cartesian factors and declared support rows.
+    """
+    try:
+        dtype = float_dtype() if dtype is None else jnp.dtype(dtype)
+    except TypeError as error:
+        raise ValueError("dtype must be float32 or float64") from error
+    if dtype not in (np.float32, np.float64):
+        raise ValueError("dtype must be float32 or float64")
+    wavelengths = tuple(float(w) for w in wavelengths_nm)
+    axes = np.asarray(axes_arcsec, dtype=np.float64)
+    if axes.ndim != 2 or len(axes) != len(wavelengths) or not axes.size:
+        raise ValueError("need one nonempty 1D axis of equal length per wavelength")
+    center = tuple(float(v) for v in center_arcsec)
+    if len(center) != 2:
+        raise ValueError("center_arcsec must contain (x, y)")
+    h = modes.half_width_arcsec
+    nr, nt = modes.radial, modes.tensor_per_axis
+    step = 2 * h / (nt + 3)
+    centers = -h + (2 + np.arange(nt)) * step
+
+    def factors(axis):
+        samples = _unit_cubic((axis[:, None, :] - centers[None, :, None]) / step)
+        return np.where(np.abs(axis[:, None, :]) < h, samples, 0).astype(dtype)
+
+    x = axes - center[0]
+    y = axes - center[1]
+    bx, by = factors(x), factors(y)
+    q, n = axes.shape
+    radial = np.empty((q, nr, n, n), dtype=dtype)
+    if nr:
+        extent = modes.radial_extent_arcsec or h
+        s = extent / (nr + 1)
+        for node in range(q):
+            r = np.hypot(x[node], y[node, :, None])
+            for j in range(nr):
+                values = _unit_cubic(r / s - j)
+                # Only the first off-center spline has a reflected tail at r >= 0.
+                if j == 1:
+                    values += _unit_cubic(r / s + j)
+                radial[node, j] = np.where(r < extent, values, 0)
+    rows = _sampled_rows(radial, by, bx)
+    return MaskBasis(modes, center, wavelengths, radial, by, bx, rows)
+
+
+_DEFAULT_OPD = object()
+
+
+class ParametricFocalMask(AbstractChromaticOp):
+    """Chromatic design transmission with shared angular gain and phase modes.
+
+    Attributes:
+        design: One sampled focal-plane mask per wavelength.
+        basis: Fixed mode samples on the design grids.
+        amplitude: Fractional field-amplitude coefficients.
+        opd_nm: Optical path coefficients in nanometers when phase modes are enabled.
+    """
+
+    design: ChromaticTable
+    basis: MaskBasis
+    amplitude: Array = eqx.field(converter=as_float_leaf)
+    opd_nm: Array | None = eqx.field(converter=optional_float_leaf)
+
+    def __init__(self, design, basis, amplitude=None, opd_nm=_DEFAULT_OPD):
+        """Build a stage with zero initial perturbation by default.
+
+        Args:
+            design: Table of focal-plane masks.
+            basis: Angular modes sampled on the corresponding grids.
+            amplitude: Optional initial fractional amplitude coefficients.
+            opd_nm: Optional initial optical path coefficients, in nanometers.
+                Omission initializes zeros when enabled and None otherwise.
+        """
+        self.design = design
+        self.basis = basis
+        if amplitude is None:
+            amplitude = jnp.zeros(basis.size, dtype=basis._radial.dtype)
+        self.amplitude = amplitude
+        if opd_nm is _DEFAULT_OPD:
+            opd_nm = (
+                jnp.zeros(basis.size, dtype=basis._radial.dtype)
+                if basis.modes.opd
+                else None
+            )
+        self.opd_nm = opd_nm
+
+    def __check_init__(self):
+        """Require matching wavelength nodes, mask windows and coefficient vectors."""
+        if self.basis.wavelengths_nm != self.design.wavelengths_nm:
+            raise ValueError("basis and design wavelengths must match in order")
+        if not all(isinstance(op, FocalPlaneMask) for op in self.design.ops):
+            raise ValueError("every design op must be a FocalPlaneMask")
+        if any(jnp.iscomplexobj(op.transmission) for op in self.design.ops):
+            raise ValueError("design masks must have real transmission")
+        if any(
+            op.transmission.shape != self.basis._radial.shape[-2:]
+            for op in self.design.ops
+        ):
+            raise ValueError("basis and design mask window shapes must match")
+        shape = (self.basis.size,)
+        if self.amplitude.shape != shape:
+            raise ValueError(f"amplitude must have shape {shape}")
+        if (self.opd_nm is not None) != self.basis.modes.opd:
+            raise ValueError(
+                "opd_nm must be present exactly when opd modes are enabled"
+            )
+        if self.opd_nm is not None and self.opd_nm.shape != shape:
+            raise ValueError(f"opd_nm must have shape {shape}")
+
+    @property
+    def plane_in(self):
+        """Input plane of the design masks."""
+        return self.design.plane_in
+
+    @property
+    def plane_out(self):
+        """Output plane of the design masks."""
+        return self.design.plane_out
+
+    def transmission(self, node: int) -> Array:
+        """Evaluate the perturbed field transmission.
+
+        Args:
+            node: Wavelength node index.
+
+        Returns:
+            Design transmission times fractional gain and optional phase factor.
+        """
+        gain = 1 + self.basis.map(self.amplitude, node)
+        t = self.design.ops[node].transmission * gain
+        if self.opd_nm is None:
+            return t
+        w = self.basis.map(self.opd_nm, node)
+        phase = two_pi * (w / like(self.basis.wavelengths_nm[node], w))
+        return t * jnp.exp(1j * phase)
+
+    def at_wavelength(self, wavelength_nm) -> FocalPlaneMask:
+        """Bind the mask to an exact design wavelength.
+
+        Args:
+            wavelength_nm: Wavelength in nanometers.
+
+        Returns:
+            Evaluated mask with the design transform, planes and row plan.
+        """
+        op = self.design.at_wavelength(wavelength_nm)
+        node = self.basis.wavelengths_nm.index(wavelength_nm)
+        return FocalPlaneMask(
+            op.transform,
+            self.transmission(node),
+            op.plane_in,
+            op.plane_out,
+            op.row_plan,
+        )
+
+    def prepare(self, name=None) -> ChromaticTable:
+        """Evaluate every node and check its row plan.
+
+        Args:
+            name: Stage name to include in a failed row-plan guard.
+
+        Returns:
+            Table of prepared monochromatic masks.
+        """
+        wavelengths = self.design.wavelengths_nm
+        return ChromaticTable(
+            tuple(self.at_wavelength(w) for w in wavelengths), wavelengths
+        ).prepare(name)
+
+    def varying_rows(self) -> tuple[tuple[int, ...], ...] | None:
+        """Rows that may vary along x at every node, for any coefficient value.
+
+        Returns:
+            Per node, the sorted union of the design rows and the mode support, or
+            ``None`` when a design node cannot declare its rows.
+        """
+        rows = []
+        for op, support in zip(self.design.ops, self.basis.rows, strict=True):
+            design_rows = op.varying_rows()
+            if design_rows is None:
+                return None
+            rows.append(tuple(sorted(set(design_rows.tolist()).union(support))))
+        return tuple(rows)
+
+    def norm_bound(self) -> Array:
+        """Largest per-node peak, with a unit floor for Babinet windows.
+
+        Returns:
+            A scalar bound on the operator norm of every node's mask stage.
+        """
+        peaks = []
+        for q, op in enumerate(self.design.ops):
+            peak = jnp.max(jnp.abs(self.transmission(q)))
+            if not isinstance(op.transform, FullBandFraunhofer):
+                peak = jnp.maximum(1, peak)
+            peaks.append(peak)
+        return jnp.max(jnp.stack(peaks))

@@ -10,6 +10,8 @@ concrete leaf no longer satisfies what it froze, and does not when the structure
 import os
 import subprocess
 import sys
+from dataclasses import replace
+from functools import partial
 
 import equinox as eqx
 import jax
@@ -23,12 +25,16 @@ from hypothesis import strategies as st
 from optixstuff.grids import PixelGrid
 
 from physicaloptix.core import ChromaticTable, Field, PlaneKind
+from physicaloptix.core.grid import grid_axis
 from physicaloptix.core.stage import apply, inner
 from physicaloptix.elements import (
     Element,
     FocalPlaneMask,
+    MaskModes,
+    ParametricFocalMask,
     SampledOptic,
     SampledPhaseScreen,
+    mask_basis,
     mask_window,
     select_mask_transform,
 )
@@ -66,6 +72,29 @@ def _case_prune_mask_rows(rng):
     values[rows] = rng.uniform(0.1, 1.0, size=(len(rows), n))
     mask = FocalPlaneMask(transform, jnp.asarray(values))
     return OpticalPath((Stage("mask", mask),)), pupil, PlanDomain()
+
+
+def _case_prune_parametric_mask_rows(rng, *, opd):
+    path, pupil, domain = _case_prune_mask_rows(rng)
+    mask = path.stage("mask")
+    wavelength_nm = TEST_FRAME.reference_wavelength_nm
+    wavelengths_nm = (wavelength_nm,)
+    axis = grid_axis(mask.transform.grid_out.to_arcsec(wavelength_nm))
+    # The spline support spans more rows than the design can vary on.
+    modes = MaskModes(half_width_arcsec=0.36, radial=2, tensor_per_axis=2, opd=opd)
+    basis = mask_basis(modes, (axis,), wavelengths_nm, dtype=mask.transmission.dtype)
+    mask = ParametricFocalMask(
+        ChromaticTable((mask,), wavelengths_nm),
+        basis,
+        amplitude=rng.normal(0, 0.05, basis.size),
+        opd_nm=rng.normal(0, 20.0, basis.size) if opd else None,
+    )
+    return OpticalPath((Stage("mask", mask),)), pupil, domain
+
+
+def _design_rows_only(mask):
+    ops = tuple(replace(op, row_plan=op.varying_rows()) for op in mask.design.ops)
+    return replace(mask, design=replace(mask.design, ops=ops))
 
 
 def _mft_path(rng, stop=False, shift=None):
@@ -108,10 +137,19 @@ def _case_window_mft(rng):
 
 
 CASES = {
-    "prune_mask_rows": _case_prune_mask_rows,
-    "cache_kernels": _case_cache_kernels,
-    "window_mft": _case_window_mft,
+    "prune_mask_rows": {
+        "plain": _case_prune_mask_rows,
+        "amplitude": partial(_case_prune_parametric_mask_rows, opd=False),
+        "amplitude-and-opd": partial(_case_prune_parametric_mask_rows, opd=True),
+    },
+    "cache_kernels": {"achromatic": _case_cache_kernels},
+    "window_mft": {"shifted-stop": _case_window_mft},
 }
+REWRITE_CASES = [
+    pytest.param(name, build_case, id=f"{name}-{variant}")
+    for name, variants in CASES.items()
+    for variant, build_case in variants.items()
+]
 
 
 def _through(name, path, domain):
@@ -138,39 +176,53 @@ class TestRewrites:
     does nothing on the structure it declares, or loses its real-pairing adjoint.
     """
 
-    @pytest.mark.parametrize("name", list(REWRITES))
+    @pytest.mark.parametrize(("name", "build_case"), REWRITE_CASES)
     @settings(max_examples=10, deadline=None)
     @given(seed=st.integers(0, 2**16))
-    def test_forward_equals_the_unplanned_path(self, name, seed):
+    def test_forward_equals_the_unplanned_path(self, name, build_case, seed):
         """The planned forward equals the unplanned one to ``ROUNDOFF`` of its peak.
+
+        Fails if a parametric row plan drops rows that only the modes vary on.
 
         Args:
             name: Registered rewrite.
+            build_case: Builder for the rewrite variant.
             seed: Seed of the random case.
         """
         rng = np.random.default_rng(seed)
-        path, grid, domain = CASES[name](rng)
+        path, grid, domain = build_case(rng)
         planned, changed = _through(name, path, domain)
         assert changed
         data = _complex(rng, *grid.shape)
-        want, got = _apply(path, grid)(data), _apply(planned, grid)(data)
+        wavelength_nm = TEST_FRAME.reference_wavelength_nm
+        want = _apply(path.at_wavelength(wavelength_nm), grid)(data)
+        got = _apply(planned.at_wavelength(wavelength_nm), grid)(data)
         assert float(jnp.abs(got - want).max()) <= ROUNDOFF * float(jnp.abs(want).max())
+        mask = path.stages[0].op
+        if isinstance(mask, ParametricFocalMask):
+            with pytest.raises(eqx.EquinoxRuntimeError, match="outside the row plan"):
+                jax.block_until_ready(_design_rows_only(mask).prepare("mask"))
 
-    @pytest.mark.parametrize("name", list(REWRITES))
+    @pytest.mark.parametrize(("name", "build_case"), REWRITE_CASES)
     @settings(max_examples=10, deadline=None)
     @given(seed=st.integers(0, 2**16))
-    def test_declared_adjoints_pair_with_the_planned_forward(self, name, seed):
+    def test_declared_adjoints_pair_with_the_planned_forward(
+        self, name, build_case, seed
+    ):
         """``<v, T u> = <T^H v, u>`` for the planned forward ``T``, with ``T^H`` the
         chain of the stages' own declared adjoints (the pruned mask, the windowed
         transform and the sampled stop), not a transpose JAX derives from ``T``.
 
         Args:
             name: Registered rewrite.
+            build_case: Builder for the rewrite variant.
             seed: Seed of the random case.
         """
         rng = np.random.default_rng(seed)
-        path, grid, domain = CASES[name](rng)
-        planned = _through(name, path, domain)[0].prepare()
+        path, grid, domain = build_case(rng)
+        planned, changed = _through(name, path, domain)
+        assert changed
+        planned = planned.prepare().at_wavelength(TEST_FRAME.reference_wavelength_nm)
         u = Field(_complex(rng, *grid.shape), grid, PlaneKind.PUPIL)
         fields = [u]
         for stage in planned.stages:

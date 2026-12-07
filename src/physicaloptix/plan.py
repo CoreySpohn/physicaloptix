@@ -5,8 +5,9 @@ every call, a science sum over the whole pupil. ``plan`` returns a plain
 ``OpticalPath`` whose stages evaluate the same sums with less work. A rewrite is a mode
 of a stage, set from structure the stages declare (``core/stage.py``):
 
-- ``prune_mask_rows``: ``FocalPlaneMask.varying_rows`` (rows constant along x) sets the
-  mask's ``row_plan``, unless the mask is declared free (``PlanDomain.free``).
+- ``prune_mask_rows``: ``varying_rows`` sets each focal-plane mask's ``row_plan``
+  unless its stage is declared free (``PlanDomain.free``). For a parametric mask, the
+  per-node plan includes the mode support and holds across coefficient values.
 - ``cache_kernels``: an achromatic ``Fraunhofer`` is separable with one fixed kernel
   pair, so it becomes a ``WindowedFraunhofer`` on the whole pupil.
 - ``window_mft``: ``SampledOptic.support_box`` and ``pointwise`` (the field is zero
@@ -37,7 +38,7 @@ import numpy as np
 from hwoutils.precision import precision_of
 
 from physicaloptix.core import ChromaticTable
-from physicaloptix.elements import FocalPlaneMask, SampledOptic
+from physicaloptix.elements import FocalPlaneMask, ParametricFocalMask, SampledOptic
 from physicaloptix.path import Stage
 from physicaloptix.transforms import Fraunhofer, WindowedFraunhofer
 
@@ -186,23 +187,36 @@ def prune_mask_rows(stages, domain):
         The ``Stage`` list after the rewrite.
     """
 
-    def prune(op):
-        rows = op.varying_rows() if isinstance(op, FocalPlaneMask) else None
-        if rows is None:
-            return op
+    def with_rows(op, rows):
         return FocalPlaneMask(
             op.transform, op.transmission, op.plane_in, op.plane_out, row_plan=rows
         )
 
+    def prune(op):
+        rows = op.varying_rows() if isinstance(op, FocalPlaneMask) else None
+        return op if rows is None else with_rows(op, rows)
+
     def clear(op):
         if not isinstance(op, FocalPlaneMask) or op.row_plan is None:
             return op
-        return FocalPlaneMask(op.transform, op.transmission, op.plane_in, op.plane_out)
+        return with_rows(op, None)
+
+    def rewrite(op, free):
+        if not isinstance(op, ParametricFocalMask):
+            return _each(op, clear if free else prune)
+        rows = None if free else op.varying_rows()
+        if rows is None:
+            design = _each(op.design, clear)
+            return op if design is op.design else dataclasses.replace(op, design=design)
+        masks = tuple(
+            with_rows(mask, indices)
+            for mask, indices in zip(op.design.ops, rows, strict=True)
+        )
+        design = ChromaticTable(masks, op.design.wavelengths_nm)
+        return dataclasses.replace(op, design=design)
 
     return [
-        Stage(
-            stage.name, _each(stage.op, clear if stage.name in domain.free else prune)
-        )
+        Stage(stage.name, rewrite(stage.op, stage.name in domain.free))
         for stage in stages
     ]
 
