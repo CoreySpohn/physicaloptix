@@ -214,10 +214,11 @@ def test_above_cutoff_power(record_property):
 
 
 @vv.regression
+@pytest.mark.parametrize("shift", [None, SHIFT_PX])
 @pytest.mark.parametrize(
     ("q", "reconstruction"), [(1, "band_limited"), (3, "band_limited"), (3, "cubic")]
 )
-def test_default_pixels_match_original_formula(q, reconstruction):
+def test_concrete_pixels_match_original_formula(q, reconstruction, shift):
     """Compare output bits and image metadata for a noncentral optical axis."""
     source = as_image(np.random.default_rng(0).uniform(size=(12, 12)))
     source = dataclasses.replace(
@@ -234,19 +235,24 @@ def test_default_pixels_match_original_formula(q, reconstruction):
         center_y=(source.grid.center_y + 0.5) / q - 0.5,
         basis=tuple(tuple(v * q for v in row) for row in source.grid.basis),
     )
-    expected = integrate_footprints(source, footprint_overlap(source.grid, grid))
+    footprints = grid
+    if shift is not None:
+        dy, dx = map(float, shift)
+        footprints = dataclasses.replace(
+            grid, center_x=grid.center_x + dx, center_y=grid.center_y + dy
+        )
+    expected = integrate_footprints(source, footprint_overlap(source.grid, footprints))
     expected = dataclasses.replace(
         expected,
+        grid=grid,
         reconstruction=(
             "linear" if q > 1 and reconstruction == "band_limited" else reconstruction
         ),
     )
-    actual = integrate_detector_pixels(source, q)
+    actual = integrate_detector_pixels(source, q, shift_px=shift)
     assert np.asarray(actual.data).dtype == np.asarray(expected.data).dtype
     assert np.asarray(actual.data).tobytes() == np.asarray(expected.data).tobytes()
     assert actual.tree_flatten()[1] == expected.tree_flatten()[1]
-    shifted = integrate_detector_pixels(source, q, shift_px=SHIFT_PX)
-    assert shifted.tree_flatten()[1] == actual.tree_flatten()[1]
 
 
 @vv.regression
@@ -296,12 +302,13 @@ def test_invalid_shift(shift):
         integrate_detector_pixels(as_image(np.ones((4, 4))), 2, shift_px=shift)
 
 
-def test_traced_shift_requires_host_geometry():
+@pytest.mark.parametrize(
+    "shift", [np.zeros((2, 1)), np.zeros(2, bool), np.zeros(2, complex)]
+)
+def test_invalid_traced_shift(shift):
     source = as_image(np.ones((4, 4)))
-    with pytest.raises(ValueError, match="shift_px must be concrete"):
-        jax.jit(lambda shift: integrate_detector_pixels(source, 2, shift_px=shift))(
-            jnp.zeros(2)
-        )
+    with pytest.raises(ValueError, match="shift_px must be a pair"):
+        jax.jit(lambda s: integrate_detector_pixels(source, 2, shift_px=s))(shift)
 
 
 def test_traced_kernel_with_fixed_shift():
