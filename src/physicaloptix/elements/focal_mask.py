@@ -168,12 +168,13 @@ class FocalPlaneMask(LinearStage):
     continuous-FT pair between the pupil grid and the mask-plane window
     (``transform``: the MFT ``Fraunhofer``, or ``FullBandFraunhofer`` on the full
     band), ``M`` the amplitude transmission sampled on the window.
-    The unperturbed field passes through exactly on any window, and only
-    ``(M - 1)`` outside the window is dropped, so a narrower window is exact
+    Only ``(M - 1)`` outside the window is dropped, so a narrower window is exact
     only for a compactly supported perturbation (not for masks with extended
     regions such as a holder half-plane). On the full Nyquist band of the
     pupil raster (window of ``npup`` lambda/D) ``B F`` is the identity and the
-    result equals ``B[M F E]``. A composite pupil-to-pupil
+    result equals ``B[M F E]``, evaluated by two FFTs. A transparent full-band
+    mask therefore returns the input to round-off, about 7e-7 relative in
+    complex64, not bit for bit. A composite pupil-to-pupil
     stage, so it carries ``plane_in`` / ``plane_out`` like a propagator.
 
     The Babinet form is the definition. ``plan`` can set ``row_plan``, a mode that
