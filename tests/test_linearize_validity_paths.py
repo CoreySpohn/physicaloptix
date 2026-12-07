@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 from conftest import TEST_FRAME
 from hwoutils.numerics import eps
-from optixstuff import OUT_OF_LINEAR_RANGE
+from optixstuff import NO_LINEAR_BOUND
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 from test_polychromatic import _masked
@@ -521,5 +521,5 @@ def test_reordered_wavelength_planes_are_unbounded():
     # The 400 nm output comes from a 100-fold brighter plane at 800 nm.
     exact = 100 * np.exp(2j * np.pi / 800)
     assert abs(exact - complex(prediction[0, 0, 0])) > 0.0002
-    assert word == OUT_OF_LINEAR_RANGE
+    assert word == NO_LINEAR_BOUND
     assert not model.remainder.bounded

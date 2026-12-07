@@ -19,7 +19,7 @@ PSFs. The speckle layer (``SpeckleProcess`` / ``AnalyticSpeckleField``) is
 the linear speckle generator (E_nom, G) and is backend-free.
 """
 
-from optixstuff import OUT_OF_LINEAR_RANGE
+from optixstuff import NO_LINEAR_BOUND, OUT_OF_LINEAR_RANGE
 
 from physicaloptix import field_factor, stats, tails
 from physicaloptix._version import __version__
@@ -130,6 +130,7 @@ from physicaloptix.transforms import (
 )
 
 __all__ = [
+    "NO_LINEAR_BOUND",
     "OUT_OF_LINEAR_RANGE",
     "REFLECTION_OPD_FACTOR",
     "AbstractChromaticOp",

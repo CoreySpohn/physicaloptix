@@ -14,7 +14,7 @@ from hwoutils.constants import d2s, s2d
 from hwoutils.epoch import Epoch
 from hwoutils.numerics import roundoff
 from hwoutils.testing import PeakUlps, precision_pair, stored_reference, ulps
-from optixstuff import OUT_OF_LINEAR_RANGE, FocalResponse
+from optixstuff import NO_LINEAR_BOUND, FocalResponse
 from optixstuff.grids import Measure
 from scipy.integrate import quad
 from scipy.stats import norm
@@ -886,8 +886,8 @@ class TestFluxFractionNormalization:
     def test_peak_contrast_is_the_rescaled_view(self):
         """Fails if the contrast map drops the realization's word or rescales wrongly.
 
-        A response with no remainder record is unbounded: its word is the range
-        bit, and without the word every sample is NaN.
+        A response with no remainder record is unbounded: its word is
+        NO_LINEAR_BOUND, and without the word every sample is NaN.
         """
         sp = _field(coherent=True)
         frac = sp.realize(wavelength_nm=1000.0, elapsed_s=5.0).image.data
@@ -895,7 +895,7 @@ class TestFluxFractionNormalization:
         contrast, status = sp.peak_contrast(
             telescope_peak=peak, wavelength_nm=1000.0, elapsed_s=5.0, return_status=True
         )
-        assert status == OUT_OF_LINEAR_RANGE
+        assert status == NO_LINEAR_BOUND
         masked = sp.peak_contrast(telescope_peak=peak, wavelength_nm=1000.0)
         assert jnp.all(jnp.isnan(masked))
         np.testing.assert_allclose(

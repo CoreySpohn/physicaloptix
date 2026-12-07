@@ -14,7 +14,7 @@ from conftest import EPOCH, TEST_FRAME
 from hwoutils.constants import two_pi
 from hwoutils.provenance import StampMismatchError
 from hwoutils.testing import ulps
-from optixstuff import NONFINITE, OUT_OF_LINEAR_RANGE
+from optixstuff import NO_LINEAR_BOUND, NONFINITE, OUT_OF_LINEAR_RANGE
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 from scipy.stats import beta
@@ -110,7 +110,7 @@ def test_undeclared_stage_uses_derivative(optics, stage_kind):
     assert not lin.remainder.bounded
     np.testing.assert_allclose(lin.G, expected, rtol=0, atol=ulps(4, jnp.asarray(2.0)))
     for model in [lin, linearize(path, field, basis, wavelength_nm=10, remainder=None)]:
-        assert model.field(jnp.zeros(1), tolerance=1)[1] == OUT_OF_LINEAR_RANGE
+        assert model.field(jnp.zeros(1), tolerance=1)[1] == NO_LINEAR_BOUND
         assert model.field(jnp.zeros(1), tolerance=1, unverified="allow")[1] == 0
     amplitude = ModeBasis(basis.B, basis.coeffs, "amplitude")
     affine = linearize(path, field, amplitude, wavelength_nm=500)
@@ -284,7 +284,7 @@ def test_probe_validation(optics):
         measure_remainder(lin, path, field, basis, radii=[1e-20])
     zero = eqx.tree_at(lambda f: f.data, field, jnp.zeros_like(field.data))
     lin = linearize(path, zero, basis, wavelength_nm=2 * np.pi)
-    assert lin.field(jnp.ones(1), tolerance=1)[1] == OUT_OF_LINEAR_RANGE
+    assert lin.field(jnp.ones(1), tolerance=1)[1] == NO_LINEAR_BOUND
     with pytest.raises(ValueError, match=r"norm|reference"):
         measure_remainder(lin, path, zero, basis)
     probed = linearize(
@@ -294,7 +294,7 @@ def test_probe_validation(optics):
     missing = linearize(path, field, basis, wavelength_nm=2 * np.pi, remainder=None)
     diagnostic = measure_remainder(missing, path, field, basis)
     assert not diagnostic.bounded
-    assert diagnostic.status(jnp.zeros(1), 1) == OUT_OF_LINEAR_RANGE
+    assert diagnostic.status(jnp.zeros(1), 1) == NO_LINEAR_BOUND
 
 
 def test_stale_basis_in_mapped_proposal(optics):
@@ -379,7 +379,7 @@ def test_path_override_needs_its_own_declaration(optics, override):
     assert not lin.remainder.bounded
     assert not lin.remainder.exact
     np.testing.assert_allclose(lin.G, expected, rtol=1e-6, atol=0)
-    assert lin.field(jnp.array([0.1]), tolerance=0.01)[1] == OUT_OF_LINEAR_RANGE
+    assert lin.field(jnp.array([0.1]), tolerance=0.01)[1] == NO_LINEAR_BOUND
 
 
 @pytest.mark.parametrize("named", [False, True])
@@ -421,7 +421,7 @@ def test_spectrum_override_is_unbounded(optics, named):
         )
     lin = linearize(path, field, wavelengths_nm=red.nodes_nm[0], **args)
     assert not lin.remainder.bounded
-    assert lin.field(jnp.ones(1), tolerance=1)[1] == OUT_OF_LINEAR_RANGE
+    assert lin.field(jnp.ones(1), tolerance=1)[1] == NO_LINEAR_BOUND
 
 
 @pytest.mark.parametrize("transform", ["grad", "jacfwd", "vmap", "jit"])
@@ -441,11 +441,11 @@ def test_transformed_stop_transmission(optics, transform):
         values = jnp.array([0.25, 0.5])
         tangents, words = jax.vmap(slope)(values)
         np.testing.assert_allclose(tangents, values)
-        np.testing.assert_array_equal(words, [OUT_OF_LINEAR_RANGE] * 2)
+        np.testing.assert_array_equal(words, [NO_LINEAR_BOUND] * 2)
     elif transform == "jit":
         tangent, word = jax.jit(slope)(0.5)
         assert tangent == pytest.approx(0.5)
-        assert word == OUT_OF_LINEAR_RANGE
+        assert word == NO_LINEAR_BOUND
         assert jax.jit(jax.grad(lambda t: slope(t)[0]))(0.5) == pytest.approx(1)
     else:
         assert getattr(jax, transform)(lambda t: slope(t)[0])(0.5) == pytest.approx(1)
@@ -634,10 +634,10 @@ def test_integer_command_cannot_certify(optics, case):
     assert float(residual) == pytest.approx(
         expected, abs=float(ulps(4, jnp.float32(expected)))
     )
-    assert model.field(step, tolerance=1e-9)[1] == OUT_OF_LINEAR_RANGE
+    assert model.field(step, tolerance=1e-9)[1] == NO_LINEAR_BOUND
     assert not model.remainder.exact and not model.remainder.bounded
     assert jnp.isinf(remainder_bound(model, path, field, owner, step))
-    assert model.remainder.status(step, 1) == OUT_OF_LINEAR_RANGE
+    assert model.remainder.status(step, 1) == NO_LINEAR_BOUND
     assert jnp.isinf(model.remainder.bound(step))
 
 

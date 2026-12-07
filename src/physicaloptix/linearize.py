@@ -58,6 +58,7 @@ from hwoutils.provenance import (
 )
 from jaxtyping import Array
 from optixstuff import (
+    NO_LINEAR_BOUND,
     NONFINITE,
     OUT_OF_LINEAR_RANGE,
     FocalResponse,
@@ -207,9 +208,12 @@ class Linearization(eqx.Module):
 
         Returns:
             Finite complex field and an int32 status word. A nonzero word
-            rejects the proposal. A nonfinite command, sensitivity or
-            prediction, or a NaN tolerance under "reject", sets NONFINITE
-            instead of the linear-range bit.
+            rejects the proposal. Under "reject", a missing record or one
+            that is neither exact nor bounded sets NO_LINEAR_BOUND; a bound
+            above the tolerance, a non-floating or complex command, or a
+            wavelength outside the record sets OUT_OF_LINEAR_RANGE. A
+            nonfinite command, sensitivity or prediction, or a NaN tolerance
+            under "reject", sets NONFINITE instead of either bit.
 
         Raises:
             ValueError: The static unverified policy is unknown.
@@ -223,9 +227,17 @@ class Linearization(eqx.Module):
         safe_eps = jnp.where(finite_eps, eps, 0)
         safe_g = jnp.where(finite_g, self.G, 0)
         value = self.e_nom + jnp.einsum("m,...myx->...yx", safe_eps, safe_g)
+        unbounded = self.remainder is None or not (
+            self.remainder.exact or self.remainder.bounded
+        )
+        # Without a bound only NO_LINEAR_BOUND is set: the range bit means a
+        # bound exists and this command or wavelength exceeds it.
+        range_bits = unverified == "allow" or not unbounded
         if unverified == "allow":
             status = jnp.int32(0)
-        elif self.remainder is None or not jnp.issubdtype(eps.dtype, jnp.floating):
+        elif unbounded:
+            status = jnp.int32(NO_LINEAR_BOUND)
+        elif not jnp.issubdtype(eps.dtype, jnp.floating):
             status = jnp.int32(OUT_OF_LINEAR_RANGE)
         else:
             bound = self.remainder.bound(safe_eps)
@@ -234,7 +246,7 @@ class Linearization(eqx.Module):
             )
             status = jnp.where(accepted, jnp.int32(0), jnp.int32(OUT_OF_LINEAR_RANGE))
         real_command = jnp.all(jnp.imag(eps) == 0)
-        if self.remainder is not None:
+        if self.remainder is not None and range_bits:
             low, high = self.remainder.wavelength_domain_nm
             waves = (
                 self.wavelength_nm
@@ -242,9 +254,10 @@ class Linearization(eqx.Module):
                 else self.wavelengths_nm
             )
             inside = jnp.all((low <= waves) & (waves <= high))
-            status = jnp.where(inside, status, jnp.int32(OUT_OF_LINEAR_RANGE))
+            status |= jnp.where(inside, 0, OUT_OF_LINEAR_RANGE).astype(jnp.int32)
         finite = finite_eps & jnp.all(finite_g, axis=-3) & jnp.isfinite(value)
-        status = jnp.where(real_command, status, jnp.int32(OUT_OF_LINEAR_RANGE))
+        if range_bits:
+            status |= jnp.where(real_command, 0, OUT_OF_LINEAR_RANGE).astype(jnp.int32)
         usable = jnp.all(finite)
         if unverified == "reject":
             usable &= ~jnp.isnan(tolerance)

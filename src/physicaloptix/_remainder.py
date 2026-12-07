@@ -16,7 +16,13 @@ from hwoutils.provenance import (
     stamp_tree,
     stamp_words,
 )
-from optixstuff import NONFINITE, OUT_OF_LINEAR_RANGE, LinearRemainder, l2_norm
+from optixstuff import (
+    NO_LINEAR_BOUND,
+    NONFINITE,
+    OUT_OF_LINEAR_RANGE,
+    LinearRemainder,
+    l2_norm,
+)
 from optixstuff.grids import PixelGrid
 
 from physicaloptix.core.stage import (
@@ -57,13 +63,17 @@ class _CommandRemainder(LinearRemainder):
         Returns:
             Int32 status words for each displacement: NONFINITE where a
             coefficient is not finite, the tolerance is NaN, or a bounded law
-            has a NaN path gain; else the linear-range bit where the bound is
-            infinite or exceeds the tolerance.
+            has a NaN path gain; else NO_LINEAR_BOUND for a record that is
+            neither exact nor bounded, and OUT_OF_LINEAR_RANGE where a bound
+            is infinite or exceeds the tolerance.
         """
         eps = jnp.asarray(eps)
         bound = self.bound(eps)
         accepted = jnp.isfinite(bound) & (self.exact | (bound <= tolerance))
-        word = jnp.where(accepted, jnp.int32(0), jnp.int32(OUT_OF_LINEAR_RANGE))
+        exit_bit = (
+            OUT_OF_LINEAR_RANGE if self.exact or self.bounded else NO_LINEAR_BOUND
+        )
+        word = jnp.where(accepted, jnp.int32(0), jnp.int32(exit_bit))
         finite = jnp.all(jnp.isfinite(eps), axis=-1) & ~jnp.isnan(tolerance)
         if self.bounded and not self.exact:
             finite &= ~jnp.isnan(self.path_gain)

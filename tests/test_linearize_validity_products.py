@@ -11,7 +11,12 @@ import numpy as np
 import pytest
 from conftest import EPOCH, TEST_FRAME
 from hwoutils.testing import ulps
-from optixstuff import NONFINITE, OUT_OF_LINEAR_RANGE, FocalResponse
+from optixstuff import (
+    NO_LINEAR_BOUND,
+    NONFINITE,
+    OUT_OF_LINEAR_RANGE,
+    FocalResponse,
+)
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 
@@ -369,14 +374,15 @@ def test_nonfinite_speckle_inputs_set_their_own_bit():
 
 
 @vv.case("linearization", "code-verification", basis="exact-algebra")
-def test_fields_without_a_remainder_record_are_out_of_range():
-    """Fails if a field whose response has no remainder record reports a valid word.
+def test_field_without_record_sets_no_linear_bound():
+    """Fails if a field whose response has no record reports a valid or curable word.
 
     The record is what licenses the linear law at a finite displacement, so a
-    response built by hand, or a linearization asked for no record, is
-    unbounded: the monochromatic and the chromatic field report
-    OUT_OF_LINEAR_RANGE at every wavelength and time, including the nodes,
-    and their peak contrast without the word is NaN.
+    response built by hand, or a linearization asked for no record, has no
+    bound: the monochromatic and the chromatic field report NO_LINEAR_BOUND,
+    never OUT_OF_LINEAR_RANGE, at every wavelength and time, including the
+    nodes, and their peak contrast without the word is NaN. A linearization
+    with no record reports the same bit from ``field``, whatever the command.
     """
     grid = PixelGrid.focal(2, 1.0, TEST_FRAME)
     field = Field(jnp.ones(grid.shape), grid, PlaneKind.FOCAL)
@@ -393,7 +399,9 @@ def test_fields_without_a_remainder_record_are_out_of_range():
     words = mono.realize(
         wavelength_nm=jnp.array([500.0, 600.0]), elapsed_s=jnp.array([0.0, 1.0])
     ).status
-    np.testing.assert_array_equal(words, [[OUT_OF_LINEAR_RANGE] * 2] * 2)
+    np.testing.assert_array_equal(words, [[NO_LINEAR_BOUND] * 2] * 2)
+    for command in (jnp.zeros(1), jnp.array([1e-3j]), jnp.array([1], jnp.int8)):
+        assert model.field(command, tolerance=1)[1] == NO_LINEAR_BOUND
     assert jnp.all(jnp.isnan(mono.peak_contrast(telescope_peak=1, wavelength_nm=500)))
 
     nodes = jnp.array([500.0, 600.0])
@@ -413,7 +421,7 @@ def test_fields_without_a_remainder_record_are_out_of_range():
             wavelength_nm=jnp.array([500.0, 550.0, 600.0]),
             elapsed_s=jnp.array([0.0, 1.0]),
         ).status,
-        [[OUT_OF_LINEAR_RANGE] * 2] * 3,
+        [[NO_LINEAR_BOUND] * 2] * 3,
     )
     contrast = chromatic.peak_contrast(telescope_peak=1, wavelength_nm=550.0)
     assert jnp.all(jnp.isnan(contrast))
