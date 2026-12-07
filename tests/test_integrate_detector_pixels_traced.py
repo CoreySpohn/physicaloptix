@@ -18,12 +18,12 @@ def source():
 
 @pytest.mark.parametrize("kernel", [None, ([0.125, 0.375, 0.5], [0.25, 0.5, 0.25])])
 def test_jit_matches_concrete_registration(source, kernel):
-    def register(shift):
+    def shift_image(shift):
         return integrate_detector_pixels(source, 3, shift_px=shift, kernel=kernel)
 
-    compiled = jax.jit(register)
+    compiled = jax.jit(shift_image)
     for shift in [(0.0, 0.0), (0.25, -0.375), (-0.13, 0.27), (1, -1)]:
-        expected = register(shift)
+        expected = shift_image(shift)
         actual = compiled(jnp.asarray(shift))
         assert actual.grid == expected.grid
         np.testing.assert_array_max_ulp(
@@ -70,11 +70,11 @@ def test_jit_registration_gradient(source):
 def test_vmap_matches_concrete_loop(source):
     shifts = np.array([[-0.25, 0.125], [0.5, -0.375], [0.0, 0.25]])
 
-    def register(shift):
+    def shift_image(shift):
         return integrate_detector_pixels(source, 3, shift_px=shift).data
 
-    batch = jax.vmap(register)(shifts)
-    expected = np.stack([register(shift) for shift in shifts])
+    batch = jax.vmap(shift_image)(shifts)
+    expected = np.stack([shift_image(shift) for shift in shifts])
     np.testing.assert_array_max_ulp(np.asarray(batch), expected, maxulp=4)
 
 
