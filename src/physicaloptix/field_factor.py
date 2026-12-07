@@ -9,6 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import as_complex_leaf, as_float_leaf
 from jaxtyping import Array
+from optixstuff import LinearRemainder
 from optixstuff.grids import PixelGrid
 
 
@@ -26,6 +27,7 @@ class FieldFactor(eqx.Module):
         grid: Optional sampling grid of the pixels.
         input_energy: Scalar energy of the input field.
         pixel_area: Scalar or per-pixel area of each sample.
+        remainder: Source error bound in physical command coordinates.
     """
 
     e_nom: Array = eqx.field(converter=as_complex_leaf)
@@ -33,6 +35,46 @@ class FieldFactor(eqx.Module):
     grid: PixelGrid | None = None
     input_energy: Array = eqx.field(default=1.0, converter=as_float_leaf)
     pixel_area: Array = eqx.field(default=1.0, converter=as_float_leaf)
+    remainder: LinearRemainder | None = None
+
+    @classmethod
+    def from_linearization(cls, linearization, root, *, band=None):
+        """Compose a focal-field Jacobian with a command covariance root.
+
+        Args:
+            linearization: Source of the nominal field and physical Jacobian.
+            root: Matrix mapping independent latent coefficients to physical
+                commands, shape (physical modes, latent modes).
+            band: Wavelength index, required for a tabulated linearization.
+
+        Returns:
+            The field factor on the flattened focal grid, with the source
+            record for the physical displacement given by root @ a.
+
+        Raises:
+            ValueError: If the root shape or the band selection is invalid.
+        """
+        e_nom, g = linearization.e_nom, linearization.G
+        energy = linearization.input_energy
+        if linearization.wavelengths_nm is None:
+            if band is not None:
+                raise ValueError("band applies only to a chromatic linearization")
+        else:
+            if band is None or not 0 <= band < e_nom.shape[0]:
+                raise ValueError("select a wavelength band of the linearization")
+            e_nom, g, energy = e_nom[band], g[band], energy[band]
+        root = as_float_leaf(root)
+        if root.ndim != 2 or root.shape[0] != linearization.n_modes:
+            raise ValueError("expected root shape (physical modes, latent modes)")
+        columns = g.reshape(linearization.n_modes, -1).T
+        return cls(
+            e_nom.ravel(),
+            columns @ root,
+            grid=linearization.grid,
+            input_energy=energy,
+            pixel_area=linearization.grid.pixel_area,
+            remainder=linearization.remainder,
+        )
 
     def __check_init__(self):
         """Check the pixel and mode axes."""

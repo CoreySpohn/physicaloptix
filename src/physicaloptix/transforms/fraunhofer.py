@@ -43,6 +43,7 @@ from physicaloptix.transforms.cmft import (
     cmft_bwd,
     cmft_fwd,
     cmft_fwd_kernels,
+    cmft_norm_bound,
     kernel_fwd,
 )
 
@@ -60,6 +61,7 @@ class Fraunhofer(LinearStage):
     construction-time sampling gate.
 
     Attributes:
+        field_linear: The MFT is linear on each wavelength slice.
         grid_in: Input (pupil-side) grid, in pupil diameters.
         grid_out: Output (focal-side) grid, in lambda/D.
         plane_in: Plane the input field must be in.
@@ -76,6 +78,7 @@ class Fraunhofer(LinearStage):
             kernels.
     """
 
+    field_linear = True
     grid_in: PixelGrid
     grid_out: PixelGrid
     plane_in: PlaneKind = eqx.field(static=True)
@@ -85,6 +88,28 @@ class Fraunhofer(LinearStage):
     reference_wavelength_nm: float | None = eqx.field(static=True)
     matmul_precision: jax.lax.Precision | None = eqx.field(static=True)
     separable = True
+
+    @property
+    def norm_bound(self):
+        """Energy gain bound on an achromatic grid; a fixed angular grid needs nodes."""
+        return (
+            self.norm_bound_at(None) if self.reference_wavelength_nm is None else None
+        )
+
+    def norm_bound_at(self, spectrum):
+        """Bound the MFT including the wavelength scaling of a fixed angular grid.
+
+        Args:
+            spectrum: Field spectrum, or None for the monochromatic MFT.
+
+        Returns:
+            Largest MFT gain bound across the field's wavelength nodes.
+        """
+        x, u = grid_axis(self.grid_in), grid_axis(self.grid_out)
+        if self.reference_wavelength_nm is None or spectrum is None:
+            return cmft_norm_bound(x, u)
+        scales = self.reference_wavelength_nm / spectrum.nodes_nm[0]
+        return jnp.max(jax.vmap(lambda s: cmft_norm_bound(x, s * u))(scales))
 
     def __init__(
         self,
@@ -268,6 +293,7 @@ class WindowedFraunhofer(LinearStage):
     of the restricted forward, not of ``Fraunhofer.backward``.
 
     Attributes:
+        field_linear: The crop and the two cached matrix products are linear.
         grid_in: Pupil grid.
         grid_out: Focal grid.
         plane_in: Plane of the incoming field.
@@ -281,6 +307,7 @@ class WindowedFraunhofer(LinearStage):
         forward: Alias of ``apply``, the restricted forward map.
     """
 
+    field_linear = True
     grid_in: PixelGrid
     grid_out: PixelGrid
     plane_in: PlaneKind = eqx.field(static=True)
@@ -290,6 +317,25 @@ class WindowedFraunhofer(LinearStage):
     kernel_y: jax.Array
     kernel_x: jax.Array
     separable = True
+
+    @property
+    def norm_bound(self):
+        """Energy gain bound for the cropped kernels at their current values."""
+        x, u = grid_axis(self.grid_in), grid_axis(self.grid_out)
+        q = self.grid_in.step * self.grid_out.step
+        # A row or column restriction cannot increase the full kernel's norm.
+        full_norm = np.sqrt(cmft_norm_bound(x, u) / q)
+
+        def kernel_bound(kernel, window):
+            reference = kernel_fwd(x[slice(*window)], u)
+            rounded = reference.astype(kernel.dtype)
+            rounding = np.linalg.norm(reference - rounded)
+            # Cached kernels are editable array leaves. Bound the effect of an
+            # edit by its Frobenius norm without propagating a field.
+            return full_norm + rounding + jnp.linalg.norm(kernel - rounded)
+
+        rows, cols = self.window
+        return q * kernel_bound(self.kernel_y, rows) * kernel_bound(self.kernel_x, cols)
 
     def __init__(self, transform, window=None, dtype=None):
         """Restrict an achromatic ``Fraunhofer`` to a pupil window.

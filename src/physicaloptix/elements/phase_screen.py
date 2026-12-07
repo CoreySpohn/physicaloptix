@@ -34,6 +34,8 @@ class PhaseScreen(AbstractCommandableElement, AbstractChromaticOp, AbstractSurfa
     stage enters an ``OpticalPath`` as a commandable, differentiable optic.
 
     Attributes:
+        field_linear: Each field sample is multiplied by a fixed phasor.
+        norm_bound: The unit-modulus phasor preserves the energy norm.
         basis: Mode basis whose coefficients are the command; the OPD map is in
             nanometers.
         grid: Plane grid the basis and the incoming field live on.
@@ -43,6 +45,8 @@ class PhaseScreen(AbstractCommandableElement, AbstractChromaticOp, AbstractSurfa
         pointwise: True: the element multiplies the field by a finite array.
     """
 
+    field_linear = True
+    norm_bound = 1.0
     basis: ModeBasis
     grid: PixelGrid
     wavelength_nm: float = eqx.field(static=True)
@@ -164,6 +168,8 @@ class SampledPhaseScreen(Element, AbstractChromaticOp):
     field wavelength instead, as ``PhaseScreen`` does, and needs no binding.
 
     Attributes:
+        field_linear: Each field sample is multiplied by a fixed phasor.
+        norm_bound: The unit-modulus phasor preserves the energy norm.
         opd_nm: OPD map in nanometers, ``(n, n)`` on ``grid``.
         grid: The plane grid the map and the incoming field live on.
         plane: The plane the screen acts in (default pupil).
@@ -172,6 +178,8 @@ class SampledPhaseScreen(Element, AbstractChromaticOp):
         pointwise: True: the element multiplies the field by a finite array.
     """
 
+    field_linear = True
+    norm_bound = 1.0
     opd_nm: Array = eqx.field(converter=as_float_leaf)
     grid: PixelGrid
     plane: PlaneKind = eqx.field(static=True, default=PlaneKind.PUPIL)

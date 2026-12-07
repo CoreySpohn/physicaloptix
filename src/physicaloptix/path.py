@@ -23,7 +23,7 @@ import numpy as np
 from optixstuff.spectral import spectral_breaks
 
 from physicaloptix.core.chromatic import AbstractChromaticOp
-from physicaloptix.core.stage import apply, prepare
+from physicaloptix.core.stage import apply, is_field_linear, prepare, stage_norm_bound
 from physicaloptix.elements.base import AbstractCommandableElement
 
 
@@ -54,6 +54,29 @@ class Stage(eqx.Module):
 
     name: str = eqx.field(static=True)
     op: eqx.Module
+
+    @property
+    def field_linear(self):
+        """Field-linearity declaration of the named operator."""
+        return is_field_linear(self.op)
+
+    @property
+    def norm_bound(self):
+        """Spectrum-independent energy gain bound of the named operator."""
+        if self.field_linear and "norm_bound" in vars(type(self.op)):
+            return self.op.norm_bound
+        return None
+
+    def norm_bound_at(self, spectrum):
+        """Bound the named operator on a given field spectrum.
+
+        Args:
+            spectrum: Field spectrum, or None for a monochromatic field.
+
+        Returns:
+            Upper gain bound, or None for an undeclared gain.
+        """
+        return stage_norm_bound(self.op, spectrum)
 
 
 def _planes(op):

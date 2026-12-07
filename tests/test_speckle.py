@@ -1896,8 +1896,10 @@ def test_shared_law_matches_density_parent_formula(record_property):
     )
     image = field.realize(wavelength_nm=500.0, elapsed_s=seconds)
     assert isinstance(field, ox.LinearSpeckleField)
-    assert AnalyticSpeckleField.realize is ox.LinearSpeckleField.realize
-    assert AnalyticSpeckleField.broadened is ox.LinearSpeckleField.broadened
+    shared = ox.LinearSpeckleField.realize(
+        field, wavelength_nm=500.0, elapsed_s=seconds
+    )
+    np.testing.assert_array_equal(image.data, shared.data)
     np.testing.assert_allclose(
         image.data,
         parent,

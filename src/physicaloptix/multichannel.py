@@ -12,16 +12,23 @@ feed-forward control. Monochromatic, like ``linearize``; run per sub-band
 for a broadband model.
 """
 
+from dataclasses import replace
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from hwoutils.provenance import stamp_tree, stamp_words
 from jaxtyping import Array
+from optixstuff import LinearRemainder
 from optixstuff.grids import PixelGrid
 
+from physicaloptix._remainder import _field_linear, _path_gain, _stage_record
 from physicaloptix.command import command_response
+from physicaloptix.core.stage import is_field_linear, stage_norm_bound
 from physicaloptix.elements import PhaseScreen
 from physicaloptix.linearize import _replace_data, linearize
 from physicaloptix.path import OpticalPath
+from physicaloptix.system import SplitterPort
 
 
 class ChannelLinearization(eqx.Module):
@@ -33,12 +40,14 @@ class ChannelLinearization(eqx.Module):
         g_shared: Shared-mode sensitivity ``d(E_channel)/d(mode)``, shape
             ``(m, y, x)``, per unit mode coefficient.
         grid: The terminal grid including its Frame.
+        remainder: Physical-command remainder bound through this branch.
     """
 
     name: str = eqx.field(static=True)
     e_nom: Array
     g_shared: Array
     grid: PixelGrid
+    remainder: LinearRemainder | None = None
 
     @property
     def n_modes(self):
@@ -122,42 +131,72 @@ def linearize_shared(
         outputs = response._propagate(response.element.command)
         blocks = response.materialize(chunk_size)
         kind = response.element.command_kind
+        trunk_response = replace(response, downstream=response.downstream.trunk)
+        trunk_record = _stage_record(system.trunk, field, trunk_response, wavelength_nm)
     else:
         # An explicitly supplied entrance basis is a perturbation of the
-        # input field. Reuse the single-path analytic linearization.
+        # input field. Reuse the single-path linearization.
         trunk = linearize(
             system.trunk,
             field,
             basis,
             wavelength_nm=wavelength_nm,
-            method="analytic",
             chunk_size=chunk_size,
         )
         trunk_out, _ = system.trunk.propagate(field)
         downstream = eqx.tree_at(lambda s: s.trunk, system, OpticalPath(()))
         outputs, _ = downstream.propagate(trunk_out)
         kind = trunk.kind
+        trunk_record = trunk.remainder
 
         def through_channels(data):
             fields, _ = downstream.propagate(_replace_data(trunk_out, data))
             return {name: out.data for name, out in fields.items()}
 
+        push = through_channels
+        if not (
+            is_field_linear(system.split)
+            and all(_field_linear(branch.path) for branch in system.branches)
+        ):
+            _, push = jax.linearize(through_channels, trunk_out.data)
         if chunk_size is None:
-            blocks = jax.vmap(through_channels)(trunk.G)
+            blocks = jax.vmap(push)(trunk.G)
         else:
-            blocks = jax.lax.map(through_channels, trunk.G, batch_size=chunk_size)
+            blocks = jax.lax.map(push, trunk.G, batch_size=chunk_size)
 
-    channels = tuple(
-        ChannelLinearization(
-            name=branch.name,
-            e_nom=outputs[branch.name].data,
-            g_shared=blocks[branch.name],
-            grid=outputs[branch.name].grid,
+    channels = []
+    for branch in system.branches:
+        port = SplitterPort(system.split, branch.port)
+        port_gain = stage_norm_bound(port)
+        bounded, gain = _path_gain(branch.path)
+        bounded = trunk_record.bounded and bounded and port_gain is not None
+        gain = trunk_record.path_gain * port_gain * gain if bounded else jnp.inf
+        center = stamp_tree((trunk_record.center, port, branch))
+        affine_facts = {}
+        if trunk_record.command_law == "affine":
+            affine_facts["linear_path"] = (
+                trunk_record.exact
+                and is_field_linear(port)
+                and _field_linear(branch.path)
+            )
+        record = replace(
+            trunk_record,
+            bounded=bounded and bool(jnp.isfinite(gain)),
+            path_gain=gain,
+            **affine_facts,
+            center=stamp_words((("center", center),))[0],
         )
-        for branch in system.branches
-    )
+        channels.append(
+            ChannelLinearization(
+                name=branch.name,
+                e_nom=outputs[branch.name].data,
+                g_shared=blocks[branch.name],
+                grid=outputs[branch.name].grid,
+                remainder=record,
+            )
+        )
     return MultiChannelLinearization(
-        channels=channels,
+        channels=tuple(channels),
         wavelength_nm=float(wavelength_nm),
         kind=kind,
         input_energy=float(field.energy()),

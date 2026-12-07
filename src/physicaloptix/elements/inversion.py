@@ -17,12 +17,16 @@ class CoordinateInversion(Element):
     each coordinate to its negative exactly, so the reflection is lossless.
 
     Attributes:
+        field_linear: Axis reversal permutes the incident samples.
+        norm_bound: A permutation preserves the energy norm.
         grid: Grid the field must be sampled on.
         axis: Axis along which the field is reflected: 'y' reverses rows, 'x' reverses
             columns.
         plane: Plane the element acts in.
     """
 
+    field_linear = True
+    norm_bound = 1.0
     grid: PixelGrid
     axis: str = eqx.field(static=True, default="y")
     plane: PlaneKind = eqx.field(static=True, default=PlaneKind.PUPIL)

@@ -19,6 +19,8 @@ PSFs. The speckle layer (``SpeckleProcess`` / ``AnalyticSpeckleField``) is
 the linear speckle generator (E_nom, G) and is backend-free.
 """
 
+from optixstuff import OUT_OF_LINEAR_RANGE
+
 from physicaloptix import field_factor, stats, tails
 from physicaloptix._version import __version__
 from physicaloptix.apertures import (
@@ -74,10 +76,14 @@ from physicaloptix.interop import (
 )
 from physicaloptix.linearize import (
     Linearization,
+    LinearizationRangeError,
+    LinearRemainder,
     check_linearization,
     linearity_residual,
     linearize,
     linearize_stages,
+    measure_remainder,
+    remainder_bound,
 )
 from physicaloptix.multichannel import (
     ChannelLinearization,
@@ -98,7 +104,9 @@ from physicaloptix.speckle import (
     AnalyticSpeckleField,
     ChromaticAnalyticSpeckleField,
     CrossBandMoments,
+    FocalResponse,
     Photometry,
+    SpeckleImage,
     SpeckleMoments,
     SpeckleProcess,
     ou_exposure_neff,
@@ -121,6 +129,7 @@ from physicaloptix.transforms import (
 )
 
 __all__ = [
+    "OUT_OF_LINEAR_RANGE",
     "REFLECTION_OPD_FACTOR",
     "AbstractChromaticOp",
     "AbstractCommandableElement",
@@ -135,11 +144,14 @@ __all__ = [
     "CrossBandMoments",
     "DispersiveScreen",
     "Field",
+    "FocalResponse",
     "Fraunhofer",
     "Fresnel",
     "LensletChain",
+    "LinearRemainder",
     "LinearStage",
     "Linearization",
+    "LinearizationRangeError",
     "MirrorSpec",
     "ModeBasis",
     "MultiChannelLinearization",
@@ -160,6 +172,7 @@ __all__ = [
     "SampledPhaseScreen",
     "SensitivityBudget",
     "SensitivityOperators",
+    "SpeckleImage",
     "SpeckleMoments",
     "SpeckleProcess",
     "SplitterPort",
@@ -184,6 +197,7 @@ __all__ = [
     "linearize_stages",
     "load_pupil_yaml",
     "load_train_yaml",
+    "measure_remainder",
     "mft_sampling_parameter",
     "multilayer_response",
     "ncpa_differential_opd",
@@ -199,6 +213,7 @@ __all__ = [
     "quadrature_partner",
     "rasterize_pupil",
     "rasterize_segments",
+    "remainder_bound",
     "segment_ptt_basis",
     "sellmeier",
     "stats",

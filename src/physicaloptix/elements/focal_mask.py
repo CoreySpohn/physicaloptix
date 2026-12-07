@@ -19,6 +19,7 @@ from jaxtyping import Array
 from optixstuff.grids import PixelGrid
 
 from physicaloptix.core import Field, LinearStage, PlaneKind, validate_field
+from physicaloptix.core.stage import stage_norm_bound
 from physicaloptix.elements.base import any_by_rows, stage_label
 from physicaloptix.transforms import Fraunhofer, FullBandFraunhofer
 from physicaloptix.transforms.fullband import ramps
@@ -190,6 +191,27 @@ class FocalPlaneMask(LinearStage):
     plane_out: PlaneKind = eqx.field(static=True)
     row_plan: Array | None
     guard: Array | None
+
+    @property
+    def field_linear(self):
+        """Both directions of the built-in Fourier pair are field-linear."""
+        return type(self.transform) in (Fraunhofer, FullBandFraunhofer)
+
+    @property
+    def norm_bound(self):
+        """Energy gain bound for the masked full band or the Babinet sum."""
+        if not self.field_linear:
+            return None
+        if type(self.transform) is FullBandFraunhofer:
+            return jnp.max(jnp.abs(self.transmission))
+        gain = stage_norm_bound(self.transform)
+        # For C = F / sqrt(p), [sqrt(I-C* C), C] is an isometry.
+        # Compressing diag(I, M) by it gives I+C*(M-I)C. The Babinet map
+        # is p times this compression plus (1-p)I.
+        p = jnp.maximum(1.0, gain**2)
+        compression = p * jnp.maximum(1.0, jnp.max(jnp.abs(self.transmission)))
+        babinet = 1.0 + gain**2 * jnp.max(jnp.abs(self.transmission - 1.0))
+        return jnp.minimum(compression + (p - 1.0), babinet)
 
     def __init__(
         self,
