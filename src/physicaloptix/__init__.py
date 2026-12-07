@@ -39,7 +39,6 @@ from physicaloptix.core import (
     LinearStage,
     PlaneKind,
 )
-from physicaloptix.detector import ReparameterizedDetector
 from physicaloptix.diagnostics import (
     QuadratureAudit,
     mft_sampling_parameter,
@@ -174,7 +173,6 @@ __all__ = [
     "PolychromaticPath",
     "QuadratureAudit",
     "RelayCoronagraph",
-    "ReparameterizedDetector",
     "SampledOptic",
     "SampledPhaseScreen",
     "SensitivityBudget",
