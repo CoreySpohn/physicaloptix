@@ -25,6 +25,7 @@ from optixstuff.grids import PixelGrid
 
 from physicaloptix._remainder import (
     _AffineCommandRemainder,
+    _concrete_owners,
     _field_linear,
     _path_gain,
     _preserves_spectrum,
@@ -104,22 +105,27 @@ class MultiChannelLinearization(eqx.Module):
         raise KeyError(f"unknown channel {name!r}; channels are {self.names}")
 
 
-def _channel_record(trunk_record, system, branch, dtype):
+def _channel_record(trunk_record, system, branch, grid, dtype):
     """Extend a concrete trunk's remainder bound through one splitter port.
 
     Args:
         trunk_record: The trunk remainder, or None for a traced trunk.
         system: The forked optical system.
         branch: The branch whose record is being built.
+        grid: The output pixel grid of the branch.
         dtype: Working precision for the optical path gain.
 
     Returns:
-        The channel remainder, or None if the trunk has no record.
+        The channel remainder, or None if an owner is traced or the trunk has no record.
     """
-    if trunk_record is None or not is_concrete(system):
+    if trunk_record is None:
         return None
     port = SplitterPort(system.split, branch.port)
     builtin_system = type(system) is OpticalSystem
+    if not _concrete_owners(port, branch, grid) or (
+        not builtin_system and not is_concrete(system)
+    ):
+        return None
     bounded, gain = False, jnp.inf
     if builtin_system and trunk_record.bounded:
         bounded, gain = _path_gain(
@@ -187,12 +193,16 @@ def linearize_shared(
         kind = response.element.command_kind
         trunk_response = replace(response, downstream=response.downstream.trunk)
         trunk_record = None
-        if is_concrete(
-            system, field, field.grid.pixel_area, outputs, blocks, wavelength_nm
-        ):
-            trunk_record = _stage_record(
-                system.trunk, field, trunk_response, wavelength_nm
-            )
+        record_owners = (
+            (system.trunk, trunk_response, trunk_response.field.grid)
+            if builtin_system
+            else (system, outputs, blocks)
+        )
+        if _concrete_owners(*record_owners, field, field.grid, wavelength_nm):
+            with jax.ensure_compile_time_eval():
+                trunk_record = _stage_record(
+                    system.trunk, field, trunk_response, wavelength_nm
+                )
         input_energy = _stored_energy(field)
     else:
         # An explicitly supplied entrance basis is a perturbation of the
@@ -235,15 +245,18 @@ def linearize_shared(
 
     channels = []
     for branch in system.branches:
+        output = outputs[branch.name]
+        with jax.ensure_compile_time_eval():
+            record = _channel_record(
+                trunk_record, system, branch, output.grid, field.data.real.dtype
+            )
         channels.append(
             ChannelLinearization(
                 name=branch.name,
-                e_nom=outputs[branch.name].data,
+                e_nom=output.data,
                 g_shared=blocks[branch.name],
-                grid=outputs[branch.name].grid,
-                remainder=_channel_record(
-                    trunk_record, system, branch, field.data.real.dtype
-                ),
+                grid=output.grid,
+                remainder=record,
             )
         )
     return MultiChannelLinearization(

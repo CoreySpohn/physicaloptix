@@ -1,6 +1,7 @@
 """Field remainder, automatic derivatives and held-out direction measurements."""
 
 from dataclasses import replace
+from math import sqrt
 from typing import ClassVar
 
 import equinox as eqx
@@ -32,7 +33,9 @@ from physicaloptix import (
     measure_remainder,
     remainder_bound,
 )
+from physicaloptix.multichannel import linearize_shared
 from physicaloptix.sources import broadcast_to_spectrum
+from physicaloptix.system import BeamSplitter, Branch, OpticalSystem
 from physicaloptix.transforms import Fraunhofer
 
 
@@ -463,6 +466,57 @@ def test_traced_incident_field_and_wavelength(optics):
     assert dw == pytest.approx(-0.5 / two_pi)
 
 
+@pytest.mark.parametrize("shared", [False, True])
+def test_traced_stage_grid_preserves_piston_tangent(shared):
+    """Relabeling a grid leaves the unit piston tangent equal to i.
+
+    Args:
+        shared: Whether the geometry stage sits in a splitter branch.
+    """
+
+    class RelabelGrid(eqx.Module):
+        plane: ClassVar = PlaneKind.FOCAL
+        field_linear: ClassVar = True
+        preserves_spectrum: ClassVar = True
+        source: PixelGrid
+        target: PixelGrid
+
+        @property
+        def norm_bound(self):
+            """Scale the field energy norm by the square root of the area ratio."""
+            return sqrt(self.target.pixel_area / self.source.pixel_area)
+
+        def __call__(self, field):
+            return Field(field.data, self.target, field.plane, field.spectrum)
+
+    grid = PixelGrid.focal(2, 1.0, TEST_FRAME)
+    field = Field(jnp.ones(grid.shape), grid, PlaneKind.FOCAL)
+    basis = ModeBasis(jnp.ones((1, *grid.shape)), jnp.zeros(1))
+    split = BeamSplitter.energy(0.0, grid=grid, plane=field.plane)
+
+    def slope(wavelength):
+        target = grid.to_arcsec(wavelength)
+        path = OpticalPath(
+            (
+                Stage("relabel", RelabelGrid(grid, target)),
+                Stage("restore", RelabelGrid(target, grid)),
+            )
+        )
+        if shared:
+            system = OpticalSystem(
+                OpticalPath(()), split, (Branch("sci", "transmit", path),)
+            )
+            model = linearize_shared(system, field, wavelength_nm=two_pi, basis=basis)
+            science = model["sci"]
+            return science.g_shared[0, 0, 0], science.remainder is None
+        model = linearize(path, field, basis, wavelength_nm=two_pi)
+        return model.G[0, 0, 0], model.remainder is None
+
+    tangents, unverified = jax.vmap(slope)(jnp.array([500.0, 510.0]))
+    np.testing.assert_array_equal(tangents, [1j, 1j])
+    assert jnp.all(unverified)
+
+
 @pytest.mark.parametrize("chunk_size", [None, 1])
 def test_empty_command(optics, chunk_size):
     path, field, _ = optics
@@ -519,6 +573,30 @@ def test_nonfinite_record_displacements(optics, kind):
     np.testing.assert_array_equal(words, [0, OUT_OF_LINEAR_RANGE, OUT_OF_LINEAR_RANGE])
     np.testing.assert_array_equal(detached, [0, np.inf, np.inf])
     np.testing.assert_array_equal(owner, [0, np.inf, np.inf])
+
+
+@pytest.mark.parametrize("invalid", [np.nan, np.inf])
+def test_finite_record_bound_gradient_with_nonfinite_lane(optics, invalid):
+    """For a unit piston, the bound is linear in gain with slope eps**2 / 2.
+
+    Args:
+        optics: Identity path and unit incident field fixture.
+        invalid: The nonfinite displacement in the second lane.
+    """
+    path, field, _ = optics
+    basis = ModeBasis(jnp.ones((1, *field.grid.shape)), jnp.zeros(1))
+    record = linearize(path, field, basis, wavelength_nm=two_pi).remainder
+    steps = jnp.array([[0.1], [invalid]])
+
+    def first_bound(gain, eps):
+        return jax.vmap(replace(record, path_gain=gain).bound)(eps)[0]
+
+    evaluate = jax.jit(jax.value_and_grad(first_bound))
+    finite = evaluate(record.path_gain, steps[:1])
+    mixed = evaluate(record.path_gain, steps)
+    expected = 0.5 * float(steps[0, 0]) ** 2
+    np.testing.assert_allclose(finite, expected, atol=ulps(4, finite[0]), rtol=0)
+    np.testing.assert_array_equal(mixed, finite)
 
 
 @pytest.mark.parametrize("case", ["entrance", "screen", "screen-zero"])

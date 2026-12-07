@@ -69,6 +69,7 @@ from physicaloptix._remainder import (
     _check_stage_basis,
     _command_basis,
     _command_names,
+    _concrete_owners,
     _factors,
     _field_linear,
     _input_record,
@@ -773,7 +774,10 @@ def linearize(
     # finite-displacement use while leaving the optical map differentiable.
     if remainder is None:
         return result
-    if not is_concrete(path, field, field.grid.pixel_area, basis, plan, result):
+    command_grid = response.field.grid if plan.stage is not None else None
+    if not _concrete_owners(
+        path, field, field.grid, basis, plan, result, result.grid, command_grid
+    ):
         if remainder == "bound+probe":
             raise ValueError("probe measurements require concrete owners")
         return result

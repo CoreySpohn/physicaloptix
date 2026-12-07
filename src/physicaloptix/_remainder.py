@@ -17,6 +17,7 @@ from hwoutils.provenance import (
     stamp_words,
 )
 from optixstuff import OUT_OF_LINEAR_RANGE, LinearRemainder
+from optixstuff.grids import PixelGrid
 from optixstuff.linear_remainder import _l2_norm
 
 from physicaloptix.core.stage import (
@@ -43,9 +44,9 @@ class _CommandRemainder(LinearRemainder):
         eps = jnp.asarray(eps)
         if not jnp.issubdtype(eps.dtype, jnp.floating):
             return jnp.full(eps.shape[:-1], jnp.inf, dtype=self.scale.dtype)
-        return jnp.where(
-            jnp.all(jnp.isfinite(eps), axis=-1), super().bound(eps), jnp.inf
-        )
+        finite = jnp.all(jnp.isfinite(eps), axis=-1)
+        safe_eps = jnp.where(finite[..., None], eps, 0)
+        return jnp.where(finite, super().bound(safe_eps), jnp.inf)
 
     def status(self, eps, tolerance):
         """Check the error bound for each command.
@@ -134,6 +135,22 @@ def _preserves_spectrum(path):
     if type(path) is OpticalPath:
         return all(preserves_spectrum(s.op) for s in path.stages)
     return preserves_spectrum(path)
+
+
+def _concrete_owners(*owners):
+    """Check owners and their exposed grids before building a host record.
+
+    Args:
+        *owners: Owner pytrees and any grids held in their static metadata.
+
+    Returns:
+        Whether the owner leaves and pixel grid bases are concrete.
+    """
+    # PixelGrid is a static pytree node, even when its basis is traced.
+    leaves = jax.tree.leaves(owners, is_leaf=lambda obj: isinstance(obj, PixelGrid))
+    return is_concrete(
+        tuple(obj.basis if isinstance(obj, PixelGrid) else obj for obj in leaves)
+    )
 
 
 def _path_gain(path, spectrum=None, *, dtype=None, extra_gains=()):

@@ -211,6 +211,58 @@ class TestLinearizeShared:
         for derivative in (jax.grad, jax.jacfwd):
             assert derivative(lambda t: slope(t)[0])(transmissions[0]) == 1
 
+    @pytest.mark.parametrize("named", [False, True])
+    def test_traced_calibration_arm_keeps_science_record(self, named):
+        """A calibration phase cannot change the transmitted piston response.
+
+        Args:
+            named: Whether the piston is a named trunk screen.
+        """
+        grid = PixelGrid.pupil(2)
+        plane = PlaneKind.PUPIL
+        field = Field(jnp.ones(grid.shape), grid, plane)
+        basis = ModeBasis(jnp.ones((1, *grid.shape)), jnp.zeros(1))
+        screen = PhaseScreen(basis, grid, wavelength_nm=two_pi)
+        empty = OpticalPath(())
+        trunk = OpticalPath((Stage("piston", screen),)) if named else empty
+        split = BeamSplitter.energy(0.5, grid=grid, plane=plane)
+        args = {"shared_stage": "piston"} if named else {"basis": basis}
+        step = jnp.array([0.1])
+
+        def science_piston(coefficient):
+            calibration = OpticalPath(
+                (Stage("screen", screen.with_command(coefficient[None])),)
+            )
+            system = OpticalSystem(
+                trunk,
+                split,
+                (
+                    Branch("sci", "transmit", empty),
+                    Branch("cal", "reflect", calibration),
+                ),
+            )
+            model = linearize_shared(system, field, wavelength_nm=two_pi, **args)
+            science = model["sci"]
+            record = science.remainder
+            bound = (
+                record.bound(step) if record is not None and record.bounded else jnp.inf
+            )
+            return science.g_shared[0, 0, 0], bound, model["cal"].remainder is None
+
+        tangents, bounds, calibration_unverified = jax.vmap(science_piston)(
+            jnp.array([0.25, 0.5])
+        )
+        amplitude = np.sqrt(0.5)
+        np.testing.assert_allclose(
+            tangents, 1j * amplitude, atol=ulps(4, tangents[0].imag), rtol=0
+        )
+        assert jnp.all(jnp.isfinite(bounds))
+        expected_bound = 0.5 * amplitude * float(step[0]) ** 2
+        np.testing.assert_allclose(
+            bounds, expected_bound, atol=ulps(4, bounds[0]), rtol=0
+        )
+        assert jnp.all(calibration_unverified)
+
     def test_entrance_screen_matches_jacfwd_per_channel(self):
         """Fails if a chunked trunk derivative differs from either channel path.
 
