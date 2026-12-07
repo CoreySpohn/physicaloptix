@@ -19,7 +19,7 @@ PSFs. The speckle layer (``SpeckleProcess`` / ``AnalyticSpeckleField``) is
 the linear speckle generator (E_nom, G) and is backend-free.
 """
 
-from physicaloptix import stats
+from physicaloptix import field_factor, stats, tails
 from physicaloptix._version import __version__
 from physicaloptix.apertures import (
     eac1_pupil,
@@ -165,6 +165,7 @@ __all__ = [
     "detector_scene",
     "diff_spec",
     "eac1_pupil",
+    "field_factor",
     "fourier_dm_basis",
     "linearity_residual",
     "linearize",
@@ -191,6 +192,7 @@ __all__ = [
     "sellmeier",
     "stats",
     "synthesize_psd_surface",
+    "tails",
     "telescope_peak",
     "thickness_kernel",
     "zernike_basis",

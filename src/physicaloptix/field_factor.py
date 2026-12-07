@@ -72,17 +72,15 @@ class StatisticContraction(eqx.Module):
         """Check that the mode-space coefficients agree in shape."""
         if self.constant.ndim or self.linear.ndim != 1:
             raise ValueError("expected scalar constant and linear (modes,)")
+        if not self.linear.size:
+            raise ValueError("statistic has rank zero")
         if self.quadratic.shape != (self.linear.size, self.linear.size):
             raise ValueError("expected quadratic (modes, modes)")
 
-    def _nonconstant_scale(self):
-        """Return a scale for the random coefficients, rejecting a constant."""
-        if not self.linear.size:
-            raise ValueError("statistic is constant")
+    def _scale(self):
+        """Return the largest random coefficient, zero for a constant statistic."""
         scale = jnp.maximum(jnp.max(abs(self.linear)), jnp.max(abs(self.quadratic)))
-        return jax.lax.stop_gradient(
-            eqx.error_if(scale, scale == 0, "statistic is constant")
-        )
+        return jax.lax.stop_gradient(scale)
 
 
 def contract(field_factor: FieldFactor, weights: Array) -> StatisticContraction:
@@ -143,15 +141,17 @@ def contract_incoherent(
 def quadratic_share(contraction: StatisticContraction) -> Array:
     """Return the dimensionless fraction of variance due to the quadratic term.
 
-    A statistic of zero variance has no defined share and raises an error.
+    A constant statistic (no linear part and a zero quadratic part) has zero
+    variance and no defined share: the result is NaN, and so is its gradient.
 
     Args:
         contraction: Coefficients of the statistic.
 
     Returns:
-        The quadratic share of the variance, between 0 and 1.
+        The quadratic share of the variance, between 0 and 1, or NaN.
     """
-    scale = contraction._nonconstant_scale()
+    scale = contraction._scale()
+    scale = jnp.where(scale == 0, 1.0, scale)
     b, m = contraction.linear / scale, contraction.quadratic / scale
     quadratic = 2 * jnp.sum(m**2)
     variance = b @ b + quadratic

@@ -151,7 +151,10 @@ def saddlepoint_logsf(contraction: StatisticContraction, threshold: Array) -> Ar
     A fixed-count bracketed solve finds the exponential tilt. Its JVP follows
     by implicit differentiation with derivative K'' at the root. The
     Lugannani-Rice correction uses its analytic continuation at the mean.
-    A constant statistic has no saddlepoint and raises an error.
+    A constant statistic (no linear part and a zero quadratic part) is the
+    step: the survival function is one below the constant and zero at or above
+    it. The step, the support edge of a semidefinite form and the rank
+    decision behind them are not differentiable; the gradient there is zero.
 
     Args:
         contraction: Coefficients of the statistic.
@@ -166,8 +169,14 @@ def saddlepoint_logsf(contraction: StatisticContraction, threshold: Array) -> Ar
     level = threshold - contraction.constant
     # Changing the intensity unit leaves this probability invariant. Remove
     # that scale before taking squares and cubes in the mean continuation.
-    scale = contraction._nonconstant_scale()
-    b, m, level = b / scale, m / scale, level / scale
+    scale = contraction._scale()
+    constant = scale == 0
+    # A constant lane runs the solve on a harmless unit Gaussian and is then
+    # replaced by the step, so batches stay finite in value and gradient.
+    unit = jnp.zeros_like(b).at[0].set(1.0)
+    b = jnp.where(constant, unit, b / jnp.where(constant, 1.0, scale))
+    m = jnp.where(constant, 0.0, m / jnp.where(constant, 1.0, scale))
+    level = jnp.where(constant, 0.0, level / jnp.where(constant, 1.0, scale))
     lam, vectors = jnp.linalg.eigh(m)
     # Eigenvectors only implement solves and locate support. Their derivatives
     # are undefined in repeated eigenspaces; the resolvent itself is smooth.
@@ -178,21 +187,52 @@ def saddlepoint_logsf(contraction: StatisticContraction, threshold: Array) -> Ar
     edge = -jnp.sum(jnp.where(null, 0.0, beta**2 / (4 * jnp.where(null, 1.0, lam))))
     below = ~gaussian_mode & (lam[0] >= 0) & (level <= edge)
     above = ~gaussian_mode & (lam[-1] <= 0) & (level >= edge)
-    return lax.cond(
+    tail = lax.cond(
         below | above | jnp.isinf(level),
         lambda: jnp.where(above | (level == jnp.inf), -jnp.inf, 0.0),
         lambda: _interior(m, lam, vectors, b, level),
     )
+    step = jnp.where(threshold < contraction.constant, 0.0, -jnp.inf)
+    return jnp.where(constant, step, tail)
 
 
 def saddlepoint_sf(contraction: StatisticContraction, threshold: Array) -> Array:
     """Approximate P(T > threshold) for a float64 Gaussian quadratic form.
 
-    For n equal, central modes at survival probabilities 1e-3, 1e-6 and
-    1e-9, the gamma-law relative error bound is 1/(6n), about 17 percent
-    for one mode. Prefer the exact gamma survival
-    function for one or two equal central modes when accuracy matters.
-    A constant statistic has no saddlepoint and raises an error.
+    The Lugannani-Rice formula is a first-order asymptotic approximation with
+    no error bound. Its accuracy is stated only for the cases measured here, as
+    the relative error |sf / exact - 1| in percent at three survival
+    probabilities. With T = c + b.a + a.M.a, the eigenvalues of M and the
+    linear coefficients in their eigenbasis define each case. "gamma-n" is n
+    unit eigenvalues and no linear part (exact reference: regularized
+    incomplete gamma function). "pairs-k" is k distinct eigenvalues spaced
+    geometrically from 1 to 100, each repeated twice, with no linear part
+    (exact reference: the hypoexponential closed form). "mixed-n" is n
+    eigenvalues spaced from 0.85 to 1.15 with every fourth negative and linear
+    coefficients spaced from -1.5 to 1 (reference: numerical inversion of the
+    characteristic function, accurate to 1e-5 at 1e-3, 3e-3 at 1e-6 and 1e-6 at
+    n = 16 and 100).
+
+    ========== ======= ======= =======
+    spectrum    1e-3    1e-6    1e-9
+    ========== ======= ======= =======
+    gamma-1     3.380   5.924   7.329
+    gamma-2     1.532   2.573   3.208
+    gamma-4     0.587   0.992   1.264
+    gamma-16    0.0666  0.117   0.157
+    gamma-100   0.0031  0.0055  0.0076
+    pairs-2     1.532   2.573   3.208
+    pairs-4     1.539   2.580   3.213
+    pairs-8     0.934   2.470   3.187
+    mixed-4     0.869   2.72    --
+    mixed-16    0.118   0.124   0.208
+    mixed-100   0.067   0.048   0.0037
+    ========== ======= ======= =======
+
+    At one or two equal modes use the exact gamma survival function. A
+    consumer outside these cases has no accuracy statement.
+
+    A constant statistic is the step described in saddlepoint_logsf.
 
     References: Lugannani and Rice (1980, Adv. Appl. Probab. 12, 475) and
     Butler (2007, Saddlepoint Approximations with Applications).
