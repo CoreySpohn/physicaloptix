@@ -309,7 +309,7 @@ def test_planned_image_gradients(band):
 
     args = (stage.amplitude, stage.opd_nm)
     actual = jax.grad(loss, argnums=(0, 1))(*args)
-    expected = jax.grad(reference_loss, argnums=(0, 1))(*args)
+    expected = jax.jit(jax.grad(reference_loss, argnums=(0, 1)))(*args)
     for grad, reference in zip(actual, expected, strict=True):
         assert np.all(np.abs(reference) > 1e-12)
         assert np.all(np.abs(grad) > 1e-12)
