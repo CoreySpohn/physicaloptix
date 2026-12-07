@@ -535,10 +535,13 @@ def _shift_calls(monkeypatch):
 
 def test_lyot_shift_is_interpolated_once_per_image(monkeypatch):
     """The shifted stop is interpolated once per image, planned or not, not per node
-    and source."""
+    and source. The plan is made outside the trace, where it holds concrete values and
+    windows the transform, so the count is that of the planned path."""
     calls = _shift_calls(monkeypatch)
     model = _with_seams(_fold(), shift=jnp.asarray([0.3, -0.4]))
-    jax.make_jaxpr(lambda m: m.plan().image(_sources()).data)(model)
+    planned = model.plan(PlanDomain(shift_bound_px=2.0))
+    assert planned.path.stage("lyot_stop").box is not None
+    jax.make_jaxpr(lambda m: m.image(_sources()).data)(planned)
     assert len(calls) == 1
     calls.clear()
     jax.make_jaxpr(lambda m: m.image(_sources()).data)(model)
@@ -547,19 +550,23 @@ def test_lyot_shift_is_interpolated_once_per_image(monkeypatch):
 
 @pytest.mark.float64_only(reason="gradient equality to a few ulp")
 def test_planned_image_matches_the_plain_path_in_value_and_shift_gradient():
-    """The plan gives the same image and shift gradient as the plain path."""
+    """The plan, made outside the trace with a shift bound and a focal mask with
+    varying rows, gives the same image and shift gradient as the plain path."""
     probe = jnp.asarray(np.random.default_rng(2).standard_normal((NFOCAL, NFOCAL)))
     shift = jnp.asarray([0.3, -0.4])
+    planned_model, plain_model = _masked(True), _masked(False)
+    assert planned_model.path.stage("lyot_stop").box is not None
+    assert all(
+        op.row_plan is not None for op in planned_model.path.stage("focal_mask").ops
+    )
 
-    def value_and_grad(shift, planned):
+    def value_and_grad(model):
         def loss(s):
-            model = _with_seams(_fold(), shift=s)
-            model = model.plan() if planned else model
-            return jnp.sum(probe * model.image(_sources()).data)
+            return jnp.sum(probe * _with_seams(model, shift=s).image(_sources()).data)
 
         return jax.value_and_grad(loss)(shift)
 
-    planned, plain = value_and_grad(shift, True), value_and_grad(shift, False)
+    planned, plain = value_and_grad(planned_model), value_and_grad(plain_model)
     scale = float(jnp.max(jnp.abs(plain[1])))
     assert scale > 0.0
     np.testing.assert_allclose(
@@ -791,7 +798,7 @@ def test_a_stop_declared_free_can_be_fitted_and_an_undeclared_one_refuses():
             got[1], want[1], rtol=0, atol=scale * (1e-9 if X64 else 1e-3)
         )
     vg_declared, _ = _fit_loss(declared, plain, "stop")
-    with pytest.raises(Exception, match="declared free"):
+    with pytest.raises(ValueError, match="stage 'lyot_stop'"):
         vg_declared(stop)
 
 

@@ -17,7 +17,10 @@ three-node band paths of ``test_path_coronagraph`` and the band relay of
 The stored ``stamp_values`` were regenerated when absent facts (the build
 wavelength of a band-built model, an undeclared pupil identifier) changed from
 ``unknown`` to ``absent``; they hold only stamp text, and every numeric key is
-bitwise the earlier value.
+bitwise the earlier value. The path-structure entry of each stamped path was
+regenerated when ``SampledOptic`` gained its four plan fields (``guard``, ``box``,
+``shift_bound_px`` and ``shift_applied``): every stamped path holds a sampled optic,
+and leaving those four fields out of the encoding reproduces the earlier hashes.
 
 Regenerate one lane's values by running this file under that lane with
 ``PHYSICALOPTIX_REGEN_GOLDEN=1``.

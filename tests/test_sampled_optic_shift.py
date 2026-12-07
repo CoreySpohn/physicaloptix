@@ -50,6 +50,30 @@ def test_default_has_no_shift_and_positional_construction_still_works():
     assert optic.shift_order == 1
 
 
+def test_positional_arguments_keep_their_meaning_after_the_plan_fields():
+    """The fields a plan adds (``guard``, ``box``, ``shift_bound_px``) are keyword-only,
+    so the fifth positional argument is the shift order and no value is added to the
+    field."""
+    optic = SampledOptic(
+        jnp.ones((NPIX, NPIX)),
+        PixelGrid.pupil(NPIX),
+        PlaneKind.PUPIL,
+        jnp.asarray([0.5, 0.5]),
+        3,
+    )
+    assert optic.shift_order == 3
+    assert optic.guard is None
+    with pytest.raises(TypeError):
+        SampledOptic(
+            jnp.ones((NPIX, NPIX)),
+            PixelGrid.pupil(NPIX),
+            PlaneKind.PUPIL,
+            None,
+            1,
+            jnp.zeros(()),
+        )
+
+
 def test_zero_shift_is_bitwise_the_unshifted_stop():
     stop = _bump()
     plain = _optic(stop)(_field())

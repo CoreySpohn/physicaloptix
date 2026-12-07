@@ -12,16 +12,21 @@ of a stage, set from structure the stages declare (``core/stage.py``):
 - ``window_mft``: ``SampledOptic.support_box`` and ``pointwise`` (the field is zero
   outside the product of the stops in front of the MFT) narrow that window, and the
   stops record the box and the shift bound the window rests on. A stop declared free
-  is left out of the walk.
+  is left out of the walk. A stage that is a ``ChromaticTable`` takes part only when
+  every node qualifies.
+
+Planning a planned path derives the modes again from the current leaves: a stage
+declared free in the new domain loses its row plan, box and shift bound, a shifted stop
+loses them when the new domain has no bound, and a window rests only on the stops the
+new walk finds. Leaves that are traced give the unplanned form of the stage.
 
 Each rewrite is a function in ``REWRITES``; a generated test checks every entry against
 the unplanned stage. What a plan freezes is guarded when the path is prepared
 (``eqx.error_if``, so also inside ``jit`` and ``grad``): the stop support box, the
 shift bound and the mask row plan. Leaves of frozen structure either differentiate
 exactly (the mask transmission, the stop shift) or refuse (the transmission of a
-stop that fixed a window; declare it free in ``PlanDomain`` to fit it). Shift
-hoisting is not a rewrite: ``OpticalPath.prepare`` interpolates a shifted stop once
-for every path.
+stop that fixed a window; declare it free in ``PlanDomain`` to fit it).
+``OpticalPath.prepare`` interpolates a shifted stop once for every path.
 """
 
 import dataclasses
@@ -45,15 +50,33 @@ class PlanDomain:
 
     Attributes:
         shift_bound_px: Largest shift, in pupil samples along each axis, a shifted
-            sampled stop will take. Without it a shifted stop is not windowed.
+            sampled stop will take. Without it a shifted stop is not windowed. Not
+            negative.
         free: Names of the stages whose structure leaves will be fitted (a mask or stop
-            transmission). A free mask keeps its Babinet form (no row plan) and a free
-            stop stays out of the window, so both give the unplanned value and gradient
-            for any value of the leaf. The caller declares it, as for the shift bound.
+            transmission), converted to a tuple. A free mask keeps its Babinet form (no
+            row plan) and a free stop stays out of the window, so both give the
+            unplanned value and gradient for any value of the leaf. The caller declares
+            it, as for the shift bound.
+
+    Raises:
+        ValueError: ``shift_bound_px`` is negative or NaN, or ``free`` is a string.
     """
 
     shift_bound_px: float | None = None
     free: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        """Validate the bound and make ``free`` a tuple."""
+        bound = self.shift_bound_px
+        if bound is not None and not bound >= 0.0:
+            raise ValueError(
+                f"shift_bound_px must be a non-negative number, got {bound}"
+            )
+        if isinstance(self.free, str):
+            raise ValueError(
+                f"free is a sequence of stage names, not a string: {self.free!r}"
+            )
+        object.__setattr__(self, "free", tuple(self.free))
 
 
 def _ops(op):
@@ -96,24 +119,33 @@ def _support(stages, i, bound, free=()):
     """The pupil window outside which the field in front of ``stages[i]`` is zero.
 
     Walking back over pointwise stages, the intersection of the boxes of the sampled
-    optics, a shifted one grown by ``ceil(bound)``. A shifted stop without a bound (or
-    beyond bilinear interpolation) and a stop named in ``free`` are left out, which only
-    widens the window. Returns
-    ``(window, stops)`` with ``stops`` the ``(stage index, box)`` pairs the window rests
-    on, or ``None`` when a box is unknown (a traced stop) or the window is empty.
+    optics, a shifted one grown by ``ceil(bound)``. The walk ends at a stage with a
+    node that is not pointwise. A stage with a node that is not a sampled optic, a
+    stage with a shifted node and no bound (or beyond bilinear interpolation) and a
+    stop named in ``free`` are left out, which only widens the window. A table
+    qualifies only when every node does, and its box is the union of the node boxes.
+    Returns ``(window, stops)`` with ``stops`` the ``(stage index, box)`` pairs the
+    window rests on, or ``None`` when a box is unknown (a traced stop) or the window is
+    empty.
     """
     shape = _ops(stages[i].op)[0].grid_in.shape
     window = ((0, shape[0]), (0, shape[1]))
     stops = []
     for k in range(i - 1, -1, -1):
         optics = _ops(stages[k].op)
-        if not getattr(optics[0], "pointwise", False):
+        if not all(getattr(o, "pointwise", False) for o in optics):
             break
-        shifted = _shifted(optics[0])
+        shifted = any(_shifted(o) for o in optics)
         if (
-            not isinstance(optics[0], SampledOptic)
+            not all(isinstance(o, SampledOptic) for o in optics)
             or stages[k].name in free
-            or (shifted and (bound is None or optics[0].shift_order != 1))
+            or (
+                shifted
+                and (
+                    bound is None
+                    or any(_shifted(o) and o.shift_order != 1 for o in optics)
+                )
+            )
         ):
             continue
         boxes = [o.support_box() for o in optics]
@@ -162,10 +194,15 @@ def prune_mask_rows(stages, domain):
             op.transform, op.transmission, op.plane_in, op.plane_out, row_plan=rows
         )
 
+    def clear(op):
+        if not isinstance(op, FocalPlaneMask) or op.row_plan is None:
+            return op
+        return FocalPlaneMask(op.transform, op.transmission, op.plane_in, op.plane_out)
+
     return [
-        stage
-        if stage.name in domain.free
-        else Stage(stage.name, _each(stage.op, prune))
+        Stage(
+            stage.name, _each(stage.op, clear if stage.name in domain.free else prune)
+        )
         for stage in stages
     ]
 
@@ -193,12 +230,26 @@ def cache_kernels(stages, domain):
     return _map(stages, cache)
 
 
+def _unfreeze(op):
+    """The stop without the box and shift bound of an earlier plan."""
+    if isinstance(op, SampledOptic) and (
+        op.box is not None or op.shift_bound_px is not None
+    ):
+        return dataclasses.replace(
+            op, box=None, shift_bound_px=None, shift_applied=False
+        )
+    return op
+
+
 @_rewrite
 def window_mft(stages, domain):
     """An MFT behind stops sums over the box they allow (grown by the shift bound).
 
-    The stops the window rests on record their box and the shift bound, which
-    ``prepare`` checks.
+    The stops the window rests on record their box and the shift bound (zero for a stop
+    without a shift), which ``prepare`` checks. The box and bound of an earlier plan are
+    dropped first, so a stop that no longer limits a window (declared free, or shifted
+    without a bound) is not frozen, and a window with no support found is the whole
+    pupil.
 
     Args:
         stages: The ``Stage`` list so far.
@@ -208,27 +259,33 @@ def window_mft(stages, domain):
         The ``Stage`` list after the rewrite.
     """
     bound = domain.shift_bound_px
-    out = list(stages)
-    for i, stage in enumerate(stages):
-        if not isinstance(_ops(stage.op)[0], WindowedFraunhofer):
+    out = [Stage(stage.name, _each(stage.op, _unfreeze)) for stage in stages]
+    for i, stage in enumerate(out):
+        ops = _ops(stage.op)
+        if not all(isinstance(op, WindowedFraunhofer) for op in ops):
             continue
         found = _support(out, i, bound, domain.free)
-        if found is None:
-            continue
-        window, stops = found
+        shape = ops[0].grid_in.shape
+        window, stops = found or (tuple((0, n) for n in shape), [])
         out[i] = Stage(
             stage.name,
             _each(
                 stage.op,
-                lambda op, w=window: WindowedFraunhofer(op, w, op.kernel_y.real.dtype),
+                lambda op, w=window: (
+                    op
+                    if op.window == w
+                    else WindowedFraunhofer(op, w, op.kernel_y.real.dtype)
+                ),
             ),
         )
         for k, box in stops:
 
             def freeze(op, box=box):
                 _check_shift(op, bound)
-                limit = bound if _shifted(op) else None
-                return dataclasses.replace(op, box=box, shift_bound_px=limit)
+                limit = bound if _shifted(op) else 0.0
+                return dataclasses.replace(
+                    op, box=box, shift_bound_px=limit, shift_applied=False
+                )
 
             out[k] = Stage(out[k].name, _each(out[k].op, freeze))
     return out

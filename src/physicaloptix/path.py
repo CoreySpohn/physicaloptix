@@ -23,7 +23,7 @@ import numpy as np
 from optixstuff.spectral import spectral_breaks
 
 from physicaloptix.core.chromatic import AbstractChromaticOp
-from physicaloptix.core.stage import apply
+from physicaloptix.core.stage import apply, prepare
 from physicaloptix.elements.base import AbstractCommandableElement
 
 
@@ -68,11 +68,9 @@ class OpticalPath(eqx.Module):
 
     Attributes:
         stages: Tuple of Stage objects applied in order.
-        prepared: True once ``prepare`` has run (static).
     """
 
     stages: tuple
-    prepared: bool = eqx.field(static=True, default=False)
 
     def __check_init__(self):
         """Reject duplicate names and plane-inconsistent chains at build."""
@@ -147,28 +145,27 @@ class OpticalPath(eqx.Module):
         )
 
     def prepare(self):
-        """The path ready for repeated calls: each stage's ``prepare`` applied once.
+        """The path ready for repeated calls: each stage's ``prepare`` applied.
 
         A shifted stop is interpolated once instead of at every node and source, and the
-        guards of a plan (``eqx.error_if``: shift bound, support box, mask row plan) run
-        once. The output is unchanged, the shifted transmission stays differentiable in
-        ``shift_px``, and ``propagate`` prepares an unprepared path itself, so only a
-        caller that propagates many times needs to call this.
+        guards of a plan (``eqx.error_if``: shift bound, support box, mask row plan)
+        run.
+        The output is unchanged and the shifted transmission stays differentiable in
+        ``shift_px``. ``propagate`` prepares the path it is called on, so the guards
+        always check the current leaves, also after an edit through ``stage`` or
+        ``eqx.tree_at``; preparing a prepared path again changes no value and checks the
+        leaves it now holds. Only a caller that propagates many times needs to call
+        this, to interpolate the stops once.
 
         Returns:
-            An ``OpticalPath`` with the same stage names and ``prepared`` set.
+            An ``OpticalPath`` with the same stage names and prepared stages.
         """
-        if self.prepared:
-            return self
         return dataclasses.replace(
             self,
             stages=tuple(
-                Stage(
-                    stage.name, getattr(stage.op, "prepare", lambda op=stage.op: op)()
-                )
+                Stage(stage.name, prepare(stage.op, stage.name))
                 for stage in self.stages
             ),
-            prepared=True,
         )
 
     def plan(self, domain=None):
@@ -248,6 +245,8 @@ class OpticalPath(eqx.Module):
     def propagate(self, field, *, taps=(), save=()):
         """Fold the field through every stage.
 
+        The stages are applied in turn and ordinary autodiff differentiates them.
+
         Args:
             field: The input field (must match the first stage's plane).
             taps: Static tuple of stage names whose output fields to record.
@@ -260,15 +259,17 @@ class OpticalPath(eqx.Module):
             tapped stage name to the field just after that stage (empty when
             ``taps`` is empty).
 
-        The stages are applied in turn and ordinary autodiff differentiates them.
+        Raises:
+            ValueError: A name in ``taps`` or ``save`` is not a stage.
         """
         path = self.prepare()
         names = {stage.name for stage in self.stages}
-        unknown = [t for t in taps if t not in names]
-        if unknown:
-            raise ValueError(
-                f"unknown tap name(s) {unknown}; stages are {sorted(names)}"
-            )
+        for label, requested in (("tap", taps), ("save", save)):
+            unknown = [name for name in requested if name not in names]
+            if unknown:
+                raise ValueError(
+                    f"unknown {label} name(s) {unknown}; stages are {sorted(names)}"
+                )
         tapped = {}
         for stage in path.stages:
             field = apply(stage.op, field)

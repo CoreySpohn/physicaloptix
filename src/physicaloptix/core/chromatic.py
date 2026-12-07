@@ -14,6 +14,8 @@ import dataclasses
 
 import equinox as eqx
 
+from physicaloptix.core.stage import prepare
+
 
 class AbstractChromaticOp(eqx.Module):
     """An op whose wavelength is bound late, by ``at_wavelength``."""
@@ -106,14 +108,18 @@ class ChromaticTable(AbstractChromaticOp):
             f"nodes are {self.wavelengths_nm}"
         )
 
-    def prepare(self):
+    def prepare(self, name=None):
         """The table with ``prepare`` applied to every op that has one.
+
+        Args:
+            name: The stage name of the table, for the guard errors of its ops.
 
         Returns:
             A ``ChromaticTable`` of the prepared ops.
         """
-        ops = tuple(getattr(op, "prepare", lambda op=op: op)() for op in self.ops)
-        return dataclasses.replace(self, ops=ops)
+        return dataclasses.replace(
+            self, ops=tuple(prepare(op, name) for op in self.ops)
+        )
 
     def __call__(self, field):
         """Refuse to act: the table must be bound to a wavelength first.

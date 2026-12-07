@@ -28,7 +28,7 @@ import jax.numpy as jnp
 
 from physicaloptix.core.field import Field
 
-__all__ = ["LinearStage", "adjoint_defect", "apply", "inner"]
+__all__ = ["LinearStage", "adjoint_defect", "apply", "inner", "prepare"]
 
 
 class LinearStage(eqx.Module):
@@ -114,6 +114,20 @@ def apply(op, field):
         The field after the stage.
     """
     return op.apply(field) if isinstance(op, LinearStage) else op(field)
+
+
+def prepare(op, name=None):
+    """The stage ready for repeated calls: its ``prepare`` when it has one, else itself.
+
+    Args:
+        op: A stage.
+        name: The stage's name in its path, so a guard error can name the stage to
+            declare free.
+
+    Returns:
+        The prepared stage.
+    """
+    return op.prepare(name) if hasattr(op, "prepare") else op
 
 
 def inner(u, v):

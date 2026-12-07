@@ -1,7 +1,9 @@
 """Element base contract and the sampled (ingested-array) optic."""
 
 import dataclasses
+import math
 from abc import abstractmethod
+from functools import cache
 from typing import Self
 
 import equinox as eqx
@@ -135,19 +137,41 @@ def any_by_rows(fn, x, block=64):
     return jnp.any(jax.lax.map(lambda b: jnp.any(fn(*b)), blocks))
 
 
-@jax.custom_jvp
-def _frozen(transmission):
+def stage_label(name):
+    """How a guard message refers to a stage: by name when the path supplied it.
+
+    Args:
+        name: The stage name, or ``None`` when the caller did not supply one.
+
+    Returns:
+        ``"stage 'name'"``, or ``"this stage"`` without a name.
+    """
+    return "this stage" if name is None else f"stage {name!r}"
+
+
+@cache
+def _frozen_for(name):
+    """The identity on a transmission whose derivative raises, naming ``name``."""
+
+    @jax.custom_jvp
+    def frozen(transmission):
+        return transmission
+
+    @frozen.defjvp
+    def frozen_jvp(primals, tangents):
+        declare = "<stage name>" if name is None else repr(name)
+        raise ValueError(
+            "the transmission of a stop whose support fixed a window is frozen by the "
+            f"plan; plan with {stage_label(name)} declared free "
+            f"(PlanDomain(free=({declare},))) or differentiate the unplanned path"
+        )
+
+    return frozen
+
+
+def _frozen(transmission, name):
     """The transmission of a stop that fixed a window; it does not differentiate."""
-    return transmission
-
-
-@_frozen.defjvp
-def _frozen_jvp(primals, tangents):
-    raise ValueError(
-        "the transmission of a stop whose support fixed a window is frozen by the "
-        "plan; plan with this stage declared free (PlanDomain(free=(<stage name>,))) "
-        "or differentiate the unplanned path"
-    )
+    return _frozen_for(name)(transmission)
 
 
 class SampledOptic(Element):
@@ -186,7 +210,11 @@ class SampledOptic(Element):
             window would drop the part of the derivative outside the box); the shift
             stays differentiable.
         shift_bound_px: Mode set by ``plan``: the largest ``|shift_px|`` the window
-            allows, per axis; ``prepare`` raises beyond it.
+            allows, per axis (zero for a stop planned without a shift); ``prepare``
+            raises beyond it.
+        shift_applied: Set by ``prepare`` when it applied a shift: the transmission is
+            then the shifted array, which depends on the shift that produced it, so a
+            second ``prepare`` checks it against ``box`` but does not freeze it.
         pointwise: Declared structure: the stage multiplies sample by sample.
     """
 
@@ -194,10 +222,13 @@ class SampledOptic(Element):
     grid: PixelGrid
     plane: PlaneKind = eqx.field(static=True)
     shift_px: Array | None = eqx.field(default=None, converter=optional_float_leaf)
-    guard: Array | None = eqx.field(default=None, converter=optional_float_leaf)
+    guard: Array | None = eqx.field(
+        default=None, converter=optional_float_leaf, kw_only=True
+    )
     shift_order: int = eqx.field(static=True, default=1)
-    box: tuple | None = eqx.field(static=True, default=None)
-    shift_bound_px: float | None = eqx.field(static=True, default=None)
+    box: tuple | None = eqx.field(static=True, default=None, kw_only=True)
+    shift_bound_px: float | None = eqx.field(static=True, default=None, kw_only=True)
+    shift_applied: bool = eqx.field(static=True, default=False, kw_only=True)
     pointwise = True
 
     def spectral_breaks_nm(self) -> np.ndarray:
@@ -266,7 +297,7 @@ class SampledOptic(Element):
             for hits in (np.flatnonzero(stop.any(axis=a)) for a in (1, 0))
         )
 
-    def prepare(self):
+    def prepare(self, name=None):
         """The optic ready for repeated calls: guards checked, shift applied once.
 
         Where a plan fixed a window on this stop (``box``, ``shift_bound_px``) the
@@ -275,14 +306,25 @@ class SampledOptic(Element):
         shifted transmission is computed once, so a fold over many nodes and sources
         interpolates the stop once, and it stays differentiable in ``shift_px``.
 
+        Preparing a prepared stop checks its current leaves again against what the
+        window rests on: the stop that came out of the shift records the box grown by
+        the shift bound, which the shifted transmission must stay inside, and a zero
+        bound, which refuses a further shift.
+
+        Args:
+            name: The stage name in its path, so an error names the stage to declare
+                free.
+
         Returns:
             A ``SampledOptic`` with the shifted transmission and ``shift_px=None``.
         """
         transmission, shift, guard = self.transmission, self.shift_px, self.guard
+        where = stage_label(name)
         checks = []
         if self.box is not None:
             (r0, r1), (c0, c1) = self.box
-            transmission = _frozen(transmission)
+            if not self.shift_applied:
+                transmission = _frozen(transmission, name)
             checks.append(
                 (
                     any_by_rows(
@@ -298,17 +340,17 @@ class SampledOptic(Element):
                         ),
                         transmission,
                     ),
-                    "the stop is nonzero outside the support box its plan windowed on "
-                    "(it changed after planning); plan again with this stage declared "
-                    "free",
+                    f"the stop is nonzero outside the support box its plan windowed "
+                    f"on (it changed after planning); plan again with {where} "
+                    "declared free",
                 )
             )
         if shift is not None and self.shift_bound_px is not None:
             checks.append(
                 (
                     jnp.any(jnp.abs(shift) > self.shift_bound_px),
-                    "the stop shift exceeds the bound its plan windowed on; "
-                    "plan again with a larger shift_bound_px",
+                    f"the stop shift exceeds the bound its plan windowed on "
+                    f"({where}); plan again with a larger shift_bound_px",
                 )
             )
         for bad, message in checks:
@@ -325,8 +367,23 @@ class SampledOptic(Element):
         prepared = dataclasses.replace(
             self, transmission=transmission, shift_px=shift, guard=guard
         )
+        box, bound = self.box, self.shift_bound_px
+        if shift is not None and box is not None and bound is not None:
+            # The shift is baked in: the window rests on the box grown by the bound.
+            spread = math.ceil(bound)
+            sizes = self.grid.shape
+            box = tuple(
+                (max(lo - spread, 0), min(hi + spread, n))
+                for (lo, hi), n in zip(box, sizes, strict=True)
+            )
+            bound = 0.0
         return dataclasses.replace(
-            prepared, transmission=prepared.shifted_transmission(), shift_px=None
+            prepared,
+            transmission=prepared.shifted_transmission(),
+            shift_px=None,
+            box=box,
+            shift_bound_px=bound,
+            shift_applied=self.shift_applied or shift is not None,
         )
 
     def adjoint(self, field, template=None):

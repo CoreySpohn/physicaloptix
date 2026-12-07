@@ -495,8 +495,17 @@ A stage that a fit varies must be declared in `free`, a tuple of stage names: th
 leaves those stages unrewritten and assumes nothing about them in the support walk. An
 undeclared stage that is edited after planning trips its guard, and differentiating through
 a frozen stage raises with the name to declare. Unknown names raise `ValueError`.
-Planning inside `jit` sees no concrete values, so it sets nothing and the path runs
-unplanned; plan outside `jit`.
+`propagate` runs the guards on the leaves it is given, so an edit through `stage(name)` or
+`eqx.tree_at` is checked also on a path that was prepared before.
+
+Planning an already planned path derives every mode again from the current leaves: a
+stage declared free loses its row plan, box and shift bound, and the windows rest on the
+stops the new plan finds. A stop planned without a shift records a shift bound of zero, so a
+shift attached afterwards raises instead of truncating the field.
+
+Planning inside `jit` sees no concrete values for a mask or stop, so it sets no row plan,
+box or window (the path runs the unplanned sums), while the fixed kernels of an achromatic
+transform are still cached, because they depend on static grids. Plan outside `jit`.
 
 ## PROPER-style operations
 
