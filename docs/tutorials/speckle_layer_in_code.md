@@ -253,10 +253,20 @@ and one where $I_c \sim I_s$ (a pinned, heavy tail). This is the one place in th
 written out; [the first-principles page](speckles_from_first_principles) shows the same lopsided histograms
 without it.
 
+A draw is checked against a field-error tolerance: the first-order model is trusted only while its
+recorded remainder bound stays below `tolerance`, and a sample that exceeds it comes back as NaN. The default
+of zero accepts only an exact model. Here the tolerance is 1 percent of the field. At 0.1 nm total
+RMS the bound is about $6\times10^{-4}$ for a one-sigma command and $5\times10^{-3}$ for three sigma in
+every mode at once, so the draws below stay inside it.
+
 ```{code-cell} ipython3
+TOLERANCE = 0.01  # maximum relative field remainder accepted for a draw
+
 # generator with a complex E_nom so draws carry the coherent cross term;
 # the photometric primitives ride along from `lin`, no normalization input
-proc = lin.to_speckle_process(decorr_hours=2.0, total_rms=TOTAL_RMS, coherent=True, epoch=Epoch())
+proc = lin.to_speckle_process(
+    decorr_hours=2.0, total_rms=TOTAL_RMS, coherent=True, tolerance=TOLERANCE, epoch=Epoch()
+)
 
 # a deep halo pixel (Ic << Is) and a pinned pixel (Ic comparable to Is)
 ratio = np.where(mask, Ic / np.maximum(Is, 1e-30), 0.0)
@@ -388,8 +398,12 @@ of the two draws), and the coherent total.
 
 ```{code-cell} ipython3
 key = jax.random.PRNGKey(11)
-proc_inc = lin.to_speckle_process(decorr_hours=2.0, total_rms=TOTAL_RMS, coherent=False, epoch=Epoch())
-proc_coh = lin.to_speckle_process(decorr_hours=2.0, total_rms=TOTAL_RMS, coherent=True, epoch=Epoch())
+proc_inc = lin.to_speckle_process(
+    decorr_hours=2.0, total_rms=TOTAL_RMS, coherent=False, tolerance=TOLERANCE, epoch=Epoch()
+)
+proc_coh = lin.to_speckle_process(
+    decorr_hours=2.0, total_rms=TOTAL_RMS, coherent=True, tolerance=TOLERANCE, epoch=Epoch()
+)
 inc = np.asarray(proc_inc.draw(key).peak_contrast(telescope_peak=PEAK, wavelength_nm=WL, elapsed_s=0.0))
 coh = np.asarray(proc_coh.draw(key).peak_contrast(telescope_peak=PEAK, wavelength_nm=WL, elapsed_s=0.0))
 cross = coh - inc  # the pinning term, 2 Re(E_nom* G eps)
