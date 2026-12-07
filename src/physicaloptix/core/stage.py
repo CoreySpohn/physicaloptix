@@ -45,11 +45,15 @@ class LinearStage(eqx.Module):
     Attributes:
         field_linear: Literal class Boolean declaring linearity in the field at
             fixed optical parameters. Concrete stages opt in explicitly.
-        preserves_spectrum: Literal class Boolean declaring that the stage
-            preserves the incident spectrum, including the wavelength nodes.
+        preserves_spectrum: Set this literal class Boolean to True only if the
+            stage retains the incident spectrum and each output wavelength
+            plane depends solely on the input plane at the same node. A stage
+            that mixes or reorders wavelength data must leave it undeclared
+            or set it to False, even if it returns the original spectrum.
         norm_bound: Upper bound on the induced norm for fields weighted by the
-            square root of their grid cell area. A property may evaluate the
-            bound from the current leaves. None means no bound was declared.
+            square root of their grid cell area. For a spectrum-preserving
+            stage the bound must hold at every node individually. A property
+            may evaluate it from the current leaves. None means undeclared.
         pointwise: Declared structure: the stage multiplies the field by a finite array,
             so zeros of the field stay zeros.
         separable: Declared structure: the stage is a product of one transform per axis
@@ -140,13 +144,15 @@ def is_field_linear(op):
 
 
 def preserves_spectrum(op):
-    """Read the concrete stage's declaration of spectrum preservation.
+    """Read the concrete declaration of independent propagation at each node.
 
     Args:
         op: The stage or path to inspect.
 
     Returns:
-        True only when the concrete class literally declares True.
+        True when the concrete class explicitly promises to keep the spectral
+        metadata and map each input wavelength plane to its own output plane
+        without mixing, reordering or relabeling the data.
     """
     return vars(type(op)).get("preserves_spectrum") is True
 

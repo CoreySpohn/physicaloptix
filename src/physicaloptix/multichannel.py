@@ -102,6 +102,47 @@ class MultiChannelLinearization(eqx.Module):
         raise KeyError(f"unknown channel {name!r}; channels are {self.names}")
 
 
+def _channel_record(trunk_record, system, branch):
+    """Extend a concrete trunk's remainder bound through one splitter port.
+
+    Args:
+        trunk_record: The trunk remainder, or None for a traced trunk.
+        system: The forked optical system.
+        branch: The branch whose record is being built.
+
+    Returns:
+        The channel remainder, or None if the trunk has no record.
+    """
+    if trunk_record is None:
+        return None
+    port = SplitterPort(system.split, branch.port)
+    builtin_system = type(system) is OpticalSystem
+    bounded, gain = False, jnp.inf
+    if builtin_system and trunk_record.bounded:
+        bounded, gain = _path_gain(
+            branch.path,
+            dtype=trunk_record.path_gain.dtype,
+            extra_gains=(trunk_record.path_gain, stage_norm_bound(port)),
+        )
+    center = stamp_tree((trunk_record.center, port, branch))
+    affine_facts = {}
+    if trunk_record.command_law == "affine":
+        affine_facts["linear_path"] = (
+            builtin_system
+            and trunk_record.exact
+            and is_field_linear(port)
+            and _field_linear(branch.path)
+            and _preserves_spectrum(branch.path)
+        )
+    return replace(
+        trunk_record,
+        bounded=bounded,
+        path_gain=gain,
+        **affine_facts,
+        center=stamp_words((("center", center),))[0],
+    )
+
+
 def linearize_shared(
     system,
     field,
@@ -183,40 +224,13 @@ def linearize_shared(
 
     channels = []
     for branch in system.branches:
-        port = SplitterPort(system.split, branch.port)
-        port_gain = stage_norm_bound(port)
-        bounded, gain = _path_gain(branch.path)
-        bounded = (
-            builtin_system
-            and trunk_record.bounded
-            and bounded
-            and port_gain is not None
-        )
-        gain = trunk_record.path_gain * port_gain * gain if bounded else jnp.inf
-        center = stamp_tree((trunk_record.center, port, branch))
-        affine_facts = {}
-        if trunk_record.command_law == "affine":
-            affine_facts["linear_path"] = (
-                builtin_system
-                and trunk_record.exact
-                and is_field_linear(port)
-                and _field_linear(branch.path)
-                and _preserves_spectrum(branch.path)
-            )
-        record = replace(
-            trunk_record,
-            bounded=bounded and bool(jnp.isfinite(gain)),
-            path_gain=gain,
-            **affine_facts,
-            center=stamp_words((("center", center),))[0],
-        )
         channels.append(
             ChannelLinearization(
                 name=branch.name,
                 e_nom=outputs[branch.name].data,
                 g_shared=blocks[branch.name],
                 grid=outputs[branch.name].grid,
-                remainder=record,
+                remainder=_channel_record(trunk_record, system, branch),
             )
         )
     return MultiChannelLinearization(

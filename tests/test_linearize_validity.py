@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from conftest import TEST_FRAME
+from conftest import EPOCH, TEST_FRAME
 from hwoutils.provenance import StampMismatchError
 from hwoutils.testing import ulps
 from optixstuff import OUT_OF_LINEAR_RANGE
@@ -440,13 +440,138 @@ def test_transformed_stop_transmission(optics, transform):
         assert getattr(jax, transform)(lambda t: slope(t)[0])(0.5) == pytest.approx(1)
 
 
-def test_empty_command(optics):
+@pytest.mark.parametrize("chunk_size", [None, 1])
+def test_empty_command(optics, chunk_size):
     path, field, _ = optics
     basis = ModeBasis(jnp.empty((0, *field.grid.shape)), jnp.empty(0))
-    model = linearize(path, field, basis, wavelength_nm=500)
+    model = linearize(path, field, basis, wavelength_nm=500, chunk_size=chunk_size)
     assert model.G.shape == (0, *field.grid.shape)
     assert model.remainder.row_gain == 0
     np.testing.assert_array_equal(model.e_nom, field.data)
+
+
+def test_infinite_bound_at_infinite_tolerance(optics):
+    path, field, basis = optics
+    model = linearize(path, field, basis, wavelength_nm=2 * np.pi)
+    # Half the squared phase exceeds the largest number in the record dtype.
+    step = jnp.array(
+        [2 * np.sqrt(float(jnp.finfo(field.data.real.dtype).max))],
+        dtype=field.data.real.dtype,
+    )
+    assert jnp.isinf(model.remainder.bound(step))
+    assert model.field(step, tolerance=jnp.inf)[1] == OUT_OF_LINEAR_RANGE
+
+
+@pytest.mark.parametrize("case", ["entrance", "screen", "screen-zero"])
+def test_integer_command_cannot_certify(optics, case):
+    path, field, _ = optics
+    named = case != "entrance"
+    basis = ModeBasis(
+        jnp.full((1, *field.grid.shape), 16, jnp.int8),
+        jnp.array([16 if named else 0], jnp.int8),
+        "opd" if named else "amplitude",
+    )
+    if named:
+        screen = PhaseScreen(basis, field.grid, wavelength_nm=500)
+        path = OpticalPath((Stage("phase", screen),))
+        model = linearize(path, field, wavelength_nm=500, perturbation_stage="phase")
+        step = jnp.array([0 if case == "screen-zero" else 1e-4], jnp.float32)
+        owner = None
+        # The nominal int8 OPD wraps to zero. Both the JVP at the center and
+        # the displaced floating command use an unwrapped center of 256 nm.
+        angular_rate = 2 * np.pi / 500
+        dphase = angular_rate * 16 * float(step[0])
+        phasor = np.exp(1j * angular_rate * 256)
+        expected = abs(phasor * np.exp(1j * dphase) - (1 + 1j * dphase * phasor))
+    else:
+        model = linearize(path, field, basis, wavelength_nm=500)
+        step = jnp.array([16], jnp.int8)
+        owner = basis
+        # The exact int8 mode map wraps 256 to zero at every pupil sample.
+        expected = 256.0
+    residual = linearity_residual(model, path, field, owner, step)
+    assert float(residual) == pytest.approx(
+        expected, abs=ulps(4, jnp.float32(expected))
+    )
+    assert model.field(step, tolerance=1e-9)[1] == OUT_OF_LINEAR_RANGE
+    assert not model.remainder.exact and not model.remainder.bounded
+    assert jnp.isinf(remainder_bound(model, path, field, owner, step))
+
+
+@pytest.mark.parametrize("kind", ["amplitude", "opd"])
+def test_integer_displacement_requires_exact_check(optics, kind):
+    path, field, mode = optics
+    basis = ModeBasis(mode.B, mode.coeffs, kind)
+    model = linearize(path, field, basis, wavelength_nm=500)
+    step = jnp.array([16], jnp.int8)
+    pixels, status = model.field(step, tolerance=1)
+    factor = 1 if kind == "amplitude" else 2j * np.pi / 500
+    expected = 1 + (16 * factor) * basis.B[0]
+    np.testing.assert_allclose(
+        pixels, expected, rtol=0, atol=ulps(2, abs(expected).max())
+    )
+    assert status == OUT_OF_LINEAR_RANGE
+    assert jnp.isinf(remainder_bound(model, path, field, basis, step))
+    # Products also expose the detached record to callers.
+    assert model.remainder.status(step, 1) == OUT_OF_LINEAR_RANGE
+    assert jnp.isinf(model.remainder.bound(step))
+
+
+def test_tiny_field_referenced_to_its_incident_energy():
+    grid = PixelGrid.focal(2, 1.0, TEST_FRAME)
+    field = Field(jnp.full(grid.shape, 2.0**-64, jnp.complex64), grid, PlaneKind.FOCAL)
+    basis = ModeBasis(
+        jnp.ones((1, *grid.shape), jnp.float32), jnp.zeros(1, jnp.float32)
+    )
+    model = linearize(OpticalPath(()), field, basis, wavelength_nm=500)
+    energy = np.float32(4 * (2.0**-64) ** 2)
+    process = model.to_speckle_process(
+        input_energy=energy,
+        per_mode_rms=1,
+        knee_hz=1,
+        n_freq=1,
+        coherent=True,
+        tolerance=0,
+        epoch=EPOCH,
+    )
+    frozen = replace(
+        process.draw(jax.random.key(0)),
+        amplitudes=jnp.array([[25.0]]),
+        phases=jnp.zeros((1, 1)),
+        frequencies_hz=jnp.zeros(1),
+    )
+    phase = 2 * np.pi * 25 / 500
+    error = abs(np.expm1(1j * phase) - 1j * phase)
+    assert process.remainder.bound(jnp.array([25.0])) >= error
+    assert frozen.realize(wavelength_nm=500).status == OUT_OF_LINEAR_RANGE
+    assert model.input_energy == energy
+    assert process.remainder.path_gain == 1
+
+
+def test_unrepresentable_reference_energy_cannot_extinguish_gain():
+    grid = PixelGrid.focal(2, 1.0, TEST_FRAME)
+    field = Field(jnp.full(grid.shape, 2.0**-100, jnp.complex64), grid, PlaneKind.FOCAL)
+    basis = ModeBasis(
+        jnp.ones((1, *grid.shape), jnp.float32), jnp.zeros(1, jnp.float32)
+    )
+    model = linearize(OpticalPath(()), field, basis, wavelength_nm=500)
+    process = model.to_speckle_process(
+        input_energy=1, per_mode_rms=1, knee_hz=1, epoch=EPOCH
+    )
+    assert not process.remainder.bounded or process.remainder.path_gain >= 2.0**-99
+
+
+@pytest.mark.float64_only(reason="The power ratio is below the float64 subnormal range")
+def test_referenced_gain_survives_underflowing_power_ratio():
+    grid = PixelGrid.focal(2, 1.0, TEST_FRAME)
+    field = Field(jnp.full(grid.shape, 2.0**-301), grid, PlaneKind.FOCAL)
+    basis = ModeBasis(jnp.ones((1, *grid.shape)), jnp.zeros(1))
+    model = linearize(OpticalPath(()), field, basis, wavelength_nm=500)
+    process = model.to_speckle_process(
+        input_energy=2.0**600, per_mode_rms=1, knee_hz=1, epoch=EPOCH
+    )
+    assert model.input_energy == 2.0**-600
+    assert process.remainder.path_gain == 2.0**-600
 
 
 @pytest.mark.parametrize("case", ["list", "weight", "intercept", "tiny"])

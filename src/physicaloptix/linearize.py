@@ -72,6 +72,7 @@ from physicaloptix._remainder import (
     _field_linear,
     _input_record,
     _phase_factor,
+    _proposal_status,
     _row_gain,
     _stage_record,
     _unverified_record,
@@ -195,7 +196,8 @@ class Linearization(eqx.Module):
         """Evaluate one proposal and its linear-range status.
 
         Args:
-            eps: Real physical displacement from the expansion center, shape (m,).
+            eps: Physical displacement from the expansion center, shape (m,).
+                Certification requires a real floating-point dtype.
             tolerance: Maximum relative field error in the energy norm.
             unverified: Static policy. "reject" checks the bound. "allow"
                 delegates the check to a caller evaluating the exact forward model.
@@ -218,10 +220,8 @@ class Linearization(eqx.Module):
         value = self.e_nom + jnp.einsum("m,...myx->...yx", safe_eps, safe_g)
         if unverified == "allow":
             status = jnp.int32(0)
-        elif self.remainder is None:
-            status = jnp.int32(OUT_OF_LINEAR_RANGE)
         else:
-            status = self.remainder.status(safe_eps, tolerance)
+            status = _proposal_status(self.remainder, safe_eps, tolerance)
         real_command = jnp.all(jnp.imag(eps) == 0)
         if self.remainder is not None:
             low, high = self.remainder.wavelength_domain_nm
@@ -348,22 +348,44 @@ class Linearization(eqx.Module):
             # sqrt(area / energy). The largest band factor bounds the stack.
             # Form the ratios on the host before rounding the final gain to
             # the record's precision.
-            power_ratio = np.longdouble(grid.pixel_area) / self.grid.pixel_area
-            power_ratio *= np.asarray(
-                self.input_energy, dtype=np.longdouble
-            ) / np.asarray(response.input_energy)
-            if np.any(power_ratio != 1):
+            old_energy = np.asarray(self.input_energy, dtype=np.float64)
+            new_energy = np.asarray(response.input_energy, dtype=np.float64)
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                area_ratio = np.sqrt(grid.pixel_area) / np.sqrt(self.grid.pixel_area)
+                amplitude_ratio = area_ratio * (
+                    np.sqrt(old_energy) / np.sqrt(new_energy)
+                )
+            if np.any(amplitude_ratio != 1):
                 record = self.remainder
-                gain = float(record.path_gain) * np.sqrt(np.max(power_ratio))
-                if gain > 0:
-                    gain = max(gain, np.finfo(record.path_gain.dtype).tiny)
+                valid_ratio = np.all(
+                    (amplitude_ratio > 0) & np.isfinite(amplitude_ratio)
+                )
+                dtype = record.path_gain.dtype
+                gain = (
+                    float(record.path_gain) * float(np.max(amplitude_ratio))
+                    if valid_ratio
+                    else np.inf
+                )
+                if valid_ratio and float(record.path_gain) > 0:
+                    gain = max(gain, np.finfo(dtype).tiny)
+                if gain > np.finfo(dtype).max:
+                    gain = np.inf
+                rounded = np.asarray(gain, dtype=dtype)
+                if float(rounded) < gain:
+                    rounded = np.nextafter(rounded, np.asarray(np.inf, dtype=dtype))
                 updated = replace(
                     record,
-                    path_gain=jnp.asarray(float(gain), dtype=record.path_gain.dtype),
+                    bounded=record.bounded and np.isfinite(gain).item(),
+                    path_gain=jnp.asarray(rounded),
                     probe_radii=record.probe_radii[:0, :0],
                     probe_errors=record.probe_errors[:0, :0],
                     suggested_radius=jnp.zeros_like(record.suggested_radius),
                     exceedance_upper=jnp.ones_like(record.exceedance_upper),
+                    **(
+                        {"linear_path": False}
+                        if not valid_ratio and hasattr(record, "linear_path")
+                        else {}
+                    ),
                 )
                 response = eqx.tree_at(lambda r: r.remainder, response, updated)
         kwargs.setdefault("wavelengths_nm", self.wavelengths_nm)
@@ -567,7 +589,7 @@ def _analytic(path, field, basis, plan):
                 factor_chunk[:, :, None, None] * mode_chunk[:, None] * field.data[None]
             )
 
-    if plan.chunk_size is None:
+    if plan.chunk_size is None or basis.n_modes == 0:
         g = columns(basis.B, plan.factors)
     else:
         size = plan.chunk_size
@@ -1025,6 +1047,16 @@ def linearity_residual(linearization, path, field, basis, eps, *, weight=None):
         with jax.ensure_compile_time_eval():
             labels, nominal = _checked_nominal(linearization, path, field, basis)
             at_center = is_concrete(eps) and bool(jnp.all(eps == 0))
+            if at_center and linearization.perturbation_stage is not None:
+                # Adding even zero can promote an integer center before its
+                # contraction with the modes, changing the represented OPD.
+                commands = (
+                    path.stage(name).command
+                    for name in _command_names(linearization, path)
+                )
+                at_center = all(
+                    jnp.result_type(cmd, eps) == cmd.dtype for cmd in commands
+                )
         warn_unverified(labels, what="linearization", stacklevel=3)
     if at_center:
         exact = nominal
@@ -1058,7 +1090,12 @@ def remainder_bound(linearization, path, field, basis, eps):
         proposals can close over concrete owners. Dynamic owners return infinity.
     """
     record = linearization.remainder
-    if record is None or (not record.bounded and not record.exact):
+    eps = jnp.asarray(eps)
+    if (
+        record is None
+        or (not record.bounded and not record.exact)
+        or not jnp.issubdtype(eps.dtype, jnp.floating)
+    ):
         return jnp.asarray(jnp.inf, field.data.real.dtype)
     if not is_concrete(linearization, path, field, basis):
         return jnp.asarray(jnp.inf, field.data.real.dtype)

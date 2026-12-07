@@ -1,10 +1,13 @@
 """Tests for the shared-trunk multi-channel linearization."""
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from conftest import TEST_FRAME
+from hwoutils.constants import two_pi
 from hwoutils.testing import ulps
+from optixstuff import OUT_OF_LINEAR_RANGE
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 
@@ -131,7 +134,55 @@ def _channel_jacobian(system, field, name, screen_stage):
     ).G
 
 
+def _piston_channel(trunk_gain, port_gain, branch_gain, amplitude):
+    """Transmit a uniform field and a one-radian piston through two stops."""
+    grid = PixelGrid.pupil(2)
+    plane = PlaneKind.PUPIL
+    field = Field(jnp.full(grid.shape, amplitude, jnp.complex64), grid, plane)
+    basis = ModeBasis(
+        jnp.ones((1, *grid.shape), jnp.float32), jnp.zeros(1, jnp.float32)
+    )
+
+    def stop_path(gain):
+        optic = SampledOptic(jnp.full(grid.shape, gain, jnp.float32), grid, plane)
+        return OpticalPath((Stage("stop", optic),))
+
+    split = BeamSplitter(
+        t=jnp.float32(port_gain), r=np.sqrt(1 - port_gain**2), grid=grid, plane=plane
+    )
+    system = OpticalSystem(
+        stop_path(trunk_gain),
+        split,
+        (Branch("sci", "transmit", stop_path(branch_gain)),),
+    )
+    return linearize_shared(system, field, wavelength_nm=two_pi, basis=basis)["sci"]
+
+
 class TestLinearizeShared:
+    def test_compensating_channel_gains_bound_piston(self):
+        """The three transmissions give a net gain of one half for every pixel."""
+        channel = _piston_channel(2.0**-64, 2.0**-64, 2.0**127, 2.0**40)
+        record = channel.remainder
+        eps = jnp.array([0.1], jnp.float32)
+        phase = float(eps[0])
+        residual = 0.5 * abs(np.exp(1j * phase) - 1 - 1j * phase)
+        assert not record.bounded or record.path_gain >= 0.5
+        assert record.bound(eps) >= residual
+        assert record.status(eps, tolerance=0) == OUT_OF_LINEAR_RANGE
+
+    def test_traced_trunk_stop_preserves_piston_tangent(self):
+        """Each sample has tangent i times the trunk transmission on a unit port."""
+
+        def slope(transmission):
+            channel = _piston_channel(transmission, 1.0, 1.0, 1.0)
+            record = channel.remainder
+            return channel.g_shared[0, 0, 0].imag, record is not None and record.bounded
+
+        transmissions = jnp.array([0.25, 0.5], jnp.float32)
+        tangents, bounded = jax.vmap(slope)(transmissions)
+        np.testing.assert_array_equal(tangents, transmissions)
+        assert not jnp.any(bounded)
+
     def test_entrance_screen_matches_jacfwd_per_channel(self):
         """Fails if a chunked trunk derivative differs from either channel path.
 

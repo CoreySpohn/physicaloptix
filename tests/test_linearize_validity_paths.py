@@ -3,10 +3,12 @@
 import json
 import os
 import runpy
+from decimal import Inexact, localcontext
 from importlib import import_module
 from importlib.resources import files
 from importlib.util import find_spec
 from pathlib import Path
+from typing import ClassVar
 
 import ineedvalidation as vv
 import jax
@@ -15,7 +17,9 @@ import numpy as np
 import pytest
 from conftest import TEST_FRAME
 from hwoutils.numerics import eps
+from optixstuff import OUT_OF_LINEAR_RANGE
 from optixstuff.grids import PixelGrid
+from optixstuff.spectral import Band, Quadrature
 from test_polychromatic import _masked
 
 from physicaloptix import remainder_bound
@@ -226,7 +230,7 @@ def _check_path_gain(path, field, wavelength_nm):
 
     shape = field.data.shape
     roundoff = 4 * eps(field.data)
-    if field.data.size <= 64:
+    if field.data.size <= 256:
         estimate = _dense_gain(forward, shape, field.data.dtype)
         roundoff += field.data.size * np.finfo(np.float64).eps
     else:
@@ -239,7 +243,14 @@ def _check_path_gain(path, field, wavelength_nm):
 
 
 @vv.case("linearization", "code-verification", basis="floating-point")
-@pytest.mark.parametrize("name", [*PATHS, "underdeclared"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        *PATHS,
+        pytest.param(8, id="underdeclared"),
+        pytest.param(9, id="underdeclared-9"),
+    ],
+)
 def test_declared_path_gain(name, vv_record, record_property):
     """Measure the gain in energy coordinates with an SVD or power iteration.
 
@@ -248,23 +259,24 @@ def test_declared_path_gain(name, vv_record, record_property):
     The dense case also allows matrix-size-scaled float64 SVD roundoff.
 
     Args:
-        name: Path family.
+        name: Path family, or the pupil size of an underdeclared mutant.
         vv_record: Recorder of the estimated and declared operator norms.
         record_property: Recorder for the JUnit report.
     """
-    if name == "underdeclared":
+    if isinstance(name, int):
 
         class LowDeclaration(SampledOptic):
             field_linear = True
             preserves_spectrum = True
             norm_bound = 1.0005
 
-        _, field, wavelength_nm = next(_node_paths("identity"))
+        grid = PixelGrid.pupil(name)
+        field = Field(jnp.ones(grid.shape), grid, PlaneKind.PUPIL)
         transmission = jnp.ones(field.grid.shape).at[0, 0].set(1.001)
         op = LowDeclaration(transmission, field.grid, field.plane)
         path = OpticalPath((Stage("amplify", op),))
         with pytest.raises(AssertionError, match=r"1\.001"):
-            _check_path_gain(path, field, wavelength_nm)
+            _check_path_gain(path, field, 500.0)
         return
     for path, field, wavelength_nm in _node_paths(name):
         estimate, gain = _check_path_gain(path, field, wavelength_nm)
@@ -474,3 +486,51 @@ def test_piston_through_extreme_gains(exponents, named):
     assert model.field(step, tolerance=0)[1] != 0
     bound = remainder_bound(model, path, field, None if named else basis, step)
     assert float(bound) >= gain * abs(np.expm1(0.1j) - 0.1j)
+
+
+@pytest.mark.parametrize("case", ["inexact-trap", "maximum"])
+def test_two_stop_gain(case):
+    grid = PixelGrid.pupil(2)
+    field = Field(jnp.full(grid.shape, 0.25), grid, PlaneKind.PUPIL)
+    basis = ModeBasis(jnp.ones((1, *grid.shape)), jnp.zeros(1))
+    maximum = float(jnp.finfo(field.data.real.dtype).max)
+    gains = (0.5, 2.0) if case == "inexact-trap" else (2.0, maximum / 2)
+    path = OpticalPath(
+        tuple(
+            Stage(str(i), SampledOptic(jnp.full(grid.shape, gain), grid, field.plane))
+            for i, gain in enumerate(gains)
+        )
+    )
+    with localcontext() as context:
+        context.traps[Inexact] = case == "inexact-trap"
+        model = path.linearize(field, basis, wavelength_nm=500.0)
+    assert model.remainder.bounded
+    if case == "maximum":
+        assert float(model.remainder.path_gain) == maximum
+    else:
+        assert 1 <= float(model.remainder.path_gain) <= 1 + eps(field.data)
+
+
+def test_reordered_wavelength_planes_are_unbounded():
+    class ReverseNodes(LinearStage):
+        field_linear = True
+        norm_bound = 1.0
+        plane: ClassVar = PlaneKind.FOCAL
+
+        def __call__(self, field):
+            return Field(field.data[::-1], field.grid, field.plane, field.spectrum)
+
+    grid = PixelGrid.focal(2, 1.0, TEST_FRAME)
+    nodes = jnp.array([400.0, 800.0])
+    rule = Quadrature((Band(400, 800),), nodes[None], jnp.ones((1, 2)))
+    amplitudes = jnp.array([1.0, 100.0])[:, None, None]
+    field = Field(amplitudes * jnp.ones(grid.shape), grid, PlaneKind.FOCAL, rule)
+    basis = ModeBasis(jnp.ones((1, *grid.shape)), jnp.zeros(1))
+    path = OpticalPath((Stage("reverse", ReverseNodes()),))
+    model = path.linearize(field, basis, wavelengths_nm=nodes)
+    prediction, word = model.field(jnp.ones(1), tolerance=0.0002)
+    # The 400 nm output comes from a 100-fold brighter plane at 800 nm.
+    exact = 100 * np.exp(2j * np.pi / 800)
+    assert abs(exact - complex(prediction[0, 0, 0])) > 0.0002
+    assert word == OUT_OF_LINEAR_RANGE
+    assert not model.remainder.bounded

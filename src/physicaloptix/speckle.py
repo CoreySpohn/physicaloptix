@@ -33,8 +33,8 @@ class FocalResponse(BaseFocalResponse):
     Attributes:
         remainder (LinearRemainder | None): Error bound in physical command
             coordinates, if available.
-        sampled_wavelength_nm (Array | None): Wavelength selected from a
-            tabulated response, or None for the original response.
+        sampled_wavelength_nm (Array | None): Selected wavelength node, NaN
+            for an off-node slice, or None for the original response.
         tolerance (Array): Maximum allowed normalized field remainder per
             displacement.
         wavelength_nodes_nm (Array | None): Original tabulated wavelengths
@@ -63,7 +63,7 @@ class FocalResponse(BaseFocalResponse):
             Int32 status per wavelength. A missing record or a wavelength
             outside the evaluated nodes sets the linear-range bit.
         """
-        wavelength = jnp.asarray(wavelength_nm)
+        wavelength = as_float_leaf(jnp.asarray(wavelength_nm))
         if self.remainder is None:
             return jnp.full(wavelength.shape, OUT_OF_LINEAR_RANGE, dtype=jnp.int32)
         low, high = self.remainder.wavelength_domain_nm
@@ -273,6 +273,31 @@ def _check_wavelength_layout(response, wavelengths_nm):
             )
     elif wavelengths_nm.ndim != 1 or response.e_nom.shape[:-2] != wavelengths_nm.shape:
         raise ValueError("chromatic ingredients must match the wavelength nodes")
+    elif (
+        isinstance(response, FocalResponse)
+        and response.remainder is not None
+        and response.wavelength_nodes_nm is not None
+        and wavelengths_nm is not response.wavelength_nodes_nm
+    ):
+        require_range(
+            "wavelengths_nm must match the linearization's nodes",
+            jnp.array_equal(wavelengths_nm, response.wavelength_nodes_nm),
+            1,
+            1,
+        )
+
+
+def _image_status(data):
+    """Flag each wavelength and time with a nonfinite pixel.
+
+    Args:
+        data: Image array whose last two axes are spatial.
+
+    Returns:
+        An int32 status word per image.
+    """
+    finite = jnp.all(jnp.isfinite(data), axis=(-2, -1))
+    return jnp.where(finite, jnp.int32(0), jnp.int32(OUT_OF_LINEAR_RANGE))
 
 
 class AnalyticSpeckleField(LinearSpeckleField):
@@ -348,7 +373,8 @@ class AnalyticSpeckleField(LinearSpeckleField):
 
         Returns:
             The flux fraction image. For a linearization-derived response,
-            its status checks each displacement and wavelength against the record.
+            its status checks each displacement and wavelength against the
+            record and flags nonfinite pixels.
         """
         image = super().realize(wavelength_nm=wavelength_nm, elapsed_s=elapsed_s)
         if not isinstance(self.response, FocalResponse):
@@ -364,7 +390,7 @@ class AnalyticSpeckleField(LinearSpeckleField):
             image.measure,
             image.quantity,
             image.reconstruction,
-            status=status,
+            status=status | _image_status(image.data),
         )
 
     def realize_average(
@@ -379,7 +405,8 @@ class AnalyticSpeckleField(LinearSpeckleField):
             n_sub: Number of midpoint samples.
 
         Returns:
-            The averaged image with the status words of every sample combined.
+            The averaged image with the status words of every sample combined
+            and any nonfinite averaged pixels flagged.
         """
         image = super().realize_average(
             wavelength_nm=wavelength_nm,
@@ -400,7 +427,9 @@ class AnalyticSpeckleField(LinearSpeckleField):
             return status | self._command_status(t)
 
         return replace(
-            image, status=jax.lax.fori_loop(1, int(n_sub), combine, image.status)
+            image,
+            status=jax.lax.fori_loop(1, int(n_sub), combine, image.status)
+            | _image_status(image.data),
         )
 
     def broadened(self, *, quadrature, elapsed_s=0.0):
@@ -524,15 +553,32 @@ class ChromaticAnalyticSpeckleField(AnalyticSpeckleField):
             response at that wavelength.
         """
         response = self.response
+        if isinstance(response, FocalResponse):
+            wavelength_nm = as_float_leaf(jnp.asarray(wavelength_nm))
         e = _interpolate_nodes(wavelength_nm, self.wavelengths_nm, response.e_nom)
         g = _interpolate_nodes(wavelength_nm, self.wavelengths_nm, response.G)
         energies = jnp.broadcast_to(response.input_energy, self.wavelengths_nm.shape)
         energy = _interpolate_nodes(wavelength_nm, self.wavelengths_nm, energies)
         sampled = {}
         if isinstance(response, FocalResponse):
-            sampled["sampled_wavelength_nm"] = jnp.asarray(
-                wavelength_nm, dtype=self.wavelengths_nm.dtype
+            # Compare before converting back to table precision. A midpoint
+            # can round onto a node even though its interpolated field differs.
+            index = jnp.minimum(
+                jnp.searchsorted(self.wavelengths_nm, wavelength_nm),
+                self.wavelengths_nm.size - 1,
             )
+            selected = self.wavelengths_nm[index]
+            at_node = wavelength_nm == selected
+            if response.wavelength_nodes_nm is not None:
+                at_node &= jnp.array_equal(
+                    self.wavelengths_nm, response.wavelength_nodes_nm
+                )
+            sampled["sampled_wavelength_nm"] = jnp.where(at_node, selected, jnp.nan)
+            e = jnp.where(
+                at_node, response.e_nom[index], e.astype(response.e_nom.dtype)
+            )
+            g = jnp.where(at_node, response.G[index], g.astype(response.G.dtype))
+            energy = jnp.where(at_node, energies[index], energy.astype(energies.dtype))
         return AnalyticSpeckleField(
             response=replace(
                 response,
@@ -967,6 +1013,9 @@ class SpeckleProcess(eqx.Module):
         )
         self.epoch = epoch
         self.epoch_d = float(epoch_d)
+        if wavelengths_nm is not None:
+            wavelengths_nm = jnp.asarray(wavelengths_nm)
+        _check_wavelength_layout(response, wavelengths_nm)
         self.wavelengths_nm = (
             None if wavelengths_nm is None else jnp.asarray(wavelengths_nm, dtype=dtype)
         )
@@ -990,7 +1039,6 @@ class SpeckleProcess(eqx.Module):
                     f"{name} has shape {value.shape}; expected {m} to match "
                     "G's mode axis"
                 )
-        _check_wavelength_layout(self.response, self.wavelengths_nm)
 
     @classmethod
     def from_decorrelation(

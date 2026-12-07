@@ -1,7 +1,7 @@
 """Analytic error certificates for single-plane optical commands."""
 
-from decimal import ROUND_CEILING, Decimal, localcontext
-from math import inf, isfinite
+from decimal import MAX_EMAX, MIN_EMIN, ROUND_CEILING, Context, Decimal, localcontext
+from math import inf, isfinite, prod
 
 import equinox as eqx
 import jax
@@ -15,7 +15,7 @@ from hwoutils.provenance import (
     stamp_tree,
     stamp_words,
 )
-from optixstuff import LinearRemainder
+from optixstuff import OUT_OF_LINEAR_RANGE, LinearRemainder
 from optixstuff.linear_remainder import _l2_norm
 
 from physicaloptix.core.stage import (
@@ -27,7 +27,47 @@ from physicaloptix.elements import DispersiveScreen, ModeBasis, PhaseScreen
 from physicaloptix.path import OpticalPath
 
 
-class _AffineCommandRemainder(LinearRemainder):
+def _proposal_status(record, eps, tolerance):
+    """Check a displacement against a finite bound in floating command arithmetic."""
+    eps = jnp.asarray(eps)
+    if record is None or not jnp.issubdtype(eps.dtype, jnp.floating):
+        return jnp.full(eps.shape[:-1], OUT_OF_LINEAR_RANGE, jnp.int32)
+    bound = record.bound(eps)
+    accepted = jnp.isfinite(bound) & (record.exact | (bound <= tolerance))
+    return jnp.where(accepted, jnp.int32(0), jnp.int32(OUT_OF_LINEAR_RANGE))
+
+
+class _CommandRemainder(LinearRemainder):
+    """Optical field bound for a real floating-point command displacement."""
+
+    def bound(self, eps):
+        """Bound each proposal with the command dtype used by the exact map.
+
+        Args:
+            eps: Displacements with a trailing mode axis.
+
+        Returns:
+            Relative field-error bounds, or infinity for unsupported arithmetic.
+        """
+        eps = jnp.asarray(eps)
+        if not jnp.issubdtype(eps.dtype, jnp.floating):
+            return jnp.full(eps.shape[:-1], inf, self.scale.dtype)
+        return super().bound(eps)
+
+    def status(self, eps, tolerance):
+        """Check a proposal using the same validity rule as the optical model.
+
+        Args:
+            eps: Displacements with a trailing mode axis.
+            tolerance: Maximum allowed relative field error.
+
+        Returns:
+            An int32 validity word per proposal.
+        """
+        return _proposal_status(self, eps, tolerance)
+
+
+class _AffineCommandRemainder(_CommandRemainder):
     """Exact affine propagation can be established without an operator norm.
 
     Attributes:
@@ -103,15 +143,20 @@ def _path_gain(path, spectrum=None, *, dtype=None, extra_gains=()):
     limits = jnp.finfo(dtype)
     low = Decimal.from_float(float(limits.tiny))
     high = Decimal.from_float(float(limits.max))
-    with localcontext() as ctx:
-        ctx.rounding = ROUND_CEILING
+    context = Context(
+        prec=80, rounding=ROUND_CEILING, Emin=MIN_EMIN, Emax=MAX_EMAX, traps=[]
+    )
+    with localcontext(context) as ctx:
         # ln and exp themselves round to nearest. Advance each result once
         # before the directed sum or conversion so cancellation stays safe.
         if len(gains) > 1:
             log_gain = sum(g.ln().next_plus() for g in gains)
-            if not low.ln() <= log_gain <= high.ln():
-                return False, inf
             upper = log_gain.exp().next_plus()
+            if not low <= upper <= high:
+                # The upward log estimate can cross a representable endpoint.
+                # A product has at most the sum of its factors' digit counts.
+                ctx.prec = sum(len(g.as_tuple().digits) for g in gains)
+                upper = prod(gains)
         else:
             upper = gains[0] if gains else Decimal(1)
         if not low <= upper <= high:
@@ -183,7 +228,7 @@ def _record(
     peak = jnp.max(jnp.abs(field.data), axis=(-2, -1))
     valid_reference = bool(jnp.all((peak > 0) & jnp.isfinite(peak)))
     empty = jnp.empty((0, 0), dtype=field.data.real.dtype)
-    record_type = _AffineCommandRemainder if law == "affine" else LinearRemainder
+    record_type = _AffineCommandRemainder if law == "affine" else _CommandRemainder
     return record_type(
         command_law=law,
         bounded=bounded and valid_reference,
@@ -201,10 +246,16 @@ def _record(
     )
 
 
+def _floating_basis(basis):
+    return type(basis) is ModeBasis and all(
+        jnp.issubdtype(array.dtype, jnp.floating) for array in (basis.B, basis.coeffs)
+    )
+
+
 def _input_record(path, field, basis, plan):
     mono = plan.wavelengths_nm is None
     law = "affine" if mono and basis.kind == "amplitude" else "exponential"
-    known_basis = type(basis) is ModeBasis
+    known_basis = _floating_basis(basis)
     bounded, gain = (
         _path_gain(path, field.spectrum, dtype=field.data.real.dtype)
         if known_basis
@@ -228,7 +279,7 @@ def _input_record(path, field, basis, plan):
 def _stage_factors(element, field):
     if type(element) not in (PhaseScreen, DispersiveScreen):
         return None
-    if type(element.basis) is not ModeBasis:
+    if not _floating_basis(element.basis):
         return None
     wavelengths = (
         element.wavelength_nm if field.spectrum is None else field.spectrum.nodes_nm[0]

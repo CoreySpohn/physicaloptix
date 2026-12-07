@@ -21,6 +21,7 @@ from physicaloptix.field_factor import FieldFactor
 from physicaloptix.linearize import linearize
 from physicaloptix.multichannel import linearize_shared
 from physicaloptix.path import OpticalPath, Stage
+from physicaloptix.speckle import AnalyticSpeckleField, SpeckleProcess
 from physicaloptix.system import BeamSplitter, Branch, OpticalSystem
 
 
@@ -235,6 +236,12 @@ def test_frozen_piston_status(case):
             frozen.realize(wavelength_nm=600.0, elapsed_s=1.0).status
             == OUT_OF_LINEAR_RANGE
         )
+        # Relabeling the same tangent would interpolate the 400 nm node
+        # halfway between the two rows, where its phase slope is too small.
+        with pytest.raises(ValueError, match="nodes"):
+            SpeckleProcess(
+                process.response, 1, 1, epoch=EPOCH, wavelengths_nm=nodes - 200
+            )
     elif case == "peak":
         contrast = frozen.peak_contrast(
             telescope_peak=1, wavelength_nm=500, elapsed_s=1
@@ -253,3 +260,69 @@ def test_frozen_piston_status(case):
             image.data.sum(axis=(-2, -1)), [0.0, np.pi**2], rtol=1e-6
         )
         np.testing.assert_array_equal(image.status, [0, OUT_OF_LINEAR_RANGE])
+
+
+@pytest.mark.float64_only(reason="the midpoint lies between adjacent float32 values")
+def test_interpolated_slice_keeps_query_precision():
+    """Fails if a midpoint amplitude of two is certified at the unit-amplitude node."""
+    grid = PixelGrid.focal(2, 1.0, TEST_FRAME)
+    nodes = jnp.array([400, 400 + 2**-15], dtype=jnp.float32)
+    rule = Quadrature((Band(400, 401),), nodes[None], jnp.ones_like(nodes[None]))
+    amplitudes = jnp.array([1, 3], dtype=jnp.complex64)[:, None, None]
+    field = Field(
+        jnp.broadcast_to(amplitudes, (2, *grid.shape)), grid, PlaneKind.FOCAL, rule
+    )
+    basis = ModeBasis(
+        jnp.ones((1, *grid.shape), jnp.float32), jnp.zeros(1, jnp.float32)
+    )
+    process = linearize(
+        OpticalPath(()), field, basis, wavelengths_nm=nodes
+    ).to_speckle_process(
+        per_mode_rms=0.001,
+        knee_hz=1,
+        n_freq=2,
+        tolerance=1e-8,
+        coherent=True,
+        epoch=EPOCH,
+    )
+    frozen = process.draw(jax.random.key(0))
+    midpoint = jnp.asarray(400 + 2**-16, dtype=jnp.float64)
+    sampled = frozen.at_wavelength(midpoint)
+    np.testing.assert_array_equal(sampled.response.e_nom, 2)
+    assert sampled.realize(wavelength_nm=nodes[0]).status == OUT_OF_LINEAR_RANGE
+
+
+@pytest.mark.float32_only(reason="the intermediate intensities overflow float32")
+@pytest.mark.parametrize("average", [False, True])
+def test_affine_image_overflow_status(average):
+    """Fails if an overflowing snapshot or sum of finite snapshots is certified."""
+    grid = PixelGrid.focal(2, 1.0, TEST_FRAME)
+    amplitude = 1 if average else 2.0**60
+    command = 3.0 * 2**62 if average else 16.0
+    field = Field(jnp.full(grid.shape, amplitude, jnp.complex64), grid, PlaneKind.FOCAL)
+    basis = ModeBasis(jnp.ones((1, *grid.shape)), jnp.zeros(1), "amplitude")
+    model = linearize(OpticalPath(()), field, basis, wavelength_nm=500)
+    process = model.to_speckle_process(per_mode_rms=1, knee_hz=1, epoch=EPOCH)
+    frozen = AnalyticSpeckleField(
+        response=process.response,
+        amplitudes=jnp.array([[command]]),
+        frequencies_hz=jnp.zeros(1),
+        phases=jnp.zeros((1, 1)),
+        epoch=EPOCH,
+    )
+    # A uniform affine field deposits the same excess in all four pixels.
+    expected = (2 * command + command**2) / 4
+    snapshot = frozen.realize(wavelength_nm=500)
+    if average:
+        np.testing.assert_array_max_ulp(
+            snapshot.data, jnp.full(grid.shape, expected), 2
+        )
+        assert snapshot.status == 0
+        image = frozen.realize_average(wavelength_nm=500, exposure_s=1, n_sub=8)
+    else:
+        image = snapshot
+    if jnp.all(jnp.isfinite(image.data)):
+        np.testing.assert_array_max_ulp(image.data, jnp.full(grid.shape, expected), 2)
+        assert image.status == 0
+    else:
+        assert image.status & OUT_OF_LINEAR_RANGE
