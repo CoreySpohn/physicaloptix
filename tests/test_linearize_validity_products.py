@@ -9,14 +9,14 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from conftest import EPOCH
+from conftest import EPOCH, TEST_FRAME
 from hwoutils.testing import ulps
 from optixstuff import OUT_OF_LINEAR_RANGE
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 
-from physicaloptix.core import PlaneKind
-from physicaloptix.elements import PhaseScreen
+from physicaloptix.core import Field, PlaneKind
+from physicaloptix.elements import ModeBasis, PhaseScreen
 from physicaloptix.field_factor import FieldFactor
 from physicaloptix.linearize import linearize
 from physicaloptix.multichannel import linearize_shared
@@ -37,7 +37,7 @@ def test_realization_wavelength_status(
         nodes = jnp.array([500.0])
         model = linearize(small_path, mono_field, opd_basis, wavelength_nm=500.0)
     process = model.to_speckle_process(
-        per_mode_rms=1.0, knee_hz=1.0, n_freq=2, epoch=EPOCH
+        per_mode_rms=0.01, knee_hz=1.0, n_freq=2, tolerance=0.01, epoch=EPOCH
     )
     assert process.remainder is model.remainder
     frozen = process.draw(jax.random.key(13))
@@ -67,7 +67,7 @@ def test_realization_wavelength_status(
         assert sampled.realize(wavelength_nm=nodes[0]).status == OUT_OF_LINEAR_RANGE
         quadrature = Quadrature.build((Band(490.0, 510.0), Band(540.0, 560.0)), order=2)
         np.testing.assert_array_equal(
-            frozen.broadened(quadrature=quadrature).status, [0, OUT_OF_LINEAR_RANGE]
+            frozen.broadened(quadrature=quadrature).status, [OUT_OF_LINEAR_RANGE] * 2
         )
 
 
@@ -176,3 +176,66 @@ def test_nonlinear_branch_differentiates_at_nominal(mono_field, opd_basis):
     np.testing.assert_allclose(
         channel.g_shared, expected, atol=ulps(6, abs(expected).max()), rtol=0
     )
+
+
+@pytest.mark.parametrize("case", ["piston", "average", "interpolated", "peak"])
+def test_frozen_piston_status(case):
+    grid = PixelGrid.focal(2, 1.0, TEST_FRAME)
+    path = OpticalPath(())
+    basis = ModeBasis(jnp.ones((1, *grid.shape)), jnp.zeros(1))
+    if case == "interpolated":
+        nodes = jnp.array([400.0, 800.0])
+        rule = Quadrature((Band(400, 800),), nodes[None], jnp.ones((1, 2)))
+        field = Field(jnp.ones((2, *grid.shape)), grid, PlaneKind.FOCAL, rule)
+        model = linearize(path, field, basis, wavelengths_nm=nodes)
+    else:
+        field = Field(jnp.ones(grid.shape), grid, PlaneKind.FOCAL)
+        model = linearize(path, field, basis, wavelength_nm=500)
+    process = model.to_speckle_process(
+        per_mode_rms=1, knee_hz=1, n_freq=2, coherent=True, tolerance=0.01, epoch=EPOCH
+    )
+    frozen = process.draw(jax.random.key(0))
+    amplitude = 0.001 if case == "interpolated" else 250.0
+    # Opposite lines cancel at t=0 and add to amplitude at t=1.
+    frozen = replace(
+        frozen,
+        amplitudes=jnp.array([[amplitude, -amplitude]]) / 2,
+        frequencies_hz=jnp.array([0.0, 0.5]),
+        phases=jnp.zeros((1, 2)),
+    )
+    if case == "interpolated":
+        sampled = frozen.at_wavelength(600.0)
+        prediction = sampled.response.e_nom + amplitude * sampled.response.G[0]
+        error = abs(np.exp(2j * np.pi * amplitude / 600) - complex(prediction[0, 0]))
+        assert 1.30e-6 < error < 1.32e-6
+        assert error > model.remainder.bound(jnp.array([amplitude]))
+        assert sampled.response.wavelength_status(600.0) == OUT_OF_LINEAR_RANGE
+        images = frozen.realize(
+            wavelength_nm=jnp.array([400.0, 600.0, 800.0]),
+            elapsed_s=jnp.array([0.0, 1.0]),
+        )
+        np.testing.assert_array_equal(
+            images.status, [[0, 0], [OUT_OF_LINEAR_RANGE] * 2, [0, 0]]
+        )
+        assert (
+            frozen.realize(wavelength_nm=600.0, elapsed_s=1.0).status
+            == OUT_OF_LINEAR_RANGE
+        )
+    elif case == "peak":
+        contrast = frozen.peak_contrast(
+            telescope_peak=1, wavelength_nm=500, elapsed_s=1
+        )
+        assert jnp.all(jnp.isnan(contrast))
+    elif case == "average":
+        average = frozen.realize_average(
+            wavelength_nm=500.0, start_elapsed_s=-0.5, exposure_s=2.0, n_sub=2
+        )
+        assert average.data.sum() == pytest.approx(np.pi**2 / 2)
+        assert average.status == OUT_OF_LINEAR_RANGE
+    else:
+        image = frozen.realize(wavelength_nm=500.0, elapsed_s=jnp.array([0.0, 1.0]))
+        # A phase-only piston conserves exact flux. Its tangent predicts this excess.
+        np.testing.assert_allclose(
+            image.data.sum(axis=(-2, -1)), [0.0, np.pi**2], rtol=1e-6
+        )
+        np.testing.assert_array_equal(image.status, [0, OUT_OF_LINEAR_RANGE])

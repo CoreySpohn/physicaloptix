@@ -23,6 +23,7 @@ from physicaloptix import (
     OpticalPath,
     PhaseScreen,
     PlaneKind,
+    SampledOptic,
     Stage,
     linearity_residual,
     linearize,
@@ -239,10 +240,15 @@ def test_probe_validation(optics):
     lin = linearize(path, field, basis, wavelength_nm=2 * np.pi)
     with pytest.raises(ValueError, match="weight"):
         measure_remainder(lin, path, field, basis, weight=jnp.zeros((2, 2)))
+    with pytest.raises(ValueError, match=r"shape|broadcast"):
+        measure_remainder(
+            lin, path, field, basis, weight=jnp.ones((4, 2, 2)), n_probes=1
+        )
     with pytest.raises(ValueError, match="floor"):
         measure_remainder(lin, path, field, basis, radii=[1e-20])
     zero = eqx.tree_at(lambda f: f.data, field, jnp.zeros_like(field.data))
     lin = linearize(path, zero, basis, wavelength_nm=2 * np.pi)
+    assert lin.field(jnp.ones(1), tolerance=1)[1] == OUT_OF_LINEAR_RANGE
     with pytest.raises(ValueError, match=r"norm|reference"):
         measure_remainder(lin, path, zero, basis)
     probed = linearize(
@@ -261,6 +267,19 @@ def test_stale_basis_in_mapped_proposal(optics):
     stale = eqx.tree_at(lambda b: b.B, basis, jnp.zeros_like(basis.B))
     with pytest.raises(StampMismatchError, match="center"):
         jax.jit(lambda eps: remainder_bound(lin, path, field, stale, eps))(jnp.ones(1))
+
+    step = jnp.array([0.1])
+    dynamic = jax.jit(lambda b: remainder_bound(lin, path, field, b, step))(stale)
+    phase = 2 * np.pi * 0.1 / 500
+    true_error = abs(np.expm1(1j * phase) - 1j * phase) / np.sqrt(2)
+    assert dynamic >= true_error
+    # An older record may carry unknown center words.
+    unknown = replace(
+        lin,
+        remainder=replace(lin.remainder, center=jnp.zeros_like(lin.remainder.center)),
+    )
+    with pytest.warns(UserWarning, match="center"):
+        assert jnp.isinf(remainder_bound(unknown, path, field, stale, step))
 
 
 def test_affine_path_without_norm_bound(optics):
@@ -294,3 +313,69 @@ def test_path_override_needs_its_own_declaration(optics):
     assert not lin.remainder.exact
     np.testing.assert_array_equal(lin.G, 2 * basis.B)
     assert lin.field(jnp.ones(1), tolerance=1)[1] == OUT_OF_LINEAR_RANGE
+
+
+@pytest.mark.parametrize("transform", ["grad", "jacfwd", "vmap"])
+def test_transformed_stop_transmission(optics, transform):
+    _, field, basis = optics
+
+    def slope(transmission):
+        stop = SampledOptic(
+            jnp.full(field.grid.shape, transmission), field.grid, field.plane
+        )
+        path = OpticalPath((Stage("stop", stop),))
+        model = linearize(path, field, basis, wavelength_nm=2 * np.pi)
+        return model.G[0, 0, 0].imag, model.field(jnp.ones(1), tolerance=0)[1]
+
+    # The unit piston at this pixel has tangent i times the transmission.
+    if transform == "vmap":
+        values = jnp.array([0.25, 0.5])
+        tangents, words = jax.vmap(slope)(values)
+        np.testing.assert_allclose(tangents, values)
+        np.testing.assert_array_equal(words, [OUT_OF_LINEAR_RANGE] * 2)
+    else:
+        assert getattr(jax, transform)(lambda t: slope(t)[0])(0.5) == pytest.approx(1)
+
+
+def test_empty_command(optics):
+    path, field, _ = optics
+    basis = ModeBasis(jnp.empty((0, *field.grid.shape)), jnp.empty(0))
+    model = linearize(path, field, basis, wavelength_nm=500)
+    assert model.G.shape == (0, *field.grid.shape)
+    assert model.remainder.row_gain == 0
+    np.testing.assert_array_equal(model.e_nom, field.data)
+
+
+@pytest.mark.parametrize("case", ["list", "weight", "intercept", "tiny"])
+def test_identity_residual(optics, case):
+    path, field, _ = optics
+    amplitude = 1e-17 if case == "tiny" else 1.0
+    field = Field(
+        jnp.full(field.grid.shape, amplitude, jnp.complex64), field.grid, field.plane
+    )
+    basis = ModeBasis(
+        jnp.ones((1, *field.grid.shape), jnp.float32), jnp.zeros(1, jnp.float32)
+    )
+    model = linearize(path, field, basis, wavelength_nm=2 * np.pi)
+    step = jnp.array([0.1], jnp.float32)
+    if case == "weight":
+        with pytest.raises(ValueError):
+            linearity_residual(
+                model, path, field, basis, step, weight=jnp.ones((4, 2, 2))
+            )
+    elif case == "intercept":
+        offset = 2 * np.finfo(np.float32).eps
+        model = replace(model, e_nom=model.e_nom + offset)
+
+        def at_center(owner):
+            return linearity_residual(model, path, field, owner, 0 * step)
+
+        assert at_center(basis) == pytest.approx(offset)
+        assert jax.jit(at_center)(basis) == pytest.approx(offset)
+    else:
+        error = linearity_residual(
+            model, path, field, basis, [0.1] if case == "list" else step
+        )
+        expected = abs(np.expm1(0.1j) - 0.1j)
+        # The exact and tangent fields are subtracted in complex64.
+        assert abs(float(error) - expected) < 2 * np.finfo(np.float32).eps

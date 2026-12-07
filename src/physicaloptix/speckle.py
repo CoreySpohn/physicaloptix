@@ -15,7 +15,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.epoch import Epoch
-from hwoutils.leaves import is_concrete
+from hwoutils.leaves import as_float_leaf, is_concrete, require_range
 from hwoutils.numerics import COARSEST
 from hwoutils.precision import float_dtype, like
 from jaxtyping import Array
@@ -31,13 +31,27 @@ class FocalResponse(BaseFocalResponse):
     """Focal amplitudes derived from a physical optical linearization.
 
     Attributes:
-        remainder: Error bound in physical command coordinates, if available.
-        sampled_wavelength_nm: Wavelength selected from a tabulated response,
-            or None for the original response.
+        remainder (LinearRemainder | None): Error bound in physical command
+            coordinates, if available.
+        sampled_wavelength_nm (Array | None): Wavelength selected from a
+            tabulated response, or None for the original response.
+        tolerance (Array): Maximum allowed normalized field remainder per
+            displacement.
+        wavelength_nodes_nm (Array | None): Original tabulated wavelengths
+            covered by the record.
     """
 
     remainder: LinearRemainder | None = eqx.field(kw_only=True, default=None)
     sampled_wavelength_nm: Array | None = eqx.field(kw_only=True, default=None)
+
+    tolerance: Array = eqx.field(kw_only=True, default=0.0, converter=as_float_leaf)
+    wavelength_nodes_nm: Array | None = eqx.field(kw_only=True, default=None)
+
+    def __check_init__(self):
+        """Require a scalar relative field tolerance."""
+        if self.tolerance.ndim:
+            raise ValueError("tolerance must be scalar")
+        require_range("tolerance", self.tolerance, 0)
 
     def wavelength_status(self, wavelength_nm) -> Array:
         """Check the wavelength range on which the response was linearized.
@@ -47,13 +61,17 @@ class FocalResponse(BaseFocalResponse):
 
         Returns:
             Int32 status per wavelength. A missing record or a wavelength
-            outside the covered interval sets the linear-range bit.
+            outside the evaluated nodes sets the linear-range bit.
         """
         wavelength = jnp.asarray(wavelength_nm)
         if self.remainder is None:
             return jnp.full(wavelength.shape, OUT_OF_LINEAR_RANGE, dtype=jnp.int32)
         low, high = self.remainder.wavelength_domain_nm
-        inside = (low <= wavelength) & (wavelength <= high)
+        if self.wavelength_nodes_nm is None:
+            inside = (low == high) & (wavelength == low)
+        else:
+            inside = jnp.any(wavelength[..., None] == self.wavelength_nodes_nm, axis=-1)
+            inside &= (low <= wavelength) & (wavelength <= high)
         if self.wavelength_law == "opd":
             inside &= (low <= self.reference_wavelength_nm) & (
                 self.reference_wavelength_nm <= high
@@ -69,7 +87,7 @@ class SpeckleImage(Image):
     """Realized flux fraction with a linear-range word per wavelength or band.
 
     Attributes:
-        status: Int32 wavelength-domain status, with the wavelength shape.
+        status: Int32 validity words with the leading wavelength and time axes.
     """
 
     status: Array = dataclass_field(kw_only=True)
@@ -309,6 +327,18 @@ class AnalyticSpeckleField(LinearSpeckleField):
         phase = 2.0 * jnp.pi * self.frequencies_hz * t[..., None, None] + self.phases
         return jnp.sum(self.amplitudes * jnp.cos(phase), axis=-1)
 
+    def _command_status(self, elapsed_s):
+        eps = self.coefficients(elapsed_s=elapsed_s)
+        record = self.response.remainder
+        if record is None:
+            return jnp.full(eps.shape[:-1], OUT_OF_LINEAR_RANGE, dtype=jnp.int32)
+        tolerance = self.response.tolerance
+        valid = jnp.all(jnp.isfinite(eps) & (eps.imag == 0), axis=-1)
+        valid &= jnp.isfinite(tolerance) & (tolerance >= 0)
+        return jnp.where(
+            valid, record.status(eps, tolerance), jnp.int32(OUT_OF_LINEAR_RANGE)
+        )
+
     def realize(self, *, wavelength_nm, elapsed_s=0.0):
         """Evaluate the excess stellar flux at the requested wavelengths.
 
@@ -318,11 +348,15 @@ class AnalyticSpeckleField(LinearSpeckleField):
 
         Returns:
             The flux fraction image. For a linearization-derived response,
-            its status contains one wavelength-domain word per wavelength.
+            its status checks each displacement and wavelength against the record.
         """
         image = super().realize(wavelength_nm=wavelength_nm, elapsed_s=elapsed_s)
         if not isinstance(self.response, FocalResponse):
             return image
+        dtype = self._working_dtype(wavelength_nm, elapsed_s)
+        command = self._command_status(jnp.asarray(elapsed_s, dtype=dtype))
+        domain = self.response.wavelength_status(wavelength_nm)
+        status = domain.reshape(domain.shape + (1,) * command.ndim) | command
         return SpeckleImage(
             image.data,
             image.grid,
@@ -330,7 +364,43 @@ class AnalyticSpeckleField(LinearSpeckleField):
             image.measure,
             image.quantity,
             image.reconstruction,
-            status=self.response.wavelength_status(wavelength_nm),
+            status=status,
+        )
+
+    def realize_average(
+        self, *, wavelength_nm, exposure_s, start_elapsed_s=0.0, n_sub=8
+    ):
+        """Average midpoint intensities and OR the validity words from every sample.
+
+        Args:
+            wavelength_nm: Wavelengths in nm.
+            exposure_s: Exposure duration in seconds.
+            start_elapsed_s: Seconds from the clock origin to the exposure start.
+            n_sub: Number of midpoint samples.
+
+        Returns:
+            The averaged image with the status words of every sample combined.
+        """
+        image = super().realize_average(
+            wavelength_nm=wavelength_nm,
+            exposure_s=exposure_s,
+            start_elapsed_s=start_elapsed_s,
+            n_sub=n_sub,
+        )
+        if not isinstance(image, SpeckleImage) or n_sub == 1:
+            return image
+        # The shared integrator retains the first midpoint's metadata. Only
+        # later command words can change: the wavelength grid is fixed.
+        dtype = self._working_dtype(wavelength_nm, exposure_s, start_elapsed_s)
+        start = jnp.asarray(start_elapsed_s, dtype=dtype)
+        step = jnp.asarray(exposure_s, dtype=dtype) / int(n_sub)
+
+        def combine(index, status):
+            t = start + (jnp.asarray(index, dtype=dtype) + 0.5) * step
+            return status | self._command_status(t)
+
+        return replace(
+            image, status=jax.lax.fori_loop(1, int(n_sub), combine, image.status)
         )
 
     def broadened(self, *, quadrature, elapsed_s=0.0):
@@ -359,12 +429,13 @@ class AnalyticSpeckleField(LinearSpeckleField):
                 the same grid, as returned by telescope_peak.
             wavelength_nm: Wavelength in nanometers.
             elapsed_s: Seconds since the field's clock origin.
-            return_status: Include a wavelength-domain word per wavelength.
+            return_status: Include the range word for each wavelength and time.
 
         Returns:
             Delta map referenced to the telescope peak (dimensionless contrast), on the
             grid of the response. With return_status, the pair of the map
-            and its status. A response without a record is unverified.
+            and its status. Without the word, rejected samples from a
+            linearization-derived response return NaN.
         """
         delta = self.realize(wavelength_nm=wavelength_nm, elapsed_s=elapsed_s)
         contrast = (
@@ -378,6 +449,8 @@ class AnalyticSpeckleField(LinearSpeckleField):
             return contrast, jnp.full(
                 jnp.shape(wavelength_nm), OUT_OF_LINEAR_RANGE, dtype=jnp.int32
             )
+        if isinstance(delta, SpeckleImage):
+            return jnp.where(delta.status[..., None, None] == 0, contrast, jnp.nan)
         return contrast
 
 
@@ -506,7 +579,11 @@ class ChromaticAnalyticSpeckleField(AnalyticSpeckleField):
             else tuple(f"wavelength_{i}" for i in range(wavelengths.ndim))
         )
         status = (
-            {"status": images.status.reshape(wavelengths.shape)}
+            {
+                "status": images.status.reshape(
+                    (*wavelengths.shape, *images.status.shape[1:])
+                )
+            }
             if isinstance(images, SpeckleImage)
             else {}
         )
@@ -527,7 +604,7 @@ class ChromaticAnalyticSpeckleField(AnalyticSpeckleField):
                 the same grid.
             wavelength_nm: Scalar wavelength in nanometers.
             elapsed_s: Seconds since the field's clock origin.
-            return_status: Include the wavelength-domain status word.
+            return_status: Include the wavelength and displacement status word.
 
         Returns:
             Delta map referenced to the telescope peak (dimensionless contrast), on the

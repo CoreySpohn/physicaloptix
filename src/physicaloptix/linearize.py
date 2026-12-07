@@ -60,6 +60,7 @@ from optixstuff import OUT_OF_LINEAR_RANGE, LinearRemainder
 from optixstuff import measure_remainder as measure_directions
 from optixstuff import remainder_bound as bound_proposal
 from optixstuff.grids import PixelGrid
+from optixstuff.linear_remainder import _l2_norm
 
 from physicaloptix._remainder import (
     _center,
@@ -270,6 +271,7 @@ class Linearization(eqx.Module):
         knee_hz=None,
         decorr_hours=None,
         total_rms=None,
+        tolerance=0.0,
         **kwargs,
     ):
         """Package (E_nom, G) as a ``SpeckleProcess``.
@@ -291,6 +293,8 @@ class Linearization(eqx.Module):
             knee_hz: Temporal PSD knee frequency (with ``per_mode_rms``).
             decorr_hours: Decorrelation time (with ``total_rms``).
             total_rms: Total WFE budget, split evenly over modes.
+            tolerance: Maximum normalized field remainder for each realized
+                displacement. The default requires a zero bound.
             **kwargs: Forwarded to ``SpeckleProcess``.
 
         Returns:
@@ -329,6 +333,10 @@ class Linearization(eqx.Module):
             reference_wavelength_nm,
             wavelength_law=law,
             remainder=self.remainder,
+            wavelength_nodes_nm=self.wavelengths_nm,
+            tolerance=jnp.asarray(
+                tolerance, dtype=jnp.result_type(self.G.real, tolerance)
+            ),
         )
         if change_reference and self.remainder is not None:
             # A density amplitude becomes a normalized pixel amplitude through
@@ -695,7 +703,8 @@ def linearize(
             ``basis`` at the input plane. Mutually exclusive with ``basis``;
             ``method="analytic"`` and ``"auto"`` resolve to ``"jvp"`` here.
         remainder: "bound" builds a propagation-free error record, "bound+probe"
-            adds direction measurements, and None omits the record.
+            adds direction measurements, and None omits the record. Traced
+            owners omit the default record and require an exact check.
 
     Returns:
         A ``Linearization``.
@@ -726,7 +735,13 @@ def linearize(
         e_nom_field, _ = path.propagate(field)
         g, kind = _METHODS[plan.method](path, field, basis, plan)
     result = _assemble(plan, field, e_nom_field, g, kind, basis=basis)
+    # Stamp and certify concrete owners only. A missing record rejects
+    # finite-displacement use while leaving the optical map differentiable.
     if remainder is None:
+        return result
+    if not is_concrete(path, field, basis, result):
+        if remainder == "bound+probe":
+            raise ValueError("probe measurements require concrete owners")
         return result
     if plan.stage is None:
         record = _input_record(path, field, basis, plan)
@@ -972,7 +987,7 @@ def _exact_map(linearization, path, field, basis):
 
 def _reference_norm(linearization, field):
     """Input energy norm in units of a sample on the output grid."""
-    return jnp.linalg.norm(field.data) * jnp.sqrt(
+    return _l2_norm(field.data) * jnp.sqrt(
         field.grid.pixel_area / linearization.grid.pixel_area
     )
 
@@ -999,19 +1014,27 @@ def linearity_residual(linearization, path, field, basis, eps, *, weight=None):
         ValueError: An owner differs or the reference has zero energy.
         hwoutils.provenance.StampMismatchError: The input basis digest differs.
     """
-    nominal = linearization.e_nom
+    eps = jnp.asarray(eps)
+    at_center = False
     if is_concrete(linearization, path, field, basis):
         with jax.ensure_compile_time_eval():
             labels, nominal = _checked_nominal(linearization, path, field, basis)
+            at_center = is_concrete(eps) and bool(jnp.all(eps == 0))
         warn_unverified(labels, what="linearization", stacklevel=3)
-    exact = _exact_map(linearization, path, field, basis)
-    difference = exact(eps) - (nominal + linearization._increment(eps))
+    if at_center:
+        exact = nominal
+    else:
+        exact = _exact_map(linearization, path, field, basis)(eps)
+    difference = exact - linearization._prediction(eps)
     if weight is not None:
         require_range("weight", weight, 0, 1)
-        difference = jnp.sqrt(weight) * difference
+        difference = (
+            jnp.sqrt(jnp.broadcast_to(jnp.asarray(weight), difference.shape))
+            * difference
+        )
     norm = _reference_norm(linearization, field)
     require_range("reference norm", norm, 0, open_low=True)
-    return jnp.linalg.norm(difference) / norm
+    return _l2_norm(difference) / norm
 
 
 def remainder_bound(linearization, path, field, basis, eps):
@@ -1026,15 +1049,19 @@ def remainder_bound(linearization, path, field, basis, eps):
 
     Returns:
         Upper bound in units of the fixed incident energy norm, zero for an
-        exact response and infinity for an unverified response.
+        exact response and infinity for an unverified response. Compiled
+        proposals can close over concrete owners. Dynamic owners return infinity.
     """
     record = linearization.remainder
     if record is None or (not record.bounded and not record.exact):
         return jnp.asarray(jnp.inf, field.data.real.dtype)
-    if is_concrete(linearization, path, field, basis):
-        with jax.ensure_compile_time_eval():
-            labels = _check_center(linearization, path, field, basis)
-        warn_unverified(labels, what="linearization", stacklevel=3)
+    if not is_concrete(linearization, path, field, basis):
+        return jnp.asarray(jnp.inf, field.data.real.dtype)
+    with jax.ensure_compile_time_eval():
+        labels = _check_center(linearization, path, field, basis)
+    warn_unverified(labels, what="linearization", stacklevel=3)
+    if labels:
+        return jnp.asarray(jnp.inf, field.data.real.dtype)
     if record.exact:
         return jnp.zeros((), field.data.real.dtype)
     modes, factors = _command_basis(linearization, path, field, basis)
@@ -1120,6 +1147,8 @@ def measure_remainder(
     if radii.ndim != 1 or not radii.size:
         raise ValueError("radii must be a nonempty vector")
     require_range("tolerance", tolerance, 0)
+    if weight is not None:
+        weight = jnp.broadcast_to(jnp.asarray(weight), linearization.e_nom.shape)
     return measure_directions(
         _exact_map(linearization, path, field, basis),
         linearization._prediction,

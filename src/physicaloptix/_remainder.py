@@ -1,9 +1,11 @@
 """Analytic error certificates for single-plane optical commands."""
 
+from decimal import ROUND_CEILING, Decimal, localcontext
+from math import inf, isfinite
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import numpy as np
 from hwoutils.constants import two_pi
 from hwoutils.provenance import (
     UNKNOWN,
@@ -14,6 +16,7 @@ from hwoutils.provenance import (
     stamp_words,
 )
 from optixstuff import LinearRemainder
+from optixstuff.linear_remainder import _l2_norm
 
 from physicaloptix.core.stage import is_field_linear, stage_norm_bound
 from physicaloptix.elements import DispersiveScreen, PhaseScreen
@@ -68,17 +71,45 @@ def _field_linear(path):
     return is_field_linear(path)
 
 
-def _path_gain(path, spectrum=None):
+def _path_gain(path, spectrum=None, *, dtype=None, extra_gains=()):
+    """Sum log gains on the host and round the upper bound into the record."""
     if not _field_linear(path):
-        return False, np.inf
-    gain = 1.0
+        return False, inf
     operators = (s.op for s in path.stages) if type(path) is OpticalPath else (path,)
-    for op in operators:
-        bound = stage_norm_bound(op, spectrum)
-        if bound is None or np.ndim(bound) or not 0 <= float(bound) < np.inf:
-            return False, np.inf
-        gain = gain * bound
-    return bool(np.isfinite(gain)), gain
+    bounds = [stage_norm_bound(op, spectrum) for op in operators]
+    gains = []
+    for bound in (*bounds, *extra_gains):
+        if bound is None or jnp.ndim(bound):
+            return False, inf
+        value = float(bound)
+        if not isfinite(value) or value < 0:
+            return False, inf
+        if value != 1:
+            gains.append(Decimal.from_float(value))
+
+    dtype = jnp.asarray(1.0).dtype if dtype is None else dtype
+    if 0 in gains:
+        return True, jnp.zeros((), dtype)
+    limits = jnp.finfo(dtype)
+    low = Decimal.from_float(float(limits.tiny))
+    high = Decimal.from_float(float(limits.max))
+    with localcontext() as ctx:
+        ctx.rounding = ROUND_CEILING
+        # ln and exp themselves round to nearest. Advance each result once
+        # before the directed sum or conversion so cancellation stays safe.
+        if len(gains) > 1:
+            log_gain = sum(g.ln().next_plus() for g in gains)
+            if not low.ln() <= log_gain <= high.ln():
+                return False, inf
+            upper = log_gain.exp().next_plus()
+        else:
+            upper = gains[0] if gains else Decimal(1)
+        if not low <= upper <= high:
+            return False, inf
+        gain = jnp.asarray(float(upper), dtype)
+        if Decimal.from_float(float(gain)) < upper:
+            gain = jnp.nextafter(gain, jnp.asarray(inf, dtype))
+    return bool(jnp.isfinite(gain)), gain
 
 
 def _center(path, field, command):
@@ -107,6 +138,8 @@ def _row_gain(modes, factors, scale):
         )
 
     shape = (*factors.shape[1:], *modes.shape[1:])
+    if modes.shape[0] == 0:
+        return jnp.zeros((), scale.dtype), jnp.array(True)
     row, phase_only = jax.lax.fori_loop(
         0,
         modes.shape[0],
@@ -133,16 +166,19 @@ def _record(
     linear_path=False,
 ):
     if modes is None:
-        row, pure_phase = np.inf, False
+        row, pure_phase = inf, False
     else:
         row, pure_phase = _row_gain(modes, factors, scale)
+    # Each node can become the sole photometric reference of a product.
+    peak = jnp.max(jnp.abs(field.data), axis=(-2, -1))
+    valid_reference = bool(jnp.all((peak > 0) & jnp.isfinite(peak)))
     empty = jnp.empty((0, 0), dtype=field.data.real.dtype)
     record_type = _AffineCommandRemainder if law == "affine" else LinearRemainder
     return record_type(
         command_law=law,
-        bounded=bounded,
+        bounded=bounded and valid_reference,
         pure_phase=bool(pure_phase),
-        path_gain=gain,
+        path_gain=jnp.asarray(gain, dtype=scale.dtype),
         row_gain=row,
         scale=scale,
         wavelength_domain_nm=jnp.array([jnp.min(wavelengths), jnp.max(wavelengths)]),
@@ -151,14 +187,14 @@ def _record(
         probe_errors=empty,
         suggested_radius=0.0,
         exceedance_upper=1.0,
-        **({"linear_path": linear_path} if law == "affine" else {}),
+        **({"linear_path": linear_path and valid_reference} if law == "affine" else {}),
     )
 
 
 def _input_record(path, field, basis, plan):
     mono = plan.wavelengths_nm is None
     law = "affine" if mono and basis.kind == "amplitude" else "exponential"
-    bounded, gain = _path_gain(path, field.spectrum)
+    bounded, gain = _path_gain(path, field.spectrum, dtype=field.data.real.dtype)
     wavelengths = jnp.asarray(plan.wavelength_nm) if mono else plan.wavelengths_nm
     return _record(
         law,
@@ -197,24 +233,24 @@ def _stage_factors(element, field):
 def _stage_record(path, field, response, wavelength_nm, wavelengths_nm=None):
     element = response.element
     factors = _stage_factors(element, response.field)
-    bounded, gain = _path_gain(response.downstream, response.field.spectrum)
-    element_gain = stage_norm_bound(element, response.field.spectrum)
-    if (
-        factors is None
-        or element_gain is None
-        or np.ndim(element_gain)
-        or not 0 <= float(element_gain) < np.inf
-    ):
-        bounded, gain = False, np.inf
-    elif bounded:
-        # The prefix is fixed at the expansion center. Its actual gain on
-        # this illumination converts the command-plane norm to incident units.
-        incident = jnp.sqrt(field.energy())
-        local = jnp.sqrt(response.field.energy())
-        # The same record may be used by a product selecting just one node.
-        ratio = jnp.max(jnp.where(incident > 0, local / incident, jnp.inf))
-        gain = gain * element_gain * ratio
-        bounded = bool(jnp.isfinite(gain))
+    bounded, gain = False, inf
+    if factors is not None:
+        # The fixed prefix acts on this illumination. Normalize per node
+        # because a derived response may select just one wavelength.
+        incident = _l2_norm(field.data, axis=(-2, -1))
+        local = _l2_norm(response.field.data, axis=(-2, -1))
+        ratio = jnp.where(incident > 0, local / incident, inf)
+        if not bool(jnp.any((local > 0) & (ratio == 0))):
+            bounded, gain = _path_gain(
+                response.downstream,
+                response.field.spectrum,
+                dtype=field.data.real.dtype,
+                extra_gains=(
+                    stage_norm_bound(element, response.field.spectrum),
+                    jnp.max(ratio),
+                    (response.field.grid.pixel_area / field.grid.pixel_area) ** 0.5,
+                ),
+            )
     waves = (
         jnp.asarray(getattr(element, "wavelength_nm", wavelength_nm))
         if wavelengths_nm is None
@@ -291,7 +327,7 @@ def _unverified_record(linearization, path, field, basis):
     return _record(
         law,
         False,
-        np.inf,
+        inf,
         field,
         jnp.asarray(linearization.wavelength_nm) if waves is None else waves,
         _center(path, field, command),

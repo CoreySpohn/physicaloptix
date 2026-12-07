@@ -16,7 +16,7 @@ from test_polychromatic import _masked
 
 from physicaloptix import remainder_bound
 from physicaloptix.core import Field, PlaneKind
-from physicaloptix.elements import ModeBasis, SampledOptic
+from physicaloptix.elements import ModeBasis, PhaseScreen, SampledOptic
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.transforms import FullBandFraunhofer
 
@@ -234,3 +234,46 @@ def test_twenty_mode_drift(vv_record, record_property):
     assert np.isfinite(bound) and bound > 0
     vv_record(bound, wavelength_nm=500.0, total_opd_rms_nm=0.01, n_modes=20)
     record_property("twenty_mode_bound", bound)
+
+
+@pytest.mark.parametrize(
+    "exponents,named",
+    [
+        ((-80, -80, 80, 80), False),
+        ((80, 80, -80, -80), False),
+        ((-80, 80), True),
+        ((-80, -80), False),
+    ],
+)
+def test_piston_through_extreme_gains(exponents, named):
+    grid = PixelGrid.pupil(2)
+    shape = grid.shape
+    # Keep intermediate field samples normal in both orders.
+    amplitude = 1.0 if named else 2.0 ** (-40 if exponents[0] > 0 else 40)
+    field = Field(jnp.full(shape, amplitude, jnp.complex64), grid, PlaneKind.PUPIL)
+    basis = ModeBasis(jnp.ones((1, *shape), jnp.float32), jnp.zeros(1, jnp.float32))
+    stages = [
+        Stage(
+            str(i),
+            SampledOptic(jnp.full(shape, 2.0**e, jnp.float32), grid, field.plane),
+        )
+        for i, e in enumerate(exponents)
+    ]
+    if named:
+        stages.insert(
+            1, Stage("command", PhaseScreen(basis, grid, wavelength_nm=2 * np.pi))
+        )
+    path = OpticalPath(tuple(stages))
+    args = {"perturbation_stage": "command"} if named else {"basis": basis}
+    model = path.linearize(field, wavelength_nm=2 * np.pi, **args)
+    step = jnp.array([0.1], jnp.float32)
+    gain = 2.0 ** sum(exponents)
+    if gain == 1:
+        assert model.remainder.bounded
+        assert float(model.remainder.path_gain) <= np.nextafter(
+            np.float32(1), np.float32(2)
+        )
+    assert float(model.remainder.path_gain) >= gain
+    assert model.field(step, tolerance=0)[1] != 0
+    bound = remainder_bound(model, path, field, None if named else basis, step)
+    assert float(bound) >= gain * abs(np.expm1(0.1j) - 0.1j)
