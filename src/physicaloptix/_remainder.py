@@ -16,7 +16,7 @@ from hwoutils.provenance import (
     stamp_tree,
     stamp_words,
 )
-from optixstuff import OUT_OF_LINEAR_RANGE, LinearRemainder, l2_norm
+from optixstuff import NONFINITE, OUT_OF_LINEAR_RANGE, LinearRemainder, l2_norm
 from optixstuff.grids import PixelGrid
 
 from physicaloptix.core.stage import (
@@ -55,11 +55,19 @@ class _CommandRemainder(LinearRemainder):
             tolerance: Maximum allowed relative field error.
 
         Returns:
-            Int32 range-status words for each displacement.
+            Int32 status words for each displacement: NONFINITE where a
+            coefficient is not finite, the tolerance is NaN, or a bounded law
+            has a NaN path gain; else the linear-range bit where the bound is
+            infinite or exceeds the tolerance.
         """
+        eps = jnp.asarray(eps)
         bound = self.bound(eps)
         accepted = jnp.isfinite(bound) & (self.exact | (bound <= tolerance))
-        return jnp.where(accepted, jnp.int32(0), jnp.int32(OUT_OF_LINEAR_RANGE))
+        word = jnp.where(accepted, jnp.int32(0), jnp.int32(OUT_OF_LINEAR_RANGE))
+        finite = jnp.all(jnp.isfinite(eps), axis=-1) & ~jnp.isnan(tolerance)
+        if self.bounded and not self.exact:
+            finite &= ~jnp.isnan(self.path_gain)
+        return jnp.where(finite, word, jnp.int32(NONFINITE))
 
 
 class _AffineCommandRemainder(_CommandRemainder):

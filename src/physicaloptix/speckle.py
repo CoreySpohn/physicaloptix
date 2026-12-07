@@ -19,7 +19,12 @@ from hwoutils.leaves import as_float_leaf, is_concrete, require_range
 from hwoutils.numerics import COARSEST
 from hwoutils.precision import float_dtype, like
 from jaxtyping import Array
-from optixstuff import OUT_OF_LINEAR_RANGE, LinearRemainder, LinearSpeckleField
+from optixstuff import (
+    NONFINITE,
+    OUT_OF_LINEAR_RANGE,
+    LinearRemainder,
+    LinearSpeckleField,
+)
 from optixstuff import FocalResponse as BaseFocalResponse
 from optixstuff.grids import Image, PixelGrid
 from optixstuff.spectral import trapezoid_weights
@@ -61,11 +66,15 @@ class FocalResponse(BaseFocalResponse):
 
         Returns:
             Int32 status per wavelength. A missing record or a wavelength
-            outside the evaluated nodes sets the linear-range bit.
+            outside the evaluated nodes sets the linear-range bit; a nonfinite
+            wavelength sets NONFINITE.
         """
         wavelength = as_float_leaf(jnp.asarray(wavelength_nm))
+        finite = jnp.isfinite(wavelength)
         if self.remainder is None:
-            return jnp.full(wavelength.shape, OUT_OF_LINEAR_RANGE, dtype=jnp.int32)
+            return jnp.where(
+                finite, jnp.int32(OUT_OF_LINEAR_RANGE), jnp.int32(NONFINITE)
+            )
         low, high = self.remainder.wavelength_domain_nm
         if self.wavelength_nodes_nm is None:
             inside = (low == high) & (wavelength == low)
@@ -78,7 +87,8 @@ class FocalResponse(BaseFocalResponse):
             )
         if self.sampled_wavelength_nm is not None:
             inside &= wavelength == self.sampled_wavelength_nm
-        return jnp.where(inside, jnp.int32(0), jnp.int32(OUT_OF_LINEAR_RANGE))
+        word = jnp.where(inside, jnp.int32(0), jnp.int32(OUT_OF_LINEAR_RANGE))
+        return jnp.where(finite, word, jnp.int32(NONFINITE))
 
 
 @jax.tree_util.register_pytree_node_class
@@ -294,10 +304,10 @@ def _image_status(data):
         data: Image array whose last two axes are spatial.
 
     Returns:
-        An int32 status word per image.
+        An int32 status word per image, NONFINITE where a pixel is not finite.
     """
     finite = jnp.all(jnp.isfinite(data), axis=(-2, -1))
-    return jnp.where(finite, jnp.int32(0), jnp.int32(OUT_OF_LINEAR_RANGE))
+    return jnp.where(finite, jnp.int32(0), jnp.int32(NONFINITE))
 
 
 class AnalyticSpeckleField(LinearSpeckleField):
@@ -358,11 +368,12 @@ class AnalyticSpeckleField(LinearSpeckleField):
         if record is None:
             return jnp.full(eps.shape[:-1], OUT_OF_LINEAR_RANGE, dtype=jnp.int32)
         tolerance = self.response.tolerance
-        valid = jnp.all(jnp.isfinite(eps) & (eps.imag == 0), axis=-1)
-        valid &= jnp.isfinite(tolerance) & (tolerance >= 0)
-        return jnp.where(
+        finite = jnp.all(jnp.isfinite(eps), axis=-1) & jnp.isfinite(tolerance)
+        valid = jnp.all(eps.imag == 0, axis=-1) & (tolerance >= 0)
+        word = jnp.where(
             valid, record.status(eps, tolerance), jnp.int32(OUT_OF_LINEAR_RANGE)
         )
+        return jnp.where(finite, word, jnp.int32(NONFINITE))
 
     def realize(self, *, wavelength_nm, elapsed_s=0.0):
         """Evaluate the excess stellar flux at the requested wavelengths.

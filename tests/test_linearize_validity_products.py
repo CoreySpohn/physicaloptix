@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from conftest import EPOCH, TEST_FRAME
 from hwoutils.testing import ulps
-from optixstuff import OUT_OF_LINEAR_RANGE
+from optixstuff import NONFINITE, OUT_OF_LINEAR_RANGE
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 
@@ -328,4 +328,29 @@ def test_affine_image_overflow_status(average):
         np.testing.assert_array_max_ulp(image.data, jnp.full(grid.shape, expected), 2)
         assert image.status == 0
     else:
-        assert image.status & OUT_OF_LINEAR_RANGE
+        assert image.status == NONFINITE
+
+
+def test_nonfinite_speckle_inputs_set_their_own_bit():
+    """Fails if a NaN command or wavelength sets the linear-range bit.
+
+    A staged fit relinearizes on a pure range word, so a broken input must carry
+    only NONFINITE: a NaN amplitude reaches the command check and the pixels,
+    and a NaN wavelength reaches the domain check and the pixels.
+    """
+    grid = PixelGrid.focal(2, 1.0, TEST_FRAME)
+    field = Field(jnp.ones(grid.shape), grid, PlaneKind.FOCAL)
+    basis = ModeBasis(jnp.ones((1, *grid.shape)), jnp.zeros(1), "amplitude")
+    model = linearize(OpticalPath(()), field, basis, wavelength_nm=500)
+    process = model.to_speckle_process(per_mode_rms=1, knee_hz=1, epoch=EPOCH)
+    frozen = AnalyticSpeckleField(
+        response=process.response,
+        amplitudes=jnp.nan * jnp.ones((1, 1)),
+        frequencies_hz=jnp.zeros(1),
+        phases=jnp.zeros((1, 1)),
+        epoch=EPOCH,
+    )
+    assert frozen.realize(wavelength_nm=500).status == NONFINITE
+    finite = replace(frozen, amplitudes=jnp.ones((1, 1)))
+    assert finite.realize(wavelength_nm=500).status == 0
+    assert finite.response.wavelength_status(jnp.nan) == NONFINITE

@@ -14,7 +14,7 @@ from conftest import EPOCH, TEST_FRAME
 from hwoutils.constants import two_pi
 from hwoutils.provenance import StampMismatchError
 from hwoutils.testing import ulps
-from optixstuff import OUT_OF_LINEAR_RANGE
+from optixstuff import NONFINITE, OUT_OF_LINEAR_RANGE
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 from scipy.stats import beta
@@ -172,8 +172,9 @@ def test_field_lanes_and_checked_error(optics):
     np.testing.assert_array_equal(direct, predicted[0])
     assert word == words[0]
     assert jnp.all(jnp.isfinite(predicted))
+    # A nonfinite command is broken, not out of range: no rebuild recovers it.
     np.testing.assert_array_equal(
-        words, [0, OUT_OF_LINEAR_RANGE, 0, OUT_OF_LINEAR_RANGE, OUT_OF_LINEAR_RANGE]
+        words, [0, OUT_OF_LINEAR_RANGE, 0, NONFINITE, NONFINITE]
     )
 
     def summed(eps):
@@ -203,6 +204,7 @@ def test_field_lanes_and_checked_error(optics):
         lin.checked_field(proposals[1], tolerance=tolerance)
     relabeled = replace(lin, wavelength_nm=500.0)
     assert relabeled.field(proposals[0], tolerance=tolerance)[1] == OUT_OF_LINEAR_RANGE
+    assert lin.field(proposals[0], tolerance=jnp.nan)[1] == NONFINITE
 
 
 @vv.case("linearization", "code-verification", basis="exact-algebra")
@@ -570,7 +572,8 @@ def test_nonfinite_record_displacements(optics, kind):
         return model.remainder.status(eps, 0), model.remainder.bound(eps), owner_bounds
 
     words, detached, owner = evaluate(steps)
-    np.testing.assert_array_equal(words, [0, OUT_OF_LINEAR_RANGE, OUT_OF_LINEAR_RANGE])
+    np.testing.assert_array_equal(words, [0, NONFINITE, NONFINITE])
+    assert model.remainder.status(steps[0], jnp.nan) == NONFINITE
     np.testing.assert_array_equal(detached, [0, np.inf, np.inf])
     np.testing.assert_array_equal(owner, [0, np.inf, np.inf])
 

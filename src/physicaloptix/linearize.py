@@ -57,7 +57,7 @@ from hwoutils.provenance import (
     warn_unverified,
 )
 from jaxtyping import Array
-from optixstuff import OUT_OF_LINEAR_RANGE, LinearRemainder, l2_norm
+from optixstuff import NONFINITE, OUT_OF_LINEAR_RANGE, LinearRemainder, l2_norm
 from optixstuff.grids import PixelGrid
 
 from physicaloptix._remainder import (
@@ -201,7 +201,9 @@ class Linearization(eqx.Module):
 
         Returns:
             Finite complex field and an int32 status word. A nonzero word
-            rejects the proposal, including any nonfinite prediction.
+            rejects the proposal. A nonfinite command, sensitivity or
+            prediction, or a NaN tolerance under "reject", sets NONFINITE
+            instead of the linear-range bit.
 
         Raises:
             ValueError: The static unverified policy is unknown.
@@ -236,11 +238,11 @@ class Linearization(eqx.Module):
             inside = jnp.all((low <= waves) & (waves <= high))
             status = jnp.where(inside, status, jnp.int32(OUT_OF_LINEAR_RANGE))
         finite = finite_eps & jnp.all(finite_g, axis=-3) & jnp.isfinite(value)
-        status = jnp.where(
-            real_command & jnp.all(finite),
-            status,
-            jnp.int32(OUT_OF_LINEAR_RANGE),
-        )
+        status = jnp.where(real_command, status, jnp.int32(OUT_OF_LINEAR_RANGE))
+        usable = jnp.all(finite)
+        if unverified == "reject":
+            usable &= ~jnp.isnan(tolerance)
+        status = jnp.where(usable, status, jnp.int32(NONFINITE))
         return jnp.where(finite, value, 0), status
 
     def checked_field(self, eps, *, tolerance):
