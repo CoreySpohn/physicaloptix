@@ -301,11 +301,15 @@ def integrate_detector_pixels(
             must sum to one after rounding to the image precision, so float32
             weights on a float64 image are refused; traced weights are not
             checked.
-        shift_px: Optional ``(dy, dx)`` content displacement in detector pixels.
+        shift_px: Optional concrete or traced ``(dy, dx)`` content displacement
+            in detector pixels. A concrete shift must be finite.
             Positive values move content down and right, as in ``shift_image``.
             The collecting footprints sample the opposite displacement, with
-            zero flux beyond the image. Grid centers and overlap geometry are
-            built on the host, so the shift must be concrete.
+            zero flux beyond the image. The detector grid is the source grid
+            scaled by ``oversample``, so a traced shift always builds an
+            axis-aligned map. At pixel-edge alignment,
+            autodiff uses the midpoint subgradient. Avoid placing a fit exactly
+            at one of these kinks.
 
     Returns:
         The cell-integrated Image on the nominal detector grid, retaining the
@@ -315,8 +319,8 @@ def integrate_detector_pixels(
 
     Raises:
         ValueError: The input is not a square cell-integrated Image that tiles
-            into pixels, the kernel is invalid, or the shift is not a concrete
-            pair of finite real numbers.
+            into pixels, the kernel is invalid, the shift is not a pair of
+            real numbers, or a concrete shift is nonfinite.
     """
     source = image
     if not isinstance(source, Image) or source.measure != Measure.integral():
@@ -349,27 +353,27 @@ def integrate_detector_pixels(
                 data, _kernel_taps(ky, data.dtype), _kernel_taps(kx, data.dtype)
             ),
         )
-    footprints = grid
-    if shift_px is not None:
-        if not is_concrete(shift_px):
-            raise ValueError("shift_px must be concrete for host footprint geometry")
-        shift = np.asarray(shift_px)
+    if shift_px is None:
+        overlap = footprint_overlap(source.grid, grid)
+    else:
+        concrete = is_concrete(shift_px)
+        shift = np.asarray(shift_px) if concrete else jnp.asarray(shift_px)
+        integer = jnp.issubdtype(shift.dtype, jnp.integer)
         if (
             shift.shape != (2,)
-            or not (
-                jnp.issubdtype(shift.dtype, jnp.floating)
-                or jnp.issubdtype(shift.dtype, jnp.integer)
-            )
-            or not np.all(np.isfinite(shift))
+            or not (integer or jnp.issubdtype(shift.dtype, jnp.floating))
+            or (concrete and not np.all(np.isfinite(shift)))
         ):
-            raise ValueError("shift_px must be a pair of finite real numbers (dy, dx)")
-        dy, dx = map(float, shift)
-        # Pixel coordinates subtract the grid center, so increasing it samples
-        # farther up/left in the source and moves the content down/right.
-        footprints = dataclasses.replace(
-            grid, center_x=grid.center_x + dx, center_y=grid.center_y + dy
-        )
-    collected = integrate_footprints(source, footprint_overlap(source.grid, footprints))
+            kind = "finite real" if concrete else "real"
+            raise ValueError(f"shift_px must be a pair of {kind} numbers (dy, dx)")
+        if concrete:
+            dy, dx = map(float, shift)
+        else:
+            if integer:
+                shift = shift.astype(jnp.result_type(image.real, 1.0))
+            dy, dx = shift
+        overlap = footprint_overlap(source.grid, grid, center_shift=(dy, dx))
+    collected = integrate_footprints(source, overlap)
     reconstruction = source.reconstruction
     if oversample > 1 and reconstruction == "band_limited":
         reconstruction = "linear"
