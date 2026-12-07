@@ -2,11 +2,9 @@
 
 import json
 import os
-import runpy
 from decimal import Inexact, localcontext
 from importlib import import_module
 from importlib.resources import files
-from importlib.util import find_spec
 from pathlib import Path
 from typing import ClassVar
 
@@ -46,17 +44,6 @@ from physicaloptix.transforms import (
     FullBandFraunhofer,
     WindowedFraunhofer,
 )
-
-
-def test_stochastic_budget():
-    # The path inequalities are deterministic. Optixstuff's V11 test owns
-    # the Monte Carlo allocation, in its source checkout outside the wheel.
-    source = Path(find_spec("optixstuff").origin).parents[2]
-    registry = source / "tests" / "test_linear_remainder.py"
-    if not registry.is_file():
-        pytest.skip("the optixstuff source checkout is required for its test budget")
-    allocation = runpy.run_path(str(registry))["BUDGET"]
-    assert sum(allocation.values()) <= 1e-3
 
 
 def _public_band():

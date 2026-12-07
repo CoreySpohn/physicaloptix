@@ -10,6 +10,7 @@ from hwoutils.precision import PrecisionError
 from hwoutils.testing import ulps
 from jax.test_util import check_grads
 from scipy import optimize, special, stats
+from test_error_budget_registry import register
 
 from physicaloptix.field_factor import FieldFactor, StatisticContraction, contract
 from physicaloptix.stats import genchi2_sf
@@ -250,7 +251,10 @@ def test_mixed_monte_carlo(record_property):
     record_property("saddlepoint_sf", float(predicted))
     # The stored n = 4 mixed error at 1e-3 plus the inversion error of x.
     allowance = TABLE_MARGIN * MIXED[4][0][0] + MIXED[4][1][0]
-    assert abs(predicted - p) <= 4 * np.sqrt(p * (1 - p) / n) + 1e-3 * allowance
+    z = stats.norm.isf(
+        register("mixed saddlepoint frequency", tails=2, level=1e-4).tail_level
+    )
+    assert abs(predicted - p) <= z * np.sqrt(p * (1 - p) / n) + 1e-3 * allowance
 
 
 @wide
