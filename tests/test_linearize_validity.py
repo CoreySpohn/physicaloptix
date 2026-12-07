@@ -629,7 +629,7 @@ def test_integer_command_cannot_certify(optics, case):
         expected = 256.0
     residual = linearity_residual(model, path, field, owner, step)
     assert float(residual) == pytest.approx(
-        expected, abs=ulps(4, jnp.float32(expected))
+        expected, abs=float(ulps(4, jnp.float32(expected)))
     )
     assert model.field(step, tolerance=1e-9)[1] == OUT_OF_LINEAR_RANGE
     assert not model.remainder.exact and not model.remainder.bounded
