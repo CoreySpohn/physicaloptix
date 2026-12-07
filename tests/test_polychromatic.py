@@ -655,12 +655,36 @@ def _products(make, offset, shift, tangents):
     return batched, second, design, states, gauss_newton
 
 
-@pytest.mark.medium
+_PRODUCT_NAMES = (
+    "vmap_jvp",
+    "jvp_jvp",
+    "grad_jvp_offset",
+    "grad_jvp_shift",
+    "vmap_grad",
+    "gauss_newton",
+)
+
+
+@pytest.fixture(scope="module")
+def _masked_product_tangents():
+    offset = _POINT[0]
+    return jnp.asarray(np.random.default_rng(11).standard_normal((3, *offset.shape)))
+
+
+@pytest.fixture(scope="module")
+def _unplanned_masked_products(_masked_product_tangents):
+    """The unplanned checkpoint-off definition, evaluated once for both cases."""
+    return _products(
+        lambda: _masked(False, False), _POINT[0], _POINT[1], _masked_product_tangents
+    )
+
+
+@pytest.mark.medium(reason="six derivative products of a planned model, two cases")
 @pytest.mark.parametrize(
     "save_names", [(), ("focal_mask", "science_focal")], ids=["recompute", "save_names"]
 )
 def test_planned_masked_path_derivative_products_equal_the_unplanned_definition(
-    save_names,
+    save_names, _masked_product_tangents, _unplanned_masked_products
 ):
     """The planned model with the focal mask (pruned rows, windowed transform),
     checkpoint on, with and without ``save_names``, has the same derivative products as
@@ -670,22 +694,16 @@ def test_planned_masked_path_derivative_products_equal_the_unplanned_definition(
     to.
     """
     offset, shift = _POINT[0], _POINT[1]
-    tangents = jnp.asarray(
-        np.random.default_rng(11).standard_normal((3, *offset.shape))
+    got = _products(
+        lambda: _masked(True, True, save_names),
+        offset,
+        shift,
+        _masked_product_tangents,
     )
-    got = _products(lambda: _masked(True, True, save_names), offset, shift, tangents)
-    want = _products(lambda: _masked(False, False), offset, shift, tangents)
+    want = _unplanned_masked_products
     tol = 1e-10 if X64 else 1e-3
-    names = (
-        "vmap_jvp",
-        "jvp_jvp",
-        "grad_jvp_offset",
-        "grad_jvp_shift",
-        "vmap_grad",
-        "gauss_newton",
-    )
     for name, g, w in zip(
-        names, jax.tree.leaves(got), jax.tree.leaves(want), strict=True
+        _PRODUCT_NAMES, jax.tree.leaves(got), jax.tree.leaves(want), strict=True
     ):
         scale = float(jnp.max(jnp.abs(w)))
         assert scale > 0.0, name
