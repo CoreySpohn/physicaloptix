@@ -16,9 +16,8 @@ from hwoutils.provenance import (
     stamp_tree,
     stamp_words,
 )
-from optixstuff import OUT_OF_LINEAR_RANGE, LinearRemainder
+from optixstuff import OUT_OF_LINEAR_RANGE, LinearRemainder, l2_norm
 from optixstuff.grids import PixelGrid
-from optixstuff.linear_remainder import _l2_norm
 
 from physicaloptix.core.stage import (
     is_field_linear,
@@ -347,8 +346,8 @@ def _stage_record(path, field, response, wavelength_nm, wavelengths_nm=None):
     ):
         # The fixed prefix acts on this illumination. Normalize per node
         # because a derived response may select just one wavelength.
-        incident = _l2_norm(field.data, axis=(-2, -1))
-        local = _l2_norm(response.field.data, axis=(-2, -1))
+        incident = l2_norm(field.data, axis=(-2, -1))
+        local = l2_norm(response.field.data, axis=(-2, -1))
         ratio = jnp.where(incident > 0, local / incident, inf)
         if not bool(jnp.any((local > 0) & (ratio == 0))):
             bounded, gain = _path_gain(

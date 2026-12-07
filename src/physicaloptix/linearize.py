@@ -57,11 +57,8 @@ from hwoutils.provenance import (
     warn_unverified,
 )
 from jaxtyping import Array
-from optixstuff import OUT_OF_LINEAR_RANGE, LinearRemainder
-from optixstuff import measure_remainder as measure_directions
-from optixstuff import remainder_bound as bound_proposal
+from optixstuff import OUT_OF_LINEAR_RANGE, LinearRemainder, l2_norm
 from optixstuff.grids import PixelGrid
-from optixstuff.linear_remainder import _l2_norm
 
 from physicaloptix._remainder import (
     _center,
@@ -1026,7 +1023,7 @@ def _exact_map(linearization, path, field, basis):
 
 def _reference_norm(linearization, field):
     """Input energy norm in units of a sample on the output grid."""
-    return _l2_norm(field.data) * jnp.sqrt(
+    return l2_norm(field.data) * jnp.sqrt(
         field.grid.pixel_area / linearization.grid.pixel_area
     )
 
@@ -1083,7 +1080,7 @@ def linearity_residual(linearization, path, field, basis, eps, *, weight=None):
         )
     norm = _reference_norm(linearization, field)
     require_range("reference norm", norm, 0, open_low=True)
-    return _l2_norm(difference) / norm
+    return l2_norm(difference) / norm
 
 
 def remainder_bound(linearization, path, field, basis, eps):
@@ -1128,7 +1125,7 @@ def remainder_bound(linearization, path, field, basis, eps):
         dark = jnp.all(amplitude == 0)
         amplitude = jnp.where(dark, 1, amplitude)
         z = jnp.where(dark, 0, z)
-    bound = bound_proposal(
+    bound = LinearRemainder.pointwise_bound(
         record.path_gain,
         amplitude,
         z[None],
@@ -1203,15 +1200,13 @@ def measure_remainder(
     require_range("tolerance", tolerance, 0)
     if weight is not None:
         weight = jnp.broadcast_to(jnp.asarray(weight), linearization.e_nom.shape)
-    return measure_directions(
+    return record.probe(
         _exact_map(linearization, path, field, basis),
         linearization._prediction,
-        scale=record.scale,
         field_norm=_reference_norm(linearization, field),
         radii=radii,
         n_probes=n_probes,
         seed=seed,
         weight=weight,
         tolerance=tolerance,
-        record=record,
     )
