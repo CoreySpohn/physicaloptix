@@ -286,3 +286,24 @@ def test_traced_kernel_with_fixed_shift():
         return result.data[3, 1]
 
     np.testing.assert_array_equal(response(0.125), [0.75, -2.0])
+
+
+@vv.case("detector-pixel-registration-sign", "code-verification", basis="exact-algebra")
+@pytest.mark.parametrize("q", [1, 3])
+@pytest.mark.parametrize("shift", [(1, -2), (-2, 1)])
+def test_whole_pixel_shift_matches_shift_image(q, shift):
+    """Whole-pixel registration moves content as ``shift_image`` does.
+
+    The two routes share no code, and the shifts differ in sign and magnitude
+    by axis, so a flipped axis or a swapped pair fails.
+    """
+    data = np.zeros((10 * q, 10 * q))
+    data[4 * q : 6 * q, 3 * q : 6 * q] = np.arange(1, 6 * q * q + 1).reshape(
+        2 * q, 3 * q
+    )
+    plain = integrate_detector_pixels(as_image(data), q).data
+    registered = integrate_detector_pixels(as_image(data), q, shift_px=shift).data
+    expected = shift_image(plain, *shift, order=1)
+    np.testing.assert_array_max_ulp(
+        np.asarray(registered), np.asarray(expected), maxulp=4
+    )
