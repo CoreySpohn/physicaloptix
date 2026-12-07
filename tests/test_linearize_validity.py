@@ -114,8 +114,8 @@ def test_undeclared_stage_uses_derivative(optics, stage_kind):
         assert model.field(jnp.zeros(1), tolerance=1, unverified="allow")[1] == 0
     amplitude = ModeBasis(basis.B, basis.coeffs, "amplitude")
     affine = linearize(path, field, amplitude, wavelength_nm=500)
-    assert not affine.remainder.exact
-    assert affine.field(jnp.array([0.1]), tolerance=0)[1] == OUT_OF_LINEAR_RANGE
+    assert not (affine.remainder.exact or affine.remainder.bounded)
+    assert affine.field(jnp.array([0.1]), tolerance=0)[1] == NO_LINEAR_BOUND
 
 
 @vv.case("linearization", "code-verification", basis="exact-algebra")
