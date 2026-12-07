@@ -44,7 +44,10 @@ def test_field_draws(field, record_property):
         abs(t.var(ddof=1) - var) / np.sqrt(k4 / n + 2 * var**2 / (n - 1)),
     ]
     record_property("standard_errors", errors)
-    assert max(errors) < 4
+    mean_test = register("field draw mean", tails=2, level=1e-4)
+    variance_test = register("field draw variance", tails=2, level=1e-4)
+    assert errors[0] < stats.norm.isf(mean_test.tail_level)
+    assert errors[1] < stats.norm.isf(variance_test.tail_level)
 
 
 def test_dense_covariance(field, record_property):

@@ -40,8 +40,11 @@ class Allocation:
 
 
 ALLOCATIONS = {
+    "field draw mean": Allocation(("field draw mean",), 2, 1e-4),
+    "field draw variance": Allocation(("field draw variance",), 2, 1e-4),
     "field factor mean": Allocation(("field factor mean",), 2, 1e-4),
     "field factor variance": Allocation(("field factor variance",), 2, 1e-4),
+    "speckle autocorrelation": Allocation(("speckle autocorrelation",), 2, 1e-4),
     "mixed saddlepoint frequency": Allocation(
         ("mixed saddlepoint frequency",), 2, 1e-4
     ),
