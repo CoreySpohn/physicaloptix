@@ -91,6 +91,7 @@ def test_speckle_bound_changes_with_photometric_reference(
         probe_errors=jnp.ones((2, 2)),
         suggested_radius=0.1,
         exceedance_upper=0.2,
+        probe_status=OUT_OF_LINEAR_RANGE,
     )
     model = replace(model, remainder=record)
     options = dict(per_mode_rms=0.1, knee_hz=0.1, epoch=EPOCH)
@@ -115,6 +116,8 @@ def test_speckle_bound_changes_with_photometric_reference(
     assert scaled.probe_radii.shape == scaled.probe_errors.shape == (0, 0)
     assert scaled.suggested_radius == 0
     assert scaled.exceedance_upper == 1
+    assert scaled.probe_status == 0
+    assert scaled.probe_status.dtype == jnp.int32
 
 
 @vv.case("linearization", "code-verification", basis="exact-algebra")

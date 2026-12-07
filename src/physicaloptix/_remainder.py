@@ -70,7 +70,7 @@ class _AffineCommandRemainder(_CommandRemainder):
         linear_path: All downstream stages declare linearity in the field.
     """
 
-    linear_path: bool = eqx.field(static=True)
+    linear_path: bool = eqx.field(static=True, kw_only=True)
 
     @property
     def exact(self):

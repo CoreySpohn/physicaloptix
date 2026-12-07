@@ -387,6 +387,7 @@ class Linearization(eqx.Module):
                     probe_errors=record.probe_errors[:0, :0],
                     suggested_radius=jnp.zeros_like(record.suggested_radius),
                     exceedance_upper=jnp.ones_like(record.exceedance_upper),
+                    probe_status=jnp.zeros_like(record.probe_status),
                     **(
                         {"linear_path": False}
                         if not valid_ratio and hasattr(record, "linear_path")
