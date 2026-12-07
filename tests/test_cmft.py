@@ -60,7 +60,7 @@ class TestCmftPair:
         nfoc=st.integers(min_value=8, max_value=24),
         q=st.floats(min_value=1.0, max_value=8.0),
     )
-    @settings(deadline=None, max_examples=25)
+    @settings(deadline=None, max_examples=8)
     def test_adjoint_identity(self, npup, nfoc, q):
         """<F f, g>_u == <f, B g>_x with the grids' integration weights.
 

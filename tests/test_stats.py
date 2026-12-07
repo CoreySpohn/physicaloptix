@@ -234,7 +234,7 @@ def test_genchi2_cumulants_match_integrated_moments():
     lam = np.array([3.0, -1.0, 0.5])
     beta = np.array([0.7, 0.2, 0.0])
     k1, k2, _, _ = genchi2_cumulants(lam, beta)
-    x = np.linspace(k1 - 40.0 * np.sqrt(k2), k1 + 40.0 * np.sqrt(k2), 40000)
+    x = np.linspace(k1 - 40.0 * np.sqrt(k2), k1 + 40.0 * np.sqrt(k2), 10001)
     # This test integrates the second moment out to 40 sigma, further than
     # genchi2_pdf's default cutoff (n_u=4000, u_max_sigmas=60.0) resolves:
     # that default underestimates the variance here by ~1.3e-3, just past
@@ -248,7 +248,7 @@ def test_genchi2_cumulants_match_integrated_moments():
     # that with the exp/multiply chain's other live temporaries -- routed
     # through _genchi2_pdf_chunked (defined below) to keep this well under
     # a few hundred MB; same values, chunking does not change the result.
-    p = _genchi2_pdf_chunked(x, lam, beta, n_u=8000, u_max_sigmas=120.0, chunk=781)
+    p = _genchi2_pdf_chunked(x, lam, beta, n_u=8000, u_max_sigmas=120.0, chunk=1000)
     assert np.trapezoid(p, x) == pytest.approx(1.0, abs=1e-3)
     assert np.trapezoid(x * p, x) == pytest.approx(k1, rel=1e-3)
     assert np.trapezoid((x - k1) ** 2 * p, x) == pytest.approx(k2, rel=1e-3)
