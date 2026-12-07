@@ -913,7 +913,7 @@ class ParametricFocalMask(AbstractChromaticOp):
             rows.append(tuple(sorted(set(design_rows.tolist()).union(support))))
         return tuple(rows)
 
-    def norm_bound(self) -> Array:
+    def node_norm_bound(self) -> Array:
         """Largest per-node peak, with a unit floor for Babinet windows.
 
         Returns:

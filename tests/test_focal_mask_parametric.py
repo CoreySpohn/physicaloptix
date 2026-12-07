@@ -21,6 +21,7 @@ from physicaloptix import (
     Fraunhofer,
     MaskBasis,
     MaskModes,
+    ModeBasis,
     OpticalPath,
     ParametricFocalMask,
     PlaneKind,
@@ -389,7 +390,7 @@ def test_norm_bound(band):
     )
     prepared = stage.prepare("focal_mask")
     bound = jax.jit(
-        lambda a: eqx.tree_at(lambda m: m.amplitude, stage, a).norm_bound()
+        lambda a: eqx.tree_at(lambda m: m.amplitude, stage, a).node_norm_bound()
     )(stage.amplitude)
     peaks = [jnp.abs(op.transmission).max() for op in prepared.ops]
     peak = peaks[-1]
@@ -426,7 +427,7 @@ def test_zero_transmission_bound_depends_on_window(band):
         )
         axis = grid_axis(window.to_arcsec(NODES[0]))
         stage = ParametricFocalMask(design, mask_basis(modes, [axis], NODES[:1]))
-        bound = stage.norm_bound()
+        bound = stage.node_norm_bound()
         if extent_lod is None:
             assert bound == 0
         else:
@@ -665,3 +666,25 @@ def test_basis_validation(field, value, message):
     samples[field] = value
     with pytest.raises(ValueError, match=message):
         MaskBasis(**samples)
+
+
+def test_masked_path_has_a_finite_bound(band):
+    """Detect a mask stage that leaves a linearized path without a finite gain.
+
+    Fails if ``ParametricFocalMask`` or its bound node stops declaring field
+    linearity, spectrum preservation and a norm bound, which marks every
+    linearization through a mask as unbounded.
+    """
+    stage = _draw(_planned(_stage(band, opd=True)))
+    path = _model(band, stage).path
+    entrance = band[0].entrance
+    n = entrance.grid.shape[0]
+    x = jnp.arange(n) / n
+    basis = ModeBasis(
+        jnp.stack([jnp.ones((n, n)), jnp.cos(2 * np.pi * x) * jnp.ones((n, 1))]),
+        jnp.zeros(2),
+    )
+    for node in NODES:
+        lin = path.at_wavelength(node).linearize(entrance, basis, wavelength_nm=node)
+        assert lin.remainder.bounded
+        assert np.isfinite(float(lin.remainder.path_gain))
