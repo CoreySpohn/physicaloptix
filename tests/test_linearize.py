@@ -430,7 +430,11 @@ def test_mono_response_matches_perturbed_pupil_at_1000_nm(setup, kind, record_pr
         per_mode_rms=1.0, knee_hz=1e-3, coherent=True, epoch=EPOCH
     )
     frozen = AnalyticSpeckleField(
-        process.response, jnp.ones((1, 1)), jnp.zeros(1), jnp.zeros((1, 1)), epoch=EPOCH
+        response=process.response,
+        amplitudes=jnp.ones((1, 1)),
+        frequencies_hz=jnp.zeros(1),
+        phases=jnp.zeros((1, 1)),
+        epoch=EPOCH,
     )
     image = frozen.realize(wavelength_nm=1000.0)
     assert image.status == OUT_OF_LINEAR_RANGE

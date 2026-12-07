@@ -318,15 +318,15 @@ class AnalyticSpeckleField(LinearSpeckleField):
 
     Attributes:
         amplitudes: Spectral-synthesis amplitudes, shape (m, f), in mode-coefficient
-            units.
+            units. Keyword-only.
         frequencies_hz: Synthesis frequencies in Hz, shape (f,) shared by all modes or
-            (m, f) per mode.
-        phases: Spectral-synthesis phases in radians, shape (m, f).
+            (m, f) per mode. Keyword-only.
+        phases: Spectral-synthesis phases in radians, shape (m, f). Keyword-only.
     """
 
-    amplitudes: Array
-    frequencies_hz: Array
-    phases: Array
+    amplitudes: Array = eqx.field(kw_only=True)
+    frequencies_hz: Array = eqx.field(kw_only=True)
+    phases: Array = eqx.field(kw_only=True)
 
     def __check_init__(self):
         """Require one spectral row per response mode and one phase per line."""
@@ -519,10 +519,10 @@ class ChromaticAnalyticSpeckleField(AnalyticSpeckleField):
 
     Attributes:
         wavelengths_nm: Node wavelengths in nanometers, shape (w,), matching the leading
-            axis of the response tables.
+            axis of the response tables. Keyword-only.
     """
 
-    wavelengths_nm: Array
+    wavelengths_nm: Array = eqx.field(kw_only=True)
     _response_ndim: ClassVar[int] = 3
 
     def __check_init__(self):

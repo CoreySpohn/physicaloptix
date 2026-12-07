@@ -103,10 +103,10 @@ def test_synthesis_requires_one_row_per_mode(
     )
     with pytest.raises(ValueError, match=message):
         AnalyticSpeckleField(
-            response,
-            jnp.ones(amp_shape),
-            jnp.zeros(freq_shape),
-            jnp.zeros(phase_shape),
+            response=response,
+            amplitudes=jnp.ones(amp_shape),
+            frequencies_hz=jnp.zeros(freq_shape),
+            phases=jnp.zeros(phase_shape),
             epoch=EPOCH,
         )
 
@@ -862,10 +862,10 @@ class TestFluxFractionNormalization:
         sp = _field()
         with pytest.raises(TypeError):
             AnalyticSpeckleField(
-                sp.response,
-                sp.amplitudes,
-                sp.frequencies_hz,
-                sp.phases,
+                response=sp.response,
+                amplitudes=sp.amplitudes,
+                frequencies_hz=sp.frequencies_hz,
+                phases=sp.phases,
                 normalization=10.0,
                 epoch=EPOCH,
             )
