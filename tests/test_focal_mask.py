@@ -219,6 +219,20 @@ class TestBandLimitedRoundMask:
         assert mask.regions == ()
         assert mask.center_arcsec == (0.0, 0.0)
 
+    @pytest.mark.float64_only(reason="the widening only shows with x64 enabled")
+    def test_transmission_keeps_a_narrowed_mask_precision(self):
+        """Detect the lane default widening a float32 mask and float32 positions.
+
+        Mutant: promoting with ``float_dtype()`` returns float64 under x64.
+        """
+        from hwoutils.leaves import canonical
+
+        narrow = canonical(
+            BandLimitedRoundMask(sigma_per_arcsec=2.0), precision="float32"
+        )
+        x = jnp.linspace(-1.0, 1.0, 5, dtype=jnp.float32)
+        assert narrow.transmission(x, jnp.zeros_like(x)).dtype == jnp.float32
+
     @vv.case("focal-mask-traced-profile", "code-verification", basis="exact-algebra")
     def test_traced_profile_equals_the_host_profile(self, record_property):
         """The traced profile equals the host SciPy profile on a nominal grid,

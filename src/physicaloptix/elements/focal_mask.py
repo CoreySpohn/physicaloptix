@@ -15,7 +15,7 @@ import numpy as np
 from hwoutils import leaves
 from hwoutils.constants import arcsec2mas, mas2arcsec, two_pi
 from hwoutils.leaves import as_float_leaf
-from hwoutils.precision import float_dtype, like
+from hwoutils.precision import float_dtype, like, precision_of
 from jax.custom_derivatives import SymbolicZero
 from jaxtyping import Array
 from optixstuff import Outline, Segment
@@ -483,12 +483,13 @@ def _j1_over_s(s):
     at the working precision: ``bessel_jn`` overflows in float32, returns NaN at
     tiny arguments and has a wrong second derivative below about 0.5.
     """
+    coeffs = like(_J1_COEFFS, s)
     u = (2.0 / _J1_FIT_MAX) * s - 1.0
     b1 = jnp.zeros_like(s)
     b2 = jnp.zeros_like(s)
-    for c in _J1_COEFFS[:0:-1]:
-        b1, b2 = 2.0 * u * b1 - b2 + c, b1
-    return u * b1 - b2 + _J1_COEFFS[0]
+    for k in range(len(_J1_COEFFS) - 1, 0, -1):
+        b1, b2 = 2.0 * u * b1 - b2 + coeffs[k], b1
+    return u * b1 - b2 + coeffs[0]
 
 
 def _winding(x, y, loops):
@@ -625,7 +626,7 @@ class BandLimitedRoundMask(eqx.Module):
         """
         x = jnp.asarray(x_arcsec)
         y = jnp.asarray(y_arcsec)
-        dtype = jnp.result_type(x, y, float_dtype())
+        dtype = precision_of((self, x, y))
         xr = x.astype(dtype) - self.center_arcsec[0]
         yr = y.astype(dtype) - self.center_arcsec[1]
         xr, yr = jnp.broadcast_arrays(xr, yr)
