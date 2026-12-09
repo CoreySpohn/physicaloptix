@@ -62,9 +62,7 @@ class ModeBasis(eqx.Module):
             ValueError: The basis carries no weight stamp, or the weight
                 differs from the stamped one.
         """
-        if self.weight_digest is None:
-            raise ValueError("this basis carries no weight stamp to check against")
-        _check_digest(self.weight_digest, weight, "basis")
+        _check_weight(self.weight_digest, weight, "basis")
 
     @property
     def n_modes(self):
@@ -92,8 +90,14 @@ def _weight_digest(weight):
     return stamp_value(host, label="weight")
 
 
-def _check_digest(stamped, weight, what):
-    """Raise unless ``weight`` carries the stamp ``stamped``."""
+def _check_weight(stamped, weight, what):
+    """Raise unless ``weight`` carries the stamp ``stamped`` (seam).
+
+    The one weight-digest check of the three basis classes. A missing stamp is refused
+    here too.
+    """
+    if stamped is None:
+        raise ValueError(f"this {what} carries no weight stamp to check against")
     if _weight_digest(weight) != stamped:
         raise ValueError(
             f"this {what} was made tilt-free under a different weight "
@@ -199,7 +203,7 @@ class TiltFreeBasis(eqx.Module):
         Raises:
             ValueError: The weight differs from the stamped one.
         """
-        _check_digest(self.weight_digest, weight, "basis")
+        _check_weight(self.weight_digest, weight, "basis")
 
     def mode_basis(self, coeffs=None):
         """The retained modes as a :class:`ModeBasis`.
@@ -324,7 +328,7 @@ class TiltFreeColouring(eqx.Module):
         Raises:
             ValueError: The weight differs from the stamped one.
         """
-        _check_digest(self.weight_digest, weight, "colouring")
+        _check_weight(self.weight_digest, weight, "colouring")
 
     def __call__(self, w):
         """The tilt-free map for retained white coefficients ``w``.

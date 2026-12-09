@@ -37,6 +37,7 @@ from yippy.writer import yip_header
 
 from physicaloptix._sky import (
     _require_inside_pupil_nyquist,
+    optical_cutoff_cycles_per_sample,
     uniform_sky_image,
     unit_energy,
 )
@@ -194,6 +195,7 @@ def emit_yip(
         offsets_x_lod = offsets_x_lod * scale
         sky = replace(sky, grid=product_grid)
 
+    cutoff = optical_cutoff_cycles_per_sample(science_grid, low_nm, diameter_m)
     products = {
         "stellar_intensity": Image(
             stellar,
@@ -202,6 +204,7 @@ def emit_yip(
             Measure.integral(),
             "stellar_flux_fraction",
             reconstruction="band_limited",
+            cutoff_cycles_per_sample=cutoff,
         ).density("grid"),
         "stellar_diameters_lod": stellar_diameters_lod,
         "offaxis_psfs": Image(
@@ -211,6 +214,7 @@ def emit_yip(
             Measure.integral(),
             "stellar_flux_fraction",
             reconstruction="band_limited",
+            cutoff_cycles_per_sample=cutoff,
         ).density("grid"),
         "offsets_xy_lod": np.column_stack(
             (offsets_x_lod, np.zeros_like(offsets_x_lod))

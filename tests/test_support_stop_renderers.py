@@ -14,7 +14,7 @@ from hwoutils.precision import float_dtype
 from optixstuff import Outline
 from optixstuff.placement import Arc, Segment
 
-from physicaloptix.elements import AbstractTransmissionRenderer
+from physicaloptix.elements import AbstractStopRenderer
 from physicaloptix.elements.stop_renderer import meters_per_unit
 
 N = 48  # pupil samples per axis of the shared fixture
@@ -38,7 +38,7 @@ def _smootherstep(t):
     return t**3 * (t * (6.0 * t - 15.0) + 10.0)
 
 
-class SoftEdgeStopRenderer(AbstractTransmissionRenderer):
+class SoftEdgeStopRenderer(AbstractStopRenderer):
     """Transmission ``smootherstep(d / width + 1/2)`` of the signed distance ``d``.
 
     Attributes:

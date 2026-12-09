@@ -5,6 +5,7 @@ from dataclasses import replace
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.conversions import lambda_d_to_arcsec
 from hwoutils.precision import like
 from optixstuff.grids import (
     Image,
@@ -15,6 +16,31 @@ from optixstuff.grids import (
 from optixstuff.spectral import Band, Quadrature
 
 from physicaloptix.core import Field
+
+
+def optical_cutoff_cycles_per_sample(grid, wavelength_nm, pupil_diameter_m):
+    """Per-axis optical cutoff of a diffraction-limited image on ``grid``.
+
+    The intensity of an image formed from a field confined to the pupil has no power
+    beyond the spatial frequency ``D / lambda``. Along each sample axis the step is the
+    length of the matching basis column, so the cutoff is that length times
+    ``D / lambda``. It sets the ``cutoff_cycles_per_sample`` of every band-limited
+    image built here.
+
+    Args:
+        grid: The image grid, in arcseconds or in lambda/D of its frame.
+        wavelength_nm: Wavelength in nanometers; the shortest of a band gives the
+            largest cutoff.
+        pupil_diameter_m: Pupil diameter in meters.
+
+    Returns:
+        ``(x, y)`` cutoffs in cycles per sample.
+    """
+    if grid.unit != "arcsec":
+        grid = grid.to_arcsec(grid.frame.reference_wavelength_nm)
+    steps = np.linalg.norm(np.asarray(grid.basis, dtype=np.float64), axis=0)
+    cutoff = steps / lambda_d_to_arcsec(1.0, wavelength_nm, pupil_diameter_m)
+    return tuple(float(c) for c in cutoff)
 
 
 def entrance_energy(field):

@@ -23,7 +23,7 @@ from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import like
 from optixstuff.grids import Image, Measure
 
-from physicaloptix._sky import entrance_energy
+from physicaloptix._sky import entrance_energy, optical_cutoff_cycles_per_sample
 from physicaloptix.core import Field
 from physicaloptix.path import OpticalPath
 from physicaloptix.sources import PointSource
@@ -74,7 +74,8 @@ def _node_image(
     """
     field = source.entrance_field(entrance, wavelength_nm, pupil_diameter_m)
     out, _ = path.at_wavelength(wavelength_nm).propagate(field, save=save)
-    intensity = out.intensity()
+    cutoff = optical_cutoff_cycles_per_sample(out.grid, wavelength_nm, pupil_diameter_m)
+    intensity = out.intensity(cutoff)
     return replace(
         intensity,
         data=scale * intensity.data,
@@ -100,10 +101,11 @@ class PolychromaticPath(eqx.Module):
             offsets to entrance-frame offsets, ``s_entrance = E s_detector``: the
             reflection of the relay between the entrance and the detector
             (``diag(1, -1)`` for one y reflection), identity for none. It is the
-            single place the relay reflection is declared. Source positions are
-            given in the entrance frame, so the caller multiplies a detector-frame
-            offset by ``E`` once; this map is used only to carry the clock of a final
-            ``AffineFraunhofer`` through the reflection (see ``node_fractions``).
+            single place the relay reflection is declared and applied: source
+            positions are detector-frame offsets and the path carries them through
+            ``E`` (and the clock of a final ``AffineFraunhofer``) itself (see
+            ``node_fractions``). Its orthonormality is checked here and nowhere
+            else.
         checkpoint: Rematerialize each node in the backward pass (one
             ``jax.checkpoint`` boundary per scan step) instead of storing its
             intermediates.
@@ -189,19 +191,18 @@ class PolychromaticPath(eqx.Module):
         return op if isinstance(op, AffineFraunhofer) else None
 
     def _entrance_offsets(self, offsets):
-        """Entrance-frame offsets as the tilt on the entrance grid.
+        """Detector-frame offsets as the tilt on the entrance grid.
 
         The sky of the detector is the frame of the output grid's axes; the pupil
         field of a final ``AffineFraunhofer`` is sampled on its clocked frame, so a
         source at detector offset ``s_d`` needs the tilt ``Q^T s_d`` there, with the
         same ``Q^T`` the evaluator applies to the registration (``to_clocked``). The
         relay reflection ``E`` sits between the entrance and the evaluator, so the
-        tilt on the entrance grid is ``E Q^T E^T s`` for an entrance-frame offset
-        ``s = E s_d``. Without a clock, or without a final ``AffineFraunhofer``, it is
-        ``s``.
+        tilt on the entrance grid is ``E Q^T s_d``. Without a clock, or without a final
+        ``AffineFraunhofer``, it is ``E s_d``.
 
         Args:
-            offsets: Array ``(..., 2)`` of entrance-frame ``(x, y)`` offsets in
+            offsets: Array ``(..., 2)`` of detector-frame ``(x, y)`` offsets in
                 arcsec.
 
         Returns:
@@ -209,10 +210,10 @@ class PolychromaticPath(eqx.Module):
         """
         op = self._evaluator()
         offsets = jnp.asarray(offsets)
-        if op is None:
-            return offsets
         matrix = like(np.asarray(self.entrance_from_detector), offsets)
-        return op.to_clocked(offsets @ matrix) @ matrix.T
+        if op is not None:
+            offsets = op.to_clocked(offsets)
+        return offsets @ matrix.T
 
     def node_fractions(self, sources, registration_arcsec=None, *, chunk=64):
         """Unweighted monochromatic pixel fractions of each source at each node.
@@ -226,14 +227,13 @@ class PolychromaticPath(eqx.Module):
         fraction. A caller that builds the photometry applies its own weights
         to these fractions.
 
-        Frame law. Source positions are entrance-frame offsets in arcsec (the
-        detector-frame offset times ``entrance_from_detector``, applied once by the
-        caller); ``registration_arcsec`` is a detector-frame displacement. When the
-        path ends in an ``AffineFraunhofer`` with a clock ``Q``, both go through that
-        operator's one definition ``to_clocked`` (``Q^T``), the sources on the
-        entrance grid through the relay reflection, the registration inside the
-        evaluator, so a clocked grid places a source and the registration
-        consistently.
+        Frame law. Source positions and ``registration_arcsec`` are detector-frame
+        offsets in arcsec. The path owns the relay reflection ``entrance_from_detector``
+        and applies it once to the source positions. When the path ends in an
+        ``AffineFraunhofer`` with a clock ``Q``, both go through that operator's one
+        definition ``to_clocked`` (``Q^T``), the sources on the entrance grid through
+        the relay reflection, the registration inside the evaluator, so a clocked grid
+        places a source and the registration consistently.
 
         Args:
             sources: A ``PointSource`` or a sequence of them; only the positions
@@ -247,16 +247,15 @@ class PolychromaticPath(eqx.Module):
 
         Returns:
             A cell-integrated Image of shape ``(source, node, y, x)`` on the
-            common arcsecond grid, in source and node order, band limited. When the
-            path ends in an ``AffineFraunhofer`` its ``cutoff_cycles_per_sample`` is
-            the per-axis maximum of the optical cutoffs over the nodes (the
-            shortest wavelength dominates); otherwise it is ``None``.
+            common arcsecond grid, in source and node order, band limited, its
+            ``cutoff_cycles_per_sample`` the per-axis maximum of the optical cutoffs
+            over the nodes (the shortest wavelength dominates).
 
         Raises:
             ValueError: No sources, the angular grids differ between nodes, a
                 registration is given but the path does not end in an
-                ``AffineFraunhofer``, or the optical cutoff is not strictly below
-                Nyquist (the node images would alias on the grid).
+                ``AffineFraunhofer``, or one that does has an optical cutoff not
+                strictly below Nyquist (the node images would alias on the grid).
         """
         if isinstance(sources, PointSource):
             sources = (sources,)
@@ -317,21 +316,25 @@ class PolychromaticPath(eqx.Module):
             Measure.integral(),
             "stellar_flux_fraction",
             reconstruction="band_limited",
-            cutoff_cycles_per_sample=self._band_limit(evaluator),
+            cutoff_cycles_per_sample=self._band_limit(first_grid),
         )
 
-    def _band_limit(self, evaluator):
-        """Per-axis maximum optical cutoff over the nodes, strictly sub-Nyquist."""
-        if evaluator is None:
-            return None
+    def _band_limit(self, grid):
+        """Per-axis maximum optical cutoff over the nodes.
+
+        A path ending in an ``AffineFraunhofer`` must be strictly sub-Nyquist (seam);
+        any other path declares the cutoff and leaves the sampling to its reader.
+        """
         cutoff = np.max(
             [
-                evaluator.at_wavelength(wavelength_nm).optical_cutoff_cycles_per_pixel()
+                optical_cutoff_cycles_per_sample(
+                    grid, wavelength_nm, self.pupil_diameter_m
+                )
                 for wavelength_nm in self.wavelengths_nm
             ],
             axis=0,
         )
-        if not np.all(cutoff < _NYQUIST):
+        if self._evaluator() is not None and not np.all(cutoff < _NYQUIST):
             raise ValueError(
                 f"the optical cutoff {tuple(float(c) for c in cutoff)} cycles per "
                 f"sample reaches Nyquist ({_NYQUIST}) at the shortest node: the node "
@@ -476,4 +479,5 @@ class PolychromaticPath(eqx.Module):
             Measure.integral(),
             "stellar_flux_fraction",
             reconstruction="band_limited",
+            cutoff_cycles_per_sample=self._band_limit(common_grid),
         )

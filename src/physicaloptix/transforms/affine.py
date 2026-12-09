@@ -35,6 +35,7 @@ from hwoutils.precision import like
 from jaxtyping import Array
 from optixstuff.grids import PixelGrid
 
+from physicaloptix._sky import optical_cutoff_cycles_per_sample
 from physicaloptix.core import AbstractChromaticOp, Field, PlaneKind, validate_field
 from physicaloptix.core.grid import grid_axis
 
@@ -153,11 +154,11 @@ class AffineFraunhofer(AbstractChromaticOp):
             raise ValueError(
                 "AffineFraunhofer is unbound; call at_wavelength(...) first"
             )
-        lod = lambda_d_to_arcsec(1.0, self.wavelength_nm, self.pupil_diameter_m)
-        steps = np.linalg.norm(
-            np.asarray(self.grid_out.basis, dtype=np.float64), axis=0
+        return np.asarray(
+            optical_cutoff_cycles_per_sample(
+                self.grid_out, self.wavelength_nm, self.pupil_diameter_m
+            )
         )
-        return steps / lod
 
     def at_wavelength(self, wavelength_nm):
         """The operator bound to ``wavelength_nm``.

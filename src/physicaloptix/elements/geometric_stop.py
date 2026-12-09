@@ -25,12 +25,12 @@ from physicaloptix.elements.base import (
     optional_float_leaf,
 )
 from physicaloptix.elements.stop_renderer import (
-    AbstractTransmissionRenderer,
+    AbstractStopRenderer,
+    meters_per_unit,
     outline_coverage,
-    translation_pixels,
 )
 
-__all__ = ["GeometricStop", "RasterStopRenderer"]
+__all__ = ["GeometricStop", "GeometricStopRenderer", "contour_loops"]
 
 LEVEL = 0.5
 # The edge profile is nonzero and below one for |d| < 1.5 samples. Every tap the 4x4
@@ -42,37 +42,50 @@ DEFAULT_BAND_PX = 5.0
 _CHUNK = 2048  # segments per block of the host distance computation
 
 
-def _contour_segments(transmission):
-    """The marching-squares segments of the ``LEVEL`` contour of a sampled stop.
+def _contour_segments(transmission, level=LEVEL):
+    """The marching-squares segments of the ``level`` contour of a sampled stop.
 
-    A sample is inside when its value is at least ``LEVEL``. Each cell edge whose ends
+    A sample is inside when its value is at least ``level``. Each cell edge whose ends
     disagree carries one crossing, placed by linear interpolation along the edge; a
     cell with two crossings gives one segment, and a saddle cell (four crossings) is
     resolved by the mean of its corners.
 
     Args:
         transmission: Real host array ``(ny, nx)``.
+        level: The contour level.
 
     Returns:
-        ``(start, end)``, each ``(k, 2)`` as ``(x, y)`` = (column, row) in samples.
+        ``(start, end)``, each ``(k, 2)`` as ``(x, y)`` = (column, row) in samples, each
+        segment directed with the inside on its left.
     """
     t = transmission
-    inside = t >= LEVEL
+    inside = t >= level
     a, b, c, d = t[:-1, :-1], t[:-1, 1:], t[1:, 1:], t[1:, :-1]
     ia, ib, ic, id_ = inside[:-1, :-1], inside[:-1, 1:], inside[1:, 1:], inside[1:, :-1]
     rows, cols = np.mgrid[0 : t.shape[0] - 1, 0 : t.shape[1] - 1]
 
     def frac(p, q):
         # Only read where the ends disagree, so q - p is nonzero there.
-        return (LEVEL - p) / np.where(p == q, 1.0, q - p)
+        return (level - p) / np.where(p == q, 1.0, q - p)
+
+    pa, pb, pc, pd = (
+        np.stack([cols + dx, rows + dy], -1)
+        for dx, dy in ((0, 0), (1, 0), (1, 1), (0, 1))
+    )
 
     edges = {
-        "top": (np.stack([cols + frac(a, b), rows], -1), ia != ib),
-        "right": (np.stack([cols + 1.0, rows + frac(b, c)], -1), ib != ic),
-        "bottom": (np.stack([cols + frac(d, c), rows + 1.0], -1), id_ != ic),
-        "left": (np.stack([cols * 1.0, rows + frac(a, d)], -1), ia != id_),
+        "top": (np.stack([cols + frac(a, b), rows], -1), ia != ib, ia, pa, pb),
+        "right": (np.stack([cols + 1.0, rows + frac(b, c)], -1), ib != ic, ib, pb, pc),
+        "bottom": (
+            np.stack([cols + frac(d, c), rows + 1.0], -1),
+            id_ != ic,
+            id_,
+            pd,
+            pc,
+        ),
+        "left": (np.stack([cols * 1.0, rows + frac(a, d)], -1), ia != id_, ia, pa, pd),
     }
-    count = sum(crosses.astype(int) for _, crosses in edges.values())
+    count = sum(e[1].astype(int) for e in edges.values())
     pairs = []
     names = list(edges)
     for i, first in enumerate(names):
@@ -80,7 +93,7 @@ def _contour_segments(transmission):
             mask = (count == 2) & edges[first][1] & edges[second][1]
             pairs.append((first, second, mask))
     saddle = count == 4
-    joined = ((a + b + c + d) / 4.0 >= LEVEL) == ia
+    joined = ((a + b + c + d) / 4.0 >= level) == ia
     pairs += [
         ("top", "right", saddle & joined),
         ("bottom", "left", saddle & joined),
@@ -89,7 +102,63 @@ def _contour_segments(transmission):
     ]
     start = np.concatenate([edges[p][0][m] for p, _, m in pairs])
     end = np.concatenate([edges[q][0][m] for _, q, m in pairs])
+    # Orient every segment with the inside end of its first crossing edge on the left.
+    inside_end = np.concatenate(
+        [
+            np.where(edges[p][2][..., None], edges[p][3], edges[p][4])[m]
+            for p, _, m in pairs
+        ]
+    )
+    along, toward = end - start, inside_end - start
+    flip = along[:, 0] * toward[:, 1] - along[:, 1] * toward[:, 0] < 0.0
+    start, end = (
+        np.where(flip[:, None], end, start),
+        np.where(flip[:, None], start, end),
+    )
     return start, end
+
+
+def contour_loops(transmission, level=0.5):
+    """The closed ``level`` contours of a sampled stop as directed loops.
+
+    The contour is the marching-squares contour that ``GeometricStop.from_sampled``
+    stores the distance to, with the same linear edge interpolation and saddle rule. A
+    sample is inside when its value is at least ``level``.
+
+    Args:
+        transmission: Real host array ``(ny, nx)``. Pad it by one sample of zeros when
+            the stop touches the array edge.
+        level: The contour level.
+
+    Returns:
+        A list of arrays ``(n, 2)`` of ``(x, y)`` = (column, row) vertices in samples,
+        one per loop, the first vertex not repeated. Every loop runs with the
+        transmitting side on its left in the (column, row) plane.
+
+    Raises:
+        ValueError: A contour is open, because the stop touches the array edge.
+    """
+    start, end = _contour_segments(np.asarray(transmission, dtype=np.float64), level)
+    follow = {tuple(p): i for i, p in enumerate(start)}
+    if len(follow) != len(start):
+        raise ValueError("the contour has a vertex shared by two segments")
+    unused = set(range(len(start)))
+    loops = []
+    while unused:
+        first = i = min(unused)
+        points = []
+        while i in unused:
+            unused.remove(i)
+            points.append(start[i])
+            i = follow.get(tuple(end[i]))
+            if i is None:
+                raise ValueError(
+                    "the contour is open: the stop touches the array edge, pad it"
+                )
+        if i != first:
+            raise ValueError("the contour does not close")
+        loops.append(np.asarray(points))
+    return loops
 
 
 def _signed_distance(transmission, start, end, band_px):
@@ -233,7 +302,7 @@ class GeometricStop(Element):
         shift_px: Optional ``(x, y)`` shift in samples, shape ``(2,)``; ``+x`` moves
             the stop to larger column index and ``+y`` to larger row index, as for
             ``SampledOptic``. ``None`` (default) applies no shift. A fitted stop is
-            placed by ``PlacedStop`` and ``RasterStopRenderer``, the one owner of a
+            placed by ``PlacedStop`` and ``GeometricStopRenderer``, the one owner of a
             ``Placement``; this element is geometry and an optional raw shift only.
         band_px: Clamp of the stored distance in samples (static), at least
             ``1.5 + 2 sqrt(2)`` so the clamp never reaches a tap that shapes an edge.
@@ -416,7 +485,47 @@ class GeometricStop(Element):
         )
 
 
-class RasterStopRenderer(AbstractTransmissionRenderer):
+def _translation_pixels(grid, placement, pupil_diameter_m, edge_offset_m):
+    """The shift of a translation-only placement in samples of ``grid``.
+
+    For a pure translation the map is ``x = u + t`` at every pivot, so only ``shift_m``
+    enters. Any other coordinate (clock, magnification, shear, edge offset) is refused
+    (feature-gap): concrete nonzero values raise, traced ones fail at run time through
+    ``equinox.error_if`` instead of being ignored.
+
+    Args:
+        grid: The pupil grid, in metres or pupil diameters.
+        placement: A pupil ``Placement``.
+        pupil_diameter_m: Pupil diameter in metres for a pupil-diameter grid.
+        edge_offset_m: Edge offset in metres.
+
+    Returns:
+        ``(columns, rows)`` shift, shape (2,), differentiable in ``shift_m``.
+
+    Raises:
+        ValueError: A coordinate other than the shift is nonzero (concrete), or the
+            grid unit is not a pupil unit.
+    """
+    refused = (
+        jnp.abs(placement.clock_rad)
+        + jnp.abs(placement.log_magnification)
+        + jnp.sum(jnp.abs(placement.shear))
+        + jnp.abs(jnp.asarray(edge_offset_m))
+    )
+    message = (
+        "this renderer translates only: clock, log magnification, shear and edge "
+        "offset must be zero"
+    )
+    shift = placement.shift_m
+    if is_concrete(refused):
+        if float(refused) != 0.0:
+            raise ValueError(message)
+    else:
+        shift = eqx.error_if(shift, refused != 0.0, message)
+    return grid.shift_to_pixels(shift / meters_per_unit(grid, pupil_diameter_m))
+
+
+class GeometricStopRenderer(AbstractStopRenderer):
     """The signed-distance raster behind the renderer interface, translated only.
 
     The G1 stand-in for a renderer of the outline itself: the stop raster of
@@ -465,7 +574,7 @@ class RasterStopRenderer(AbstractTransmissionRenderer):
             band_px: Clamp of the stored distance in samples.
 
         Returns:
-            A ``RasterStopRenderer``.
+            A ``GeometricStopRenderer``.
         """
         coverage = outline_coverage(outline, grid, pupil_diameter_m, oversample)
         stop = GeometricStop.from_sampled(
@@ -500,7 +609,7 @@ class RasterStopRenderer(AbstractTransmissionRenderer):
                 f"placement frame {placement.frame!r} does not match outline frame "
                 f"{outline.frame!r}"
             )
-        shift = translation_pixels(
+        shift = _translation_pixels(
             grid, placement, self.pupil_diameter_m, edge_offset_m
         )
         return self.stop.rendered(shift)

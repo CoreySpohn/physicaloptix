@@ -211,6 +211,7 @@ def test_image_equals_independent_per_node_paths_summed(nodes, raw_weights, spec
     sources = _sources(spectral)
     product = model.image(sources)
     assert product.reconstruction == "band_limited"
+    assert product.cutoff_cycles_per_sample is not None  # also without an evaluator
     image = product.data
     weights = np.asarray(raw_weights) / np.sum(raw_weights)
     expected = 0.0

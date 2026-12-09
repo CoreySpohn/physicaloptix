@@ -277,7 +277,10 @@ def test_registration_moves_the_mask_shadow_and_pointing_does_not(record_propert
     assert gap > 0.1
 
 
-REFLECT_Y = ((1.0, 0.0), (0.0, -1.0))  # the relay's entrance_from_detector
+REFLECT_Y = (
+    (1.0, 0.0),
+    (0.0, -1.0),
+)  # detector to entrance offsets
 IDENTITY = ((1.0, 0.0), (0.0, 1.0))
 
 
@@ -325,19 +328,19 @@ def _oracle_fractions(position, wavelength_nm, grid):
 def test_node_fractions_place_a_companion_through_the_reflection(record_property):
     """Fails if ``node_fractions`` weights or normalizes its images, takes the
     energy anywhere but after the last element, or places a companion wrongly
-    behind a y-reflecting relay: with the offset given in the entrance frame the
-    companion image is the reflected-pupil image at its detector-frame position at every
-    node, and an unreflected offset keeps the separation from the star but moves the
-    position."""
+    behind a y-reflecting relay: with the offset given in the detector frame the path
+    applies its own entrance map and the companion image is the reflected-pupil image
+    at its detector-frame position at every node, and the mutant, a path whose map is
+    the identity in front of the reflecting relay, keeps the separation from the star
+    but mirrors the position."""
     companion = np.array([0.045, 0.071])
     star = np.array([0.0, 0.0])
     model = _node_path(REFLECT_Y, True)
-    entrance = np.array([1.0, -1.0])  # entrance-frame offsets: E times the detector's
     sources = (
         PointSource(
             jnp.asarray(star), flux=7.0, spectral_weights=jnp.asarray([3.0, 5.0])
         ),
-        PointSource(jnp.asarray(companion * entrance), flux=0.3),
+        PointSource(jnp.asarray(companion), flux=0.3),
     )
     product = model.node_fractions(sources)
     assert product.data.shape == (2, 2, *SHAPE)
@@ -351,10 +354,10 @@ def test_node_fractions_place_a_companion_through_the_reflection(record_property
                 rtol=0,
                 atol=_tol_cells(expected, grid.pixel_area),
             )
-    # a caller that forgets the reflection mirrors the companion: separation kept,
+    # a path that forgets the reflection mirrors the companion: separation kept,
     # position wrong
     forgot = PointSource(jnp.asarray(companion))
-    wrong = model.node_fractions(forgot).data[0, 0]
+    wrong = _node_path(IDENTITY, True).node_fractions(forgot).data[0, 0]
     expected = _oracle_fractions(companion, model.wavelengths_nm[0], grid)
     mirrored = _oracle_fractions(companion * [1, -1], model.wavelengths_nm[0], grid)
     np.testing.assert_allclose(
@@ -466,7 +469,7 @@ SCALES = {"sheared": 0.7, "siaf_like": 0.4}  # sub-Nyquist at the 1800 nm node
 def test_sources_and_registration_share_one_clocked_frame(name, roll, record_property):
     """Fails if a source and the registration are placed in different frames on a
     clocked, reflected path: nonzero clock, nonzero registration and offsets given in
-    the entrance frame together, at two rolls and two wavelengths, against a direct sum
+    the detector frame together, at two rolls and two wavelengths, against a direct sum
     that rotates by the explicit angle it built the basis from and shares no code with
     ``to_clocked``. The mutants, the source ramp left unrotated (the registration
     alone rotated) and rotated by the wrong sign, each miss by over ten times the
@@ -474,8 +477,7 @@ def test_sources_and_registration_share_one_clocked_frame(name, roll, record_pro
     basis = _rot(ROTATIONS[name] + roll) @ (TRIANGLES[name] * SCALES[name])
     total = ROTATIONS[name] + roll
     model = _node_path(REFLECT_Y, True, basis=basis)
-    entrance_map = np.asarray(REFLECT_Y)
-    sources = tuple(PointSource(jnp.asarray(entrance_map @ s)) for s in SOURCES_DET)
+    sources = tuple(PointSource(jnp.asarray(s)) for s in SOURCES_DET)
     product = model.node_fractions(sources, registration_arcsec=REGISTRATION)
     entrance = np.asarray(model.entrance.data)
     for i, position in enumerate(SOURCES_DET):

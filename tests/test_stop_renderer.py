@@ -12,7 +12,6 @@ records the failing mutants: the same comparison on a deliberately broken input 
 miss by more than ten times the tolerance.
 """
 
-import equinox as eqx
 import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
@@ -23,7 +22,7 @@ from hwoutils.testing import ulps
 from jax.test_util import check_grads
 from optixstuff import Outline, Placement
 from optixstuff.grids import PixelGrid
-from optixstuff.placement import FittedPlacement, Segment
+from optixstuff.placement import Segment
 from test_support_stop_renderers import (
     FRAME,
     HOLE,
@@ -37,10 +36,11 @@ from test_support_stop_renderers import (
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.elements import (
     GeometricStop,
+    GeometricStopRenderer,
     PlacedStop,
-    RasterStopRenderer,
     SampledOptic,
 )
+from physicaloptix.elements.geometric_stop import contour_loops
 from physicaloptix.path import OpticalPath, Stage
 
 X64 = jax.config.jax_enable_x64
@@ -114,7 +114,7 @@ def outline():
 
 @pytest.fixture(scope="module")
 def raster(outline, grid):
-    return RasterStopRenderer.from_outline(outline, grid, pupil_diameter_m=D)
+    return GeometricStopRenderer.from_outline(outline, grid, pupil_diameter_m=D)
 
 
 @pytest.fixture(scope="module")
@@ -288,8 +288,9 @@ def test_the_adjoint_identity_holds_for_every_renderer(
     taken at a placement one sample away, misses by over ten times that."""
     x, y = _field(grid, 0), _field(grid, 1)
     placement = _placement(SHIFT_M)
-    ax = renderer.apply(x, outline, placement)
-    aty = renderer.adjoint(y, outline, placement)
+    stop = PlacedStop(renderer, outline, placement, grid)
+    ax = stop(x)
+    aty = stop.adjoint(y)
     area = grid.pixel_area
 
     def pair(u, v):
@@ -303,7 +304,7 @@ def test_the_adjoint_identity_holds_for_every_renderer(
     assert float(jnp.abs(lhs)) > 0.0
     assert float(jnp.abs(lhs - rhs)) <= float(tol)
     moved = _placement((SHIFT_M[0] + PITCH, SHIFT_M[1]))
-    broken = pair(renderer.adjoint(y, outline, moved), x)
+    broken = pair(PlacedStop(renderer, outline, moved, grid).adjoint(y), x)
     record_property("mutant_defect", float(jnp.abs(lhs - broken)))
     assert float(jnp.abs(lhs - broken)) > 10 * float(tol)
 
@@ -341,21 +342,6 @@ def test_the_adapter_refuses_an_edge_offset_and_a_traced_clock(raster, outline, 
     with pytest.raises(Exception, match="translates only"):
         traced(0.01).block_until_ready()
     assert np.isfinite(float(traced(0.0)))
-
-
-def test_only_qualified_coordinates_can_be_freed(raster, soft):
-    """Fails if a coordinate the adapter has not qualified can enter a fitted placement,
-    or if the shift cannot."""
-    nominal = _placement()
-    scale = [0.01]
-    FittedPlacement.from_nominal(
-        nominal, ["shift_x"], scale, qualified=raster.qualified
-    )
-    with pytest.raises(ValueError, match="not qualified"):
-        FittedPlacement.from_nominal(
-            nominal, ["clock"], scale, qualified=raster.qualified
-        )
-    FittedPlacement.from_nominal(nominal, ["clock"], scale, qualified=soft.qualified)
 
 
 def test_the_adapter_refuses_another_outline_and_a_foreign_frame(raster, outline, grid):
@@ -405,66 +391,6 @@ class TestWiring:
                 placement=_placement(),
             )
 
-    @pytest.mark.medium
-    def test_a_freed_clock_at_nominal_has_its_true_gradient_through_the_stop(
-        self, soft, outline, grid
-    ):
-        """Fails if a clock freed in a ``FittedPlacement`` at the nominal (clock zero)
-        reaches the transmission with a zero gradient: through ``PlacedStop`` the
-        derivative in ``z`` is nonzero and equals the prior width times the
-        derivative of the renderer in the clock at exactly zero (chain rule, ``ulps``
-        of the sum), ``check_grads`` agrees off nominal, and the mutant, a stop with
-        the clock detached from the trace, has gradient zero."""
-        fitted = FittedPlacement.from_nominal(
-            _placement(SHIFT_M), ["clock"], [0.5], qualified=soft.qualified
-        )
-        rows, cols = np.mgrid[:N, :N]
-        weights = jnp.asarray((cols + 0.7 * rows) / N)  # a first moment, edge-blind
-
-        def loss(z, detach=False):
-            moved = eqx.tree_at(lambda f: f.z, fitted, z)
-            stop = PlacedStop(soft, outline, moved, grid)
-            if detach:
-                stop = jax.lax.stop_gradient(stop)
-            return jnp.sum(weights * stop.prepare().transmission)
-
-        z0 = jnp.zeros(1)
-        slope = float(jax.grad(loss)(z0)[0])
-
-        def direct(clock):
-            t = soft.transmission(grid, outline, _placement(SHIFT_M, clock_rad=clock))
-            return jnp.sum(weights * t)
-
-        check_grads(  # off nominal, where finite differences are well conditioned
-            loss,
-            (jnp.asarray([0.16]),),
-            order=1,
-            modes=("rev",),
-            eps=GRAD_EPS,
-            atol=GRAD_TOL,
-            rtol=GRAD_TOL,
-        )
-        expected = float(jax.grad(direct)(0.0)) * 0.5  # d clock / d z: the prior width
-        assert abs(expected) > 1.0  # the derivative the fit needs is not zero here
-        np.testing.assert_allclose(
-            slope, expected, rtol=0, atol=float(ulps(256, abs(expected)))
-        )
-        assert float(jax.grad(lambda z: loss(z, detach=True))(z0)[0]) == 0.0
-
-    def test_a_placed_raster_refuses_a_freed_clock(self, raster, outline, grid):
-        """Fails if a coordinate the renderer does not qualify can be freed on a stop:
-        the translation adapter refuses a fitted clock at construction instead of
-        giving it a silent zero gradient."""
-        free = FittedPlacement.from_nominal(
-            _placement(), ["clock"], [0.05], qualified=("clock",)
-        )
-        with pytest.raises(ValueError, match="not qualified by RasterStopRenderer"):
-            PlacedStop(raster, outline, free, grid)
-        ok = FittedPlacement.from_nominal(
-            _placement(), ["shift_x"], [0.05], qualified=raster.qualified
-        )
-        PlacedStop(raster, outline, ok, grid)
-
     def test_a_placed_stop_in_a_path_applies_and_prepares_the_renderer(
         self, soft, outline, grid
     ):
@@ -478,7 +404,11 @@ class TestWiring:
 
         field = _field(grid)
         out = OpticalPath((Stage("stop", stage(placement)),)).propagate(field)[0]
-        direct = soft.apply(field, outline, placement)
+        direct = Field(
+            field.data * soft.transmission(grid, outline, placement),
+            grid,
+            PlaneKind.PUPIL,
+        )
         np.testing.assert_array_equal(np.asarray(out.data), np.asarray(direct.data))
         prepared = stage(placement).prepare()
         assert isinstance(prepared, SampledOptic)
@@ -503,3 +433,31 @@ class TestWiring:
             np.asarray(stop.shifted_transmission()),
             np.asarray(raster.stop.rendered(jnp.asarray(SHIFT_PX))),
         )
+
+
+def _area(loop):
+    x, y = loop[:, 0], loop[:, 1]
+    return 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+
+
+def test_contour_loops_run_with_the_transmitting_side_on_the_left():
+    """Fails if a loop of an annulus raster is not directed with the transmitting side
+    on its left in the (column, row) plane: the outer loop then has positive signed area
+    and the hole negative, and the two areas sum to the annulus area to the sampling
+    error of the contour (a tenth of a sample times the perimeter). The mutant, the
+    reversed loops, has the opposite signs. A raster that touches the array edge is
+    refused."""
+    n, c = 40, 19.5
+    rows, cols = np.mgrid[:n, :n]
+    radius = np.hypot(cols - c, rows - c)
+    ring = ((radius < 14.0) & (radius > 6.0)).astype(float)
+    loops = contour_loops(ring)
+    areas = sorted(_area(loop) for loop in loops)
+    assert len(loops) == 2
+    assert areas[0] < 0.0 < areas[1]
+    exact = np.pi * (14.0**2 - 6.0**2)
+    perimeter = 2 * np.pi * (14.0 + 6.0)
+    assert abs(sum(areas) - exact) < 0.1 * perimeter
+    assert all(_area(loop[::-1]) * _area(loop) < 0.0 for loop in loops)
+    with pytest.raises(ValueError, match="open"):
+        contour_loops(np.ones((n, n)) * (radius < 25.0))

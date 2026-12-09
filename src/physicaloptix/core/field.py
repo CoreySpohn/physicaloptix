@@ -106,11 +106,19 @@ class Field(GridArray):
             object.__setattr__(result, name, value)
         return result
 
-    def intensity(self):
+    def intensity(self, cutoff_cycles_per_sample=None):
         """Intensity in field power per grid-unit area, summed over wavelength.
 
-        Focal optical samples use band-limited reconstruction. Other planes
-        use linear reconstruction, including hard-edged pupil intensities.
+        A focal field whose caller declares the optical cutoff uses band-limited
+        reconstruction; a field is blind to the pupil, so without a cutoff, and in the
+        other planes (including hard-edged pupil intensities), the reconstruction is
+        linear.
+
+        Args:
+            cutoff_cycles_per_sample: Per-axis ``(x, y)`` optical cutoff of the image
+                in cycles per sample (``physicaloptix._sky.
+                optical_cutoff_cycles_per_sample``), for a focal field; ``None`` for
+                none.
 
         Returns:
             Image of the squared field magnitude on the field grid, (y, x), density per
@@ -125,15 +133,15 @@ class Field(GridArray):
                 abs2 = rule.integrate(abs2[None])[0]
             else:
                 abs2 = rule.mean(abs2[None])[0]
+        band = cutoff_cycles_per_sample if self.plane is PlaneKind.FOCAL else None
         return Image(
             abs2,
             self.grid,
             (),
             Measure.density("grid"),
             "field_power",
-            reconstruction="band_limited"
-            if self.plane is PlaneKind.FOCAL
-            else "linear",
+            reconstruction="linear" if band is None else "band_limited",
+            cutoff_cycles_per_sample=band,
         )
 
     def energy(self):
