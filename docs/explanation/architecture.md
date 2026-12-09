@@ -217,6 +217,10 @@ Everything that sits in a path between propagators is an element:
 
 - {class}`~physicaloptix.SampledOptic`: a grid-stamped amplitude or phase
   screen (a Lyot stop, an apodizer).
+- {class}`~physicaloptix.GeometricStop`: a real stop rendered from the signed
+  distance to its edge, built from a sampled stop with `from_sampled`; its
+  transmission is twice differentiable in a fractional `shift_px`, for fitting a
+  stop position without the kink a bilinear shift has at integer shifts.
 - {class}`~physicaloptix.MultiScaleVortex`: a charge-`n` vortex focal-plane
   mask, evaluated on a multi-resolution grid ladder so the sharp phase ramp at
   its center is well sampled.
