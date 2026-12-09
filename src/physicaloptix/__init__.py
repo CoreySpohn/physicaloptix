@@ -50,6 +50,7 @@ from physicaloptix.diff import diff_spec
 from physicaloptix.elements import (
     AbstractCommandableElement,
     DispersiveScreen,
+    GeometricStop,
     MaskBasis,
     MaskModes,
     ModeBasis,
@@ -152,6 +153,7 @@ __all__ = [
     "Field",
     "Fraunhofer",
     "Fresnel",
+    "GeometricStop",
     "LensletChain",
     "LinearRemainder",
     "LinearStage",
