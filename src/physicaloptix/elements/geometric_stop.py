@@ -15,6 +15,7 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import as_float_leaf, is_concrete
 from jaxtyping import Array
+from optixstuff import Outline, Placement
 from optixstuff.grids import PixelGrid
 
 from physicaloptix.core import Field, PlaneKind, validate_field
@@ -23,8 +24,13 @@ from physicaloptix.elements.base import (
     SampledOptic,
     optional_float_leaf,
 )
+from physicaloptix.elements.stop_renderer import (
+    AbstractTransmissionRenderer,
+    outline_coverage,
+    translation_pixels,
+)
 
-__all__ = ["GeometricStop"]
+__all__ = ["GeometricStop", "RasterStopRenderer"]
 
 LEVEL = 0.5
 # The edge profile is nonzero and below one for |d| < 1.5 samples. Every tap the 4x4
@@ -226,9 +232,15 @@ class GeometricStop(Element):
         plane: The plane the optic acts in.
         shift_px: Optional ``(x, y)`` shift in samples, shape ``(2,)``; ``+x`` moves
             the stop to larger column index and ``+y`` to larger row index, as for
-            ``SampledOptic``. ``None`` (default) applies no shift.
+            ``SampledOptic``. ``None`` (default) applies no shift. A fitted stop takes
+            its displacement from ``placement`` instead; the two are exclusive.
         band_px: Clamp of the stored distance in samples (static), at least
             ``1.5 + 2 sqrt(2)`` so the clamp never reaches a tap that shapes an edge.
+        placement: Optional pupil ``Placement`` in metres. Only its shift is honoured
+            (the stop translates at order 3); a nonzero clock, magnification or shear
+            is refused. ``None`` (default) applies no placement.
+        pupil_diameter_m: Pupil diameter in metres, needed to read ``placement`` on a
+            grid in pupil diameters (static).
     """
 
     field_linear = True
@@ -240,9 +252,13 @@ class GeometricStop(Element):
     plane: PlaneKind = eqx.field(static=True)
     shift_px: Array | None = eqx.field(default=None, converter=optional_float_leaf)
     band_px: float = eqx.field(static=True, default=DEFAULT_BAND_PX, kw_only=True)
+    placement: Placement | None = eqx.field(default=None, kw_only=True)
+    pupil_diameter_m: float | None = eqx.field(static=True, default=None, kw_only=True)
 
     def __check_init__(self):
-        """Validate the distance grid, the shift shape and the band."""
+        """Validate the distance grid, the shift shape, the placement and the band."""
+        if self.placement is not None and self.shift_px is not None:
+            raise ValueError("give shift_px or placement, not both")
         if self.signed_distance_px.shape != tuple(self.grid.shape):
             raise ValueError(
                 f"signed_distance_px shape {self.signed_distance_px.shape} does not "
@@ -261,7 +277,15 @@ class GeometricStop(Element):
 
     @classmethod
     def from_sampled(
-        cls, transmission, grid, plane, *, shift_px=None, band_px=DEFAULT_BAND_PX
+        cls,
+        transmission,
+        grid,
+        plane,
+        *,
+        shift_px=None,
+        band_px=DEFAULT_BAND_PX,
+        placement=None,
+        pupil_diameter_m=None,
     ):
         """Build the stop from a sampled real transmission on the host.
 
@@ -272,6 +296,8 @@ class GeometricStop(Element):
             plane: The plane the optic acts in.
             shift_px: Optional ``(x, y)`` shift in samples.
             band_px: Clamp of the stored distance in samples.
+            placement: Optional pupil ``Placement`` (exclusive with ``shift_px``).
+            pupil_diameter_m: Pupil diameter in metres for a pupil-diameter grid.
 
         Returns:
             A ``GeometricStop``.
@@ -312,7 +338,15 @@ class GeometricStop(Element):
             )
         start, end = _contour_segments(t)
         distance = _signed_distance(t, start, end, float(band_px))
-        return cls(distance, grid, plane, shift_px, band_px=float(band_px))
+        return cls(
+            distance,
+            grid,
+            plane,
+            shift_px,
+            band_px=float(band_px),
+            placement=placement,
+            pupil_diameter_m=pupil_diameter_m,
+        )
 
     def spectral_breaks_nm(self) -> np.ndarray:
         """The fixed spatial transmission has no wavelength breaks.
@@ -322,27 +356,41 @@ class GeometricStop(Element):
         """
         return np.empty(0)
 
-    def shifted_transmission(self):
-        """The rendered transmission at ``shift_px``, the array ``__call__`` multiplies.
+    def rendered(self, shift_px):
+        """The rendered transmission at an explicit shift in samples.
+
+        Args:
+            shift_px: ``(x, y)`` shift in samples, shape ``(2,)``, traced or concrete.
 
         Returns:
             Real array ``(ny, nx)`` in ``[0, 1]``, in the dtype of the distance field.
         """
         distance = self.signed_distance_px
         fill = jnp.asarray(-self.band_px, distance.dtype)
-        if self.shift_px is None:
-            shift = jnp.zeros(2, distance.dtype)
-        else:
-            shift = self.shift_px.astype(distance.dtype)
+        shift = jnp.asarray(shift_px).astype(distance.dtype)
         distance = _shift_axis(distance, shift[1], 0, fill)
         distance = _shift_axis(distance, shift[0], 1, fill)
         return _edge_profile(distance)
 
+    def shifted_transmission(self):
+        """The rendered transmission at the stop's own shift or placement.
+
+        Returns:
+            Real array ``(ny, nx)`` in ``[0, 1]``, in the dtype of the distance field.
+        """
+        if self.placement is not None:
+            shift = translation_pixels(self.grid, self.placement, self.pupil_diameter_m)
+        elif self.shift_px is not None:
+            shift = self.shift_px
+        else:
+            shift = jnp.zeros(2)
+        return self.rendered(shift)
+
     def prepare(self, name=None):
         """The stop rendered once, as the equivalent unshifted ``SampledOptic``.
 
-        The rendered transmission stays differentiable in ``shift_px``, so a fold over
-        many nodes and sources renders the stop once.
+        The rendered transmission stays differentiable in ``shift_px`` or the placement,
+        so a fold over many nodes and sources renders the stop once.
 
         Args:
             name: The stage name in its path (unused: the stop fixes no plan window).
@@ -382,3 +430,93 @@ class GeometricStop(Element):
             plane=field.plane,
             spectrum=field.spectrum,
         )
+
+
+class RasterStopRenderer(AbstractTransmissionRenderer):
+    """The signed-distance raster behind the renderer interface, translated only.
+
+    The G1 stand-in for a renderer of the outline itself: the stop raster of
+    ``GeometricStop``, moved at order 3 by the shift of the placement and refused for
+    every other coordinate and for an edge offset. It renders through
+    ``GeometricStop.rendered``, so there is one render path. ``from_outline`` rasterizes
+    the outline on the grid by area coverage at the nominal placement; the contour of
+    that coverage places the edge to a fraction of a sample, and the edge profile is the
+    three-sample C2 step of ``GeometricStop``. Later calls must pass the outline the
+    raster was built from.
+
+    Attributes:
+        qualified: ``shift_x`` and ``shift_y``.
+        stop: The raster, with no placement or shift of its own.
+        outline_digest: Digest of the outline the raster was built from (static).
+        pupil_diameter_m: Pupil diameter in metres for a pupil-diameter grid (static).
+    """
+
+    qualified = ("shift_x", "shift_y")
+    stop: GeometricStop
+    outline_digest: str = eqx.field(static=True)
+    pupil_diameter_m: float | None = eqx.field(static=True, default=None)
+
+    def __check_init__(self):
+        """Check that the raster carries no displacement of its own."""
+        if self.stop.placement is not None or self.stop.shift_px is not None:
+            raise ValueError("the raster must carry no placement or shift_px")
+
+    @classmethod
+    def from_outline(
+        cls,
+        outline: Outline,
+        grid,
+        *,
+        pupil_diameter_m=None,
+        oversample=8,
+        band_px=DEFAULT_BAND_PX,
+    ):
+        """Rasterize ``outline`` on ``grid`` by area coverage.
+
+        Args:
+            outline: A pupil ``Outline`` in metres.
+            grid: The pupil grid.
+            pupil_diameter_m: Pupil diameter in metres for a pupil-diameter grid.
+            oversample: Coverage sub-samples per axis.
+            band_px: Clamp of the stored distance in samples.
+
+        Returns:
+            A ``RasterStopRenderer``.
+        """
+        coverage = outline_coverage(outline, grid, pupil_diameter_m, oversample)
+        stop = GeometricStop.from_sampled(
+            coverage, grid, PlaneKind.PUPIL, band_px=band_px
+        )
+        return cls(stop, outline.digest, pupil_diameter_m)
+
+    def transmission(self, grid, outline, placement, edge_offset_m=0.0):
+        """The raster translated by the placement shift.
+
+        Args:
+            grid: The pupil grid; must be the grid of the raster.
+            outline: The outline the raster was built from.
+            placement: A pupil ``Placement``; only ``shift_m`` may be nonzero.
+            edge_offset_m: Must be zero.
+
+        Returns:
+            Real array ``(ny, nx)`` in ``[0, 1]``.
+
+        Raises:
+            ValueError: The grid or outline differs from the raster's, or a refused
+                coordinate is nonzero.
+        """
+        if grid != self.stop.grid:
+            raise ValueError("the field grid differs from the grid of the raster")
+        if outline.digest != self.outline_digest:
+            raise ValueError(
+                "the outline differs from the one the raster was built from"
+            )
+        if placement.frame != outline.frame:
+            raise ValueError(
+                f"placement frame {placement.frame!r} does not match outline frame "
+                f"{outline.frame!r}"
+            )
+        shift = translation_pixels(
+            grid, placement, self.pupil_diameter_m, edge_offset_m
+        )
+        return self.stop.rendered(shift)

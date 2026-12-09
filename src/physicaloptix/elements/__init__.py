@@ -27,7 +27,7 @@ from physicaloptix.elements.focal_mask import (
     mask_window,
     select_mask_transform,
 )
-from physicaloptix.elements.geometric_stop import GeometricStop
+from physicaloptix.elements.geometric_stop import GeometricStop, RasterStopRenderer
 from physicaloptix.elements.inversion import CoordinateInversion
 from physicaloptix.elements.modes import (
     fourier_dm_basis,
@@ -38,11 +38,18 @@ from physicaloptix.elements.modes import (
     zernike_name,
 )
 from physicaloptix.elements.phase_screen import PhaseScreen, SampledPhaseScreen
+from physicaloptix.elements.stop_renderer import (
+    AbstractStopRenderer,
+    AbstractTransmissionRenderer,
+    PlacedStop,
+)
 from physicaloptix.elements.vortex import MultiScaleVortex
 from physicaloptix.elements.zernike_wfs import ZernikeWavefrontSensor
 
 __all__ = [
     "AbstractCommandableElement",
+    "AbstractStopRenderer",
+    "AbstractTransmissionRenderer",
     "BandLimitedRoundMask",
     "CoordinateInversion",
     "DispersiveScreen",
@@ -56,6 +63,8 @@ __all__ = [
     "MultiScaleVortex",
     "ParametricFocalMask",
     "PhaseScreen",
+    "PlacedStop",
+    "RasterStopRenderer",
     "SampledOptic",
     "SampledPhaseScreen",
     "TiltFreeBasis",

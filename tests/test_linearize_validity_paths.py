@@ -15,10 +15,12 @@ import numpy as np
 import pytest
 from conftest import TEST_FRAME
 from hwoutils.numerics import eps
-from optixstuff import NO_LINEAR_BOUND
+from optixstuff import NO_LINEAR_BOUND, Placement
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 from test_polychromatic import _masked
+from test_support_stop_renderers import D as STOP_D
+from test_support_stop_renderers import SoftEdgeStopRenderer, demo_outline
 
 from physicaloptix import remainder_bound
 from physicaloptix.core import Field, PlaneKind
@@ -33,6 +35,7 @@ from physicaloptix.elements import (
     ModeBasis,
     MultiScaleVortex,
     PhaseScreen,
+    PlacedStop,
     SampledOptic,
     SampledPhaseScreen,
     ZernikeWavefrontSensor,
@@ -338,6 +341,14 @@ def _norm_cases(grid):
         GeometricStop: lambda: (
             GeometricStop.from_sampled(
                 np.asarray(xx >= 2, dtype=float), grid, plane, shift_px=[0.3, -0.2]
+            ),
+        ),
+        PlacedStop: lambda: (
+            PlacedStop(
+                SoftEdgeStopRenderer(width_m=STOP_D / n, pupil_diameter_m=STOP_D),
+                demo_outline(),
+                Placement(shift_m=(0.4, -0.3), frame="pupil", clock_rad=0.1),
+                grid,
             ),
         ),
         PhaseScreen: lambda: (PhaseScreen(mode, grid, wavelength_nm=500.0),),
