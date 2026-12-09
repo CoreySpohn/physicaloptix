@@ -224,6 +224,13 @@ class TestLinearityPairing:
         assert [label for label, _ in built.built_at] == ["basis"]
         assert built.built_at[0][1].startswith("array:")
 
+    def test_old_argument_order_raises(self, setup, built):
+        """Fails if the old positional order of linearity_residual is accepted."""
+        path, field, basis = setup
+        # The path lands in the linearization slot and lacks its attributes.
+        with pytest.raises(AttributeError):
+            linearity_residual(path, field, basis, built, jnp.full(4, 1e-3))
+
     def test_mismatched_path_raises(self, setup, built):
         """Fails if a path with another stop is accepted."""
         path, field, basis = setup
@@ -1094,6 +1101,27 @@ class TestPerturbationStage:
 
 
 class TestLinearizeStages:
+    def test_jitted_merge_omits_remainder(self):
+        """Fails if tracing prevents the merge, changes G, or keeps a record."""
+        path, field = _train_and_field()
+        stage_names = ("p_drift", "q_drift")
+        concrete, _ = linearize_stages(path, field, stage_names, wavelength_nm=500.0)
+
+        @jax.jit
+        def merge(data):
+            traced_field = eqx.tree_at(lambda f: f.data, field, data)
+            merged, _ = linearize_stages(
+                path, traced_field, stage_names, wavelength_nm=500.0
+            )
+            return merged.G, jnp.asarray(merged.remainder is None)
+
+        g, no_remainder = merge(field.data)
+        assert no_remainder
+        # JIT can fuse propagation operations, so allow accumulated roundoff
+        # at the peak column scale, including where a sample is near zero.
+        atol = 32 * np.finfo(g.real.dtype).eps * np.max(np.abs(concrete.G))
+        np.testing.assert_allclose(g, concrete.G, rtol=0, atol=atol)
+
     def test_concatenation_and_slices(self):
         path, field = _train_and_field()
         lin, slices = linearize_stages(

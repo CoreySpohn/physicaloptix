@@ -850,7 +850,9 @@ class SpeckleProcess(eqx.Module):
             decorr_hours: Decorrelation time in hours.
             total_rms: Total WFE budget, split evenly over the modes, in the mode units
                 of the response.
-            **kwargs: Forwarded to the SpeckleProcess constructor.
+            **kwargs: Forwarded to the ``SpeckleProcess`` constructor. ``epoch``,
+                the day zero of the drawn fields' clock, is required and has no
+                default. ``epoch_d`` is optional and defaults to 0.0 days.
 
         Returns:
             The process parameter object.
