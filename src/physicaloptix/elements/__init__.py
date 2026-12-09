@@ -8,7 +8,13 @@ from physicaloptix.elements.base import (
     optional_float_leaf,
     optional_leaf,
 )
-from physicaloptix.elements.basis import ModeBasis
+from physicaloptix.elements.basis import (
+    ModeBasis,
+    TiltFreeBasis,
+    TiltFreeColouring,
+    tilt_free_basis,
+    tilt_free_colouring,
+)
 from physicaloptix.elements.dispersive import DispersiveScreen
 from physicaloptix.elements.focal_mask import (
     BandLimitedRoundMask,
@@ -48,6 +54,8 @@ __all__ = [
     "PhaseScreen",
     "SampledOptic",
     "SampledPhaseScreen",
+    "TiltFreeBasis",
+    "TiltFreeColouring",
     "ZernikeWavefrontSensor",
     "array_leaf",
     "fourier_dm_basis",
@@ -59,6 +67,8 @@ __all__ = [
     "optional_leaf",
     "segment_ptt_basis",
     "select_mask_transform",
+    "tilt_free_basis",
+    "tilt_free_colouring",
     "zernike_basis",
     "zernike_name",
 ]
