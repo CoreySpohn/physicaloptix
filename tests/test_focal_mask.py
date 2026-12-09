@@ -5,12 +5,16 @@ a transmission made of a compact core plus regions that run to the window
 edge), not any instrument's prescription.
 """
 
+import equinox as eqx
+import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from conftest import TEST_FRAME
 from hwoutils.testing import ulps
+from jax.test_util import check_grads
+from optixstuff import Outline, Segment
 from optixstuff.grids import PixelGrid
 
 from physicaloptix.core import Field, PlaneKind
@@ -18,6 +22,7 @@ from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements import (
     BandLimitedRoundMask,
     FocalPlaneMask,
+    MaskRegion,
     mask_window,
     select_mask_transform,
 )
@@ -214,30 +219,135 @@ class TestBandLimitedRoundMask:
         assert mask.regions == ()
         assert mask.center_arcsec == (0.0, 0.0)
 
+    @vv.case("focal-mask-traced-profile", "code-verification", basis="exact-algebra")
+    def test_traced_profile_equals_the_host_profile(self, record_property):
+        """The traced profile equals the host SciPy profile on a nominal grid,
+        center offset included. Fails if the traced Bessel evaluation, the series
+        branch or the origin value drifts from the host form. Truth source: the
+        closed form t(r) = 1 - (2 J1(s) / s)**2 in float64 SciPy; the bound is
+        64 roundings of unity (the Chebyshev degree-24 fit of J1(s) / s measures
+        about 32 at float64 and 2.4 at float32)."""
+        from scipy.special import j1
+
+        sigma, center = 2.5, (0.013, -0.021)
+        mask = BandLimitedRoundMask(sigma_per_arcsec=sigma, center_arcsec=center)
+        grid = (np.arange(-48, 48) + 0.5) * 0.0625
+        # The grid plus the mask center itself, so t(0) = 0 is on the grid.
+        x = np.append(grid, center[0])[None, :]
+        y = np.append(grid, center[1])[:, None]
+        got = mask.transmission(x, y)
+        assert got[-1, -1] == 0.0
+        xr, yr = np.broadcast_arrays(x - center[0], y - center[1])
+        r = np.hypot(xr, yr)
+        s = np.clip(sigma * r, np.finfo(float).tiny, mask.clip)
+        want = 1.0 - (2.0 * j1(s) / s) ** 2
+        want[r == 0] = 0.0
+        error = np.abs(np.asarray(got, dtype=float) - want).max()
+        record_property("max_abs_error", float(error))
+        assert error <= float(ulps(64, 1.0))
+
     def test_profile_matches_the_analytic_form(self):
         """t(r) = 1 - (2 J1(s) / s)**2 inside the clip, t(0) = 0, constant
-        beyond the truncation. Truth source: the closed form; float64 noise."""
+        beyond the truncation. Truth source: the closed form; 64 roundings."""
         from scipy.special import j1
 
         sigma = 2.5
         mask = BandLimitedRoundMask(sigma_per_arcsec=sigma)
-        r = np.array([0.0, 0.3, 1.0, 3.0, 5.0])
-        got = mask.transmission(r, np.zeros_like(r))
+        r = np.array([0.0, 0.01, 0.3, 1.0, 3.0, 5.0])
+        got = np.asarray(mask.transmission(r, np.zeros_like(r)), dtype=float)
         s = np.clip(sigma * r, np.finfo(float).tiny, mask.clip)
         want = 1.0 - (2.0 * j1(s) / s) ** 2
         want[0] = 0.0
-        np.testing.assert_allclose(got, want, rtol=1e-14, atol=0)
+        np.testing.assert_allclose(got, want, rtol=0, atol=float(ulps(64, 1.0)))
         assert got[-1] == got[-2]
 
-    def test_later_regions_override_and_center_shifts(self):
+    @vv.case("focal-mask-traced-profile", "code-verification", basis="exact-algebra")
+    def test_gradients_in_the_traced_inputs(self):
+        """check_grads at second order in the coordinates and the region
+        amplitude, away from the hard region edge and the origin. Fails if the
+        profile detaches a traced input (host constant, stop_gradient) or the
+        series and Bessel branches join with a kink. Tolerances: central
+        differences at eps 1e-3 against reverse mode, atol 1e-3 for the
+        float64 lane's truncation and 5e-2 in float32."""
         mask = BandLimitedRoundMask(
             sigma_per_arcsec=2.5,
-            regions=((None, None, 1.0, None, 0.25), (-0.5, 0.5, 0.5, 2.0, 0.75)),
-            center_arcsec=(1.0, 0.0),
+            regions=(MaskRegion.box(-300.0, 300.0, 500.0, 1500.0, 0.3),),
         )
-        t = mask.transmission(np.array([1.0, 1.0, 1.0]), np.array([0.0, 0.7, 2.5]))
-        np.testing.assert_array_equal(t[1:], [0.75, 0.25])
+        x = jnp.asarray([0.02, 0.4, -0.7, 1.9])
+        y = jnp.asarray([0.05, -0.3, 0.9, 0.7])
+
+        def loss(x, y, amplitude):
+            region = eqx.tree_at(lambda m: m.regions[0].amplitude, mask, amplitude)
+            return jnp.sum(region.transmission(x, y) ** 2)
+
+        tol = 1e-3 if x.dtype == jnp.float64 else 5e-2
+        check_grads(
+            loss,
+            (x, y, jnp.asarray(0.3, dtype=x.dtype)),
+            order=2,
+            modes=["rev"],
+            eps=1e-3,
+            atol=tol,
+            rtol=tol,
+        )
+
+    def test_region_amplitude_is_a_traced_leaf_and_edges_are_hard(self):
+        """The region amplitude is a pytree leaf and the transmission jits over
+        it; a point just inside and just outside a box edge takes the amplitude
+        and the profile. Truth source: construction."""
+        mask = BandLimitedRoundMask(
+            sigma_per_arcsec=2.5,
+            regions=(MaskRegion.box(500.0, 900.0, -200.0, 200.0, 0.25),),
+        )
+        run = jax.jit(lambda m, x, y: m.transmission(x, y))
+        x = jnp.asarray([0.499, 0.501, 0.899, 0.901])
+        y = jnp.zeros(4)
+        got = np.asarray(run(mask, x, y))
+        profile = np.asarray(
+            BandLimitedRoundMask(sigma_per_arcsec=2.5).transmission(x, y)
+        )
+        np.testing.assert_allclose(got[[0, 3]], profile[[0, 3]], atol=1e-6)
+        np.testing.assert_allclose(got[[1, 2]], 0.25, atol=1e-6)
+        assert len(jax.tree_util.tree_leaves(mask)) == 1
+
+    def test_outline_with_a_hole_and_the_window_extent(self):
+        """A clockwise inner loop opens a hole in a region; the window extent
+        covers the outline support about the mask center. Truth source:
+        construction of the loops and the support box."""
+        outer = [
+            Segment((-800.0, -600.0), (800.0, -600.0)),
+            Segment((800.0, -600.0), (800.0, 600.0)),
+            Segment((800.0, 600.0), (-800.0, 600.0)),
+            Segment((-800.0, 600.0), (-800.0, -600.0)),
+        ]
+        inner = [
+            Segment((-100.0, -100.0), (-100.0, 100.0)),
+            Segment((-100.0, 100.0), (100.0, 100.0)),
+            Segment((100.0, 100.0), (100.0, -100.0)),
+            Segment((100.0, -100.0), (-100.0, -100.0)),
+        ]
+        outline = Outline.from_loops([outer, inner], unit="mas", frame="focal_mask")
+        mask = BandLimitedRoundMask(
+            sigma_per_arcsec=2.5,
+            regions=(MaskRegion(outline, 0.1),),
+            center_arcsec=(0.2, 0.0),
+        )
+        x, y = np.array([0.2, 0.7, 1.5]), np.zeros(3)
+        t = np.asarray(mask.transmission(x, y))
+        bare = BandLimitedRoundMask(sigma_per_arcsec=2.5, center_arcsec=(0.2, 0.0))
         assert t[0] == 0.0
+        np.testing.assert_allclose(
+            t[1:], [0.1, float(bare.transmission(x, y)[2])], atol=1e-6
+        )
+        assert mask.window_extent_arcsec() == pytest.approx(2.0 * 1.0)
+        lod = 0.05
+        window = mask_window(
+            PixelGrid.regular((8, 8), 1, "pupil_diameter"),
+            2,
+            frame=TEST_FRAME,
+            extent_lod=mask.window_extent_lod(lod),
+        )
+        assert window.shape[0] / 2 * lod >= mask.window_extent_arcsec() - 1e-12
 
     @pytest.mark.parametrize(
         "kwargs",
@@ -246,3 +356,13 @@ class TestBandLimitedRoundMask:
     def test_refuses_bad_parameters(self, kwargs):
         with pytest.raises(ValueError):
             BandLimitedRoundMask(**kwargs)
+
+    def test_refuses_a_pupil_unit_outline(self):
+        loop = [
+            Segment((0.0, 0.0), (1.0, 0.0)),
+            Segment((1.0, 0.0), (0.0, 1.0)),
+            Segment((0.0, 1.0), (0.0, 0.0)),
+        ]
+        outline = Outline.from_loops([loop], unit="m", frame="pupil")
+        with pytest.raises(ValueError, match="mas"):
+            MaskRegion(outline, 0.5)
