@@ -49,6 +49,8 @@ from physicaloptix.diagnostics import (
 from physicaloptix.diff import diff_spec
 from physicaloptix.elements import (
     AbstractCommandableElement,
+    AbstractStopRenderer,
+    AbstractTransmissionRenderer,
     DispersiveScreen,
     GeometricStop,
     MaskBasis,
@@ -57,6 +59,8 @@ from physicaloptix.elements import (
     MultiScaleVortex,
     ParametricFocalMask,
     PhaseScreen,
+    PlacedStop,
+    RasterStopRenderer,
     SampledOptic,
     SampledPhaseScreen,
     TiltFreeBasis,
@@ -99,7 +103,7 @@ from physicaloptix.multichannel import (
     linearize_shared,
     ncpa_differential_opd,
 )
-from physicaloptix.path import OpticalPath, Stage
+from physicaloptix.path import OpticalPath, Stage, reference_node_fractions
 from physicaloptix.plan import PlanDomain
 from physicaloptix.polychromatic import PolychromaticPath
 from physicaloptix.robustness import (
@@ -140,6 +144,8 @@ __all__ = [
     "REFLECTION_OPD_FACTOR",
     "AbstractChromaticOp",
     "AbstractCommandableElement",
+    "AbstractStopRenderer",
+    "AbstractTransmissionRenderer",
     "AnalyticSpeckleField",
     "BeamSplitter",
     "Branch",
@@ -171,11 +177,13 @@ __all__ = [
     "PathCoronagraph",
     "PhaseScreen",
     "Photometry",
+    "PlacedStop",
     "PlanDomain",
     "PlaneKind",
     "PointSource",
     "PolychromaticPath",
     "QuadratureAudit",
+    "RasterStopRenderer",
     "RelayCoronagraph",
     "SampledOptic",
     "SampledPhaseScreen",
@@ -224,6 +232,7 @@ __all__ = [
     "quadrature_partner",
     "rasterize_pupil",
     "rasterize_segments",
+    "reference_node_fractions",
     "remainder_bound",
     "segment_ptt_basis",
     "sellmeier",

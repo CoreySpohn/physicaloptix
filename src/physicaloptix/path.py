@@ -20,8 +20,10 @@ import jax
 import jax.ad_checkpoint
 import jax.numpy as jnp
 import numpy as np
-from optixstuff.spectral import spectral_breaks
+from optixstuff.spectral import Quadrature, spectral_breaks
 
+from physicaloptix._sky import entrance_energy
+from physicaloptix.core import PlaneKind
 from physicaloptix.core.chromatic import AbstractChromaticOp
 from physicaloptix.core.stage import apply, is_field_linear, prepare, stage_norm_bound
 from physicaloptix.elements.base import AbstractCommandableElement
@@ -323,3 +325,67 @@ class OpticalPath(eqx.Module):
         from physicaloptix.linearize import linearize
 
         return linearize(self, field, basis, **kwargs)
+
+
+def reference_node_fractions(relay, entrance, quadrature, *, through, without=()):
+    """Fraction of entrance energy kept by the relay's lossy stops, mask out, per node.
+
+    This is the reference fraction ``r_k`` of the photometric contract: the energy that
+    leaves the last lossy element over the energy of the illuminated entrance pupil,
+    with the focal-plane mask out of the beam. It is summed over the complete exit pupil
+    grid, so no focal window or padded focal field truncates it, and it is traced in
+    every leaf of the stops, a stop placement included. Each node is propagated alone
+    through the stages up to ``through``; no node weight, spectrum or source flux
+    enters, and the ratio does not change with the amplitude scale of ``entrance``. Both
+    energies come from ``entrance_energy``, the whole sample rectangle with the
+    weighting of the field.
+
+    The mask is taken out by dropping stages: ``without`` names a contiguous run that
+    starts and ends in one plane (the transform to the focal plane, the mask and the
+    transform back). A dropped transform pair also drops the coordinate reversal it
+    would apply, so the stops after it must be expressed on the entrance frame, or the
+    relay must keep an explicit ``CoordinateInversion`` stage.
+
+    Args:
+        relay: The ``OpticalPath``, bound to the science state: stop placements
+            and every other fitted leaf are read from it.
+        entrance: Monochromatic entrance ``Field`` in the pupil plane.
+        quadrature: An ``optixstuff.spectral.Quadrature`` or a sequence of node
+            wavelengths in nanometers; concrete values.
+        through: Name of the last lossy stage (the support after the stop); the
+            energy is taken at its output, which must be a pupil plane.
+        without: Names of stages to drop (the mask and its transforms).
+
+    Returns:
+        Array of the shape of the node wavelengths (``(W, Q)`` for a quadrature),
+        fractions in ``[0, 1]`` for lossy stops.
+
+    Raises:
+        KeyError: ``through`` or a name in ``without`` is not a stage.
+        ValueError: The entrance is chromatic or not in the pupil plane, ``through`` is
+            dropped, or the kept stages are plane inconsistent or do not end in a pupil.
+    """
+    if entrance.spectrum is not None:
+        raise ValueError("the entrance field must be monochromatic")
+    if entrance.plane is not PlaneKind.PUPIL:
+        raise ValueError("the entrance field must be in the pupil plane")
+    last = relay._stage_index(through)
+    dropped = {relay._stage_index(name) for name in without}
+    if last in dropped:
+        raise ValueError(f"through stage {through!r} is named in without")
+    kept = tuple(
+        stage for i, stage in enumerate(relay.stages[: last + 1]) if i not in dropped
+    )
+    if _planes(kept[-1].op)[1] is not PlaneKind.PUPIL:
+        raise ValueError(f"stage {through!r} does not end in a pupil plane")
+    path = OpticalPath(kept).prepare()
+    nodes = np.asarray(
+        quadrature.nodes_nm if isinstance(quadrature, Quadrature) else quadrature,
+        dtype=float,
+    )
+    inverse = 1.0 / entrance_energy(entrance)
+    fractions = []
+    for wavelength_nm in nodes.ravel():
+        out, _ = path.at_wavelength(float(wavelength_nm)).propagate(entrance)
+        fractions.append(entrance_energy(out) * inverse)
+    return jnp.stack(fractions).reshape(nodes.shape)
