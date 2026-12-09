@@ -223,15 +223,19 @@ class TestBandLimitedRoundMask:
     def test_transmission_keeps_a_narrowed_mask_precision(self):
         """Detect the lane default widening a float32 mask and float32 positions.
 
-        Mutant: promoting with ``float_dtype()`` returns float64 under x64.
+        Mutants: promoting with ``float_dtype()`` returns float64 under x64; a
+        Python-float operand of ``where`` or ``clip`` (``jnp.where(origin, 1.0,
+        r2)``) puts a float64 value in the traced path.
         """
         from hwoutils.leaves import canonical
+        from hwoutils.testing import assert_precision_closed
 
         narrow = canonical(
             BandLimitedRoundMask(sigma_per_arcsec=2.0), precision="float32"
         )
         x = jnp.linspace(-1.0, 1.0, 5, dtype=jnp.float32)
         assert narrow.transmission(x, jnp.zeros_like(x)).dtype == jnp.float32
+        assert_precision_closed(narrow.transmission, x, jnp.zeros_like(x))
 
     @vv.case("focal-mask-traced-profile", "code-verification", basis="exact-algebra")
     def test_traced_profile_equals_the_host_profile(self, record_property):

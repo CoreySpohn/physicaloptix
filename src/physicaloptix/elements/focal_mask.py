@@ -632,8 +632,12 @@ class BandLimitedRoundMask(eqx.Module):
         xr, yr = jnp.broadcast_arrays(xr, yr)
         r2 = xr**2 + yr**2
         origin = r2 == 0
-        r = jnp.sqrt(jnp.where(origin, 1.0, r2))
-        s = jnp.clip(self.sigma_per_arcsec * r, jnp.finfo(dtype).tiny, self.clip)
+        r = jnp.sqrt(jnp.where(origin, jnp.ones((), dtype), r2))
+        s = jnp.clip(
+            self.sigma_per_arcsec * r,
+            jnp.finfo(dtype).tiny,
+            jnp.asarray(self.clip, dtype),
+        )
         bessel = 1.0 - (2.0 * _j1_over_s(s)) ** 2
         # Near the centre the profile is a smooth series in s**2 = sigma**2 r2
         # (no square root), so value, gradient and Hessian are exact there,
