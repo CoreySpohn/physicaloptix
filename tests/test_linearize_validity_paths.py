@@ -29,6 +29,7 @@ from physicaloptix.elements import (
     CoordinateInversion,
     DispersiveScreen,
     FocalPlaneMask,
+    GeometricStop,
     ModeBasis,
     MultiScaleVortex,
     PhaseScreen,
@@ -334,6 +335,11 @@ def _norm_cases(grid):
         ),
         CoordinateInversion: lambda: (CoordinateInversion(grid, axis="x"),),
         SampledOptic: lambda: (SampledOptic(0.2 * (1 + xx + yy), grid, plane),),
+        GeometricStop: lambda: (
+            GeometricStop.from_sampled(
+                np.asarray(xx >= 2, dtype=float), grid, plane, shift_px=[0.3, -0.2]
+            ),
+        ),
         PhaseScreen: lambda: (PhaseScreen(mode, grid, wavelength_nm=500.0),),
         SampledPhaseScreen: lambda: (
             SampledPhaseScreen(100.0 * xx, grid, wavelength_nm=500.0),

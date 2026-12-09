@@ -20,6 +20,7 @@ from physicaloptix.elements.focal_mask import (
     mask_window,
     select_mask_transform,
 )
+from physicaloptix.elements.geometric_stop import GeometricStop
 from physicaloptix.elements.inversion import CoordinateInversion
 from physicaloptix.elements.modes import (
     fourier_dm_basis,
@@ -40,6 +41,7 @@ __all__ = [
     "DispersiveScreen",
     "Element",
     "FocalPlaneMask",
+    "GeometricStop",
     "MaskBasis",
     "MaskModes",
     "ModeBasis",
