@@ -324,7 +324,9 @@ class Linearization(eqx.Module):
             total_rms: Total WFE budget, split evenly over modes.
             tolerance: Maximum normalized field remainder for each realized
                 displacement. The default requires a zero bound.
-            **kwargs: Forwarded to ``SpeckleProcess``.
+            **kwargs: Forwarded to ``SpeckleProcess``. ``epoch``, the day zero
+                of the drawn fields' clock, is required and has no default.
+                ``epoch_d`` is optional and defaults to 0.0 days.
 
         Returns:
             The parameter object whose ``draw(key)`` yields
@@ -855,7 +857,9 @@ def linearize_stages(
         ``dispersion=None`` (no single per-mode table is coherent once
         stages with different mode counts / kinds are concatenated). Stages
         of different kinds merge only on wavelength nodes, where the merged
-        ``kind`` is ``None``; a monochromatic merge requires one kind.
+        ``kind`` is ``None``; a monochromatic merge requires one kind. The
+        merged model has no remainder record when any stage has none, for
+        example with traced owners.
     """
     stage_names = tuple(stage_names)
     if not stage_names or len(set(stage_names)) != len(stage_names):
@@ -872,6 +876,8 @@ def linearize_stages(
         for name in stage_names
     ]
     first = parts[0]
+    # The stored input energy is a NaN placeholder when its source is traced.
+    check_energy = is_concrete(field.data, field.grid.pixel_area)
     for part in parts[1:]:
         if part.method != first.method:
             raise ValueError("linearize_stages: stage parts disagree on method")
@@ -883,12 +889,18 @@ def linearize_stages(
             raise ValueError("linearize_stages: stage parts disagree on wavelength_nm")
         if part.grid != first.grid:
             raise ValueError("linearize_stages: stage parts disagree on grid")
-        if part.input_energy != first.input_energy:
+        if check_energy and part.input_energy != first.input_energy:
             raise ValueError("linearize_stages: stage parts disagree on input_energy")
-        if not np.array_equal(np.asarray(part.e_nom), np.asarray(first.e_nom)):
+        if is_concrete(part.e_nom, first.e_nom) and not np.array_equal(
+            np.asarray(part.e_nom), np.asarray(first.e_nom)
+        ):
             raise ValueError("linearize_stages: stage parts disagree on e_nom")
-        if first.wavelengths_nm is not None and not np.array_equal(
-            np.asarray(part.wavelengths_nm), np.asarray(first.wavelengths_nm)
+        if (
+            first.wavelengths_nm is not None
+            and is_concrete(part.wavelengths_nm, first.wavelengths_nm)
+            and not np.array_equal(
+                np.asarray(part.wavelengths_nm), np.asarray(first.wavelengths_nm)
+            )
         ):
             raise ValueError("linearize_stages: stage parts disagree on wavelengths_nm")
 
@@ -902,15 +914,17 @@ def linearize_stages(
 
     if len(parts) == 1:
         return first, slices
-    record = replace(
-        first.remainder,
-        bounded=False,
-        pure_phase=False,
-        path_gain=jnp.full_like(first.remainder.path_gain, jnp.inf),
-        row_gain=jnp.full_like(first.remainder.row_gain, jnp.inf),
-        scale=jnp.concatenate([part.remainder.scale for part in parts]),
-        center=_center(path, field, stage_names),
-    )
+    record = None
+    if all(part.remainder is not None for part in parts):
+        record = replace(
+            first.remainder,
+            bounded=False,
+            pure_phase=False,
+            path_gain=jnp.full_like(first.remainder.path_gain, jnp.inf),
+            row_gain=jnp.full_like(first.remainder.row_gain, jnp.inf),
+            scale=jnp.concatenate([part.remainder.scale for part in parts]),
+            center=_center(path, field, stage_names),
+        )
     merged = Linearization(
         e_nom=first.e_nom,
         G=g,

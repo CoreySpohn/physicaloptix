@@ -1094,6 +1094,27 @@ class TestPerturbationStage:
 
 
 class TestLinearizeStages:
+    def test_jitted_merge_omits_remainder(self):
+        """Fails if tracing prevents the merge, changes G, or keeps a record."""
+        path, field = _train_and_field()
+        stage_names = ("p_drift", "q_drift")
+        concrete, _ = linearize_stages(path, field, stage_names, wavelength_nm=500.0)
+
+        @jax.jit
+        def merge(data):
+            traced_field = eqx.tree_at(lambda f: f.data, field, data)
+            merged, _ = linearize_stages(
+                path, traced_field, stage_names, wavelength_nm=500.0
+            )
+            return merged.G, jnp.asarray(merged.remainder is None)
+
+        g, no_remainder = merge(field.data)
+        assert no_remainder
+        # JIT can fuse propagation operations, so allow accumulated roundoff
+        # at the peak column scale, including where a sample is near zero.
+        atol = 32 * np.finfo(g.real.dtype).eps * np.max(np.abs(concrete.G))
+        np.testing.assert_allclose(g, concrete.G, rtol=0, atol=atol)
+
     def test_concatenation_and_slices(self):
         path, field = _train_and_field()
         lin, slices = linearize_stages(
