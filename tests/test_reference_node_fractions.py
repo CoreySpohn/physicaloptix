@@ -33,7 +33,7 @@ from test_support_stop_renderers import FRAME, D, N, SoftEdgeStopRenderer, demo_
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.chromatic import ChromaticTable
 from physicaloptix.core.grid import grid_axis
-from physicaloptix.elements import PlacedStop, SampledOptic
+from physicaloptix.elements import CoordinateInversion, PlacedStop, SampledOptic
 from physicaloptix.path import OpticalPath, Stage, reference_node_fractions
 from physicaloptix.transforms import Fraunhofer
 
@@ -81,13 +81,17 @@ def _placement(state):
     return Placement(shift_m=shift, clock_rad=clock, frame=FRAME)
 
 
-def _relay(parts, placement, nodes=NODES, with_mask=True):
+def _relay(
+    parts, placement, nodes=NODES, with_mask=True, transparent=False, flip=False
+):
     renderer = SoftEdgeStopRenderer(width_m=PITCH, pupil_diameter_m=D)
     stages = []
     if with_mask:
         axis = np.asarray(grid_axis(parts["focal"]))
         fx, fy = np.meshgrid(axis, axis)
-        occulter = jnp.asarray((fx**2 + fy**2 > 3.0**2).astype(float))
+        occulter = jnp.asarray(
+            np.ones_like(fx) if transparent else (fx**2 + fy**2 > 3.0**2).astype(float)
+        )
         stages += [
             Stage(
                 "to_focal",
@@ -107,6 +111,10 @@ def _relay(parts, placement, nodes=NODES, with_mask=True):
                 ),
             ),
         ]
+        for axis in FLIPS if flip else ():  # a reflection before the stop
+            stages.append(
+                Stage(f"flip_{axis}", CoordinateInversion(parts["pupil"], axis=axis))
+            )
     stages.append(
         Stage(
             "lyot_stop", PlacedStop(renderer, demo_outline(), placement, parts["pupil"])
@@ -116,6 +124,7 @@ def _relay(parts, placement, nodes=NODES, with_mask=True):
     return OpticalPath(tuple(stages))
 
 
+FLIPS = ("x", "y")
 DROPPED = ("to_focal", "focal_mask", "to_lyot")
 
 
@@ -165,24 +174,24 @@ def test_the_reference_fraction_equals_the_conjugate_grid_sum_at_two_states(
     calibration = _fractions(parts, CALIBRATION)
     for result, state in ((science, SCIENCE), (calibration, CALIBRATION)):
         gap = float(jnp.max(jnp.abs(result - _oracle(parts, state))))
-        record_property("gap", gap)
+        record_property("gap", float(gap))
         assert gap < TOL
     spread = float(jnp.max(jnp.abs(science - calibration)))
-    record_property("state_difference", spread)
+    record_property("state_difference", float(spread))
     assert spread > 10 * TOL
     assert (
         float(jnp.ptp(science)) > 10 * TOL
     )  # the nodes differ: the support is chromatic
     before_support = _fractions(parts, SCIENCE, through="lyot_stop")
     miss = float(jnp.max(jnp.abs(before_support - science)))
-    record_property("mutant_before_support", miss)
+    record_property("mutant_before_support", float(miss))
     assert miss > 10 * TOL
     relay = _relay(parts, _placement(SCIENCE))
     mask_in = reference_node_fractions(
         relay, parts["entrance"], NODES, through="si_support"
     )
     miss = float(jnp.max(jnp.abs(mask_in - science)))
-    record_property("mutant_mask_in", miss)
+    record_property("mutant_mask_in", float(miss))
     assert miss > 10 * TOL
 
 
@@ -210,10 +219,39 @@ def test_the_fraction_does_not_depend_on_the_entrance_amplitude(parts, record_pr
     assert float(jnp.abs(mutant - base[0])) > 10 * TOL
 
 
-def _state_fractions(parts, shift, clock):
-    relay = _relay(parts, Placement(shift_m=shift, clock_rad=clock, frame=FRAME))
+def _lopsided(parts):
+    """The entrance disk with a notch off both axes, so a reflection moves energy."""
+    notch = (parts["xx"] - 0.28) ** 2 + (parts["yy"] + 0.22) ** 2 > 0.12**2
+    return Field(parts["entrance"].data * notch, parts["pupil"], PlaneKind.PUPIL)
+
+
+def _science_fractions(parts, shift, clock, flip=True):
+    """Energy after the support over the entrance energy, through the full relay with
+    a transparent mask: the science path, whose transform pair reverses the frame."""
+    relay = _relay(
+        parts,
+        Placement(shift_m=shift, clock_rad=clock, frame=FRAME),
+        transparent=True,
+        flip=flip,
+    )
+    entrance = _lopsided(parts)
+    out = []
+    for node in NODES:
+        field, _ = relay.at_wavelength(node).propagate(entrance)
+        out.append(
+            jnp.sum(jnp.abs(field.data) ** 2) / jnp.sum(jnp.abs(entrance.data) ** 2)
+        )
+    return jnp.stack(out)
+
+
+def _state_fractions(parts, shift, clock, flip=False, lopsided=False):
+    relay = _relay(
+        parts, Placement(shift_m=shift, clock_rad=clock, frame=FRAME), flip=flip
+    )
+    dropped = DROPPED + tuple(f"flip_{a}" for a in FLIPS) if flip else DROPPED
+    entrance = _lopsided(parts) if lopsided else parts["entrance"]
     return reference_node_fractions(
-        relay, parts["entrance"], NODES, through="si_support", without=DROPPED
+        relay, entrance, NODES, through="si_support", without=dropped
     )
 
 
@@ -248,7 +286,7 @@ def test_the_fraction_is_traced_in_shift_and_clock_off_nominal(parts, record_pro
     expected = jax.jacfwd(oracle, argnums=(0, 1))(shift, clock)
     actual = jax.jacrev(fractions, argnums=(0, 1))(shift, clock)
     scale = max(float(jnp.max(jnp.abs(e))) for e in expected)
-    record_property("oracle_derivative_scale", scale)
+    record_property("oracle_derivative_scale", float(scale))
     assert scale > 1e-3
     for a, e in zip(actual, expected, strict=True):
         record_property("derivative_gap", float(jnp.max(jnp.abs(a - e))))
@@ -267,7 +305,7 @@ def test_the_fraction_is_traced_in_shift_and_clock_off_nominal(parts, record_pro
     cut_miss = max(
         float(jnp.max(jnp.abs(a - e))) for a, e in zip(cut, expected, strict=True)
     )
-    record_property("mutant_detached", cut_miss)
+    record_property("mutant_detached", float(cut_miss))
     assert cut_miss > 10 * GRAD_TOL * scale
 
     def early(shift, clock):
@@ -280,7 +318,7 @@ def test_the_fraction_is_traced_in_shift_and_clock_off_nominal(parts, record_pro
     early_miss = max(
         float(jnp.max(jnp.abs(a - e))) for a, e in zip(other, expected, strict=True)
     )
-    record_property("mutant_before_support", early_miss)
+    record_property("mutant_before_support", float(early_miss))
     assert early_miss > 10 * GRAD_TOL * scale
 
 
@@ -349,3 +387,61 @@ def test_a_chromatic_or_focal_entrance_is_refused(parts):
     )
     with pytest.raises(ValueError, match="monochromatic"):
         reference_node_fractions(relay, chromatic, NODES, through="si_support")
+
+
+def _framed_fractions(parts, shift, clock, reversed_frame):
+    """Energy through the stop and support with no dropped stages: the entrance as is,
+    or reversed in both axes first, by hand."""
+    relay = _relay(
+        parts,
+        Placement(shift_m=shift, clock_rad=clock, frame=FRAME),
+        with_mask=False,
+    )
+    entrance = _lopsided(parts)
+    data = entrance.data[::-1, ::-1] if reversed_frame else entrance.data
+    entrance = Field(data, parts["pupil"], PlaneKind.PUPIL)
+    out = []
+    for node in NODES:
+        field, _ = relay.at_wavelength(node).propagate(entrance)
+        out.append(
+            jnp.sum(jnp.abs(field.data) ** 2) / jnp.sum(jnp.abs(entrance.data) ** 2)
+        )
+    return jnp.stack(out)
+
+
+@pytest.mark.medium
+@vv.case("reference-fraction", "code-verification", basis="spike")
+@pytest.mark.parametrize("flip", [False, True], ids=["pair_only", "pair_and_inversion"])
+def test_the_mask_out_reference_keeps_the_science_stop_frame(
+    parts, flip, record_property
+):
+    """Fails if the reference puts the stop in a different frame from the science path
+    when the dropped run reverses the coordinates: with a transparent mask the full
+    relay (transform pair, then optionally an inversion of both axes, stop, support) is
+    the science path on an entrance with a notch, and the reference equals its fraction
+    and its derivatives in the stop shift and clock at the off-nominal state (the stop
+    and the clipping support are both asymmetric). The pair alone reverses the frame
+    and the pair with the inversions restores it, so the mutant that always keeps one
+    frame (reversed for the pair alone, unreversed with the inversions) misses the
+    fraction by over ten times ``TOL``."""
+    shift, clock = jnp.asarray(SCIENCE[0]), jnp.asarray(SCIENCE[1])
+    reference = _state_fractions(parts, shift, clock, flip=flip, lopsided=True)
+    science = _science_fractions(parts, shift, clock, flip=flip)
+    gap = float(jnp.max(jnp.abs(reference - science)))
+    record_property("gap", gap)
+    assert gap < TOL
+    expected = jax.jacrev(
+        lambda sh, ck: _science_fractions(parts, sh, ck, flip=flip), argnums=(0, 1)
+    )(shift, clock)
+    actual = jax.jacrev(
+        lambda sh, ck: _state_fractions(parts, sh, ck, flip=flip, lopsided=True),
+        argnums=(0, 1),
+    )(shift, clock)
+    scale = max(float(jnp.max(jnp.abs(e))) for e in expected)
+    assert scale > 1e-3
+    for a, e in zip(actual, expected, strict=True):
+        assert float(jnp.max(jnp.abs(a - e))) < GRAD_TOL * scale
+    wrong = _framed_fractions(parts, shift, clock, reversed_frame=flip)
+    miss = float(jnp.max(jnp.abs(wrong - science)))
+    record_property("mutant_wrong_frame", miss)
+    assert miss > 10 * TOL

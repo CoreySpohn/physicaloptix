@@ -113,6 +113,26 @@ class AffineFraunhofer(AbstractChromaticOp):
         """
         return _factor_basis(self.grid_out.basis)[0]
 
+    def to_clocked(self, vectors):
+        """Express sky-frame ``(x, y)`` vectors in the clocked frame: ``Q^T v``.
+
+        The one definition of the clocked frame. The displacement of the call
+        and the source offsets of ``PolychromaticPath`` both go through it, so a
+        source and the registration are rotated by the same matrix.
+
+        Args:
+            vectors: Array ``(..., 2)`` of ``(x, y)`` offsets in the frame of the
+                output grid's axes (arcsec), traced or concrete.
+
+        Returns:
+            Array of the same shape: the vectors on the axes of the clocked frame.
+        """
+        vectors = jnp.asarray(vectors)
+        clock = self.clock_rad
+        cos, sin = math.cos(clock), math.sin(clock)
+        x, y = vectors[..., 0], vectors[..., 1]
+        return jnp.stack([cos * x + sin * y, -sin * x + cos * y], axis=-1)
+
     def optical_cutoff_cycles_per_pixel(self):
         """Per-axis optical cutoff of the image on the output grid.
 
@@ -173,17 +193,14 @@ class AffineFraunhofer(AbstractChromaticOp):
             field, plane=self.plane_in, grid=self.grid_in, context="AffineFraunhofer"
         )
         data = field.data
-        clock, tri = _factor_basis(self.grid_out.basis)
+        _, tri = _factor_basis(self.grid_out.basis)
         lod = lambda_d_to_arcsec(1.0, self.wavelength_nm, self.pupil_diameter_m)
         ny, nx = self.grid_out.shape
         x = like(grid_axis(self.grid_in), data)
         dcol = like(np.arange(nx) - self.grid_out.center_x, data)
         drow = like(np.arange(ny) - self.grid_out.center_y, data)
         disp = like(self.displacement_arcsec, data)
-        # displacement in the clocked frame: Q^T d
-        cos, sin = math.cos(clock), math.sin(clock)
-        dx_c = cos * disp[0] + sin * disp[1]
-        dy_c = -sin * disp[0] + cos * disp[1]
+        dx_c, dy_c = self.to_clocked(disp)  # displacement in the clocked frame
         u_y = (tri[1, 1] * drow - dy_c) / lod  # row frequency (lambda/D)
         shear = (tri[0, 1] * drow - dx_c) / lod  # row-dependent column frequency
         u_x = tri[0, 0] * dcol / lod

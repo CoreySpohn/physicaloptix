@@ -27,6 +27,7 @@ from physicaloptix.core import PlaneKind
 from physicaloptix.core.chromatic import AbstractChromaticOp
 from physicaloptix.core.stage import apply, is_field_linear, prepare, stage_norm_bound
 from physicaloptix.elements.base import AbstractCommandableElement
+from physicaloptix.elements.inversion import CoordinateInversion
 
 
 def _named(field, name):
@@ -327,6 +328,25 @@ class OpticalPath(eqx.Module):
         return linearize(self, field, basis, **kwargs)
 
 
+def _inversions(last_dropped, flips):
+    """Stages that carry the net coordinate inversion of a dropped run on its grid."""
+    op = last_dropped.op
+    grid = getattr(op, "grid_out", None) or getattr(op, "grid", None)
+    if grid is None or _planes(op)[1] is not PlaneKind.PUPIL:
+        raise ValueError(
+            f"stage {last_dropped.name!r} ends a dropped run that holds a "
+            "CoordinateInversion, but the run does not end in a pupil plane on a "
+            "known grid"
+        )
+    return [
+        Stage(
+            f"{last_dropped.name}_invert_{axis}", CoordinateInversion(grid, axis=axis)
+        )
+        for axis, flipped in flips.items()
+        if flipped
+    ]
+
+
 def reference_node_fractions(relay, entrance, quadrature, *, through, without=()):
     """Fraction of entrance energy kept by the relay's lossy stops, mask out, per node.
 
@@ -342,9 +362,13 @@ def reference_node_fractions(relay, entrance, quadrature, *, through, without=()
 
     The mask is taken out by dropping stages: ``without`` names a contiguous run that
     starts and ends in one plane (the transform to the focal plane, the mask and the
-    transform back). A dropped transform pair also drops the coordinate reversal it
-    would apply, so the stops after it must be expressed on the entrance frame, or the
-    relay must keep an explicit ``CoordinateInversion`` stage.
+    transform back). The stops after the run sit in the frame the science path gives
+    them: two successive pupil-focal transforms reverse both coordinates (a Fourier
+    transform applied twice is ``f(-x)``), and each ``CoordinateInversion`` inside the
+    run reverses one, so the run is replaced by the net reversal (an inversion of each
+    reversed axis) on the pupil grid the run returns to. The reference then has the
+    stops in the frame of the science path. A run whose net reversal is not the
+    identity and that does not end in a pupil plane on a known grid raises.
 
     Args:
         relay: The ``OpticalPath``, bound to the science state: stop placements
@@ -373,9 +397,25 @@ def reference_node_fractions(relay, entrance, quadrature, *, through, without=()
     dropped = {relay._stage_index(name) for name in without}
     if last in dropped:
         raise ValueError(f"through stage {through!r} is named in without")
-    kept = tuple(
-        stage for i, stage in enumerate(relay.stages[: last + 1]) if i not in dropped
-    )
+    kept = []
+    flips = {"x": False, "y": False}
+    transforms = 0
+    for i, stage in enumerate(relay.stages[: last + 1]):
+        if i not in dropped:
+            kept.append(stage)
+            continue
+        if isinstance(stage.op, CoordinateInversion):
+            flips[stage.op.axis] ^= True
+        planes = _planes(stage.op)
+        transforms += planes[0] is not planes[1]
+        if i + 1 not in dropped:
+            if transforms // 2 % 2 == 1:  # one pair of transforms reverses both axes
+                flips = {axis: not flipped for axis, flipped in flips.items()}
+            if any(flips.values()):
+                kept.extend(_inversions(stage, flips))
+            flips = {"x": False, "y": False}
+            transforms = 0
+    kept = tuple(kept)
     if _planes(kept[-1].op)[1] is not PlaneKind.PUPIL:
         raise ValueError(f"stage {through!r} does not end in a pupil plane")
     path = OpticalPath(kept).prepare()

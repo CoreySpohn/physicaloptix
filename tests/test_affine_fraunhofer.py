@@ -17,9 +17,11 @@ ten times the tolerance.
 """
 
 import ineedvalidation as vv
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from conftest import TEST_FRAME
 from hwoutils.conversions import lambda_d_to_arcsec
 from hwoutils.testing import ulps
 from optixstuff.grids import Frame, PixelGrid
@@ -275,7 +277,11 @@ def test_registration_moves_the_mask_shadow_and_pointing_does_not(record_propert
     assert gap > 0.1
 
 
-def _node_path(parity, with_reflection, amplitude=1.0):
+REFLECT_Y = ((1.0, 0.0), (0.0, -1.0))  # the relay's entrance_from_detector
+IDENTITY = ((1.0, 0.0), (0.0, 1.0))
+
+
+def _node_path(entrance_map, with_reflection, amplitude=1.0, scale=0.4, basis=None):
     pupil = PixelGrid.pupil(NP)
     stages = []
     if with_reflection:
@@ -284,7 +290,9 @@ def _node_path(parity, with_reflection, amplitude=1.0):
         Stage(
             "detector",
             AffineFraunhofer(
-                pupil, _grid_out(TRIANGLES["siaf_like"] * 0.5), DIAMETER_M
+                pupil,
+                _grid_out(TRIANGLES["siaf_like"] * scale if basis is None else basis),
+                DIAMETER_M,
             ),
         )
     )
@@ -297,7 +305,7 @@ def _node_path(parity, with_reflection, amplitude=1.0):
         (1800.0, 2200.0),
         (1.0, 1.0),
         DIAMETER_M,
-        source_parity=parity,
+        entrance_from_detector=entrance_map,
     )
 
 
@@ -317,18 +325,19 @@ def _oracle_fractions(position, wavelength_nm, grid):
 def test_node_fractions_place_a_companion_through_the_reflection(record_property):
     """Fails if ``node_fractions`` weights or normalizes its images, takes the
     energy anywhere but after the last element, or places a companion wrongly
-    behind a y-reflecting relay: with the matching source parity the companion
-    image is the reflected-pupil image at its detector-frame position at every
-    node, and the wrong parity keeps the separation from the star but moves the
+    behind a y-reflecting relay: with the offset given in the entrance frame the
+    companion image is the reflected-pupil image at its detector-frame position at every
+    node, and an unreflected offset keeps the separation from the star but moves the
     position."""
     companion = np.array([0.045, 0.071])
     star = np.array([0.0, 0.0])
-    model = _node_path((1, -1), True)
+    model = _node_path(REFLECT_Y, True)
+    entrance = np.array([1.0, -1.0])  # entrance-frame offsets: E times the detector's
     sources = (
         PointSource(
             jnp.asarray(star), flux=7.0, spectral_weights=jnp.asarray([3.0, 5.0])
         ),
-        PointSource(jnp.asarray(companion), flux=0.3),
+        PointSource(jnp.asarray(companion * entrance), flux=0.3),
     )
     product = model.node_fractions(sources)
     assert product.data.shape == (2, 2, *SHAPE)
@@ -342,8 +351,10 @@ def test_node_fractions_place_a_companion_through_the_reflection(record_property
                 rtol=0,
                 atol=_tol_cells(expected, grid.pixel_area),
             )
-    # the wrong parity mirrors the companion: separation kept, position wrong
-    wrong = _node_path((1, 1), True).node_fractions(sources[1:]).data[0, 0]
+    # a caller that forgets the reflection mirrors the companion: separation kept,
+    # position wrong
+    forgot = PointSource(jnp.asarray(companion))
+    wrong = model.node_fractions(forgot).data[0, 0]
     expected = _oracle_fractions(companion, model.wavelengths_nm[0], grid)
     mirrored = _oracle_fractions(companion * [1, -1], model.wavelengths_nm[0], grid)
     np.testing.assert_allclose(
@@ -365,8 +376,8 @@ def test_node_fractions_do_not_depend_on_the_entrance_amplitude():
     the power that reached the cropped detector, so downstream loss remains in
     them."""
     source = PointSource(jnp.asarray([0.02, 0.03]))
-    base = _node_path((1, 1), False).node_fractions(source)
-    scaled = _node_path((1, 1), False, amplitude=3.0).node_fractions(source)
+    base = _node_path(IDENTITY, False).node_fractions(source)
+    scaled = _node_path(IDENTITY, False, amplitude=3.0).node_fractions(source)
     # basis: floating-point, the same as the direct-sum comparisons
     np.testing.assert_allclose(
         np.asarray(scaled.data),
@@ -412,3 +423,147 @@ def test_complete_grid_sums_to_the_exit_energy(record_property):
     assert (
         abs(energy_out / energy_in - 1) < 1e-4
     )  # Poisson sampling of |E|^2, basis: spike
+
+
+NODE_NM = (1800.0, 2200.0)
+SOURCES_DET = (np.array([0.045, 0.071]), np.array([-0.032, 0.018]))  # detector frame
+
+
+def _clocked_oracle(position, total_rotation, grid, wavelength_nm, entrance, tilt):
+    """Fraction image of a source at detector offset ``position`` (arcsec) behind a
+    y-reflecting relay and an evaluator clocked by ``total_rotation``, by a direct sum
+    built from the explicit rotation and reflection: the relay flips the entrance rows,
+    the pupil samples lie on the clocked frame, and the source tilt is a phase ramp
+    ``exp(2 pi i s . xi / lod)`` on the sky pupil coordinates ``xi = Q xi_clocked``.
+    ``tilt`` picks the mutants: ``"sky"`` is the physics, ``"clocked"`` ramps the
+    offset on the clocked coordinates unrotated, ``"transposed"`` rotates it by the
+    wrong sign."""
+    axis = np.asarray(grid_axis(PixelGrid.pupil(NP)))
+    cx, cy = np.meshgrid(axis, axis)
+    clocked = np.stack([cx.ravel(), cy.ravel()])
+    sky = _rot(total_rotation) @ clocked
+    lod = lambda_d_to_arcsec(1.0, wavelength_nm, DIAMETER_M)
+    if tilt == "sky":
+        ramp = position @ sky
+    elif tilt == "clocked":
+        ramp = position @ clocked
+    else:
+        ramp = (_rot(total_rotation) @ position) @ clocked
+    reflected = entrance[::-1, :]
+    values = reflected.ravel() * np.exp(2j * np.pi * ramp / lod)
+    image = _direct_sum(values.reshape(NP, NP), sky, grid, REGISTRATION, wavelength_nm)
+    power = np.sum(np.abs(entrance) ** 2) / NP**2
+    return np.abs(image) ** 2 * grid.pixel_area / power
+
+
+REGISTRATION = (0.021, -0.013)
+SCALES = {"sheared": 0.7, "siaf_like": 0.4}  # sub-Nyquist at the 1800 nm node
+
+
+@vv.case("affine-direct-sum", "code-verification", basis="floating-point")
+@pytest.mark.parametrize("roll", ROLLS, ids=["roll0", "roll1"])
+@pytest.mark.parametrize("name", ["sheared", "siaf_like"])
+def test_sources_and_registration_share_one_clocked_frame(name, roll, record_property):
+    """Fails if a source and the registration are placed in different frames on a
+    clocked, reflected path: nonzero clock, nonzero registration and offsets given in
+    the entrance frame together, at two rolls and two wavelengths, against a direct sum
+    that rotates by the explicit angle it built the basis from and shares no code with
+    ``to_clocked``. The mutants, the source ramp left unrotated (the registration
+    alone rotated) and rotated by the wrong sign, each miss by over ten times the
+    tolerance."""
+    basis = _rot(ROTATIONS[name] + roll) @ (TRIANGLES[name] * SCALES[name])
+    total = ROTATIONS[name] + roll
+    model = _node_path(REFLECT_Y, True, basis=basis)
+    entrance_map = np.asarray(REFLECT_Y)
+    sources = tuple(PointSource(jnp.asarray(entrance_map @ s)) for s in SOURCES_DET)
+    product = model.node_fractions(sources, registration_arcsec=REGISTRATION)
+    entrance = np.asarray(model.entrance.data)
+    for i, position in enumerate(SOURCES_DET):
+        for k, wavelength_nm in enumerate(model.wavelengths_nm):
+            truth = _clocked_oracle(
+                position, total, product.grid, wavelength_nm, entrance, "sky"
+            )
+            tol = _tol_cells(truth, product.grid.pixel_area)
+            error = float(np.max(np.abs(np.asarray(product.data[i, k]) - truth)))
+            record_property("error", error)
+            assert error < tol
+            if not jax.config.jax_enable_x64 and abs(total) < 0.01:
+                # A 0.13 degree clock moves the image by 0.007 pixel, near the float32
+                # floor of this tolerance: the mutants are resolved in float64 only.
+                continue
+            for tilt in ("clocked", "transposed"):
+                broken = _clocked_oracle(
+                    position, total, product.grid, wavelength_nm, entrance, tilt
+                )
+                miss = float(np.max(np.abs(np.asarray(product.data[i, k]) - broken)))
+                record_property(f"mutant_{tilt}", miss)
+                assert miss > 10 * tol
+
+
+def test_node_fractions_tag_the_band_limit_and_refuse_aliasing():
+    """Fails if the node image does not carry the per-axis maximum optical cutoff over
+    the nodes (the shortest wavelength dominates) or accepts a grid that is not
+    strictly sub-Nyquist at the shortest node."""
+    model = _node_path(IDENTITY, False)
+    image = model.node_fractions(PointSource(jnp.asarray([0.01, 0.02])))
+    op = model.path.stages[-1].op
+    expect = np.max(
+        [op.at_wavelength(w).optical_cutoff_cycles_per_pixel() for w in NODE_NM], axis=0
+    )
+    np.testing.assert_allclose(
+        image.cutoff_cycles_per_sample, expect, rtol=1e-12
+    )  # tol: float64 algebra
+    shortest = op.at_wavelength(min(NODE_NM)).optical_cutoff_cycles_per_pixel()
+    np.testing.assert_allclose(image.cutoff_cycles_per_sample, shortest, rtol=1e-12)
+    assert all(c < 0.5 for c in image.cutoff_cycles_per_sample)
+    coarse = _node_path(IDENTITY, False, scale=0.5)  # 0.55 cycles at 1800 nm
+    with pytest.raises(ValueError, match="under-sampled"):
+        coarse.node_fractions(PointSource(jnp.asarray([0.0, 0.0])))
+
+
+def test_a_registration_needs_an_affine_evaluator():
+    """Fails if a registration is silently dropped by a path that has no evaluator to
+    take it."""
+    pupil = PixelGrid.pupil(NP)
+    axis = np.asarray(grid_axis(pupil))
+    px, py = np.meshgrid(axis, axis)
+    entrance = Field(jnp.asarray(_field_fn(px, py)), pupil, PlaneKind.PUPIL)
+    focal = PixelGrid.focal(NP, 1.0, TEST_FRAME)
+    model = PolychromaticPath(
+        OpticalPath((Stage("to_focal", Fraunhofer(pupil, focal)),)),
+        entrance,
+        (2000.0,),
+        (1.0,),
+        DIAMETER_M,
+    )
+    with pytest.raises(ValueError, match="AffineFraunhofer"):
+        model.node_fractions(PointSource(jnp.zeros(2)), registration_arcsec=(0.1, 0.0))
+
+
+@pytest.mark.parametrize("n_sources", [33, 64, 200])
+def test_the_source_axis_is_mapped_not_unrolled(n_sources):
+    """Fails if the trace grows with the number of sources (a Python loop over them):
+    the equations inside the mapped bodies of ``node_fractions`` are the same at
+    33 sources (one batch and a remainder) and at ``n_sources``, and the images
+    equal the one-source result row by row."""
+    model = _node_path(IDENTITY, False)
+    positions = jnp.asarray(np.linspace(-0.04, 0.04, 2 * n_sources).reshape(-1, 2))
+
+    def run(p):
+        return model.node_fractions(tuple(PointSource(row) for row in p), chunk=32).data
+
+    def body_eqns(jaxpr):
+        return sum(
+            len(e.params["jaxpr"].eqns)
+            for e in jaxpr.eqns
+            if e.primitive.name == "scan"
+        )
+
+    base = jax.make_jaxpr(run)(positions[:33]).jaxpr  # one batch and a remainder
+    many = jax.make_jaxpr(run)(positions).jaxpr
+    assert body_eqns(base) > 100  # the propagation sits in the mapped bodies
+    assert body_eqns(many) == body_eqns(base)
+    last = model.node_fractions(PointSource(positions[-1])).data[0]
+    np.testing.assert_allclose(
+        np.asarray(run(positions)[-1]), np.asarray(last), rtol=0, atol=_tol(last)
+    )

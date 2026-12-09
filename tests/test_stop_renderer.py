@@ -12,6 +12,7 @@ records the failing mutants: the same comparison on a deliberately broken input 
 miss by more than ten times the tolerance.
 """
 
+import equinox as eqx
 import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
@@ -98,7 +99,7 @@ def _gap(t, reference):
     """Relative area gap and the larger centroid gap in samples."""
     a0, cx0, cy0 = _moments(reference)
     a1, cx1, cy1 = _moments(t)
-    return abs(a1 - a0) / a0, max(abs(cx1 - cx0), abs(cy1 - cy0))
+    return float(abs(a1 - a0) / a0), float(max(abs(cx1 - cx0), abs(cy1 - cy0)))
 
 
 @pytest.fixture(scope="module")
@@ -378,40 +379,91 @@ def test_the_adapter_refuses_another_outline_and_a_foreign_frame(raster, outline
 
 
 class TestWiring:
-    def test_a_geometric_stop_with_a_placement_is_the_adapter_render(
-        self, raster, outline, grid
-    ):
-        """Fails if ``GeometricStop`` renders a placement by a path of its own: it
-        equals the adapter transmission bit for bit and moves with ``shift_m`` alone."""
-        stop = GeometricStop(
-            raster.stop.signed_distance_px,
-            grid,
-            PlaneKind.PUPIL,
-            placement=_placement(SHIFT_M),
-            pupil_diameter_m=D,
-        )
+    def test_a_placed_raster_stop_is_the_adapter_render(self, raster, outline, grid):
+        """Fails if ``PlacedStop`` renders a placement by a path of its own: its
+        prepared stage equals the adapter transmission bit for bit and the raw
+        ``shift_px`` render to rounding."""
+        placed = PlacedStop(raster, outline, _placement(SHIFT_M), grid)
         np.testing.assert_array_equal(
-            np.asarray(stop.shifted_transmission()),
+            np.asarray(placed.prepare().transmission),
             np.asarray(raster.transmission(grid, outline, _placement(SHIFT_M))),
         )
         np.testing.assert_allclose(
-            np.asarray(stop.shifted_transmission()),
+            np.asarray(placed.prepare().transmission),
             np.asarray(raster.stop.rendered(jnp.asarray(SHIFT_PX))),
             rtol=0,
             atol=float(ulps(64, 1.0)),
         )
 
-    def test_a_geometric_stop_takes_a_placement_or_a_shift_not_both(self, raster, grid):
-        """Fails if a stop accepts a displacement from two owners."""
-        with pytest.raises(ValueError, match="not both"):
+    def test_a_geometric_stop_holds_no_placement(self, raster, grid):
+        """Fails if a second owner of a placement returns on the geometry element."""
+        with pytest.raises(TypeError):
             GeometricStop(
                 raster.stop.signed_distance_px,
                 grid,
                 PlaneKind.PUPIL,
-                jnp.zeros(2),
                 placement=_placement(),
-                pupil_diameter_m=D,
             )
+
+    @pytest.mark.medium
+    def test_a_freed_clock_at_nominal_has_its_true_gradient_through_the_stop(
+        self, soft, outline, grid
+    ):
+        """Fails if a clock freed in a ``FittedPlacement`` at the nominal (clock zero)
+        reaches the transmission with a zero gradient: through ``PlacedStop`` the
+        derivative in ``z`` is nonzero and equals the prior width times the
+        derivative of the renderer in the clock at exactly zero (chain rule, ``ulps``
+        of the sum), ``check_grads`` agrees off nominal, and the mutant, a stop with
+        the clock detached from the trace, has gradient zero."""
+        fitted = FittedPlacement.from_nominal(
+            _placement(SHIFT_M), ["clock"], [0.5], qualified=soft.qualified
+        )
+        rows, cols = np.mgrid[:N, :N]
+        weights = jnp.asarray((cols + 0.7 * rows) / N)  # a first moment, edge-blind
+
+        def loss(z, detach=False):
+            moved = eqx.tree_at(lambda f: f.z, fitted, z)
+            stop = PlacedStop(soft, outline, moved, grid)
+            if detach:
+                stop = jax.lax.stop_gradient(stop)
+            return jnp.sum(weights * stop.prepare().transmission)
+
+        z0 = jnp.zeros(1)
+        slope = float(jax.grad(loss)(z0)[0])
+
+        def direct(clock):
+            t = soft.transmission(grid, outline, _placement(SHIFT_M, clock_rad=clock))
+            return jnp.sum(weights * t)
+
+        check_grads(  # off nominal, where finite differences are well conditioned
+            loss,
+            (jnp.asarray([0.16]),),
+            order=1,
+            modes=("rev",),
+            eps=GRAD_EPS,
+            atol=GRAD_TOL,
+            rtol=GRAD_TOL,
+        )
+        expected = float(jax.grad(direct)(0.0)) * 0.5  # d clock / d z: the prior width
+        assert abs(expected) > 1.0  # the derivative the fit needs is not zero here
+        np.testing.assert_allclose(
+            slope, expected, rtol=0, atol=float(ulps(256, abs(expected)))
+        )
+        assert float(jax.grad(lambda z: loss(z, detach=True))(z0)[0]) == 0.0
+
+    def test_a_placed_raster_refuses_a_freed_clock(self, raster, outline, grid):
+        """Fails if a coordinate the renderer does not qualify can be freed on a stop:
+        the translation adapter refuses a fitted clock at construction instead of
+        giving it a silent zero gradient."""
+        free = FittedPlacement.from_nominal(
+            _placement(), ["clock"], [0.05], qualified=("clock",)
+        )
+        with pytest.raises(ValueError, match="not qualified by RasterStopRenderer"):
+            PlacedStop(raster, outline, free, grid)
+        ok = FittedPlacement.from_nominal(
+            _placement(), ["shift_x"], [0.05], qualified=raster.qualified
+        )
+        PlacedStop(raster, outline, ok, grid)
 
     def test_a_placed_stop_in_a_path_applies_and_prepares_the_renderer(
         self, soft, outline, grid

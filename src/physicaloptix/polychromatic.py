@@ -19,6 +19,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import like
 from optixstuff.grids import Image, Measure
 
@@ -26,12 +27,21 @@ from physicaloptix._sky import entrance_energy
 from physicaloptix.core import Field
 from physicaloptix.path import OpticalPath
 from physicaloptix.sources import PointSource
+from physicaloptix.transforms.affine import AffineFraunhofer
 
 _ANGULAR_GRID_RTOL = 1e-9  # tol: algorithm, 1 ppb relative registration of node grids
 
 
+_ORTHONORMAL_ATOL = 1e-12  # tol: algorithm, host float64 orthonormality test
+_NYQUIST = 0.5  # cycles per sample
+
+
 def _floats(values):
     return tuple(float(v) for v in values)
+
+
+def _matrix2(values):
+    return tuple(tuple(float(v) for v in row) for row in values)
 
 
 def _same_angular_grid(grid, first_grid):
@@ -56,11 +66,13 @@ def _node_image(
     scale,
     wavelength_nm,
     pupil_diameter_m,
-    parity,
     save=(),
 ):
-    """Energy image of one source at one node, times ``scale``."""
-    field = source.entrance_field(entrance, wavelength_nm, pupil_diameter_m, parity)
+    """Energy image of one source at one node, times ``scale``.
+
+    The source position is already the tilt on the entrance grid.
+    """
+    field = source.entrance_field(entrance, wavelength_nm, pupil_diameter_m)
     out, _ = path.at_wavelength(wavelength_nm).propagate(field, save=save)
     intensity = out.intensity()
     return replace(
@@ -84,9 +96,14 @@ class PolychromaticPath(eqx.Module):
             them to unit sum on the host.
         pupil_diameter_m: Pupil diameter in meters, the lambda/D scale of the
             source positions.
-        source_parity: ``(x, y)`` signs applied to source positions before
-            the tilt, for paths that reflect an axis (see
-            ``PointSource.entrance_field``).
+        entrance_from_detector: Static orthonormal 2 by 2 map from detector-frame
+            offsets to entrance-frame offsets, ``s_entrance = E s_detector``: the
+            reflection of the relay between the entrance and the detector
+            (``diag(1, -1)`` for one y reflection), identity for none. It is the
+            single place the relay reflection is declared. Source positions are
+            given in the entrance frame, so the caller multiplies a detector-frame
+            offset by ``E`` once; this map is used only to carry the clock of a final
+            ``AffineFraunhofer`` through the reflection (see ``node_fractions``).
         checkpoint: Rematerialize each node in the backward pass (one
             ``jax.checkpoint`` boundary per scan step) instead of storing its
             intermediates.
@@ -105,8 +122,8 @@ class PolychromaticPath(eqx.Module):
     wavelengths_nm: tuple[float, ...] = eqx.field(static=True, converter=_floats)
     weights: tuple[float, ...] = eqx.field(static=True, converter=_floats)
     pupil_diameter_m: float = eqx.field(static=True)
-    source_parity: tuple[int, int] = eqx.field(
-        static=True, default=(1, 1), converter=tuple
+    entrance_from_detector: tuple = eqx.field(
+        static=True, default=((1.0, 0.0), (0.0, 1.0)), converter=_matrix2
     )
     checkpoint: bool = eqx.field(static=True, default=True)
     save_names: tuple[str, ...] = eqx.field(static=True, default=(), converter=tuple)
@@ -130,8 +147,14 @@ class PolychromaticPath(eqx.Module):
                 "node weights must be non-negative with a positive sum, "
                 f"got {self.weights}"
             )
-        if len(self.source_parity) != 2:
-            raise ValueError(f"source_parity must be (x, y), got {self.source_parity}")
+        matrix = np.asarray(self.entrance_from_detector, dtype=np.float64)
+        if matrix.shape != (2, 2) or (
+            np.max(np.abs(matrix @ matrix.T - np.eye(2))) > _ORTHONORMAL_ATOL
+        ):
+            raise ValueError(
+                "entrance_from_detector must be an orthonormal 2 by 2 map, got "
+                f"{self.entrance_from_detector}"
+            )
         if self.entrance.spectrum is not None:
             raise ValueError("the entrance field must be monochromatic")
         if self.save_names:
@@ -160,7 +183,38 @@ class PolychromaticPath(eqx.Module):
         """
         return replace(self, path=self.path.plan(domain))
 
-    def node_fractions(self, sources):
+    def _evaluator(self):
+        """The final ``AffineFraunhofer`` stage, or ``None``."""
+        op = self.path.stages[-1].op
+        return op if isinstance(op, AffineFraunhofer) else None
+
+    def _entrance_offsets(self, offsets):
+        """Entrance-frame offsets as the tilt on the entrance grid.
+
+        The sky of the detector is the frame of the output grid's axes; the pupil
+        field of a final ``AffineFraunhofer`` is sampled on its clocked frame, so a
+        source at detector offset ``s_d`` needs the tilt ``Q^T s_d`` there, with the
+        same ``Q^T`` the evaluator applies to the registration (``to_clocked``). The
+        relay reflection ``E`` sits between the entrance and the evaluator, so the
+        tilt on the entrance grid is ``E Q^T E^T s`` for an entrance-frame offset
+        ``s = E s_d``. Without a clock, or without a final ``AffineFraunhofer``, it is
+        ``s``.
+
+        Args:
+            offsets: Array ``(..., 2)`` of entrance-frame ``(x, y)`` offsets in
+                arcsec.
+
+        Returns:
+            Array of the same shape.
+        """
+        op = self._evaluator()
+        offsets = jnp.asarray(offsets)
+        if op is None:
+            return offsets
+        matrix = like(np.asarray(self.entrance_from_detector), offsets)
+        return op.to_clocked(offsets @ matrix) @ matrix.T
+
+    def node_fractions(self, sources, registration_arcsec=None, *, chunk=64):
         """Unweighted monochromatic pixel fractions of each source at each node.
 
         Every (source, node) is propagated alone: no node weight, no spectral
@@ -172,56 +226,118 @@ class PolychromaticPath(eqx.Module):
         fraction. A caller that builds the photometry applies its own weights
         to these fractions.
 
+        Frame law. Source positions are entrance-frame offsets in arcsec (the
+        detector-frame offset times ``entrance_from_detector``, applied once by the
+        caller); ``registration_arcsec`` is a detector-frame displacement. When the
+        path ends in an ``AffineFraunhofer`` with a clock ``Q``, both go through that
+        operator's one definition ``to_clocked`` (``Q^T``), the sources on the
+        entrance grid through the relay reflection, the registration inside the
+        evaluator, so a clocked grid places a source and the registration
+        consistently.
+
         Args:
-            sources: A ``PointSource`` or a sequence of them.
+            sources: A ``PointSource`` or a sequence of them; only the positions
+                are read.
+            registration_arcsec: Detector-frame ``(x, y)`` displacement of the
+                image in arcsec, positive toward higher pixel indices, replacing the
+                final ``AffineFraunhofer``'s stored displacement; ``None`` keeps it.
+                Traced or concrete.
+            chunk: Sources propagated at once; the sources are mapped, not unrolled,
+                in blocks of this size (memory scales with it).
 
         Returns:
             A cell-integrated Image of shape ``(source, node, y, x)`` on the
-            common arcsecond grid, in source and node order.
+            common arcsecond grid, in source and node order, band limited. When the
+            path ends in an ``AffineFraunhofer`` its ``cutoff_cycles_per_sample`` is
+            the per-axis maximum of the optical cutoffs over the nodes (the
+            shortest wavelength dominates); otherwise it is ``None``.
 
         Raises:
-            ValueError: No sources, or the angular grids differ between nodes.
+            ValueError: No sources, the angular grids differ between nodes, a
+                registration is given but the path does not end in an
+                ``AffineFraunhofer``, or the optical cutoff is not strictly below
+                Nyquist (the node images would alias on the grid).
         """
         if isinstance(sources, PointSource):
             sources = (sources,)
         if len(sources) == 0:
             raise ValueError("need at least one source")
-        path = self.path.prepare()
+        evaluator = self._evaluator()
+        path = self.path
+        if registration_arcsec is not None:
+            if evaluator is None:
+                raise ValueError(
+                    "a registration needs a path that ends in an AffineFraunhofer"
+                )
+            path = eqx.tree_at(
+                lambda p: p.stages[-1].op.displacement_arcsec,
+                path,
+                as_float_leaf(registration_arcsec),
+            )
+        positions = self._entrance_offsets(
+            jnp.stack([jnp.asarray(source.position_arcsec) for source in sources])
+        )
+        path = path.prepare()
         inverse_power = 1.0 / entrance_energy(self.entrance)
+        n_sources = positions.shape[0]
+        batch = chunk if n_sources > chunk else None
         first_grid = None
-        rows = []
-        for source in sources:
-            row = []
-            for wavelength_nm in self.wavelengths_nm:
-                image = _node_image(
+        nodes = []
+        for wavelength_nm in self.wavelengths_nm:
+
+            def one(position, wavelength_nm=wavelength_nm):
+                return _node_image(
                     path,
                     self.entrance,
-                    source,
+                    PointSource(position),
                     inverse_power,
                     wavelength_nm,
                     self.pupil_diameter_m,
-                    self.source_parity,
                 )
-                grid = image.grid
-                if grid.unit != "arcsec":
-                    grid = grid.to_arcsec(grid.frame.reference_wavelength_nm)
-                if first_grid is None:
-                    first_grid = grid
-                elif not _same_angular_grid(grid, first_grid):
-                    raise ValueError(
-                        f"Angular grids differ between {self.wavelengths_nm[0]} nm "
-                        f"and {wavelength_nm} nm; the node images cannot be stacked"
-                    )
-                row.append(image.data)
-            rows.append(jnp.stack(row))
+
+            grid = eqx.filter_eval_shape(one, positions[0]).grid
+            if grid.unit != "arcsec":
+                grid = grid.to_arcsec(grid.frame.reference_wavelength_nm)
+            if first_grid is None:
+                first_grid = grid
+            elif not _same_angular_grid(grid, first_grid):
+                raise ValueError(
+                    f"Angular grids differ between {self.wavelengths_nm[0]} nm "
+                    f"and {wavelength_nm} nm; the node images cannot be stacked"
+                )
+            nodes.append(
+                jax.lax.map(
+                    lambda position: one(position).data, positions, batch_size=batch
+                )
+            )
         return Image(
-            jnp.stack(rows),
+            jnp.stack(nodes, axis=1),
             first_grid,
             ("source", "node"),
             Measure.integral(),
             "stellar_flux_fraction",
             reconstruction="band_limited",
+            cutoff_cycles_per_sample=self._band_limit(evaluator),
         )
+
+    def _band_limit(self, evaluator):
+        """Per-axis maximum optical cutoff over the nodes, strictly sub-Nyquist."""
+        if evaluator is None:
+            return None
+        cutoff = np.max(
+            [
+                evaluator.at_wavelength(wavelength_nm).optical_cutoff_cycles_per_pixel()
+                for wavelength_nm in self.wavelengths_nm
+            ],
+            axis=0,
+        )
+        if not np.all(cutoff < _NYQUIST):
+            raise ValueError(
+                f"the optical cutoff {tuple(float(c) for c in cutoff)} cycles per "
+                f"sample reaches Nyquist ({_NYQUIST}) at the shortest node: the node "
+                "images are under-sampled on the output grid"
+            )
+        return tuple(float(c) for c in cutoff)
 
     def image(self, sources):
         """The weighted energy image of the sources over all nodes.
@@ -259,6 +375,12 @@ class PolychromaticPath(eqx.Module):
                     f"spectral_weights has {source.spectral_weights.shape[0]} "
                     f"entries for {n_nodes} nodes"
                 )
+        sources = tuple(
+            replace(
+                source, position_arcsec=self._entrance_offsets(source.position_arcsec)
+            )
+            for source in sources
+        )
         # Shifted stops are interpolated once and the plan's guards run once, outside
         # the node and source fold.
         path = self.path.prepare()
@@ -282,7 +404,6 @@ class PolychromaticPath(eqx.Module):
                     scale_of(k, source),
                     self.wavelengths_nm[k],
                     self.pupil_diameter_m,
-                    self.source_parity,
                     self.save_names,
                 )
                 for source in sources

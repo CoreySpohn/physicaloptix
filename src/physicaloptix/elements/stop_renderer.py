@@ -11,7 +11,10 @@ of the transmitted field) derives from the base and implements both methods.
 
 ``PlacedStop`` puts any renderer in an ``OpticalPath``: it holds the outline, the
 placement and the edge offset, so the placement is the fitted leaf and the element owns
-no displacement of its own.
+no displacement of its own. It is the one owner of a stop's placement; the geometry
+elements (``GeometricStop``, ``RasterStopRenderer``) hold none. The placement may be a
+``FittedPlacement`` (the prior-scaled coordinate ``z``), whose free coordinates must be
+among the renderer's ``qualified`` names.
 """
 
 import abc
@@ -23,7 +26,7 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import as_float_leaf, is_concrete
 from jaxtyping import Array
-from optixstuff import Outline, Placement
+from optixstuff import FittedPlacement, Outline, Placement
 from optixstuff.grids import PixelGrid
 
 from physicaloptix.core import Field, PlaneKind
@@ -296,9 +299,12 @@ class AbstractTransmissionRenderer(AbstractStopRenderer):
 class PlacedStop(Element):
     """A stop in an optical path, rendered from an outline and a placement.
 
-    The placement is the fitted leaf (built elsewhere from a ``FittedPlacement``); the
-    stop holds no displacement of its own. ``prepare`` renders a multiplying renderer
-    once into an unshifted ``SampledOptic``, so a fold over many nodes and sources
+    The placement is the fitted leaf, either a ``Placement`` or a ``FittedPlacement``
+    whose coordinate ``z`` is then the leaf; the stop holds no displacement of its own.
+    A fitted placement may free only coordinates the renderer qualifies, so a freed
+    coordinate the renderer ignores or refuses cannot sit silently at zero gradient.
+    ``prepare`` renders a multiplying renderer once into an unshifted ``SampledOptic``,
+    so a fold over many nodes and sources
     renders the stop once and the transmission stays differentiable in the placement.
 
     Attributes:
@@ -308,7 +314,7 @@ class PlacedStop(Element):
         norm_bound: The rendered transmission lies in ``[0, 1]``.
         renderer: The renderer.
         outline: The stop outline in metres.
-        placement: The pupil placement.
+        placement: The pupil ``Placement``, or a ``FittedPlacement`` of one.
         grid: The pupil grid the stop acts on.
         edge_offset_m: Edge offset of the manufactured part, in metres.
         plane: The plane the stop acts in (the pupil).
@@ -320,7 +326,7 @@ class PlacedStop(Element):
     norm_bound = 1.0
     renderer: AbstractStopRenderer
     outline: Outline
-    placement: Placement
+    placement: Placement | FittedPlacement
     grid: PixelGrid
     edge_offset_m: Array = eqx.field(default=0.0, converter=as_float_leaf)
     plane: PlaneKind = eqx.field(static=True, default=PlaneKind.PUPIL)
@@ -329,9 +335,32 @@ class PlacedStop(Element):
         """Check the pupil plane and the frame of the placement."""
         if self.plane is not PlaneKind.PUPIL:
             raise ValueError("a stop renderer acts in the pupil plane")
-        _check_frame(self.outline, self.placement)
+        if isinstance(self.placement, FittedPlacement):
+            unqualified = [
+                name
+                for name in self.placement.free
+                if name not in self.renderer.qualified
+            ]
+            if unqualified:
+                raise ValueError(
+                    f"coordinates {unqualified} are freed but not qualified by "
+                    f"{type(self.renderer).__name__}; qualified: "
+                    f"{sorted(self.renderer.qualified)}"
+                )
+        _check_frame(self.outline, self.resolved_placement())
         if jnp.shape(self.edge_offset_m) != ():
             raise ValueError("edge_offset_m must be a scalar")
+
+    def resolved_placement(self):
+        """The placement in metres, from the fitted coordinate when there is one.
+
+        Returns:
+            The pupil ``Placement``; for a ``FittedPlacement``, the nominal plus the
+            scaled increments, differentiable in ``z`` at any ``z`` including zero.
+        """
+        if isinstance(self.placement, FittedPlacement):
+            return self.placement.placement()
+        return self.placement
 
     def spectral_breaks_nm(self) -> np.ndarray:
         """The fixed spatial transmission has no wavelength breaks.
@@ -354,7 +383,7 @@ class PlacedStop(Element):
         if not isinstance(self.renderer, AbstractTransmissionRenderer):
             return self
         t = self.renderer.transmission(
-            self.grid, self.outline, self.placement, self.edge_offset_m
+            self.grid, self.outline, self.resolved_placement(), self.edge_offset_m
         )
         return SampledOptic(t, self.grid, self.plane)
 
@@ -373,7 +402,7 @@ class PlacedStop(Element):
                 f"{field.grid}"
             )
         return self.renderer.apply(
-            field, self.outline, self.placement, self.edge_offset_m
+            field, self.outline, self.resolved_placement(), self.edge_offset_m
         )
 
     def adjoint(self, field, template=None):
@@ -387,5 +416,5 @@ class PlacedStop(Element):
             The field on the grid of the stop.
         """
         return self.renderer.adjoint(
-            field, self.outline, self.placement, self.edge_offset_m
+            field, self.outline, self.resolved_placement(), self.edge_offset_m
         )
