@@ -7,13 +7,13 @@ wavelength binds late -- the phasor ``exp(1j * 2 pi * opd / lambda)`` is
 formed where the basis is applied, not stored here.
 """
 
-import hashlib
 from collections.abc import Callable
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.provenance import stamp_value
 from jax.scipy.sparse.linalg import cg
 from jaxtyping import Array
 
@@ -29,11 +29,14 @@ class ModeBasis(eqx.Module):
         kind: What the modes physically are: ``"opd"`` (default) or
             ``"amplitude"``. Consumers that assume a phase response (e.g.
             ``linearize``) check this tag.
+        weight_digest: Digest of the pupil weight the modes were made
+            tilt-free under, or ``None`` for a basis with no such pairing.
     """
 
     B: Array
     coeffs: Array
     kind: str = eqx.field(static=True, default="opd")
+    weight_digest: str | None = eqx.field(static=True, default=None)
 
     def __check_init__(self):
         """Validate the mode stack, coefficient shapes, and kind tag."""
@@ -48,6 +51,20 @@ class ModeBasis(eqx.Module):
             )
         if self.kind not in ("opd", "amplitude"):
             raise ValueError(f"kind must be 'opd' or 'amplitude', got {self.kind!r}")
+
+    def check_weight(self, weight):
+        """Refuse a pupil weight other than the one the modes were built on.
+
+        Args:
+            weight: The weight map of the pupil the basis is paired with.
+
+        Raises:
+            ValueError: The basis carries no weight stamp, or the weight
+                differs from the stamped one.
+        """
+        if self.weight_digest is None:
+            raise ValueError("this basis carries no weight stamp to check against")
+        _check_digest(self.weight_digest, weight, "basis")
 
     @property
     def n_modes(self):
@@ -70,12 +87,18 @@ class ModeBasis(eqx.Module):
 
 
 def _weight_digest(weight):
-    """SHA-256 of a weight map, by shape and float64 values."""
+    """Provenance stamp of a weight map: dtype, shape and float64 values."""
     host = np.ascontiguousarray(np.asarray(weight, dtype=np.float64))
-    state = hashlib.sha256()
-    state.update(f"{host.shape}:".encode())
-    state.update(host.tobytes())
-    return state.hexdigest()
+    return stamp_value(host, label="weight")
+
+
+def _check_digest(stamped, weight, what):
+    """Raise unless ``weight`` carries the stamp ``stamped``."""
+    if _weight_digest(weight) != stamped:
+        raise ValueError(
+            f"this {what} was made tilt-free under a different weight "
+            "(pupil); rebuild it on the weight it is paired with"
+        )
 
 
 def _piston_tilt_frame(weight, xy_m):
@@ -155,7 +178,7 @@ class TiltFreeBasis(eqx.Module):
         retained: Map from the input coefficients to the retained ones,
             shape ``(k, m)``: ``coeffs_retained = retained @ coeffs_in``. The
             identity when no direction was removed.
-        weight_digest: SHA-256 of the weight the basis was built on.
+        weight_digest: Provenance stamp of the weight the basis was built on.
         n_removed: Number of null coefficient directions removed.
         kind: The ``ModeBasis`` kind tag, ``"opd"`` or ``"amplitude"``.
     """
@@ -176,11 +199,7 @@ class TiltFreeBasis(eqx.Module):
         Raises:
             ValueError: The weight differs from the stamped one.
         """
-        if _weight_digest(weight) != self.weight_digest:
-            raise ValueError(
-                "this basis was made tilt-free under a different weight "
-                "(pupil); rebuild it on the weight it is paired with"
-            )
+        _check_digest(self.weight_digest, weight, "basis")
 
     def mode_basis(self, coeffs=None):
         """The retained modes as a :class:`ModeBasis`.
@@ -193,7 +212,12 @@ class TiltFreeBasis(eqx.Module):
         """
         if coeffs is None:
             coeffs = jnp.zeros(self.B.shape[0], dtype=self.B.dtype)
-        return ModeBasis(B=self.B, coeffs=coeffs, kind=self.kind)
+        return ModeBasis(
+            B=self.B,
+            coeffs=coeffs,
+            kind=self.kind,
+            weight_digest=self.weight_digest,
+        )
 
 
 def tilt_free_basis(B, weight, xy_m, prior_cov=None, *, kind="opd"):
@@ -206,7 +230,11 @@ def tilt_free_basis(B, weight, xy_m, prior_cov=None, *, kind="opd"):
 
     Coefficient directions whose map vanishes (a basis that contains piston,
     tip or tilt itself, or mixes them) are removed from the coordinates, and
-    the prior is transformed so the covariance of the map is unchanged.
+    the prior is transformed so the covariance of the map is unchanged. Rank is
+    judged on the illuminated support (weight above zero) only, so a basis
+    masked by the aperture loses its piston, tip and tilt even though the
+    projection leaves a residual on the dark pixels, where the pairing weight
+    is zero and the retained map is not constrained.
 
     Args:
         B: Mode stack ``(m, y, x)``.
@@ -236,9 +264,14 @@ def tilt_free_basis(B, weight, xy_m, prior_cov=None, *, kind="opd"):
     if cov.shape != (m, m):
         raise ValueError(f"prior_cov must have shape ({m}, {m}), got {cov.shape}")
     free = _remove_frame(host, w, frame)
-    flat = free.reshape(m, -1)
+    # Rank is physical only where the pupil is illuminated: the frame spans
+    # {1, x, y} on the dark pixels too, so a masked piston leaves a nonzero
+    # residual there that must not count as a mode.
+    lit = w > 0
+    flat = free[:, lit] * np.sqrt(w[lit])
     u, s, _ = np.linalg.svd(flat, full_matrices=False)
-    tol = max(m, flat.shape[1]) * np.finfo(np.float64).eps * np.linalg.norm(host)
+    scale = np.linalg.norm(host[:, lit] * np.sqrt(w[lit]))
+    tol = max(m, flat.shape[1]) * np.finfo(np.float64).eps * scale
     keep = s > tol
     if keep.all():
         q = np.eye(m)
@@ -271,7 +304,7 @@ class TiltFreeColouring(eqx.Module):
         reflectors: Unit Householder vectors, shape ``(n_removed, n)``.
         frame: Weighted-orthonormal piston, tip and tilt maps ``(3, y, x)``.
         weight: The weight map ``(y, x)``.
-        weight_digest: SHA-256 of the weight.
+        weight_digest: Provenance stamp of the weight.
         n_removed: Number of null input directions removed (at most three).
     """
 
@@ -291,11 +324,7 @@ class TiltFreeColouring(eqx.Module):
         Raises:
             ValueError: The weight differs from the stamped one.
         """
-        if _weight_digest(weight) != self.weight_digest:
-            raise ValueError(
-                "this colouring was made tilt-free under a different weight "
-                "(pupil); rebuild it on the weight it is paired with"
-            )
+        _check_digest(self.weight_digest, weight, "colouring")
 
     def __call__(self, w):
         """The tilt-free map for retained white coefficients ``w``.
@@ -324,7 +353,9 @@ def tilt_free_colouring(colour, weight, xy_m, *, rtol=None, null_tol=None, maxit
     ``L w`` in ``span{1, x, y}``). They are found by least squares with
     conjugate gradients on ``L^T L`` (``L^T`` by transposition) and removed
     with Householder reflectors, so the remaining coordinates keep the unit
-    prior and the induced prior covariance equals that of ``P L w``.
+    prior and the induced prior covariance equals that of ``P L w``. The
+    colouring must be injective on white maps; a null input of its own would
+    be counted among the removed directions.
 
     Args:
         colour: Linear function from a white map ``(y, x)`` to a map ``(y, x)``.
@@ -367,7 +398,7 @@ def tilt_free_colouring(colour, weight, xy_m, *, rtol=None, null_tol=None, maxit
         resids.append(np.asarray(colour(sol) - target, dtype=np.float64).ravel())
     # A combination ``v`` of the three least-squares solutions is a null
     # direction when its residual vanishes: ``L (S v) = T v`` lies in the span.
-    _, s_res, vt = np.linalg.svd(np.stack(resids, axis=1), full_matrices=True)
+    _, s_res, vt = np.linalg.svd(np.stack(resids, axis=1), full_matrices=False)
     s_res = np.concatenate([s_res, np.zeros(3 - len(s_res))])
     scale = np.linalg.svd(targets, compute_uv=False)[0]
     null = s_res <= null_tol * scale

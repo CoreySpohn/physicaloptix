@@ -91,7 +91,12 @@ def _pupil():
 
 def _lstsq_project(maps, weight, xy):
     """Independent reference: weighted least-squares fit of {1, x, y}."""
-    a = np.stack([np.ones(N_GRID**2), xy[0].ravel(), xy[1].ravel()], axis=1)
+    return _lstsq_project_on(maps, weight, xy)
+
+
+def _lstsq_project_on(maps, weight, xy):
+    """The same reference on a grid of any size."""
+    a = np.stack([np.ones(weight.size), xy[0].ravel(), xy[1].ravel()], axis=1)
     sw = np.sqrt(weight.ravel())
     flat = np.asarray(maps, dtype=np.float64).reshape(len(maps), -1)
     coef = np.linalg.lstsq(a * sw[:, None], (flat * sw).T, rcond=None)[0]
@@ -213,11 +218,15 @@ def test_dense_route_preserves_prior_covariance(name, pupil):
     np.testing.assert_allclose(got, want, atol=1e3 * eps * np.abs(want).max())
 
 
-def _fft_colour(shape, dc):
-    """A real, linear, translation-invariant colouring with a falling spectrum."""
+def _fft_colour(shape, dc, knee=1.0):
+    """A real, linear, translation-invariant colouring with a falling spectrum.
+
+    ``knee`` is the wavenumber where the spectrum starts to fall; a large one
+    keeps the colouring well conditioned on a large grid.
+    """
     ky = np.fft.fftfreq(shape[0])[:, None] * shape[0]
     kx = np.fft.rfftfreq(shape[1])[None, :] * shape[1]
-    amp = (1.0 + kx**2 + ky**2) ** -0.5
+    amp = (1.0 + (kx**2 + ky**2) / knee**2) ** -0.5
     amp[0, 0] = dc
 
     def colour(white):
@@ -232,19 +241,25 @@ def _dense_operator(colour, shape):
     return np.asarray(jax.vmap(colour)(eye), dtype=np.float64).reshape(len(eye), -1).T
 
 
+def _injective(colour, shape):
+    """Whether the dense operator of ``colour`` has full rank."""
+    return np.linalg.matrix_rank(_dense_operator(colour, shape)) == int(np.prod(shape))
+
+
 @vv.case("tilt-free-basis", "code-verification", basis="exact-algebra")
-@pytest.mark.parametrize(("dc", "removed"), [(1.0, 3), (0.0, 2)], ids=["full", "no-dc"])
-def test_matrix_free_route_preserves_prior_covariance(dc, removed, pupil):
-    """Retained white coordinates keep the unit prior and the map covariance is
-    ``P L L^T P^T``. A colouring with no piston response has two null
-    directions, not three. Skipping the reflectors fails."""
+@pytest.mark.parametrize("dc", [1.0, 0.3], ids=["flat-dc", "weak-dc"])
+def test_matrix_free_route_preserves_prior_covariance(dc, pupil):
+    """For an injective colouring exactly three white directions have no effect
+    once piston, tip and tilt go. Retained white coordinates keep the unit prior
+    and the map covariance is ``P L L^T P^T``. Skipping the reflectors fails."""
     weight, xy = pupil
     colour = _fft_colour(weight.shape, dc)
+    assert _injective(colour, weight.shape)
     free = tilt_free_colouring(colour, weight, xy)
-    assert free.n_removed == removed
+    assert free.n_removed == 3
     n = weight.size
-    kept = jnp.eye(n - removed, dtype=free.weight.dtype)
-    maps = np.asarray(jax.vmap(free)(kept), dtype=np.float64).reshape(n - removed, -1)
+    kept = jnp.eye(n - 3, dtype=free.weight.dtype)
+    maps = np.asarray(jax.vmap(free)(kept), dtype=np.float64).reshape(n - 3, -1)
     # Orthogonality under the weight, mode by mode.
     assert _overlaps(maps.reshape(-1, *weight.shape), weight, xy).max() <= float(
         ulps(1024, 1.0)
@@ -258,16 +273,90 @@ def test_matrix_free_route_preserves_prior_covariance(dc, removed, pupil):
     np.testing.assert_allclose(got, want, atol=1e5 * eps * np.abs(want).max())
 
 
-@pytest.mark.parametrize("build", ["dense", "matrix-free"])
+def test_matrix_free_route_uses_thin_decompositions():
+    """At 448 by 448 a full SVD of the N-by-3 residual would allocate an
+    N-by-N matrix of 300 GB; the thin one is a few megabytes."""
+    ax = (np.arange(448) - 223.5) * 0.02
+    x, y = np.meshgrid(ax, ax)
+    weight = (np.hypot(x, y) < 4.0).astype(float)
+    free = tilt_free_colouring(
+        _fft_colour(weight.shape, 1.0, knee=100.0), weight, np.stack([x, y])
+    )
+    assert free.n_removed == 3
+
+
+def _circular_zernikes(n=16):
+    """Aperture-masked piston, tip, tilt and six smoother modes on a circle."""
+    ax = (np.arange(n) - (n - 1) / 2) / (n / 2)
+    x, y = np.meshgrid(ax, ax)
+    mask = (np.hypot(x, y) <= 1.0).astype(float)
+    r2 = x**2 + y**2
+    maps = [
+        np.ones_like(x),
+        x,
+        y,
+        2 * r2 - 1,
+        x * x - y * y,
+        2 * x * y,
+        x * (3 * r2 - 2),
+        y * (3 * r2 - 2),
+        6 * r2**2 - 6 * r2 + 1,
+    ]
+    return mask, np.stack([x, y]), mask * np.stack(maps)
+
+
+def test_masked_zernikes_lose_piston_tip_and_tilt_on_the_lit_support():
+    """Aperture-masked piston, tip and tilt leave a nonzero residual on the dark
+    pixels after projection; rank is judged on the pupil, so exactly three
+    directions go. The retained operator keeps full rank on the support and the
+    map covariance matches the reference there. Judging rank on the full grid
+    removes none."""
+    weight, xy, modes = _circular_zernikes()
+    m = len(modes)
+    rng = np.random.default_rng(5)
+    root = rng.standard_normal((m, m))
+    cov = root @ root.T + np.eye(m)
+    free = tilt_free_basis(modes, weight, xy, prior_cov=cov)
+    assert free.n_removed == 3
+    assert np.linalg.matrix_rank(np.asarray(free.retained)) == m - 3
+    lit = weight > 0
+    got_modes = np.asarray(free.B, dtype=np.float64)[:, lit]
+    assert np.linalg.matrix_rank(got_modes * np.sqrt(weight[lit])) == m - 3
+    ref = _lstsq_project_on(modes, weight, xy)[:, lit]
+    got = got_modes.T @ np.asarray(free.prior_cov, dtype=np.float64) @ got_modes
+    want = ref.T @ cov @ ref
+    eps = float(jnp.finfo(free.B.dtype).eps)
+    np.testing.assert_allclose(got, want, atol=1e3 * eps * np.abs(want).max())
+
+
+@pytest.mark.parametrize("build", ["dense", "matrix-free", "mode-basis"])
 def test_weight_stamp_refuses_another_pupil(build, pupil):
+    """A same-shaped pupil with different weights is refused, also by the
+    ``ModeBasis`` made from a tilt-free basis."""
     weight, xy = pupil
-    if build == "dense":
-        free = tilt_free_basis(_bases()["random"], weight, xy)
-    else:
+    if build == "matrix-free":
         free = tilt_free_colouring(_fft_colour(weight.shape, 1.0), weight, xy)
+    else:
+        free = tilt_free_basis(_bases()["random"], weight, xy)
+        if build == "mode-basis":
+            free = free.mode_basis()
+            assert (
+                free.weight_digest
+                == tilt_free_basis(_bases()["random"], weight, xy).weight_digest
+            )
     free.check_weight(weight)
-    with pytest.raises(ValueError, match="different weight"):
-        free.check_weight(weight * 1.01)
+    other = weight.copy()
+    other[16, 24] += 1e-9  # one lit pixel changed, same shape and support
+    for bad in (weight * 1.01, other, np.rot90(weight) + 0.5 * weight):
+        with pytest.raises(ValueError, match="different weight"):
+            free.check_weight(bad)
+
+
+def test_mode_basis_without_a_stamp_cannot_be_checked(pupil):
+    weight, _ = pupil
+    plain = ModeBasis(B=jnp.zeros((1, *weight.shape)), coeffs=jnp.zeros(1))
+    with pytest.raises(ValueError, match="no weight stamp"):
+        plain.check_weight(weight)
 
 
 def test_tilt_free_refuses_bad_inputs(pupil):
