@@ -224,6 +224,13 @@ class TestLinearityPairing:
         assert [label for label, _ in built.built_at] == ["basis"]
         assert built.built_at[0][1].startswith("array:")
 
+    def test_old_argument_order_raises(self, setup, built):
+        """Fails if the old positional order of linearity_residual is accepted."""
+        path, field, basis = setup
+        # The path lands in the linearization slot and lacks its attributes.
+        with pytest.raises(AttributeError):
+            linearity_residual(path, field, basis, built, jnp.full(4, 1e-3))
+
     def test_mismatched_path_raises(self, setup, built):
         """Fails if a path with another stop is accepted."""
         path, field, basis = setup
