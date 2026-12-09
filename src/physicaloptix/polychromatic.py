@@ -33,6 +33,21 @@ def _floats(values):
     return tuple(float(v) for v in values)
 
 
+def _same_angular_grid(grid, first_grid):
+    """Whether two node grids agree in shape, orientation, basis and center."""
+    return (
+        grid.shape == first_grid.shape
+        and grid.orientation == first_grid.orientation
+        and np.allclose(grid.basis, first_grid.basis, rtol=_ANGULAR_GRID_RTOL, atol=0)
+        and np.allclose(
+            (grid.center_x, grid.center_y),
+            (first_grid.center_x, first_grid.center_y),
+            rtol=_ANGULAR_GRID_RTOL,
+            atol=0,
+        )
+    )
+
+
 def _node_image(
     path,
     entrance,
@@ -144,6 +159,67 @@ class PolychromaticPath(eqx.Module):
         """
         return replace(self, path=self.path.plan(domain))
 
+    def node_fractions(self, sources):
+        """Unweighted monochromatic pixel fractions of each source at each node.
+
+        Every (source, node) is propagated alone and left unscaled: no node
+        weight, no spectral weight and no source flux enter, so each image is
+        the energy that reaches the pixels over the energy of the entrance
+        field. The energy is taken where the path ends, after its last lossy
+        element, with no renormalization. A caller that builds the photometry
+        applies its own weights to these fractions.
+
+        Args:
+            sources: A ``PointSource`` or a sequence of them.
+
+        Returns:
+            A cell-integrated Image of shape ``(source, node, y, x)`` on the
+            common arcsecond grid, in source and node order.
+
+        Raises:
+            ValueError: No sources, or the angular grids differ between nodes.
+        """
+        if isinstance(sources, PointSource):
+            sources = (sources,)
+        if len(sources) == 0:
+            raise ValueError("need at least one source")
+        path = self.path.prepare()
+        one = like(1.0, self.entrance.data)
+        first_grid = None
+        rows = []
+        for source in sources:
+            row = []
+            for wavelength_nm in self.wavelengths_nm:
+                image = _node_image(
+                    path,
+                    self.entrance,
+                    source,
+                    one,
+                    wavelength_nm,
+                    self.pupil_diameter_m,
+                    self.source_parity,
+                )
+                grid = image.grid
+                if grid.unit != "arcsec":
+                    grid = grid.to_arcsec(grid.frame.reference_wavelength_nm)
+                if first_grid is None:
+                    first_grid = grid
+                elif not _same_angular_grid(grid, first_grid):
+                    raise ValueError(
+                        f"Angular grids differ between {self.wavelengths_nm[0]} nm "
+                        f"and {wavelength_nm} nm; the node images cannot be stacked"
+                    )
+                row.append(image.data)
+            rows.append(jnp.stack(row))
+        return Image(
+            jnp.stack(rows),
+            first_grid,
+            ("source", "node"),
+            Measure.integral(),
+            "stellar_flux_fraction",
+            reconstruction="band_limited",
+        )
+
     def image(self, sources):
         """The weighted energy image of the sources over all nodes.
 
@@ -223,19 +299,7 @@ class PolychromaticPath(eqx.Module):
                 if first_grid is None:
                     first_grid = grid
                     total_shape = image.data
-                elif (
-                    grid.shape != first_grid.shape
-                    or grid.orientation != first_grid.orientation
-                    or not np.allclose(
-                        grid.basis, first_grid.basis, rtol=_ANGULAR_GRID_RTOL, atol=0
-                    )
-                    or not np.allclose(
-                        (grid.center_x, grid.center_y),
-                        (first_grid.center_x, first_grid.center_y),
-                        rtol=_ANGULAR_GRID_RTOL,
-                        atol=0,
-                    )
-                ):
+                elif not _same_angular_grid(grid, first_grid):
                     raise ValueError(
                         f"Angular grids differ between {self.wavelengths_nm[0]} nm "
                         f"and {wavelength_nm} nm; the node images cannot be summed"
