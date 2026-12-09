@@ -273,14 +273,18 @@ class TestBandLimitedRoundMask:
             sigma_per_arcsec=2.5,
             regions=(MaskRegion.box(-300.0, 300.0, 500.0, 1500.0, 0.3),),
         )
-        x = jnp.asarray([0.02, 0.4, -0.7, 1.9])
-        y = jnp.asarray([0.05, -0.3, 0.9, 0.7])
+        x = jnp.asarray([0.02, 0.4, 0.1, 1.9])  # (0.1, 0.8) is inside the box
+        y = jnp.asarray([0.05, -0.3, 0.8, 0.7])
 
         def loss(x, y, amplitude):
             region = eqx.tree_at(lambda m: m.regions[0].amplitude, mask, amplitude)
             return jnp.sum(region.transmission(x, y) ** 2)
 
         tol = 1e-3 if x.dtype == jnp.float64 else 5e-2
+        # The inside sample takes the region amplitude, so the loss must
+        # respond to it: a detached amplitude gives exactly zero.
+        d_amplitude = jax.grad(loss, argnums=2)(x, y, jnp.asarray(0.3, dtype=x.dtype))
+        assert abs(float(d_amplitude)) > 0.1  # 2 * 0.3 at the one inside sample
         check_grads(
             loss,
             (x, y, jnp.asarray(0.3, dtype=x.dtype)),
@@ -290,6 +294,27 @@ class TestBandLimitedRoundMask:
             atol=tol,
             rtol=tol,
         )
+
+    def test_hessian_at_the_exact_centre_is_the_series_value(self):
+        """Near the centre t = (sigma r)**2 / 4, so the coordinate Hessian at the
+        mask centre, offset included, is sigma**2 / 2 on the diagonal and zero off
+        it, and the gradient is zero. Truth source: the series of
+        1 - (2 J1(s) / s)**2; the diagonal is compared to 1e-10 relative in float64
+        (the series is exact there) and 1e-4 in float32 (the working precision
+        of the product of a few sigma-squared roundings)."""
+        sigma, center = 2.5, (0.013, -0.021)
+        mask = BandLimitedRoundMask(sigma_per_arcsec=sigma, center_arcsec=center)
+
+        def profile(point):
+            return mask.transmission(point[0], point[1])
+
+        point = jnp.asarray(center)
+        hessian = np.asarray(jax.hessian(profile)(point), dtype=float)
+        tol = 1e-10 if point.dtype == jnp.float64 else 1e-4
+        np.testing.assert_allclose(
+            hessian, np.diag([sigma**2 / 2] * 2), rtol=tol, atol=tol
+        )
+        np.testing.assert_array_equal(jax.grad(profile)(point), 0.0)
 
     def test_region_amplitude_is_a_traced_leaf_and_edges_are_hard(self):
         """The region amplitude is a pytree leaf and the transmission jits over

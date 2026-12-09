@@ -473,6 +473,7 @@ def _j1_over_s_table():
 
 
 _J1_COEFFS = _j1_over_s_table()
+_SERIES_MAX_S = 0.2  # series of 1 - (2 J1(s) / s)**2 in s**2; first dropped term 1e-16
 
 
 def _j1_over_s(s):
@@ -537,21 +538,28 @@ class MaskRegion(eqx.Module):
             )
 
     @classmethod
-    def box(cls, x_lo, x_hi, y_lo, y_hi, amplitude, *, frame="focal_mask"):
+    def box(
+        cls, x_lo_mas, x_hi_mas, y_lo_mas, y_hi_mas, amplitude, *, frame="focal_mask"
+    ):
         """A rectangle (mas, relative to the mask centre) as a counterclockwise outline.
 
         Args:
-            x_lo: Left edge in mas.
-            x_hi: Right edge in mas.
-            y_lo: Lower edge in mas.
-            y_hi: Upper edge in mas.
+            x_lo_mas: Left edge in mas.
+            x_hi_mas: Right edge in mas.
+            y_lo_mas: Lower edge in mas.
+            y_hi_mas: Upper edge in mas.
             amplitude: Amplitude transmission inside.
             frame: Frame name of the outline.
 
         Returns:
             The region.
         """
-        corners = ((x_lo, y_lo), (x_hi, y_lo), (x_hi, y_hi), (x_lo, y_hi))
+        corners = (
+            (x_lo_mas, y_lo_mas),
+            (x_hi_mas, y_lo_mas),
+            (x_hi_mas, y_hi_mas),
+            (x_lo_mas, y_hi_mas),
+        )
         loop = [Segment(corners[i], corners[(i + 1) % 4]) for i in range(4)]
         outline = Outline.from_loops([loop], unit="mas", frame=frame)
         return cls(outline=outline, amplitude=amplitude)
@@ -625,7 +633,21 @@ class BandLimitedRoundMask(eqx.Module):
         origin = r2 == 0
         r = jnp.sqrt(jnp.where(origin, 1.0, r2))
         s = jnp.clip(self.sigma_per_arcsec * r, jnp.finfo(dtype).tiny, self.clip)
-        t = jnp.where(origin, 0.0, 1.0 - (2.0 * _j1_over_s(s)) ** 2)
+        bessel = 1.0 - (2.0 * _j1_over_s(s)) ** 2
+        # Near the centre the profile is a smooth series in s**2 = sigma**2 r2
+        # (no square root), so value, gradient and Hessian are exact there,
+        # including the Hessian sigma**2 / 2 times the identity at the centre.
+        s2 = (self.sigma_per_arcsec * self.sigma_per_arcsec) * r2
+        series = s2 * (
+            0.25
+            - s2
+            * (
+                5.0 / 192.0
+                - s2 * (7.0 / 4608.0 - s2 * (7.0 / 122880.0 - s2 * (11.0 / 7372800.0)))
+            )
+        )
+        small = s2 < min(_SERIES_MAX_S, self.clip) ** 2
+        t = jnp.where(small, series, bessel)
         for region in self.regions:
             loops = region.outline.boundary()
             inside = _winding(xr * arcsec2mas, yr * arcsec2mas, loops) > 0.5
