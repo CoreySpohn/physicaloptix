@@ -22,6 +22,7 @@ import numpy as np
 from hwoutils.precision import like
 from optixstuff.grids import Image, Measure
 
+from physicaloptix._sky import entrance_energy
 from physicaloptix.core import Field
 from physicaloptix.path import OpticalPath
 from physicaloptix.sources import PointSource
@@ -162,12 +163,14 @@ class PolychromaticPath(eqx.Module):
     def node_fractions(self, sources):
         """Unweighted monochromatic pixel fractions of each source at each node.
 
-        Every (source, node) is propagated alone and left unscaled: no node
-        weight, no spectral weight and no source flux enter, so each image is
-        the energy that reaches the pixels over the energy of the entrance
-        field. The energy is taken where the path ends, after its last lossy
-        element, with no renormalization. A caller that builds the photometry
-        applies its own weights to these fractions.
+        Every (source, node) is propagated alone: no node weight, no spectral
+        weight and no source flux enter, so each image is the energy that
+        reaches the pixels over the power of the illuminated entrance pupil
+        (``entrance_energy`` of the entrance field), independent of the
+        amplitude scale of that field. The numerator is taken where the path
+        ends, after its last lossy element, so downstream losses stay in the
+        fraction. A caller that builds the photometry applies its own weights
+        to these fractions.
 
         Args:
             sources: A ``PointSource`` or a sequence of them.
@@ -184,7 +187,7 @@ class PolychromaticPath(eqx.Module):
         if len(sources) == 0:
             raise ValueError("need at least one source")
         path = self.path.prepare()
-        one = like(1.0, self.entrance.data)
+        inverse_power = 1.0 / entrance_energy(self.entrance)
         first_grid = None
         rows = []
         for source in sources:
@@ -194,7 +197,7 @@ class PolychromaticPath(eqx.Module):
                     path,
                     self.entrance,
                     source,
-                    one,
+                    inverse_power,
                     wavelength_nm,
                     self.pupil_diameter_m,
                     self.source_parity,

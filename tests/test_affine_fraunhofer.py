@@ -275,7 +275,7 @@ def test_registration_moves_the_mask_shadow_and_pointing_does_not(record_propert
     assert gap > 0.1
 
 
-def _node_path(parity, with_reflection):
+def _node_path(parity, with_reflection, amplitude=1.0):
     pupil = PixelGrid.pupil(NP)
     stages = []
     if with_reflection:
@@ -290,7 +290,7 @@ def _node_path(parity, with_reflection):
     )
     axis = np.asarray(grid_axis(pupil))
     px, py = np.meshgrid(axis, axis)
-    entrance = Field(jnp.asarray(_field_fn(px, py)), pupil, PlaneKind.PUPIL)
+    entrance = Field(jnp.asarray(amplitude * _field_fn(px, py)), pupil, PlaneKind.PUPIL)
     return PolychromaticPath(
         OpticalPath(tuple(stages)),
         entrance,
@@ -302,13 +302,15 @@ def _node_path(parity, with_reflection):
 
 
 def _oracle_fractions(position, wavelength_nm, grid):
-    """Reflected-pupil image of a source at ``position`` (arcsec): energy per cell."""
+    """Reflected-pupil image of a source at ``position`` (arcsec): the fraction of
+    the entrance pupil power per cell."""
     axis = np.asarray(grid_axis(PixelGrid.pupil(NP)))
     px, py = np.meshgrid(axis, axis)
     values = _field_fn(px, -py)  # the relay reflects the pupil in y
     sky = np.stack([px.ravel(), py.ravel()])
     shifted = _direct_sum(values, sky, grid, position, wavelength_nm)
-    return np.abs(shifted) ** 2 * grid.pixel_area
+    power = np.sum(np.abs(values) ** 2) / NP**2  # entrance power, pupil in diameters
+    return np.abs(shifted) ** 2 * grid.pixel_area / power
 
 
 @vv.case("affine-direct-sum", "code-verification", basis="floating-point")
@@ -354,6 +356,39 @@ def test_node_fractions_place_a_companion_through_the_reflection(record_property
     miss = float(np.max(np.abs(np.asarray(wrong) - expected)))
     record_property("mirrored_miss", miss)
     assert miss > 0.1 * float(np.max(expected))
+
+
+@vv.case("affine-direct-sum", "code-verification", basis="exact-algebra")
+def test_node_fractions_do_not_depend_on_the_entrance_amplitude():
+    """Fails if the fractions are not divided by the entrance power: scaling the
+    entrance amplitude by 3 would scale them by 9. The fractions stay below
+    the power that reached the cropped detector, so downstream loss remains in
+    them."""
+    source = PointSource(jnp.asarray([0.02, 0.03]))
+    base = _node_path((1, 1), False).node_fractions(source)
+    scaled = _node_path((1, 1), False, amplitude=3.0).node_fractions(source)
+    # basis: floating-point, the same as the direct-sum comparisons
+    np.testing.assert_allclose(
+        np.asarray(scaled.data),
+        np.asarray(base.data),
+        rtol=0,
+        atol=_tol_cells(np.asarray(base.data), base.grid.pixel_area),
+    )
+    per_node = np.sum(np.asarray(base.data), axis=(0, -2, -1))
+    assert np.all((per_node > 0.0) & (per_node < 1.0))
+
+
+def test_affine_optical_cutoff_per_pixel_axis():
+    """The cutoff along each pixel axis is the basis column length over lambda/D;
+    the sheared grid here is sampled at or just above Nyquist."""
+    pupil = PixelGrid.pupil(NP)
+    basis = TRIANGLES["sheared"]
+    op = AffineFraunhofer(pupil, _grid_out(basis), DIAMETER_M)
+    with pytest.raises(ValueError, match="unbound"):
+        op.optical_cutoff_cycles_per_pixel()
+    cutoff = op.at_wavelength(WAVELENGTH_NM).optical_cutoff_cycles_per_pixel()
+    expect = np.array([np.hypot(0.034, 0.0), np.hypot(0.006, 0.029)]) / LOD
+    np.testing.assert_allclose(cutoff, expect, rtol=1e-12)  # tol: float64 algebra
 
 
 @vv.case("affine-direct-sum", "code-verification", basis="floating-point")

@@ -113,6 +113,32 @@ class AffineFraunhofer(AbstractChromaticOp):
         """
         return _factor_basis(self.grid_out.basis)[0]
 
+    def optical_cutoff_cycles_per_pixel(self):
+        """Per-axis optical cutoff of the image on the output grid.
+
+        The intensity of a diffraction-limited image has no power beyond the
+        spatial frequency ``D / lambda``. Along each pixel axis the step is the
+        length of the matching basis column, so the cutoff is that length times
+        ``D / lambda``, in cycles per pixel. The image is sampled without
+        aliasing along an axis when this is at most 0.5 (Nyquist).
+
+        Returns:
+            Array ``(x, y)`` of cutoffs in cycles per output pixel, at the
+            bound wavelength.
+
+        Raises:
+            ValueError: The operator is unbound.
+        """
+        if self.wavelength_nm is None:
+            raise ValueError(
+                "AffineFraunhofer is unbound; call at_wavelength(...) first"
+            )
+        lod = lambda_d_to_arcsec(1.0, self.wavelength_nm, self.pupil_diameter_m)
+        steps = np.linalg.norm(
+            np.asarray(self.grid_out.basis, dtype=np.float64), axis=0
+        )
+        return steps / lod
+
     def at_wavelength(self, wavelength_nm):
         """The operator bound to ``wavelength_nm``.
 
