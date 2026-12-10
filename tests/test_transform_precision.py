@@ -24,6 +24,7 @@ from physicaloptix.transforms import (
     fft_bwd,
     fft_fwd,
 )
+from physicaloptix.transforms.fullband import ramps
 
 N = 8
 
@@ -60,27 +61,72 @@ def check_precision(precision):
     return check
 
 
-@pytest.mark.parametrize("name", ["cmft_fwd", "cmft_bwd", "fft_fwd", "fft_bwd"])
-def test_fourier_kernel_precision(name, check_precision):
-    """Allow two length-N complex dot products plus phasor and area weights.
+@pytest.mark.parametrize(
+    ("name", "n_pupil"),
+    [
+        ("cmft_fwd", N),
+        ("cmft_bwd", N),
+        ("fft_fwd", N),
+        ("fft_bwd", N),
+        ("fft_fwd", 3),
+        ("fft_bwd", 3),
+    ],
+)
+def test_fourier_kernel_precision(name, n_pupil, check_precision):
+    """Check precision and agreement with the padded 2-D Fourier transform.
 
-    The FFT uses at most four length-16 butterfly passes and four ramp
-    products. The direct transform uses at most two length-16 contractions.
+    Fails if FFT padding shifts the pupil, inverse cropping drops needed
+    samples, or inverse normalization changes.
 
     Args:
         name: Fourier kernel and propagation direction.
+        n_pupil: Pupil samples per side.
         check_precision: Compare both working precisions and audit the narrow trace.
     """
-    pupil = PixelGrid.pupil(N)
-    focal = PixelGrid.focal(2 * N, 0.5, TEST_FRAME)
+    n_full = 2 * n_pupil
+    pupil = PixelGrid.pupil(n_pupil)
+    focal = PixelGrid.focal(n_full, 0.5, TEST_FRAME)
     x, u = grid_axis(pupil), grid_axis(focal)
     fn, n = {
-        "cmft_fwd": (partial(cmft_fwd, x=x, u=u, ux=u + 0.125), N),
-        "cmft_bwd": (partial(cmft_bwd, x=x, u=u), 2 * N),
-        "fft_fwd": (partial(fft_fwd, n_full=2 * N), N),
-        "fft_bwd": (partial(fft_bwd, n=N), 2 * N),
+        "cmft_fwd": (partial(cmft_fwd, x=x, u=u, ux=u + 0.125), n_pupil),
+        "cmft_bwd": (partial(cmft_bwd, x=x, u=u), n_full),
+        "fft_fwd": (partial(fft_fwd, n_full=n_full), n_pupil),
+        "fft_bwd": (partial(fft_bwd, n=n_pupil), n_full),
     }[name]
-    check_precision(fn, (_data(n),), 2 * (2 * N) + 8)
+    data = _data(n)
+    check_precision(fn, (data,), 2 * n_full + 8)
+    if name.startswith("cmft_"):
+        return
+
+    forward = name == "fft_fwd"
+    phases = ramps(n_pupil, n_full)
+    pre, post = phases[:2] if forward else phases[2:]
+    for samples in (data, data.real):
+        if jnp.iscomplexobj(samples):
+            got = fn(samples)
+            pre_ramp, post_ramp = pre, post
+        else:
+            # Real arrays follow the existing cast to the real parts of the ramps.
+            with pytest.warns(np.exceptions.ComplexWarning, match="Casting complex"):
+                got = fn(samples)
+            pre_ramp, post_ramp = pre.real, post.real
+        pre_ramp = jnp.asarray(pre_ramp, dtype=samples.dtype)
+        post_ramp = jnp.asarray(post_ramp, dtype=samples.dtype)
+        g = samples * pre_ramp[:, None] * pre_ramp[None, :]
+        if forward:
+            pad = n_full - n_pupil
+            g = jnp.fft.fft2(jnp.pad(g, ((0, pad), (0, pad))))
+        else:
+            g = (jnp.fft.ifft2(g) * n_full**2)[:n_pupil, :n_pupil]
+        want = post_ramp[:, None] * post_ramp[None, :] * g
+
+        # Two axes of ceil(log2(n_full)) stages give O(eps * log2(n_full))
+        # relative roundoff. Allow twice that depth for two FFT formulations
+        # and measure at the output peak so cancellation near zero is allowed.
+        depth = int(np.ceil(np.log2(n_full)))
+        atol = float(ulps(4 * depth, jnp.max(jnp.abs(want))))
+        assert got.dtype == want.dtype == data.dtype
+        np.testing.assert_allclose(got, want, rtol=0, atol=atol)
 
 
 @pytest.mark.parametrize("kernel", [cmft_fwd, cmft_bwd])

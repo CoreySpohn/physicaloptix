@@ -75,12 +75,16 @@ def fft_fwd(f, n_full):
         multiply by ``dx**2`` to get ``cmft_fwd``.
     """
     n = f.shape[-1]
+    if n_full < n:
+        raise ValueError("n_full must be at least the pupil size")
     pre, post, _, _ = ramps(n, n_full)
     pre = jnp.asarray(pre, dtype=f.dtype)
     post = jnp.asarray(post, dtype=f.dtype)
     g = f * pre[:, None] * pre[None, :]
-    g = jnp.pad(g, ((0, n_full - n), (0, n_full - n)))
-    return post[:, None] * post[None, :] * jnp.fft.fft2(g)
+    # Transform only the populated rows before padding along axis 0.
+    g = jnp.fft.fft(g, n=n_full, axis=1)
+    g = jnp.fft.fft(g, n=n_full, axis=0)
+    return post[:, None] * post[None, :] * g
 
 
 def fft_bwd(h, n):
@@ -98,8 +102,10 @@ def fft_bwd(h, n):
     _, _, bwd_in, bwd_out = ramps(n, n_full)
     bwd_in = jnp.asarray(bwd_in, dtype=h.dtype)
     bwd_out = jnp.asarray(bwd_out, dtype=h.dtype)
-    g = jnp.fft.ifft2(h * bwd_in[:, None] * bwd_in[None, :]) * n_full**2
-    return bwd_out[:, None] * bwd_out[None, :] * g[:n, :n]
+    # The second inverse FFT acts independently on the retained rows.
+    g = jnp.fft.ifft(h * bwd_in[:, None] * bwd_in[None, :], axis=0)[:n]
+    g = jnp.fft.ifft(g, axis=1)[:, :n] * n_full**2
+    return bwd_out[:, None] * bwd_out[None, :] * g
 
 
 class FullBandFraunhofer(LinearStage):
