@@ -23,9 +23,9 @@ from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import like
 from optixstuff.grids import Image, Measure
 
-from physicaloptix._sky import entrance_energy, optical_cutoff_cycles_per_sample
+from physicaloptix._sky import optical_cutoff_cycles_per_sample
 from physicaloptix.core import Field
-from physicaloptix.path import OpticalPath
+from physicaloptix.path import OpticalPath, illuminated_energy
 from physicaloptix.sources import PointSource
 from physicaloptix.transforms.affine import AffineFraunhofer
 
@@ -221,11 +221,11 @@ class PolychromaticPath(eqx.Module):
         Every (source, node) is propagated alone: no node weight, no spectral
         weight and no source flux enter, so each image is the energy that
         reaches the pixels over the power of the illuminated entrance pupil
-        (``entrance_energy`` of the entrance field), independent of the
-        amplitude scale of that field. The numerator is taken where the path
-        ends, after its last lossy element, so downstream losses stay in the
-        fraction. A caller that builds the photometry applies its own weights
-        to these fractions.
+        (``illuminated_energy``: the entrance field after its ``"entrance_pupil"``
+        stage), independent of the amplitude scale of that field. The numerator is
+        taken where the path ends, after its last lossy element, so downstream losses
+        stay in the fraction. A caller that builds the photometry applies its own
+        weights to these fractions.
 
         Frame law. Source positions and ``registration_arcsec`` are detector-frame
         offsets in arcsec. The path owns the relay reflection ``entrance_from_detector``
@@ -277,7 +277,7 @@ class PolychromaticPath(eqx.Module):
             jnp.stack([jnp.asarray(source.position_arcsec) for source in sources])
         )
         path = path.prepare()
-        inverse_power = 1.0 / entrance_energy(self.entrance)
+        inverse_power = 1.0 / illuminated_energy(path, self.entrance)
         n_sources = positions.shape[0]
         batch = chunk if n_sources > chunk else None
         first_grid = None

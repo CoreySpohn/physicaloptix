@@ -1,11 +1,12 @@
 """A pupil stop rendered from its geometry, smooth in a fractional shift.
 
 ``GeometricStop.from_sampled`` takes a sampled stop, extracts its 0.5 contour on the
-host (marching squares) and stores the signed distance to that contour. At call time
-the distance field is shifted by a cubic B-spline and mapped through a C2 edge profile,
+host (marching squares) and stores the signed distance to that contour. ``rendered``
+shifts the distance field by a cubic B-spline and maps it through a C2 edge profile,
 so the transmission, and any loss built on it, is twice continuously differentiable in
 the shift, including at integer shifts where a bilinearly shifted ``SampledOptic`` has
-a kink.
+a kink. The shift is an argument of ``rendered``: the stop holds none, and a fitted
+stop is placed by ``PlacedStop`` through ``GeometricStopRenderer``.
 """
 
 import math
@@ -22,7 +23,6 @@ from physicaloptix.core import Field, PlaneKind, validate_field
 from physicaloptix.elements.base import (
     Element,
     SampledOptic,
-    optional_float_leaf,
 )
 from physicaloptix.elements.stop_renderer import (
     AbstractStopRenderer,
@@ -251,9 +251,10 @@ def _edge_profile(distance):
 class GeometricStop(Element):
     """A real stop rendered from the signed distance to its edge, C2 in its shift.
 
-    For fitting the position of a stop (a Lyot stop) where a bilinearly shifted
-    ``SampledOptic`` puts a kink in the loss at every integer shift. The stop is held
-    as a signed distance field to its edge and rendered at call time:
+    The raster behind ``GeometricStopRenderer``, for fitting the position of a stop
+    (a Lyot stop) where a bilinearly shifted ``SampledOptic`` puts a kink in the loss
+    at every integer shift. The stop is held as a signed distance field to its edge and
+    rendered by ``rendered``:
 
     - Construction (``from_sampled``, on the host, NumPy): the 0.5 contour of the
       sampled stop is extracted by marching squares (a sample is inside when its value
@@ -263,7 +264,7 @@ class GeometricStop(Element):
       ``band_px`` samples, clamped to ``+-band_px`` beyond, positive inside. It is
       stored as a strong float leaf of the working precision; the module holds no
       NumPy leaf.
-    - Call: the distance field is shifted by ``shift_px`` with a uniform cubic
+    - Render: the distance field is shifted by the shift in samples with a uniform cubic
       B-spline along each axis (C2 in the shift, exact for linear data, so a locally
       straight edge moves rigidly; taps beyond the array read ``-band_px``, opaque,
       as the zero fill of ``SampledOptic``) and mapped through the integrated quadratic
@@ -288,7 +289,8 @@ class GeometricStop(Element):
 
     The planner leaves this stop out of an MFT window (it declares no support box), so
     a window rests only on the ``SampledOptic`` stops around it; ``prepare`` renders
-    it once and returns the equivalent unshifted ``SampledOptic``.
+    it once at zero shift and returns the equivalent ``SampledOptic``. Calling the
+    stage applies that zero-shift render.
 
     Attributes:
         field_linear: Multiplication by the rendered transmission is linear.
@@ -299,11 +301,6 @@ class GeometricStop(Element):
             on ``grid``; positive inside, clamped to ``+-band_px``.
         grid: The grid the stop was sampled on.
         plane: The plane the optic acts in.
-        shift_px: Optional ``(x, y)`` shift in samples, shape ``(2,)``; ``+x`` moves
-            the stop to larger column index and ``+y`` to larger row index, as for
-            ``SampledOptic``. ``None`` (default) applies no shift. A fitted stop is
-            placed by ``PlacedStop`` and ``GeometricStopRenderer``, the one owner of a
-            ``Placement``; this element is geometry and an optional raw shift only.
         band_px: Clamp of the stored distance in samples (static), at least
             ``1.5 + 2 sqrt(2)`` so the clamp never reaches a tap that shapes an edge.
     """
@@ -315,20 +312,14 @@ class GeometricStop(Element):
     signed_distance_px: Array = eqx.field(converter=as_float_leaf)
     grid: PixelGrid
     plane: PlaneKind = eqx.field(static=True)
-    shift_px: Array | None = eqx.field(default=None, converter=optional_float_leaf)
     band_px: float = eqx.field(static=True, default=DEFAULT_BAND_PX, kw_only=True)
 
     def __check_init__(self):
-        """Validate the distance grid, the shift shape and the band."""
+        """Validate the distance grid and the band."""
         if self.signed_distance_px.shape != tuple(self.grid.shape):
             raise ValueError(
                 f"signed_distance_px shape {self.signed_distance_px.shape} does not "
                 f"match grid {tuple(self.grid.shape)}"
-            )
-        if self.shift_px is not None and jnp.shape(self.shift_px) != (2,):
-            raise ValueError(
-                "shift_px must have shape (2,) as (x, y), got "
-                f"{jnp.shape(self.shift_px)}"
             )
         if not self.band_px >= MIN_BAND_PX:
             raise ValueError(
@@ -343,7 +334,6 @@ class GeometricStop(Element):
         grid,
         plane,
         *,
-        shift_px=None,
         band_px=DEFAULT_BAND_PX,
     ):
         """Build the stop from a sampled real transmission on the host.
@@ -353,7 +343,6 @@ class GeometricStop(Element):
                 ``[0, 1]`` that cross 0.5 (graded or binary; see the class notes).
             grid: The grid the transmission was sampled on.
             plane: The plane the optic acts in.
-            shift_px: Optional ``(x, y)`` shift in samples.
             band_px: Clamp of the stored distance in samples.
 
         Returns:
@@ -395,13 +384,7 @@ class GeometricStop(Element):
             )
         start, end = _contour_segments(t)
         distance = _signed_distance(t, start, end, float(band_px))
-        return cls(
-            distance,
-            grid,
-            plane,
-            shift_px,
-            band_px=float(band_px),
-        )
+        return cls(distance, grid, plane, band_px=float(band_px))
 
     def spectral_breaks_nm(self) -> np.ndarray:
         """The fixed spatial transmission has no wavelength breaks.
@@ -412,10 +395,12 @@ class GeometricStop(Element):
         return np.empty(0)
 
     def rendered(self, shift_px):
-        """The rendered transmission at an explicit shift in samples.
+        """The rendered transmission at a shift in samples.
 
         Args:
-            shift_px: ``(x, y)`` shift in samples, shape ``(2,)``, traced or concrete.
+            shift_px: ``(x, y)`` shift in samples, shape ``(2,)``, traced or concrete;
+                ``+x`` moves the stop to larger column index and ``+y`` to larger row
+                index, as for ``SampledOptic``.
 
         Returns:
             Real array ``(ny, nx)`` in ``[0, 1]``, in the dtype of the distance field.
@@ -427,31 +412,16 @@ class GeometricStop(Element):
         distance = _shift_axis(distance, shift[0], 1, fill)
         return _edge_profile(distance)
 
-    def shifted_transmission(self):
-        """The rendered transmission at the stop's own shift.
-
-        Returns:
-            Real array ``(ny, nx)`` in ``[0, 1]``, in the dtype of the distance field.
-        """
-        if self.shift_px is not None:
-            shift = self.shift_px
-        else:
-            shift = jnp.zeros(2)
-        return self.rendered(shift)
-
     def prepare(self, name=None):
-        """The stop rendered once, as the equivalent unshifted ``SampledOptic``.
-
-        The rendered transmission stays differentiable in ``shift_px``,
-        so a fold over many nodes and sources renders the stop once.
+        """The stop rendered once at zero shift, as the equivalent ``SampledOptic``.
 
         Args:
             name: The stage name in its path (unused: the stop fixes no plan window).
 
         Returns:
-            A ``SampledOptic`` holding the rendered transmission, with no shift.
+            A ``SampledOptic`` holding the rendered transmission.
         """
-        return SampledOptic(self.shifted_transmission(), self.grid, self.plane)
+        return SampledOptic(self.rendered(jnp.zeros(2)), self.grid, self.plane)
 
     def adjoint(self, field, template=None):
         """The weighted adjoint of ``__call__``: the transmission is real.
@@ -461,24 +431,24 @@ class GeometricStop(Element):
             template: Unused; the adjoint is direct.
 
         Returns:
-            Field with the same grid, plane and spectrum, multiplied by the rendered
-            transmission.
+            Field with the same grid, plane and spectrum, multiplied by the zero-shift
+            render.
         """
         return self(field)
 
     def __call__(self, field):
-        """Multiply the field by the rendered transmission.
+        """Multiply the field by the zero-shift render.
 
         Args:
             field: Field on the grid of the optic, in the optic plane.
 
         Returns:
-            Field with the same grid, plane and spectrum, multiplied by the rendered
-            transmission at ``shift_px``.
+            Field with the same grid, plane and spectrum, multiplied by the zero-shift
+            render.
         """
         validate_field(field, plane=self.plane, grid=self.grid, context="GeometricStop")
         return Field(
-            data=field.data * self.shifted_transmission(),
+            data=field.data * self.rendered(jnp.zeros(2)),
             grid=field.grid,
             plane=field.plane,
             spectrum=field.spectrum,
@@ -539,7 +509,7 @@ class GeometricStopRenderer(AbstractStopRenderer):
 
     Attributes:
         qualified: ``shift_x`` and ``shift_y``.
-        stop: The raster, with no shift of its own.
+        stop: The raster.
         outline_digest: Digest of the outline the raster was built from (static).
         pupil_diameter_m: Pupil diameter in metres for a pupil-diameter grid (static).
     """
@@ -548,11 +518,6 @@ class GeometricStopRenderer(AbstractStopRenderer):
     stop: GeometricStop
     outline_digest: str = eqx.field(static=True)
     pupil_diameter_m: float | None = eqx.field(static=True, default=None)
-
-    def __check_init__(self):
-        """Check that the raster carries no displacement of its own."""
-        if self.stop.shift_px is not None:
-            raise ValueError("the raster must carry no shift_px")
 
     @classmethod
     def from_outline(

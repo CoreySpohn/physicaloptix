@@ -347,18 +347,44 @@ def _inversions(last_dropped, flips):
     ]
 
 
+ENTRANCE_PUPIL = "entrance_pupil"
+
+
+def illuminated_energy(path, entrance):
+    """Energy of the illuminated entrance pupil: the entrance after its pupil stage.
+
+    The fractions of ``reference_node_fractions`` and
+    ``PolychromaticPath.node_fractions`` are relative to this energy, so they do not
+    depend on the unlit samples of the entrance rectangle. A path with no stage named
+    ``"entrance_pupil"`` has none, and its whole entrance is the illuminated pupil.
+
+    Args:
+        path: The ``OpticalPath``.
+        entrance: Monochromatic entrance ``Field`` in the pupil plane.
+
+    Returns:
+        The energy (a scalar), from ``entrance_energy`` of the field after the stage.
+    """
+    for stage in path.stages:
+        if stage.name == ENTRANCE_PUPIL:
+            return entrance_energy(apply(stage.op, entrance))
+    return entrance_energy(entrance)
+
+
 def reference_node_fractions(relay, entrance, quadrature, *, through, without=()):
     """Fraction of entrance energy kept by the relay's lossy stops, mask out, per node.
 
     This is the reference fraction ``r_k`` of the photometric contract: the energy that
-    leaves the last lossy element over the energy of the illuminated entrance pupil,
-    with the focal-plane mask out of the beam. It is summed over the complete exit pupil
+    leaves the last lossy element over the energy of the illuminated entrance pupil
+    (``illuminated_energy``: the entrance after the ``"entrance_pupil"`` stage), with
+    the focal-plane mask out of the beam. It is summed over the complete exit pupil
     grid, so no focal window or padded focal field truncates it, and it is traced in
     every leaf of the stops, a stop placement included. Each node is propagated alone
     through the stages up to ``through``; no node weight, spectrum or source flux
     enters, and the ratio does not change with the amplitude scale of ``entrance``. Both
     energies come from ``entrance_energy``, the whole sample rectangle with the
-    weighting of the field.
+    weighting of the field; the denominator is taken after the pupil stage, so unlit
+    samples of the entrance rectangle do not enter it.
 
     The mask is taken out by dropping stages: ``without`` names a contiguous run that
     starts and ends in one plane (the transform to the focal plane, the mask and the
@@ -423,7 +449,7 @@ def reference_node_fractions(relay, entrance, quadrature, *, through, without=()
         quadrature.nodes_nm if isinstance(quadrature, Quadrature) else quadrature,
         dtype=float,
     )
-    inverse = 1.0 / entrance_energy(entrance)
+    inverse = 1.0 / illuminated_energy(relay, entrance)
     fractions = []
     for wavelength_nm in nodes.ravel():
         out, _ = path.at_wavelength(float(wavelength_nm)).propagate(entrance)
