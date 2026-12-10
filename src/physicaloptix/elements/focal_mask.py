@@ -124,16 +124,27 @@ def _varying_rows(transmission):
 
 
 def _pruned_core(g, mask, rows):
-    """``B[M F g]`` on the full band with the x passes only on the rows listed."""
+    """``B[M F g]`` on the full band with the x passes only on the rows listed.
+
+    The transforms run along the last axis, which is contiguous in memory, on the
+    transposed pupil field: the y transform of the ``n`` pupil columns, the mask, and
+    the inverse y transform. A row of the mask that is constant along x multiplies its
+    y frequency by a scalar and needs no x transform; the rows listed get the x pair
+    (the zero-padded transform, the mask row, the inverse). ``rows=None`` lists every
+    row.
+    """
     n = g.shape[-1]
     n_full = mask.shape[-1]
-    tall = jnp.fft.fft(g, n=n_full, axis=0)
-    z = mask[:, :1] * tall
-    if rows.shape[0]:
-        x_pass = jnp.fft.fft(tall[rows], n=n_full, axis=1)
-        x_pass = jnp.fft.ifft(x_pass * mask[rows], axis=1)[:, :n]
-        z = z.at[rows].set(x_pass, unique_indices=True, indices_are_sorted=True)
-    return jnp.fft.ifft(z, axis=0)[:n]
+    tall = jnp.fft.fft(g.T, n=n_full, axis=-1)
+    if rows is None:
+        wide = jnp.fft.fft(tall, n=n_full, axis=0)
+        z = jnp.fft.ifft(wide * mask.T, axis=0)[:n]
+    else:
+        z = tall * mask[:, 0]
+        x_pass = jnp.fft.fft(tall[:, rows].T, n=n_full, axis=-1)
+        x_pass = jnp.fft.ifft(x_pass * mask[rows], axis=-1)[:, :n]
+        z = z.at[:, rows].set(x_pass.T, unique_indices=True, indices_are_sorted=True)
+    return jnp.fft.ifft(z, axis=-1)[:, :n].T
 
 
 @jax.custom_jvp
@@ -158,8 +169,7 @@ def _pruned_apply_jvp(primals, tangents):
     if not isinstance(dg, SymbolicZero):
         tangent = tangent + _pruned_core(dg, mask, rows)
     if not isinstance(dmask, SymbolicZero):
-        dense = jnp.arange(mask.shape[-1], dtype=rows.dtype)
-        tangent = tangent + _pruned_core(g, dmask, dense)
+        tangent = tangent + _pruned_core(g, dmask, None)
     return out, tangent
 
 
@@ -182,10 +192,12 @@ class FocalPlaneMask(LinearStage):
     complex64, not bit for bit. A composite pupil-to-pupil
     stage, so it carries ``plane_in`` / ``plane_out`` like a propagator.
 
-    The Babinet form is the definition. ``plan`` can set ``row_plan``, a mode that
-    evaluates the same sums with the x passes only on the rows that vary along x (the
-    declared structure ``varying_rows``); the result equals the Babinet form to
-    round-off, and differentiating with respect to the transmission is exact.
+    The Babinet form is the definition. On the full band it is evaluated as ``B[M F E]``
+    by one-dimensional FFT passes over the pupil columns, without the zero-padded
+    two-dimensional transform. ``plan`` can set ``row_plan``, a mode that runs the x
+    passes only on the rows that vary along x (the declared structure ``varying_rows``)
+    and multiplies the constant rows by their scalar; the result equals the Babinet form
+    to round-off, and differentiating with respect to the transmission is exact.
 
     Attributes:
         field_linear: The mask and both transforms are linear in the field.
@@ -353,7 +365,7 @@ class FocalPlaneMask(LinearStage):
         )
 
     def _direct(self, field):
-        """``B[M F E]`` on the full band, with the x passes only on varying rows."""
+        """``B[M F E]`` on the full band, with the x passes only on the planned rows."""
         transform = self.transform
         validate_field(
             field,
@@ -439,21 +451,18 @@ class FocalPlaneMask(LinearStage):
             Field at the Lyot plane on the same pupil grid, in the plane_out plane.
         """
         self._check_mono(field)
-        if self.row_plan is not None:
+        if type(self.transform) is FullBandFraunhofer:
             return self._direct(field)
         focal = self.transform.forward(field)
-        full_band = type(self.transform) is FullBandFraunhofer
-        transmission = self.transmission
-        multiplier = transmission if full_band else transmission - like(1.0, focal.data)
         perturbation = Field(
-            data=focal.data * multiplier,
+            data=focal.data * (self.transmission - like(1.0, focal.data)),
             grid=focal.grid,
             plane=focal.plane,
             spectrum=focal.spectrum,
         )
         returned = self.transform.backward(perturbation)
         return Field(
-            data=returned.data if full_band else field.data + returned.data,
+            data=field.data + returned.data,
             grid=field.grid,
             plane=self.plane_out,
             spectrum=field.spectrum,

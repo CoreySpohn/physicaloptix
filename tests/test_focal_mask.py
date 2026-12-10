@@ -409,3 +409,76 @@ class TestBandLimitedRoundMask:
         outline = Outline.from_loops([loop], unit="m", frame="pupil")
         with pytest.raises(ValueError, match="mas"):
             MaskRegion(outline, 0.5)
+
+
+def _round_mask_stage(npup=32, oversample=2, *, planned):
+    """A NIRCam-like stage: round band-limited core, ND boxes, a holder and a strip."""
+    pupil = PixelGrid.pupil(npup)
+    window = mask_window(pupil, oversample, frame=TEST_FRAME)
+    theta = np.asarray(grid_axis(window)) * 0.1031
+    mask = BandLimitedRoundMask(
+        7.0156 / 0.8,
+        regions=(
+            MaskRegion.box(-1e5, 1e5, 1000.0, 1e5, 0.0),
+            MaskRegion.box(-1e5, 1e5, -1e5, -1200.0, 0.9),
+            MaskRegion.box(-1000.0, -500.0, -900.0, -400.0, 0.1),
+        ),
+    )
+    transmission = mask.transmission(theta[None, :], theta[:, None])
+    stage = FocalPlaneMask(
+        select_mask_transform(pupil, window, oversample, "fft"), transmission
+    )
+    rows = stage.varying_rows()
+    assert 0 < len(rows) < 3 * window.shape[0] // 4
+    if planned:
+        stage = FocalPlaneMask(stage.transform, transmission, row_plan=rows)
+    return pupil, stage
+
+
+def _babinet_reference(stage, field):
+    """``B[M F E]`` by the full-band transform pair, the stage definition."""
+    focal = stage.transform.forward(field)
+    masked = Field(focal.data * stage.transmission, focal.grid, focal.plane)
+    return stage.transform.backward(masked).data
+
+
+class TestFullBandStageIsTheTransformPair:
+    """Fails if the stage differs from ``B[M F E]`` composed from the transform pair.
+
+    The reference is the padded two-dimensional transform pair (``forward``, the
+    transmission, ``backward``). The stage runs one-dimensional passes on the pupil
+    columns, with or without a row plan. Both the field and the transmission are
+    differentiated.
+    """
+
+    @pytest.mark.parametrize("planned", [False, True])
+    def test_value_and_gradients_match_the_pair(self, planned):
+        pupil, stage = _round_mask_stage(planned=planned)
+        base = _pupil_field(32)
+        weight = jnp.asarray(np.random.default_rng(1).uniform(0.5, 1.5, base.shape))
+
+        def stage_loss(phase, transmission):
+            field = Field(base * jnp.exp(1j * phase), pupil, PlaneKind.PUPIL)
+            out = eqx.tree_at(lambda s: s.transmission, stage, transmission)(field)
+            return jnp.sum(weight * jnp.abs(out.data) ** 2)
+
+        def pair_loss(phase, transmission):
+            field = Field(base * jnp.exp(1j * phase), pupil, PlaneKind.PUPIL)
+            ref = eqx.tree_at(lambda s: s.transmission, stage, transmission)
+            return jnp.sum(weight * jnp.abs(_babinet_reference(ref, field)) ** 2)
+
+        field = Field(base, pupil, PlaneKind.PUPIL)
+        got, want = stage(field).data, _babinet_reference(stage, field)
+        peak = np.abs(want).max()
+        np.testing.assert_allclose(got, want, rtol=0, atol=float(ulps(256, peak)))
+        phase0 = jnp.zeros(base.shape)
+        args = (phase0, stage.transmission)
+        # The row plan freezes the x-constant rows, so differentiate the mask on the
+        # unplanned stage only (a plan's mask gradient is exact and tested elsewhere).
+        argnums = (0,) if planned else (0, 1)
+        got_g = jax.grad(stage_loss, argnums)(*args)
+        want_g = jax.grad(pair_loss, argnums)(*args)
+        for g, w in zip(got_g, want_g, strict=True):
+            np.testing.assert_allclose(
+                g, w, rtol=0, atol=float(ulps(512, np.abs(w).max()))
+            )
