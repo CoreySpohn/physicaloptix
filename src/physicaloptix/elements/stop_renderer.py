@@ -33,8 +33,6 @@ __all__ = [
     "outline_coverage",
 ]
 
-_EDGE_BLOCK = 4096  # points per block of the host inside test
-
 
 def meters_per_unit(grid, pupil_diameter_m):
     """Metres per unit of a pupil grid.
@@ -75,21 +73,34 @@ def _check_frame(outline, placement):
 
 
 def _inside(points, loops):
-    """Even-odd inside test of ``(n, 2)`` host points against closed polylines."""
+    """Even-odd inside test of ``(n, 2)`` host points against closed polylines.
+
+    Points are grouped by their ``y`` value; for each group the edges that straddle it
+    give their crossing abscissae, and the points left of an odd number of crossings
+    are inside. A grid whose basis keeps rows level has few distinct ``y`` values, so
+    the cost is rows times edges, not points times edges; any other grid is still
+    correct, only slower.
+    """
     parity = np.zeros(len(points), dtype=bool)
+    order = np.argsort(points[:, 1], kind="stable")
+    ys = points[order, 1]
+    starts = np.flatnonzero(np.r_[True, ys[1:] != ys[:-1]])
+    stops = np.r_[starts[1:], len(ys)]
     for loop in loops:
         px, py = loop[:, 0], loop[:, 1]
         qx, qy = np.roll(px, -1), np.roll(py, -1)
         rise = qy - py
         safe = np.where(rise == 0.0, 1.0, rise)
-        for lo in range(0, len(points), _EDGE_BLOCK):
-            x = points[lo : lo + _EDGE_BLOCK, :1]
-            y = points[lo : lo + _EDGE_BLOCK, 1:]
-            straddle = (py > y) != (qy > y)
-            cross = px + (y - py) * (qx - px) / safe
-            parity[lo : lo + _EDGE_BLOCK] ^= (
-                np.sum(straddle & (x < cross), axis=1) % 2 == 1
-            )
+        for lo, hi in zip(starts, stops, strict=True):
+            y = ys[lo]
+            hit = (py > y) != (qy > y)
+            if not hit.any():
+                continue
+            cross = np.sort(px[hit] + (y - py[hit]) * (qx[hit] - px[hit]) / safe[hit])
+            idx = order[lo:hi]
+            # x < cross counts the crossings strictly to the right of the point
+            right = len(cross) - np.searchsorted(cross, points[idx, 0], side="right")
+            parity[idx] ^= right % 2 == 1
     return parity
 
 
