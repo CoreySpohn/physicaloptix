@@ -41,6 +41,7 @@ from physicaloptix.elements import (
     SampledOptic,
 )
 from physicaloptix.elements.geometric_stop import contour_loops
+from physicaloptix.elements.stop_renderer import _inside as host_inside
 from physicaloptix.path import OpticalPath, Stage
 
 X64 = jax.config.jax_enable_x64
@@ -461,3 +462,40 @@ def test_contour_loops_run_with_the_transmitting_side_on_the_left():
     assert all(_area(loop[::-1]) * _area(loop) < 0.0 for loop in loops)
     with pytest.raises(ValueError, match="open"):
         contour_loops(np.ones((n, n)) * (radius < 25.0))
+
+
+def test_the_host_inside_test_matches_a_per_point_even_odd_count():
+    """Fails if the scanline host inside test differs from the even-odd rule counted
+    edge by edge for each point: a point on a vertex row, a point left of an edge, or a
+    rotated grid whose rows are not level (every point its own row) then disagrees. The
+    two spell one comparison with the same arithmetic (exact-algebra), so the masks
+    are equal, not close. The mutant, crossings left unsorted before the
+    search, miscounts rows with more than one crossing."""
+    pentagon = np.array(PENTAGON, dtype=np.float64)
+    angle = np.linspace(0.0, 2.0 * np.pi, 33)[:-1]
+    hole = np.stack(
+        [HOLE[0] + HOLE[2] * np.cos(angle), HOLE[1] + HOLE[2] * np.sin(angle)], 1
+    )
+    loops = [pentagon, hole[::-1]]
+    axis = np.linspace(-3.0, 3.0, 61)
+    gx, gy = np.meshgrid(axis, axis)
+    points = np.stack([gx.ravel(), gy.ravel()], axis=1)
+    points = np.concatenate(
+        [points, pentagon + np.array([0.1, 0.0]), pentagon - np.array([0.1, 0.0])]
+    )
+    cos, sin = np.cos(0.3), np.sin(0.3)
+    rotated = points @ np.array([[cos, sin], [-sin, cos]])
+    expected_rows = []
+    for pts in (points, rotated):
+        parity = np.zeros(len(pts), dtype=bool)
+        for loop in loops:
+            for k in range(len(loop)):
+                (ax, ay), (bx, by) = loop[k], loop[(k + 1) % len(loop)]
+                for i, (x, y) in enumerate(pts):
+                    if (ay > y) != (by > y) and x < ax + (y - ay) * (bx - ax) / (
+                        by - ay
+                    ):
+                        parity[i] ^= True
+        expected_rows.append(parity)
+        assert np.array_equal(host_inside(pts, loops), parity)
+    assert expected_rows[0].sum() > 0.2 * len(points)
