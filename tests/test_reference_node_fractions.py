@@ -445,3 +445,35 @@ def test_the_mask_out_reference_keeps_the_science_stop_frame(
     miss = float(jnp.max(jnp.abs(wrong - science)))
     record_property("mutant_wrong_frame", miss)
     assert miss > 10 * TOL
+
+
+@vv.case("reference-fraction", "code-verification", basis="exact-algebra")
+def test_the_fraction_is_relative_to_the_illuminated_pupil(parts, record_property):
+    """Fails if the denominator is the energy of the whole entrance rectangle instead of
+    the entrance after its pupil stage. The entrance is a uniform rectangle, the
+    ``entrance_pupil`` stage the disk (fill factor pi/4), and the reference is the
+    stop's transmitted fraction of the pupil energy, formed by hand. The rectangle
+    denominator is smaller by the fill factor, so its fraction is low by that factor and
+    misses by over ten times ``TOL``."""
+    disk = jnp.asarray(parts["entrance"].data)
+    rectangle = Field(jnp.ones_like(disk), parts["pupil"], PlaneKind.PUPIL)
+    renderer = SoftEdgeStopRenderer(width_m=PITCH, pupil_diameter_m=D)
+    placement = _placement(SCIENCE)
+    stages = (
+        Stage("entrance_pupil", SampledOptic(disk, parts["pupil"], PlaneKind.PUPIL)),
+        Stage(
+            "lyot_stop",
+            PlacedStop(renderer, demo_outline(), placement, parts["pupil"]),
+        ),
+    )
+    t = renderer.transmission(parts["pupil"], demo_outline(), placement)
+    fill = float(jnp.sum(jnp.abs(disk) ** 2) / disk.size)
+    assert fill < 0.9
+    want = float(jnp.sum(jnp.abs(disk * t) ** 2) / jnp.sum(jnp.abs(disk) ** 2))
+    got = reference_node_fractions(
+        OpticalPath(stages), rectangle, NODES[:1], through="lyot_stop"
+    )
+    record_property("gap", float(abs(got[0] - want)))
+    assert abs(float(got[0]) - want) < TOL
+    rectangle_denominator = want * fill
+    assert abs(rectangle_denominator - want) > 10 * TOL
