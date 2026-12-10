@@ -42,6 +42,7 @@ from optixstuff.spectral import Band, Quadrature, same_wavelength
 from physicaloptix._sky import (
     _require_inside_pupil_nyquist,
     entrance_energy,
+    optical_cutoff_cycles_per_sample,
     uniform_sky_image,
 )
 from physicaloptix._version import __version__
@@ -66,7 +67,7 @@ _NEEDS_TELESCOPE = (
 )
 
 
-def _native_psf(core_path, science, source, energy):
+def _native_psf(core_path, science, source, energy, low_nm):
     """Propagate a source to the native sky-angle grid.
 
     Args:
@@ -74,12 +75,15 @@ def _native_psf(core_path, science, source, energy):
         science: Camera sampling fixed sky angles on the native focal grid.
         source: Entrance field with the source tilt applied.
         energy: Incident band-averaged power of the untilted entrance field.
+        low_nm: Shortest active wavelength in nanometers, which sets the optical cutoff.
 
     Returns:
         Band-limited point density in incident flux per square reference lambda/D.
     """
     lyot, _ = core_path.propagate(source)
-    power = science.forward(lyot).intensity()
+    grid = science.grid_out
+    cutoff = optical_cutoff_cycles_per_sample(grid, low_nm, grid.frame.diameter_m)
+    power = science.forward(lyot).intensity(cutoff)
     return replace(power, data=power.data / energy, quantity="stellar_flux_fraction")
 
 
@@ -168,7 +172,8 @@ class PathCalibration(eqx.Module):
         step = settings.separation_step_lod
         seps = np.arange(0.0, settings.max_separation_lod + 2 * step, step)
         images = {
-            s: _native_psf(core_path, science, place((s, 0.0)), energy) for s in seps
+            s: _native_psf(core_path, science, place((s, 0.0)), energy, settings.low_nm)
+            for s in seps
         }
         # A uniform radiance illuminates solid angle. The angular area per
         # native lambda/D cell scales as wavelength squared at each node.
@@ -925,7 +930,9 @@ class PathCoronagraph(_CachedSkyCoronagraph):
         Returns:
             Fraction of the incident flux per native area or per detector cell.
         """
-        native = _native_psf(self.core_path, science, source, energy)
+        native = _native_psf(
+            self.core_path, science, source, energy, self.settings.low_nm
+        )
         require_grid_for_shift(grid, shift_pix)
         return native if grid is None else on_grid(native, grid, shift_pix=shift_pix)
 

@@ -20,11 +20,14 @@ import jax
 import jax.ad_checkpoint
 import jax.numpy as jnp
 import numpy as np
-from optixstuff.spectral import spectral_breaks
+from optixstuff.spectral import Quadrature, spectral_breaks
 
+from physicaloptix._sky import entrance_energy
+from physicaloptix.core import PlaneKind
 from physicaloptix.core.chromatic import AbstractChromaticOp
 from physicaloptix.core.stage import apply, is_field_linear, prepare, stage_norm_bound
 from physicaloptix.elements.base import AbstractCommandableElement
+from physicaloptix.elements.inversion import CoordinateInversion
 
 
 def _named(field, name):
@@ -323,3 +326,132 @@ class OpticalPath(eqx.Module):
         from physicaloptix.linearize import linearize
 
         return linearize(self, field, basis, **kwargs)
+
+
+def _inversions(last_dropped, flips):
+    """Stages that carry the net coordinate inversion of a dropped run on its grid."""
+    op = last_dropped.op
+    grid = getattr(op, "grid_out", None) or getattr(op, "grid", None)
+    if grid is None or _planes(op)[1] is not PlaneKind.PUPIL:
+        raise ValueError(
+            f"stage {last_dropped.name!r} ends a dropped run that holds a "
+            "CoordinateInversion, but the run does not end in a pupil plane on a "
+            "known grid"
+        )
+    return [
+        Stage(
+            f"{last_dropped.name}_invert_{axis}", CoordinateInversion(grid, axis=axis)
+        )
+        for axis, flipped in flips.items()
+        if flipped
+    ]
+
+
+ENTRANCE_PUPIL = "entrance_pupil"
+
+
+def illuminated_energy(path, entrance):
+    """Energy of the illuminated entrance pupil: the entrance after its pupil stage.
+
+    The fractions of ``reference_node_fractions`` and
+    ``PolychromaticPath.node_fractions`` are relative to this energy, so they do not
+    depend on the unlit samples of the entrance rectangle. A path with no stage named
+    ``"entrance_pupil"`` has none, and its whole entrance is the illuminated pupil.
+
+    Args:
+        path: The ``OpticalPath``.
+        entrance: Monochromatic entrance ``Field`` in the pupil plane.
+
+    Returns:
+        The energy (a scalar), from ``entrance_energy`` of the field after the stage.
+    """
+    for stage in path.stages:
+        if stage.name == ENTRANCE_PUPIL:
+            return entrance_energy(apply(stage.op, entrance))
+    return entrance_energy(entrance)
+
+
+def reference_node_fractions(relay, entrance, quadrature, *, through, without=()):
+    """Fraction of entrance energy kept by the relay's lossy stops, mask out, per node.
+
+    This is the reference fraction ``r_k`` of the photometric contract: the energy that
+    leaves the last lossy element over the energy of the illuminated entrance pupil
+    (``illuminated_energy``: the entrance after the ``"entrance_pupil"`` stage), with
+    the focal-plane mask out of the beam. It is summed over the complete exit pupil
+    grid, so no focal window or padded focal field truncates it, and it is traced in
+    every leaf of the stops, a stop placement included. Each node is propagated alone
+    through the stages up to ``through``; no node weight, spectrum or source flux
+    enters, and the ratio does not change with the amplitude scale of ``entrance``. Both
+    energies come from ``entrance_energy``, the whole sample rectangle with the
+    weighting of the field; the denominator is taken after the pupil stage, so unlit
+    samples of the entrance rectangle do not enter it.
+
+    The mask is taken out by dropping stages: ``without`` names a contiguous run that
+    starts and ends in one plane (the transform to the focal plane, the mask and the
+    transform back). The stops after the run sit in the frame the science path gives
+    them: two successive pupil-focal transforms reverse both coordinates (a Fourier
+    transform applied twice is ``f(-x)``), and each ``CoordinateInversion`` inside the
+    run reverses one, so the run is replaced by the net reversal (an inversion of each
+    reversed axis) on the pupil grid the run returns to. The reference then has the
+    stops in the frame of the science path. A run whose net reversal is not the
+    identity and that does not end in a pupil plane on a known grid raises.
+
+    Args:
+        relay: The ``OpticalPath``, bound to the science state: stop placements
+            and every other fitted leaf are read from it.
+        entrance: Monochromatic entrance ``Field`` in the pupil plane.
+        quadrature: An ``optixstuff.spectral.Quadrature`` or a sequence of node
+            wavelengths in nanometers; concrete values.
+        through: Name of the last lossy stage (the support after the stop); the
+            energy is taken at its output, which must be a pupil plane.
+        without: Names of stages to drop (the mask and its transforms).
+
+    Returns:
+        Array of the shape of the node wavelengths (``(W, Q)`` for a quadrature),
+        fractions in ``[0, 1]`` for lossy stops.
+
+    Raises:
+        KeyError: ``through`` or a name in ``without`` is not a stage.
+        ValueError: The entrance is chromatic or not in the pupil plane, ``through`` is
+            dropped, or the kept stages are plane inconsistent or do not end in a pupil.
+    """
+    if entrance.spectrum is not None:
+        raise ValueError("the entrance field must be monochromatic")
+    if entrance.plane is not PlaneKind.PUPIL:
+        raise ValueError("the entrance field must be in the pupil plane")
+    last = relay._stage_index(through)
+    dropped = {relay._stage_index(name) for name in without}
+    if last in dropped:
+        raise ValueError(f"through stage {through!r} is named in without")
+    kept = []
+    flips = {"x": False, "y": False}
+    transforms = 0
+    for i, stage in enumerate(relay.stages[: last + 1]):
+        if i not in dropped:
+            kept.append(stage)
+            continue
+        if isinstance(stage.op, CoordinateInversion):
+            flips[stage.op.axis] ^= True
+        planes = _planes(stage.op)
+        transforms += planes[0] is not planes[1]
+        if i + 1 not in dropped:
+            if transforms // 2 % 2 == 1:  # one pair of transforms reverses both axes
+                flips = {axis: not flipped for axis, flipped in flips.items()}
+            if any(flips.values()):
+                kept.extend(_inversions(stage, flips))
+            flips = {"x": False, "y": False}
+            transforms = 0
+    kept = tuple(kept)
+    if _planes(kept[-1].op)[1] is not PlaneKind.PUPIL:
+        raise ValueError(f"stage {through!r} does not end in a pupil plane")
+    path = OpticalPath(kept).prepare()
+    nodes = np.asarray(
+        quadrature.nodes_nm if isinstance(quadrature, Quadrature) else quadrature,
+        dtype=float,
+    )
+    inverse = 1.0 / illuminated_energy(relay, entrance)
+    fractions = []
+    for wavelength_nm in nodes.ravel():
+        out, _ = path.at_wavelength(float(wavelength_nm)).propagate(entrance)
+        fractions.append(entrance_energy(out) * inverse)
+    return jnp.stack(fractions).reshape(nodes.shape)

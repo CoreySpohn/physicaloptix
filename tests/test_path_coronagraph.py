@@ -1010,7 +1010,9 @@ def test_detector_aperture_matches_throughput_at_three_pitches(vortex_coronagrap
         # Negative control pins sensitivity to the reconstruction declaration.
         source = c.source_psfs(600.0, separation, 0.0).image.integrated()
         native = replace(source, data=source.data[0], leading_axes=())
-        linear = resample(replace(native, reconstruction="linear"), lod)
+        linear = resample(
+            replace(native, reconstruction="linear", cutoff_cycles_per_sample=None), lod
+        )
         assert abs(float(jnp.sum(linear.data * weights) / expected) - 1) > 0.09
 
 

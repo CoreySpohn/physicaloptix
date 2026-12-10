@@ -145,6 +145,7 @@ def test_native_grid_integrates_the_central_cell(square):
     index = square.grid.shape[0] // 2
     assert native.measure == Measure.density("grid")
     assert native.reconstruction == "band_limited"
+    assert native.cutoff_cycles_per_sample is not None  # a read on the native grid
     cell = float(detector.data[index, index])
     midpoint = float(native.data[index, index]) * square.grid.pixel_area
     assert midpoint / cell - 1 > 0.01

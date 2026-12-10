@@ -374,7 +374,12 @@ def integrate_detector_pixels(
             dy, dx = shift
         overlap = footprint_overlap(source.grid, grid, center_shift=(dy, dx))
     collected = integrate_footprints(source, overlap)
-    reconstruction = source.reconstruction
+    reconstruction, cutoff = source.reconstruction, source.cutoff_cycles_per_sample
     if oversample > 1 and reconstruction == "band_limited":
-        reconstruction = "linear"
-    return dataclasses.replace(collected, grid=grid, reconstruction=reconstruction)
+        reconstruction, cutoff = "linear", None
+    return dataclasses.replace(
+        collected,
+        grid=grid,
+        reconstruction=reconstruction,
+        cutoff_cycles_per_sample=cutoff,
+    )

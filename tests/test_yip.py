@@ -172,6 +172,8 @@ class TestEmittedPackage:
         assert package["sky_transmission"].measure == Measure.intensive()
         assert package["stellar_intensity"].reconstruction == "band_limited"
         assert package["offaxis_psfs"].reconstruction == "band_limited"
+        for name in ("stellar_intensity", "offaxis_psfs"):
+            assert package[name].cutoff_cycles_per_sample is not None
         assert package["sky_transmission"].reconstruction == "linear"
         np.testing.assert_array_equal(package["stellar_diameters_lod"], [0.0, 0.1])
 

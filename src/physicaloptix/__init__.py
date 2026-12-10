@@ -49,22 +49,30 @@ from physicaloptix.diagnostics import (
 from physicaloptix.diff import diff_spec
 from physicaloptix.elements import (
     AbstractCommandableElement,
+    AbstractStopRenderer,
     DispersiveScreen,
     GeometricStop,
+    GeometricStopRenderer,
     MaskBasis,
     MaskModes,
     ModeBasis,
     MultiScaleVortex,
     ParametricFocalMask,
     PhaseScreen,
+    PlacedStop,
     SampledOptic,
     SampledPhaseScreen,
+    TiltFreeBasis,
+    TiltFreeColouring,
     ZernikeWavefrontSensor,
+    contour_loops,
     fourier_dm_basis,
     mask_basis,
     noll_to_nm,
     noll_zernike,
     segment_ptt_basis,
+    tilt_free_basis,
+    tilt_free_colouring,
     zernike_basis,
     zernike_name,
 )
@@ -95,7 +103,7 @@ from physicaloptix.multichannel import (
     linearize_shared,
     ncpa_differential_opd,
 )
-from physicaloptix.path import OpticalPath, Stage
+from physicaloptix.path import OpticalPath, Stage, reference_node_fractions
 from physicaloptix.plan import PlanDomain
 from physicaloptix.polychromatic import PolychromaticPath
 from physicaloptix.robustness import (
@@ -136,6 +144,7 @@ __all__ = [
     "REFLECTION_OPD_FACTOR",
     "AbstractChromaticOp",
     "AbstractCommandableElement",
+    "AbstractStopRenderer",
     "AnalyticSpeckleField",
     "BeamSplitter",
     "Branch",
@@ -150,6 +159,7 @@ __all__ = [
     "Fraunhofer",
     "Fresnel",
     "GeometricStop",
+    "GeometricStopRenderer",
     "LensletChain",
     "LinearRemainder",
     "LinearStage",
@@ -167,6 +177,7 @@ __all__ = [
     "PathCoronagraph",
     "PhaseScreen",
     "Photometry",
+    "PlacedStop",
     "PlanDomain",
     "PlaneKind",
     "PointSource",
@@ -181,6 +192,8 @@ __all__ = [
     "SpeckleProcess",
     "SplitterPort",
     "Stage",
+    "TiltFreeBasis",
+    "TiltFreeColouring",
     "WindowedFraunhofer",
     "ZernikeWavefrontSensor",
     "__version__",
@@ -190,6 +203,7 @@ __all__ = [
     "cmft_bwd",
     "cmft_fwd",
     "command_response",
+    "contour_loops",
     "detector_scene",
     "diff_spec",
     "eac1_pupil",
@@ -218,6 +232,7 @@ __all__ = [
     "quadrature_partner",
     "rasterize_pupil",
     "rasterize_segments",
+    "reference_node_fractions",
     "remainder_bound",
     "segment_ptt_basis",
     "sellmeier",
@@ -226,6 +241,8 @@ __all__ = [
     "tails",
     "telescope_peak",
     "thickness_kernel",
+    "tilt_free_basis",
+    "tilt_free_colouring",
     "zernike_basis",
     "zernike_name",
 ]

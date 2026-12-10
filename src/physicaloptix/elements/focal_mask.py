@@ -13,11 +13,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils import leaves
-from hwoutils.constants import two_pi
+from hwoutils.constants import arcsec2mas, mas2arcsec, two_pi
 from hwoutils.leaves import as_float_leaf
-from hwoutils.precision import float_dtype, like
+from hwoutils.precision import float_dtype, like, precision_of
 from jax.custom_derivatives import SymbolicZero
 from jaxtyping import Array
+from optixstuff import Outline, Segment
 from optixstuff.grids import PixelGrid
 
 from physicaloptix.core import (
@@ -38,6 +39,7 @@ __all__ = [
     "FocalPlaneMask",
     "MaskBasis",
     "MaskModes",
+    "MaskRegion",
     "ParametricFocalMask",
     "mask_basis",
     "mask_window",
@@ -47,6 +49,9 @@ __all__ = [
 # Second positive zero of the Bessel function J1: the round band-limited
 # profile is truncated there, after its first sidelobe.
 J1_SECOND_ZERO = 7.015586669815619
+# Chebyshev fit of J1(s) / s used by the traced profile: range and degree.
+_J1_FIT_MAX = 8.0
+_J1_FIT_DEGREE = 24
 
 
 def mask_window(pupil_grid, oversample, *, frame, extent_lod=None):
@@ -455,6 +460,112 @@ class FocalPlaneMask(LinearStage):
         )
 
 
+def _j1_over_s_table():
+    """Chebyshev coefficients of ``J1(s) / s`` on ``[0, _J1_FIT_MAX]`` (host)."""
+    from numpy.polynomial import chebyshev
+    from scipy.special import j1
+
+    def target(u):
+        s = 0.5 * _J1_FIT_MAX * (u + 1.0)
+        return np.where(s == 0.0, 0.5, j1(s) / np.where(s == 0.0, 1.0, s))
+
+    return chebyshev.chebinterpolate(target, _J1_FIT_DEGREE)
+
+
+_J1_COEFFS = _j1_over_s_table()
+_SERIES_MAX_S = 0.2  # series of 1 - (2 J1(s) / s)**2 in s**2; first dropped term 1e-16
+
+
+def _j1_over_s(s):
+    """``J1(s) / s`` for ``0 <= s <= _J1_FIT_MAX``, traced (Clenshaw recurrence).
+
+    A fixed Chebyshev fit, so value and every derivative are smooth polynomials
+    at the working precision: ``bessel_jn`` overflows in float32, returns NaN at
+    tiny arguments and has a wrong second derivative below about 0.5.
+    """
+    coeffs = like(_J1_COEFFS, s)
+    u = (2.0 / _J1_FIT_MAX) * s - 1.0
+    b1 = jnp.zeros_like(s)
+    b2 = jnp.zeros_like(s)
+    for k in range(len(_J1_COEFFS) - 1, 0, -1):
+        b1, b2 = 2.0 * u * b1 - b2 + coeffs[k], b1
+    return u * b1 - b2 + coeffs[0]
+
+
+def _winding(x, y, loops):
+    """Winding number of closed polygonal loops about each point (traced).
+
+    Counterclockwise loops count +1 and clockwise loops -1, so an outline with
+    a hole winds zero inside the hole. Points exactly on an edge give one half.
+    """
+    total = jnp.zeros_like(x)
+    for loop in loops:
+        nxt = jnp.roll(loop, -1, axis=0)
+
+        def step(acc, edge):
+            (x0, y0), (x1, y1) = edge
+            ax, ay = x0 - x, y0 - y
+            bx, by = x1 - x, y1 - y
+            return acc + jnp.arctan2(ax * by - ay * bx, ax * bx + ay * by), None
+
+        angle, _ = jax.lax.scan(
+            step, jnp.zeros_like(x), (loop.astype(x.dtype), nxt.astype(x.dtype))
+        )
+        total = total + angle
+    return total / two_pi
+
+
+class MaskRegion(eqx.Module):
+    """A region of the focal-plane mask with one amplitude, bounded by an outline.
+
+    The region covers the transmitting side of the outline, so a counterclockwise
+    outer loop with clockwise inner loops is a region with holes. Edges are hard:
+    the traced profile is piecewise constant across them, with no derivative
+    in the coordinates there.
+
+    Attributes:
+        outline: Boundary loops in mas, relative to the mask centre.
+        amplitude: Amplitude transmission inside the outline (a traced leaf).
+    """
+
+    outline: Outline
+    amplitude: Array = eqx.field(converter=as_float_leaf)
+
+    def __check_init__(self):
+        """Require a focal outline in mas."""
+        if self.outline.unit != "mas":
+            raise ValueError(
+                f"a mask region needs an outline in mas, got {self.outline.unit!r}"
+            )
+
+    @classmethod
+    def box(
+        cls, x_lo_mas, x_hi_mas, y_lo_mas, y_hi_mas, amplitude, *, frame="focal_mask"
+    ):
+        """A rectangle (mas, relative to the mask centre) as a counterclockwise outline.
+
+        Args:
+            x_lo_mas: Left edge in mas.
+            x_hi_mas: Right edge in mas.
+            y_lo_mas: Lower edge in mas.
+            y_hi_mas: Upper edge in mas.
+            amplitude: Amplitude transmission inside.
+            frame: Frame name of the outline.
+
+        Returns:
+            The region.
+        """
+        corners = (
+            (x_lo_mas, y_lo_mas),
+            (x_hi_mas, y_lo_mas),
+            (x_hi_mas, y_hi_mas),
+            (x_lo_mas, y_hi_mas),
+        )
+        loop = [Segment(corners[i], corners[(i + 1) % 4]) for i in range(4)]
+        outline = Outline.from_loops([loop], unit="mas", frame=frame)
+        return cls(outline=outline, amplitude=amplitude)
+
+
 class BandLimitedRoundMask(eqx.Module):
     """A round band-limited occulter with an optional layout of override regions.
 
@@ -464,23 +575,25 @@ class BandLimitedRoundMask(eqx.Module):
         t(r) = 1 - (2 J1(s) / s)**2,  s = clip(sigma * r, tiny, clip),  t(0) = 0
 
     (Krist et al. give the intensity transmission; the amplitude lacks the
-    outer square.) ``regions`` are then applied in order, each an open box
-    ``(x_lo, x_hi, y_lo, y_hi, amplitude)`` in arcsec relative to the mask
-    center, ``None`` meaning unbounded on that side: for example neutral
-    density squares and opaque or glass edges. Later regions override earlier
-    ones. Coordinates are in the mask-plane frame (x right, y up).
+    outer square.) ``regions`` are then applied in order, each a
+    ``MaskRegion`` (an outline in mas relative to the mask center and one
+    amplitude): for example neutral density squares and opaque or glass
+    edges. Later regions override earlier ones. Coordinates are in the
+    mask-plane frame (x right, y up). The profile is traced: it is evaluated by
+    JAX at continuous coordinates, differentiable in them and in the region
+    amplitudes. The center is static; the star-to-mask offset is pointing's.
 
     Attributes:
         sigma_per_arcsec: Band-limit parameter sigma in 1/arcsec.
         clip: Value of ``sigma * r`` at which the profile is truncated
             (default: the second zero of J1).
-        regions: Rectangular override regions, in application order.
+        regions: Override regions, in application order.
         center_arcsec: ``(x, y)`` mask center in arcsec.
     """
 
     sigma_per_arcsec: float = eqx.field(static=True)
     clip: float = eqx.field(static=True, default=J1_SECOND_ZERO)
-    regions: tuple = eqx.field(static=True, default=(), converter=tuple)
+    regions: tuple = eqx.field(default=(), converter=tuple)
     center_arcsec: tuple[float, float] = eqx.field(
         static=True, default=(0.0, 0.0), converter=tuple
     )
@@ -492,43 +605,87 @@ class BandLimitedRoundMask(eqx.Module):
                 "sigma_per_arcsec and clip must be positive, got "
                 f"{self.sigma_per_arcsec} and {self.clip}"
             )
+        if self.clip > _J1_FIT_MAX:
+            raise ValueError(f"clip must not exceed {_J1_FIT_MAX}, got {self.clip}")
         if len(self.center_arcsec) != 2:
             raise ValueError(f"center_arcsec must be (x, y), got {self.center_arcsec}")
         for region in self.regions:
-            if len(region) != 5:
-                raise ValueError(
-                    "each region must be (x_lo, x_hi, y_lo, y_hi, amplitude), "
-                    f"got {region}"
-                )
+            if not isinstance(region, MaskRegion):
+                raise ValueError(f"each region must be a MaskRegion, got {region!r}")
 
     def transmission(self, x_arcsec, y_arcsec):
-        """Amplitude transmission at mask-plane positions (host-side NumPy).
+        """Amplitude transmission at mask-plane positions (traced JAX).
 
         Args:
             x_arcsec: x positions in arcsec (broadcast against ``y_arcsec``).
             y_arcsec: y positions in arcsec.
 
         Returns:
-            The real amplitude transmission, float64, broadcast shape.
+            The real amplitude transmission at the working precision, broadcast
+            shape.
         """
-        from scipy.special import j1
-
-        xr = np.asarray(x_arcsec, dtype=float) - self.center_arcsec[0]
-        yr = np.asarray(y_arcsec, dtype=float) - self.center_arcsec[1]
-        xr, yr = np.broadcast_arrays(xr, yr)
-        r = np.sqrt(xr**2 + yr**2)
-        s = np.clip(self.sigma_per_arcsec * r, np.finfo(float).tiny, self.clip)
-        t = np.array(1.0 - (2.0 * j1(s) / s) ** 2)
-        t[r == 0] = 0.0
-        for x_lo, x_hi, y_lo, y_hi, amplitude in self.regions:
-            inside = np.ones(t.shape, dtype=bool)
-            for value, lo, hi in ((xr, x_lo, x_hi), (yr, y_lo, y_hi)):
-                if lo is not None:
-                    inside &= value > lo
-                if hi is not None:
-                    inside &= value < hi
-            t[inside] = amplitude
+        x = jnp.asarray(x_arcsec)
+        y = jnp.asarray(y_arcsec)
+        dtype = precision_of((self, x, y))
+        xr = x.astype(dtype) - self.center_arcsec[0]
+        yr = y.astype(dtype) - self.center_arcsec[1]
+        xr, yr = jnp.broadcast_arrays(xr, yr)
+        r2 = xr**2 + yr**2
+        origin = r2 == 0
+        r = jnp.sqrt(jnp.where(origin, jnp.ones((), dtype), r2))
+        s = jnp.clip(
+            self.sigma_per_arcsec * r,
+            jnp.finfo(dtype).tiny,
+            jnp.asarray(self.clip, dtype),
+        )
+        bessel = 1.0 - (2.0 * _j1_over_s(s)) ** 2
+        # Near the centre the profile is a smooth series in s**2 = sigma**2 r2
+        # (no square root), so value, gradient and Hessian are exact there,
+        # including the Hessian sigma**2 / 2 times the identity at the centre.
+        s2 = (self.sigma_per_arcsec * self.sigma_per_arcsec) * r2
+        series = s2 * (
+            0.25
+            - s2
+            * (
+                5.0 / 192.0
+                - s2 * (7.0 / 4608.0 - s2 * (7.0 / 122880.0 - s2 * (11.0 / 7372800.0)))
+            )
+        )
+        small = s2 < min(_SERIES_MAX_S, self.clip) ** 2
+        t = jnp.where(small, series, bessel)
+        for region in self.regions:
+            loops = region.outline.boundary()
+            inside = _winding(xr * arcsec2mas, yr * arcsec2mas, loops) > 0.5
+            t = jnp.where(inside, region.amplitude.astype(dtype), t)
         return t
+
+    def window_extent_arcsec(self):
+        """Full width of a square mask-plane window that covers every region.
+
+        The window is centered on the optical axis, the mask on ``center_arcsec``.
+        A Babinet window narrower than this drops part of a region, silently
+        leaving it at the unit transmission.
+
+        Returns:
+            The full window width in arcsec (zero without regions).
+        """
+        half = 0.0
+        for region in self.regions:
+            (x0, x1), (y0, y1) = np.asarray(region.outline.support.values)
+            for edge, c in ((x0, 0), (x1, 0), (y0, 1), (y1, 1)):
+                half = max(half, abs(edge * mas2arcsec + self.center_arcsec[c]))
+        return 2.0 * half
+
+    def window_extent_lod(self, lambda_over_d_arcsec):
+        """``window_extent_arcsec`` in lambda/D, the ``extent_lod`` of ``mask_window``.
+
+        Args:
+            lambda_over_d_arcsec: One lambda/D in arcsec at the mask-plane scale.
+
+        Returns:
+            The full window width in lambda/D.
+        """
+        return self.window_extent_arcsec() / lambda_over_d_arcsec
 
 
 class MaskModes(eqx.Module):

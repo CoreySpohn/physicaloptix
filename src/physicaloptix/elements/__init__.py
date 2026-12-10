@@ -8,19 +8,30 @@ from physicaloptix.elements.base import (
     optional_float_leaf,
     optional_leaf,
 )
-from physicaloptix.elements.basis import ModeBasis
+from physicaloptix.elements.basis import (
+    ModeBasis,
+    TiltFreeBasis,
+    TiltFreeColouring,
+    tilt_free_basis,
+    tilt_free_colouring,
+)
 from physicaloptix.elements.dispersive import DispersiveScreen
 from physicaloptix.elements.focal_mask import (
     BandLimitedRoundMask,
     FocalPlaneMask,
     MaskBasis,
     MaskModes,
+    MaskRegion,
     ParametricFocalMask,
     mask_basis,
     mask_window,
     select_mask_transform,
 )
-from physicaloptix.elements.geometric_stop import GeometricStop
+from physicaloptix.elements.geometric_stop import (
+    GeometricStop,
+    GeometricStopRenderer,
+    contour_loops,
+)
 from physicaloptix.elements.inversion import CoordinateInversion
 from physicaloptix.elements.modes import (
     fourier_dm_basis,
@@ -31,27 +42,38 @@ from physicaloptix.elements.modes import (
     zernike_name,
 )
 from physicaloptix.elements.phase_screen import PhaseScreen, SampledPhaseScreen
+from physicaloptix.elements.stop_renderer import (
+    AbstractStopRenderer,
+    PlacedStop,
+)
 from physicaloptix.elements.vortex import MultiScaleVortex
 from physicaloptix.elements.zernike_wfs import ZernikeWavefrontSensor
 
 __all__ = [
     "AbstractCommandableElement",
+    "AbstractStopRenderer",
     "BandLimitedRoundMask",
     "CoordinateInversion",
     "DispersiveScreen",
     "Element",
     "FocalPlaneMask",
     "GeometricStop",
+    "GeometricStopRenderer",
     "MaskBasis",
     "MaskModes",
+    "MaskRegion",
     "ModeBasis",
     "MultiScaleVortex",
     "ParametricFocalMask",
     "PhaseScreen",
+    "PlacedStop",
     "SampledOptic",
     "SampledPhaseScreen",
+    "TiltFreeBasis",
+    "TiltFreeColouring",
     "ZernikeWavefrontSensor",
     "array_leaf",
+    "contour_loops",
     "fourier_dm_basis",
     "mask_basis",
     "mask_window",
@@ -61,6 +83,8 @@ __all__ = [
     "optional_leaf",
     "segment_ptt_basis",
     "select_mask_transform",
+    "tilt_free_basis",
+    "tilt_free_colouring",
     "zernike_basis",
     "zernike_name",
 ]

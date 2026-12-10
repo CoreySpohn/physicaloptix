@@ -12,7 +12,7 @@ from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import like
 from jaxtyping import Array
 from optixstuff.grids import PixelGrid
-from optixstuff.surface import AbstractSurface
+from optixstuff.surface import AbstractStampedOpdSurface
 
 from physicaloptix.core import (
     AbstractChromaticOp,
@@ -24,7 +24,9 @@ from physicaloptix.elements.base import AbstractCommandableElement, Element
 from physicaloptix.elements.basis import ModeBasis
 
 
-class PhaseScreen(AbstractCommandableElement, AbstractChromaticOp, AbstractSurface):
+class PhaseScreen(
+    AbstractCommandableElement, AbstractChromaticOp, AbstractStampedOpdSurface
+):
     """A pupil-plane phasor ``exp(i 2 pi (coeffs . B) / lambda)`` from a mode basis.
 
     The mode basis is the programmable state: its ``coeffs`` are the
@@ -80,6 +82,11 @@ class PhaseScreen(AbstractCommandableElement, AbstractChromaticOp, AbstractSurfa
                 f"basis shape {self.basis.grid_shape} does not match grid "
                 f"{self.grid.shape}"
             )
+
+    @property
+    def weight_digest(self) -> str:
+        """Digest of the pupil weight the basis was made on (empty if unstamped)."""
+        return self.basis.weight_digest or ""
 
     @property
     def command(self) -> Array:

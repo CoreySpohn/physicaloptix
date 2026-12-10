@@ -177,10 +177,12 @@ class TestFieldPhysics:
             ]
         )
         field = Field(data=data, grid=grid, plane=PlaneKind.FOCAL, spectrum=spectrum)
-        image = field.intensity()
+        image = field.intensity((0.2, 0.3))
         assert isinstance(field, GridArray) and isinstance(image, Image)
         assert image.measure == Measure.density("grid")
         assert image.reconstruction == "band_limited"
+        assert image.cutoff_cycles_per_sample == (0.2, 0.3)
+        assert field.intensity().reconstruction == "linear"
         intensity = np.asarray(image.data)
         mean_power = 0.25 * 1.0 + 0.75 * 4.0
         np.testing.assert_allclose(intensity, mean_power, rtol=1e-14)
