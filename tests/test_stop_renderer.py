@@ -424,17 +424,6 @@ class TestWiring:
 
         assert abs(float(jax.grad(energy)(0.05))) > 0.0
 
-    def test_the_old_shift_path_of_the_geometric_stop_is_unchanged(self, raster, grid):
-        """Fails if the ``shift_px`` route of ``GeometricStop`` changed: it equals the
-        explicit render at the same shift."""
-        stop = GeometricStop(
-            raster.stop.signed_distance_px, grid, PlaneKind.PUPIL, jnp.asarray(SHIFT_PX)
-        )
-        np.testing.assert_array_equal(
-            np.asarray(stop.shifted_transmission()),
-            np.asarray(raster.stop.rendered(jnp.asarray(SHIFT_PX))),
-        )
-
 
 def _area(loop):
     x, y = loop[:, 0], loop[:, 1]

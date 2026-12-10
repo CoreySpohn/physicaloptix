@@ -65,20 +65,13 @@ def sampled():
 
 @pytest.fixture(scope="module")
 def stop(sampled):
-    return GeometricStop.from_sampled(
-        sampled, PixelGrid.pupil(NPIX), PlaneKind.PUPIL, shift_px=jnp.zeros(2)
-    )
+    return GeometricStop.from_sampled(sampled, PixelGrid.pupil(NPIX), PlaneKind.PUPIL)
 
 
 def _render_at(stop):
     """A jitted render of ``stop`` at a traced shift."""
 
-    @jax.jit
-    def render(shift):
-        moved = eqx.tree_at(lambda m: m.shift_px, stop, shift)
-        return moved.shifted_transmission()
-
-    return render
+    return jax.jit(lambda shift: stop.rendered(shift))
 
 
 def _weights():
@@ -90,6 +83,8 @@ def _loss(op):
     weights = _weights()
 
     def loss(shift):
+        if isinstance(op, GeometricStop):
+            return jnp.sum(weights * op.rendered(shift))
         moved = eqx.tree_at(lambda m: m.shift_px, op, shift)
         return jnp.sum(weights * moved.shifted_transmission())
 
@@ -109,21 +104,12 @@ class TestRender:
         is clamped to exactly 0 or 1 there; the synthetic stop is exactly 0 or 1 at
         those samples too.
         """
-        render = np.asarray(stop.shifted_transmission())
+        render = np.asarray(stop.rendered(jnp.zeros(2)))
         far = np.abs(np.asarray(stop.signed_distance_px)) >= 3.0
         assert far.sum() > 0.5 * NPIX**2
         np.testing.assert_array_equal(render[far], sampled[far])
         assert render.min() >= 0.0
         assert render.max() <= 1.0
-
-    def test_unshifted_stop_equals_the_zero_shift(self, stop):
-        bare = eqx.tree_at(
-            lambda m: m.shift_px, stop, None, is_leaf=lambda x: x is None
-        )
-        np.testing.assert_array_equal(
-            np.asarray(bare.shifted_transmission()),
-            np.asarray(stop.shifted_transmission()),
-        )
 
     @pytest.mark.parametrize("shift", [(3.0, -2.0), (-1.0, 0.0), (0.0, 4.0)])
     def test_an_integer_shift_is_an_exact_roll(self, stop, shift):
@@ -284,7 +270,7 @@ class TestGradients:
 
     def test_jit_equals_eager(self, stop):
         shift = jnp.asarray([0.37, -1.6])
-        eager = eqx.tree_at(lambda m: m.shift_px, stop, shift).shifted_transmission()
+        eager = stop.rendered(shift)
         np.testing.assert_allclose(
             np.asarray(_render_at(stop)(shift)),
             np.asarray(eager),
@@ -301,25 +287,22 @@ class TestStage:
         v = _field(grid, jnp.asarray(rng.normal(size=(NPIX, NPIX)) + 0j))
         out = stop(u)
         np.testing.assert_array_equal(
-            np.asarray(out.data), np.asarray(u.data * stop.shifted_transmission())
+            np.asarray(out.data), np.asarray(u.data * stop.rendered(jnp.zeros(2)))
         )
         assert float(adjoint_defect(stop, u, v)) <= ROUNDOFF
 
     def test_prepare_renders_once_into_an_unshifted_sampled_optic(self, stop):
-        moved = eqx.tree_at(lambda m: m.shift_px, stop, jnp.asarray([0.25, 0.5]))
-        prepared = moved.prepare("lyot")
+        prepared = stop.prepare("lyot")
         assert isinstance(prepared, SampledOptic)
         assert prepared.shift_px is None
         np.testing.assert_array_equal(
-            np.asarray(prepared.transmission), np.asarray(moved.shifted_transmission())
+            np.asarray(prepared.transmission), np.asarray(stop.rendered(jnp.zeros(2)))
         )
 
-    def test_a_planned_path_matches_the_unplanned_one_in_value_and_shift_gradient(
-        self, stop, sampled
-    ):
+    def test_a_planned_path_matches_the_unplanned_one_in_value(self, stop):
         """The planner leaves the geometric stop out of the window (it rests on the
         pupil stop in front), so the planned path equals the unplanned one to
-        round-off in value and in the gradient with respect to the stop shift."""
+        round-off, whether or not the stop is declared free."""
         grid = PixelGrid.pupil(NPIX)
         focal = PixelGrid.regular((12, 12), 0.03, "arcsec").to_lod(
             TEST_FRAME.reference_wavelength_nm, TEST_FRAME
@@ -332,28 +315,19 @@ class TestStage:
                 Stage("mft", Fraunhofer(grid, focal, on_undersampled="record")),
             )
         )
-        planned = plan(path, PlanDomain(shift_bound_px=2.0))
-        assert planned.stage("mft").window != ((0, NPIX), (0, NPIX))
         wavelength_nm = TEST_FRAME.reference_wavelength_nm
         field = _field(grid)
 
-        def loss(model, shift):
-            model = eqx.tree_at(lambda p: p.stage("lyot").shift_px, model, shift)
+        def energy(model):
             data = model.at_wavelength(wavelength_nm).propagate(field)[0].data
             return jnp.sum(jnp.abs(data) ** 2)
 
-        shift = jnp.asarray([0.7, -1.1])
-        want = loss(path, shift)
-        got = jax.jit(loss)(planned, shift)
-        assert abs(float(got - want)) <= ROUNDOFF * float(want)
-        grad_want = jax.grad(loss, argnums=1)(path, shift)
-        grad_got = jax.jit(jax.grad(loss, argnums=1))(planned, shift)
-        assert np.all(np.isfinite(np.asarray(grad_got)))
-        np.testing.assert_allclose(
-            np.asarray(grad_got), np.asarray(grad_want), rtol=GRAD_RTOL, atol=0
-        )
-        free = plan(path, PlanDomain(shift_bound_px=2.0, free=("lyot",)))
-        assert abs(float(jax.jit(loss)(free, shift) - want)) <= ROUNDOFF * float(want)
+        planned = plan(path, PlanDomain())
+        assert planned.stage("mft").window != ((0, NPIX), (0, NPIX))
+        want = energy(path)
+        assert abs(float(jax.jit(energy)(planned) - want)) <= ROUNDOFF * float(want)
+        free = plan(path, PlanDomain(free=("lyot",)))
+        assert abs(float(jax.jit(energy)(free) - want)) <= ROUNDOFF * float(want)
 
 
 class TestErrors:
@@ -383,11 +357,7 @@ class TestErrors:
         with pytest.raises(ValueError, match="concrete"):
             jax.jit(build)(jnp.asarray(sampled))
 
-    def test_a_bad_shift_shape_or_band_is_refused(self, sampled, stop):
-        with pytest.raises(ValueError, match="shift_px"):
-            GeometricStop.from_sampled(
-                sampled, self._grid(), PlaneKind.PUPIL, shift_px=jnp.zeros(3)
-            )
+    def test_a_bad_band_or_grid_is_refused(self, sampled, stop):
         with pytest.raises(ValueError, match="band_px"):
             GeometricStop.from_sampled(
                 sampled, self._grid(), PlaneKind.PUPIL, band_px=2.0

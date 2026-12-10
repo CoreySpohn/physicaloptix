@@ -339,9 +339,7 @@ def _norm_cases(grid):
         CoordinateInversion: lambda: (CoordinateInversion(grid, axis="x"),),
         SampledOptic: lambda: (SampledOptic(0.2 * (1 + xx + yy), grid, plane),),
         GeometricStop: lambda: (
-            GeometricStop.from_sampled(
-                np.asarray(xx >= 2, dtype=float), grid, plane, shift_px=[0.3, -0.2]
-            ),
+            GeometricStop.from_sampled(np.asarray(xx >= 2, dtype=float), grid, plane),
         ),
         PlacedStop: lambda: (
             PlacedStop(
