@@ -7,13 +7,21 @@ from astropy.io import fits
 from hwoutils.numerics import eps
 from optixstuff.grids import Frame, Measure, PixelGrid
 from optixstuff.spectral import Band, Quadrature
+from scipy.special import beta
 from yippy import open_yip
 
+from physicaloptix._sky import unit_energy
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements import MultiScaleVortex, SampledOptic
 from physicaloptix.path import OpticalPath, Stage
-from physicaloptix.yip import DEFAULT_STELLAR_DIAMETERS, emit_yip
+from physicaloptix.sources import _fixed_angle_camera
+from physicaloptix.yip import (
+    DEFAULT_STELLAR_DIAMETERS,
+    disk_product_counts,
+    disk_product_rule,
+    emit_yip,
+)
 
 NPUP = 48
 REF_NM = 1000.0
@@ -73,6 +81,7 @@ def emitted(vortex_setup, tmp_path_factory):
         reference_wavelength_nm=REF_NM,
         offsets_x_lod=np.array([2.0, 6.0, 10.0]),
         stellar_diameters_lod=np.array([0.0, 0.1]),
+        disk_rule="seeded",
         n_pointings=8,
         n_sky_screens=60,
         diameter_m=DIAMETER_M,
@@ -111,6 +120,7 @@ class TestEmittedPackage:
             reference_wavelength_nm=reference_nm,
             offsets_x_lod=[0.5],
             stellar_diameters_lod=[0.1],
+            disk_rule="seeded",
             n_pointings=1,
             n_sky_screens=1,
             diameter_m=DIAMETER_M,
@@ -246,6 +256,7 @@ class TestEmittedPackage:
             reference_wavelength_nm=REF_NM,
             offsets_x_lod=np.array([4.0]),
             stellar_diameters_lod=np.array([0.05]),
+            disk_rule="seeded",
             n_pointings=4,
             n_sky_screens=8,
             sky_band_nm=(965.0, 1030.0),
@@ -301,6 +312,7 @@ class TestSkyNormalization:
             reference_wavelength_nm=REF_NM,
             offsets_x_lod=np.array([4.0]),
             stellar_diameters_lod=np.array([0.0]),
+            disk_rule="seeded",
             n_pointings=2,
             n_sky_screens=400,
             diameter_m=DIAMETER_M,
@@ -348,3 +360,124 @@ class TestYippyRoundTrip:
         np.testing.assert_allclose(
             stellar, package["stellar_intensity"].data[0], rtol=1e-4
         )
+
+
+class TestDiskRule:
+    @pytest.mark.parametrize(
+        ("diameter", "counts"),
+        [
+            (0.01, (2, 7)),
+            (0.5, (2, 7)),
+            (0.7, (3, 11)),
+            (2.0, (3, 11)),
+            (3.0, (4, 15)),
+            (4.0, (4, 15)),
+            (6.0, (6, 23)),
+        ],
+    )
+    def test_node_counts_follow_the_table(self, diameter, counts):
+        """Fails if the table is not rounded up or the extension shrinks."""
+        assert disk_product_counts(diameter) == counts
+
+    @pytest.mark.parametrize("diameter", [0.3, 1.0, 3.0, 6.0])
+    def test_product_rule_is_normalized_and_exact(self, diameter):
+        """Fails if weights miss unit sum or a monomial of the stated degree is wrong.
+
+        The rule is exact through degree min(n_azimuth - 1, 4 n_radial - 1)
+        for the uniform-disk mean x^2p y^2q = R^(2(p+q)) B(p+1/2, q+1/2) /
+        (pi (p+q+1)); odd powers average to zero. Arithmetic is float64
+        throughout, so 1e-14 times R^(i+j) covers roundoff.
+        """
+        n_radial, n_azimuth = disk_product_counts(diameter)
+        degree = min(n_azimuth - 1, 4 * n_radial - 1)
+        positions, weights = disk_product_rule(diameter)
+        assert positions.shape == (n_radial * n_azimuth, 2)
+        np.testing.assert_allclose(weights.sum(), 1.0, rtol=0, atol=1e-15)
+        radius = diameter / 2
+        for i in range(degree + 1):
+            for j in range(degree + 1 - i):
+                got = weights @ (positions[:, 0] ** i * positions[:, 1] ** j)
+                exact = 0.0
+                if i % 2 == 0 and j % 2 == 0:
+                    p, q = i // 2, j // 2
+                    exact = (
+                        radius ** (i + j)
+                        * beta(p + 0.5, q + 0.5)
+                        / (np.pi * (p + q + 1))
+                    )
+                np.testing.assert_allclose(
+                    got, exact, rtol=0, atol=1e-14 * radius ** (i + j)
+                )
+
+    def test_default_is_product_and_seeded_reproduces_the_old_draws(
+        self, vortex_setup, emitted, tmp_path
+    ):
+        """Fails if the default stays seeded, or the seeded option drifts.
+
+        The reference is the previous per-diameter loop, written out here with
+        the same camera: draws of radius sqrt(U)/2 and azimuth from a fresh
+        generator, summed in order and divided by the count, compared bit for
+        bit with the emitted seeded image.
+        """
+        core, field = vortex_setup
+        spectrum = Quadrature.build(
+            (Band(REF_NM * (1 - 0.1 / 2), REF_NM * (1 + 0.1 / 2)),), core, order=3
+        )
+        grid = PixelGrid.focal(64, 0.5, YIP_FRAME)
+        science, place = _fixed_angle_camera(
+            unit_energy(field),
+            grid,
+            spectrum=spectrum,
+            reference_wavelength_nm=REF_NM,
+            low_nm=float(
+                np.asarray(spectrum.nodes_nm[0])[np.asarray(spectrum.active[0])].min()
+            ),
+        )
+        rng = np.random.default_rng(0)
+        radius = np.sqrt(rng.uniform(0, 1, 8)) / 2
+        theta = rng.uniform(0, 2 * np.pi, 8)
+        image = 0.0
+        for r, t in zip(radius, theta, strict=True):
+            point = (float(r * np.cos(t) * 0.1), float(r * np.sin(t) * 0.1))
+            lyot, _ = core.propagate(place(point))
+            image = image + np.asarray(
+                science.forward(lyot).intensity().integrated().data
+            )
+        directory, seeded = emitted
+        np.testing.assert_array_equal(
+            fits.getdata(directory / "stellar_intens.fits")[1], image / 8
+        )
+
+        product = emit_yip(
+            tmp_path,
+            core,
+            field,
+            science_grid=grid,
+            spectrum=spectrum,
+            reference_wavelength_nm=REF_NM,
+            offsets_x_lod=np.array([2.0]),
+            stellar_diameters_lod=np.array([0.1]),
+            n_sky_screens=2,
+            diameter_m=DIAMETER_M,
+        )
+        assert fits.getval(tmp_path / "stellar_intens.fits", "N_STAR") == 14
+        assert not np.array_equal(
+            product["stellar_intensity"].data[0], seeded["stellar_intensity"].data[1]
+        )
+
+    def test_product_rejects_a_pointing_count(self, vortex_setup, tmp_path):
+        """Fails if n_pointings is silently ignored with the product rule."""
+        core, field = vortex_setup
+        with pytest.raises(ValueError, match="seeded"):
+            emit_yip(
+                tmp_path,
+                core,
+                field,
+                science_grid=PixelGrid.focal(8, 0.5, YIP_FRAME),
+                spectrum=Quadrature.monochromatic(REF_NM),
+                reference_wavelength_nm=REF_NM,
+                offsets_x_lod=[1.0],
+                stellar_diameters_lod=[0.1],
+                n_pointings=5,
+                diameter_m=DIAMETER_M,
+            )

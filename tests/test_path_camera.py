@@ -150,6 +150,7 @@ def test_yip_and_live_train_agree_in_flux_per_detector_pixel(tmp_path):
         offsets_x_lod=[0.0, 1.0, 2.0, 3.25, 3.35, 4.0, 5.0],
         diameter_m=1.0,
         stellar_diameters_lod=[0.0, 0.1],
+        disk_rule="seeded",
         n_pointings=1,
         n_sky_screens=1,
     )

@@ -128,6 +128,7 @@ def emitted(reference, eac1_cache, tmp_path_factory):
         reference_wavelength_nm=reference_nm,
         offsets_x_lod=np.asarray(reference["offax_psf_offset_list"]),
         stellar_diameters_lod=np.asarray(reference["stellar_intens_diam_list"]),
+        disk_rule="seeded",
         n_pointings=n_pointings,
         n_sky_screens=n_sky,
         sky_band_nm=(reference_nm * (1 - half), reference_nm * (1 + half)),

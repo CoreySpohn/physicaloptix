@@ -707,6 +707,19 @@ class SpeckleProcess(eqx.Module):
     decorrelates as ``exp(-2 pi knee tau)``, matching the time requested
     through :meth:`from_decorrelation`.
 
+    The synthesis is exact for the frequency band it truncates, not for the
+    continuous PSD. Power below ``knee * 10**-decades_below`` is dropped, so
+    the kernel stops decaying past a few decorrelation times. Equal-time
+    quantities and short lags are unaffected. Finite-exposure quantities
+    (:meth:`exposure_neff`, :meth:`autocorrelation`, :meth:`draw`, and the
+    nonzero-lag cross-band moments) need ``decades_below`` large enough for
+    the exposure length, or the analytic Ornstein-Uhlenbeck helpers such as
+    :func:`ou_exposure_neff`. With the defaults (``n_freq=64``,
+    ``decades_below=1.7``, ``decades_above=2.3``) the exposure-averaged
+    variance at ``T = 100 tau`` is understated by about 55 to 57 percent;
+    ``decades_below=9`` brings that to 1.3 to 1.6 percent, while raising
+    ``n_freq`` alone does not help.
+
     Attributes:
         response: Complex density amplitudes and their photometric reference.
         per_mode_rms: RMS drift per mode, shape (m,), in the mode units of the response.
