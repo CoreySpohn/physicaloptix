@@ -111,6 +111,7 @@ dev = [
 
 [tool.pytest.ini_options]
 addopts = "-p hwoutils.testing.precision"
+strict = true
 default_precision = "float32"
 precision_guard_enforce = true
 
