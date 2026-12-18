@@ -1,5 +1,6 @@
 """Tests for the mode-basis constructors (Zernike, segment piston/tip/tilt)."""
 
+import math
 import typing
 
 import jax.numpy as jnp
@@ -303,6 +304,18 @@ class TestNollZernike:
     RHO = np.array([0.0, 0.3, 0.7, 1.0, 1.1])
     THETA = np.array([0.0, 0.5, 2.0, -1.2, 3.0])
     TOL = 1e-13  # tol: algorithm, float64 evaluation of polynomials of degree <= 6
+
+    def test_order_48_at_half_area_and_rim(self):
+        """Fails if cancellation corrupts the first order with a wrong rim value.
+
+        Noll j=1177 is sqrt(49) times the Legendre polynomial P_24(2 rho^2 - 1).
+        At half the disk area its argument is zero, and at the rim it is one.
+        """
+        rho = np.array([np.sqrt(0.5), 1.0])
+        expected = 7.0 * np.array([math.comb(24, 12) / 2**24, 1.0])
+        np.testing.assert_array_max_ulp(
+            noll_zernike(1177, rho, 0.0), expected, maxulp=24
+        )
 
     def test_orders_to_six_match_closed_forms(self):
         r, t = self.RHO, self.THETA

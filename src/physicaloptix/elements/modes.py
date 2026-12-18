@@ -15,6 +15,7 @@ import math
 
 import jax.numpy as jnp
 import numpy as np
+from scipy.special import eval_jacobi
 
 from physicaloptix.apertures import rasterize_segments
 from physicaloptix.core.grid import grid_axis
@@ -90,14 +91,19 @@ def zernike_name(j):
 def _zernike_radial(n, m, rho):
     """The Zernike radial polynomial ``R_n^{|m|}(rho)`` (unnormalized)."""
     m = abs(m)
-    radial = np.zeros_like(rho)
-    for k in range((n - m) // 2 + 1):
-        coefficient = ((-1) ** k * math.factorial(n - k)) / (
-            math.factorial(k)
-            * math.factorial((n + m) // 2 - k)
-            * math.factorial((n - m) // 2 - k)
-        )
-        radial += coefficient * rho ** (n - 2 * k)
+    k = (n - m) // 2
+    if n > 10:
+        # The integer-degree Jacobi recurrence avoids cancellation between
+        # large alternating terms. See Janssen (2011), Eq. (2).
+        return rho**m * eval_jacobi(k, 0, m, 2 * rho**2 - 1)
+
+    # Preserve low-order rounding by summing in descending powers. Generate
+    # the coefficients exactly from the ratio of successive terms.
+    coefficient = math.comb(n, k)
+    radial = coefficient * rho**n
+    for s in range(k):
+        coefficient = -coefficient * (k - s) * (n - k - s) // ((s + 1) * (n - s))
+        radial += coefficient * rho ** (n - 2 * (s + 1))
     return radial
 
 
