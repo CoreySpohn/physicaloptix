@@ -33,6 +33,7 @@ __all__ = [
     "meters_per_unit",
     "outline_coverage",
     "outline_moments",
+    "scaled_outline_moments",
 ]
 
 _EPS = np.finfo(np.float64).eps
@@ -221,13 +222,13 @@ def _arc_pieces(start_px, end_px, center_px, radius_px, direction, shape):
     return points, pixels, area, moment.T
 
 
-def _boundary_integrals(outline, grid, scale_m, clip):
+def _boundary_integrals(outline, grid, outline_units_per_grid_unit, clip):
     """Integrate each boundary piece in coordinates local to its pixel.
 
     Args:
-        outline: Directed pupil outline in meters.
-        grid: Host pupil grid.
-        scale_m: Meters per grid unit.
+        outline: Directed outline.
+        grid: Host grid.
+        outline_units_per_grid_unit: Scale from grid to outline coordinates.
         clip: Allow the boundary to leave the raster.
 
     Returns:
@@ -244,10 +245,10 @@ def _boundary_integrals(outline, grid, scale_m, clip):
     if not np.allclose(rotation.T @ rotation, np.eye(2), rtol=0, atol=8 * _EPS):
         raise ValueError("the grid basis must be a similarity for circular arcs")
     reflected = np.linalg.det(rotation) < 0
-    pitch_m = step * scale_m
+    pitch = step * outline_units_per_grid_unit
     origin = np.array((grid.center_x, grid.center_y))
-    vertices = outline.vertices.values @ rotation / pitch_m + origin
-    centers = outline.centers.values @ rotation / pitch_m + origin
+    vertices = outline.vertices.values @ rotation / pitch + origin
+    centers = outline.centers.values @ rotation / pitch + origin
     upper = np.array(grid.shape[::-1]) - 0.5
     slack = 8 * _EPS * np.asarray(grid.shape[::-1])
     # Each edge runs from its own vertex to the next one in its loop.
@@ -337,9 +338,31 @@ def outline_moments(outline, grid, pupil_diameter_m=None, *, clip=False):
     """
     if outline.unit != "m":
         raise ValueError("a pupil stop outline is in meters")
-    scale_m = meters_per_unit(grid, pupil_diameter_m)
+    return scaled_outline_moments(
+        outline, grid, meters_per_unit(grid, pupil_diameter_m), clip=clip
+    )
+
+
+def scaled_outline_moments(outline, grid, outline_units_per_grid_unit, *, clip=False):
+    """Exact area fractions and centroids at a caller-supplied coordinate scale.
+
+    Args:
+        outline: Closed loops with the transmitting side on the left.
+        grid: Square pixels, possibly rotated or reflected.
+        outline_units_per_grid_unit: Positive scale from grid to outline units.
+        clip: Integrate only the part on the raster if the boundary leaves it.
+
+    Returns:
+        Host float64 arrays ``(coverage, centroid_x_px, centroid_y_px)`` on the
+        grid. Centroids are offsets from pixel centers in column and row pixels,
+        zero where coverage is zero to roundoff.
+
+    Raises:
+        ValueError: The grid basis is not a similarity, the boundary leaves the
+            raster without clipping, or coverage exceeds [0, 1] beyond roundoff.
+    """
     col, row, first, dy, area, mx, my = _boundary_integrals(
-        outline, grid, scale_m, clip
+        outline, grid, outline_units_per_grid_unit, clip
     )
     ny, nx = grid.shape
     coverage = np.zeros(grid.shape, dtype=np.float64)
