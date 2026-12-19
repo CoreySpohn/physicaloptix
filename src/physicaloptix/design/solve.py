@@ -12,18 +12,15 @@ meets its requirements is a separate question that ``verify`` answers.
 import dataclasses
 import time
 
+import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.precision import require_float64
 from hwoutils.provenance import stamp_tree
 
 from physicaloptix.design.drawings import AbstractFreeDrawing, CentroidStop
-from physicaloptix.design.measure import (
-    entrance_peak,
-    image_axes,
-    normalized_field,
-)
 from physicaloptix.design.problem import LeakageCap, ThroughputFloor
+from physicaloptix.design.pupil import entrance_peak
 from physicaloptix.design.record import SolveRecord
 from physicaloptix.elements import ModeBasis, SampledOptic
 from physicaloptix.linearize import linearize
@@ -40,6 +37,48 @@ OBJECTIVE = (
     "summed stopped amplitude sum(entrance * apodizer * pupil stops), as a "
     "fraction of its value at unit coefficients"
 )
+
+
+@eqx.filter_jit
+def _propagate(path, field):
+    """Apply the camera path at the fitting sampling.
+
+    Args:
+        path: Optical path including its camera.
+        field: Incident pupil field.
+
+    Returns:
+        Complex image samples.
+    """
+    return path.propagate(field)[0].data
+
+
+def image_axes(image_grid):
+    """Host pixel-center coordinates of a square image grid, in lambda/D.
+
+    Args:
+        image_grid: The image grid.
+
+    Returns:
+        ``(x, y)`` of shapes (1, n) and (n, 1).
+    """
+    axis = np.asarray(image_grid.coordinates().x[0])
+    return axis[None, :], axis[:, None]
+
+
+def normalized_field(drawn, frame):
+    """On-axis complex image field over the root of the entrance-aperture peak.
+
+    Args:
+        drawn: The drawn prescription.
+        frame: Frame defining lambda/D.
+
+    Returns:
+        Complex host array of shape (n, n); its squared modulus is the
+        normalized intensity.
+    """
+    peak = entrance_peak(drawn, frame)
+    return np.asarray(_propagate(drawn.path, drawn.entrance)) / np.sqrt(peak)
 
 
 def _field_jacobian(prescription, free_stage, plan, chunk_size):

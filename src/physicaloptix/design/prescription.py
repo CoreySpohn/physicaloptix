@@ -19,6 +19,8 @@ from physicaloptix.design.drawings import (
     AbstractFocalDrawing,
     AbstractPupilDrawing,
     CentroidStop,
+    DiscOcculter,
+    _shortest_edge_m,
 )
 from physicaloptix.elements import SampledOptic
 from physicaloptix.elements.stop_renderer import outline_moments
@@ -78,13 +80,13 @@ class Drawn(eqx.Module):
 
     Attributes:
         entrance: On-axis entrance field carrying the aperture transmission.
-        path: Optical path from the entrance pupil to the image.
-        image_grid: Image grid of the camera stage.
+        path: Optical path to the final pupil or through the camera.
+        image_grid: Image grid of the camera stage, or None at the final pupil.
     """
 
     entrance: Field
     path: OpticalPath
-    image_grid: PixelGrid
+    image_grid: PixelGrid | None
 
 
 def _pupil_moments(outline, grid, diameter_m, name):
@@ -192,16 +194,57 @@ class Prescription(eqx.Module):
         """
         return stamp_tree((DRAW_RULE, self), label="prescription")
 
-    def draw(self, plan, *, omit=()):
+    def numerical_axes(self) -> tuple[str, ...]:
+        """Identify the sampling parameters that refine the pupil propagation.
+
+        Returns:
+            Pupil sampling and, for a nonempty disc, mask sampling. A vortex
+            sets its own window densities independently of the sampling plan.
+        """
+        if any(
+            isinstance(drawing, DiscOcculter) and drawing.radius_lod > 0
+            for _, drawing in self.stages
+        ):
+            return ("n_pupil", "mask_samples_per_lod")
+        return ("n_pupil",)
+
+    def feature_scale_diam(self) -> float:
+        """Find the smallest pupil feature across the entrance and all stages.
+
+        Returns:
+            Minimum of outline edge lengths and apodizer widths, in diameters.
+        """
+        scale_diam = _shortest_edge_m(self.entrance) / self.diameter_m
+        for _, drawing in self.stages:
+            if isinstance(drawing, Outline):
+                edge_diam = _shortest_edge_m(drawing) / self.diameter_m
+                scale_diam = min(scale_diam, edge_diam)
+            elif isinstance(drawing, AbstractPupilDrawing):
+                scale_diam = min(scale_diam, drawing.feature_scale_diam())
+        return scale_diam
+
+    def check_terminal_support(self) -> None:
+        """Require a finite physical opening after focal propagation.
+
+        Raises:
+            ValueError: A path with a focal drawing ends without a hard stop.
+                The finite pupil raster would truncate the inverse transform.
+        """
+        if any(isinstance(op, AbstractFocalDrawing) for _, op in self.stages):
+            if not isinstance(self.stages[-1][1], Outline):
+                raise ValueError("a path with a focal drawing must end in a hard stop")
+
+    def draw(self, plan, *, omit=(), camera=True) -> Drawn:
         """Bind the prescription to a sampling plan.
 
         Args:
             plan: The sampling plan.
             omit: Names of stages to leave out of the path (the free stage of
                 a solve, whose modes are injected at the entrance instead).
+            camera: Append the image transform. If false, stop at the final pupil.
 
         Returns:
-            The drawn entrance field, path and image grid.
+            The drawn entrance field, path and optional image grid.
 
         Raises:
             ValueError: The plan clips a pupil outline or has invalid sampling.
@@ -235,10 +278,11 @@ class Prescription(eqx.Module):
             else:
                 op = drawing.stage_op(grid, frame, plan.mask_samples_per_lod)
             stages.append(Stage(name, op))
-        image_grid = PixelGrid.focal(plan.n_image, plan.image_step_lod, frame)
-        stages.append(
-            Stage(CAMERA_STAGE, Fraunhofer(grid, image_grid, on_undersampled="raise"))
-        )
+        image_grid = None
+        if camera:
+            image_grid = PixelGrid.focal(plan.n_image, plan.image_step_lod, frame)
+            transform = Fraunhofer(grid, image_grid, on_undersampled="raise")
+            stages.append(Stage(CAMERA_STAGE, transform))
         return Drawn(entrance, OpticalPath(tuple(stages)), image_grid)
 
     def with_coeffs(self, name, coeffs):

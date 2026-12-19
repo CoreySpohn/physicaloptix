@@ -116,6 +116,40 @@ def square_outline(half_width_m, *, frame="pupil") -> Outline:
     return Outline.from_loops([loop], unit="m", frame=frame)
 
 
+def _shortest_edge_m(outline: Outline) -> float:
+    """Measure the shortest straight or curved edge of a pupil outline.
+
+    Args:
+        outline: Directed boundary loops in meters.
+
+    Returns:
+        Minimum edge length in meters, counting a one-arc loop as a full turn.
+    """
+    vertices_m = outline.vertices.values
+    shortest_m = math.inf
+    first = 0
+    for size in outline.loop_sizes:
+        for index in range(first, first + size):
+            start_m = vertices_m[index]
+            end_m = vertices_m[first + (index - first + 1) % size]
+            direction = outline.kinds[index]
+            if direction:
+                center_m = outline.centers.values[index]
+                x0_m, y0_m = start_m - center_m
+                x1_m, y1_m = end_m - center_m
+                sweep_rad = math.tau
+                if size > 1:
+                    start_rad = math.atan2(y0_m, x0_m)
+                    end_rad = math.atan2(y1_m, x1_m)
+                    sweep_rad = (direction * (end_rad - start_rad)) % math.tau
+                length_m = math.hypot(x0_m, y0_m) * sweep_rad
+            else:
+                length_m = math.dist(start_m, end_m)
+            shortest_m = min(shortest_m, length_m)
+        first += size
+    return shortest_m
+
+
 class CentroidStop(Element):
     """A hard stop that samples the field at each covered centroid.
 
@@ -207,6 +241,15 @@ class CentroidStop(Element):
 
 class AbstractPupilDrawing(eqx.Module):
     """An amplitude transmission defined on the pupil plane."""
+
+    def feature_scale_diam(self) -> float:
+        """Give a feature width for checking the pupil sampling.
+
+        Returns:
+            Width in pupil diameters. A drawing without a declared scale
+            cannot establish resolution at any finite sampling.
+        """
+        return 0.0
 
     @abc.abstractmethod
     def draw(self, x, y, pitch) -> Array:
@@ -405,6 +448,14 @@ class LatticeApodizer(AbstractFreeDrawing):
         keep = tuple(bool(v) for v in overlap > _ORBIT_OVERLAP_FLOOR * n_pupil**2)
         return cls(jnp.ones(sum(keep)), n_lattice, symmetry, keep)
 
+    def feature_scale_diam(self) -> float:
+        """Width of one linear ramp of a lattice hat.
+
+        Returns:
+            Node spacing in pupil diameters, also the full width at half height.
+        """
+        return 1.0 / (self.n_lattice - 1)
+
     def _slots(self):
         """Map each lattice node to its coefficient.
 
@@ -466,6 +517,14 @@ class StripApodizer(AbstractFreeDrawing):
     """
 
     coeffs: Array = eqx.field(converter=jnp.asarray)
+
+    def feature_scale_diam(self) -> float:
+        """Width of one strip on either side of the pupil center.
+
+        Returns:
+            A half diameter divided among the independent strips.
+        """
+        return 0.5 / self.coeffs.size
 
     def _edges(self):
         return np.linspace(0.0, 0.5, self.coeffs.shape[0] + 1)
@@ -562,6 +621,14 @@ class DiscOcculter(AbstractFocalDrawing):
 
     radius_lod: float = eqx.field(static=True)
     margin_lod: float = eqx.field(static=True, default=1.5)
+
+    def feature_scale_lod(self) -> float:
+        """Width of the opaque spot, excluding the clear window margin.
+
+        Returns:
+            Disc diameter in lambda/D.
+        """
+        return 2 * self.radius_lod
 
     def stage_op(self, pupil_grid, frame, mask_samples_per_lod):
         """The occulter as a mask applied on a window around the disc.

@@ -10,70 +10,21 @@ the +x axis, over the energy entering the aperture. The inner working angle
 is the linear crossing of half the mean throughput at far separations.
 """
 
-import equinox as eqx
 import jax
-import jax.numpy as jnp
 import numpy as np
 from hwoutils.precision import require_float64
 from hwoutils.provenance import stamp_tree
 
 from physicaloptix.design.problem import LeakageCap, ThroughputFloor
+from physicaloptix.design.pupil import entrance_peak
 from physicaloptix.design.record import Measurement
+from physicaloptix.design.solve import _propagate, image_axes
+from physicaloptix.design.solve import normalized_field as normalized_field
 from physicaloptix.sources import point_source
 
 LEGACY_RULE = "legacy-whole-pixel-v1"
 CORE_RADIUS_LOD = 0.7
 FAR_RANGE_LOD = (14.0, 16.0)
-
-
-@eqx.filter_jit
-def _propagate(path, field):
-    return path.propagate(field)[0].data
-
-
-def image_axes(image_grid):
-    """Host pixel-center coordinates of a square image grid, in lambda/D.
-
-    Args:
-        image_grid: The image grid.
-
-    Returns:
-        ``(x, y)`` of shapes (1, n) and (n, 1).
-    """
-    axis = np.asarray(image_grid.coordinates().x[0])
-    return axis[None, :], axis[:, None]
-
-
-def entrance_peak(drawn, frame):
-    """On-axis peak intensity of the entrance aperture alone.
-
-    The on-axis field of a pupil is its integral, so the peak is
-    ``|sum(T) dx^2|^2`` for pupil pixels of side ``dx`` in diameters.
-
-    Args:
-        drawn: The drawn prescription.
-        frame: Frame defining lambda/D (unused: the pupil is in diameters).
-
-    Returns:
-        The peak intensity density as a float.
-    """
-    integral = jnp.sum(drawn.entrance.data) * drawn.entrance.grid.pixel_area
-    return float(jnp.abs(integral) ** 2)
-
-
-def normalized_field(drawn, frame):
-    """On-axis complex image field over the root of the entrance-aperture peak.
-
-    Args:
-        drawn: The drawn prescription.
-        frame: Frame defining lambda/D.
-
-    Returns:
-        Complex host array of shape (n, n); its squared modulus is the
-        normalized intensity.
-    """
-    peak = entrance_peak(drawn, frame)
-    return np.asarray(_propagate(drawn.path, drawn.entrance)) / np.sqrt(peak)
 
 
 def normalized_image(drawn, frame):

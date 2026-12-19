@@ -22,8 +22,8 @@ from hwoutils.precision import require_float64
 from jaxtyping import Array
 from optixstuff.grids import PixelGrid
 
-from physicaloptix.design.measure import entrance_peak
 from physicaloptix.design.prescription import SamplingPlan
+from physicaloptix.design.pupil import entrance_peak
 from physicaloptix.elements import ModeBasis
 from physicaloptix.linearize import linearize
 from physicaloptix.path import OpticalPath
@@ -97,7 +97,7 @@ def field_products(prescription, plan, perturbations):
     drawn = prescription.draw(plan)
     require_float64("design field products", drawn.entrance.data)
     stages = drawn.path.stages
-    names = [stage.name for stage in stages[:-1]]
+    names = [name for name, _ in prescription.stages]
     derivatives, units, nominal = {}, {}, None
     for perturbation in perturbations:
         if perturbation.plane == ENTRANCE_PLANE:
