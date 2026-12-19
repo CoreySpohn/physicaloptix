@@ -378,8 +378,9 @@ def scaled_outline_moments(outline, grid, outline_units_per_grid_unit, *, clip=F
     local = in_row & (col >= 0) & (col < nx)
     index = row[local].astype(int), col[local].astype(int)
     np.add.at(coverage, index, area[local])
-    # Allow for the chord, circular segment and strip sums at unit pixel scale.
-    roundoff = 64 * _EPS
+    # Vertices are rounded at the scale of their pixel coordinates, so two loops
+    # that share an edge can overlap or part by that much across the raster.
+    roundoff = 64 * _EPS * max(grid.shape)
     if not (coverage.min() >= -roundoff and coverage.max() <= 1 + roundoff):
         raise ValueError("outline coverage outside [0, 1] beyond roundoff")
     np.clip(coverage, 0, 1, out=coverage)

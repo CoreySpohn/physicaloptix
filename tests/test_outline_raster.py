@@ -234,6 +234,38 @@ def test_circle_crossing_grid_corners():
 
 
 @vv.case("outline-raster", "code-verification", basis="floating-point")
+def test_abutting_loops_with_rounded_shared_edges():
+    """Fails if vertex rounding on a shared edge is refused as doubled coverage.
+
+    Eighteen hexagons tile two rings around a missing center. Each vertex is
+    computed from its own segment center, so shared edges differ by the rounding
+    of a coordinate of a few meters, which is about 1e-13 pixel at 1024 samples
+    across 6 m. Interior pixels are whole to that rounding times a unit edge
+    length, and the total area is the closed form. Allow the rounding of one
+    pixel coordinate per pixel, 4096 ULPs at unit scale.
+    """
+    side = 0.68
+    angles = np.arange(6) * np.pi / 3
+    corners = side * np.column_stack((np.cos(angles), np.sin(angles)))
+    loops = []
+    for q in range(-2, 3):
+        for r in range(-2, 3):
+            if abs(q + r) <= 2 and (q, r) != (0, 0):
+                center = side * np.array([1.5 * q, np.sqrt(3) * (r + q / 2)])
+                loops.append(_polygon(center + corners))
+    outline = Outline.from_loops(loops, unit="m", frame=FRAME)
+    n = 1024
+    a = outline_coverage(outline, PixelGrid.pupil(n), 6.0)
+    # A segment in the first ring is surrounded: sample a pixel on a shared edge
+    # between the two rings and require it whole.
+    shared = a[n // 2 + int(1.5 * np.sqrt(3) * side / 6.0 * n), n // 2]
+    assert 0 < 1.5 * np.sqrt(3) * side / 6.0 * n % 1 < 1
+    np.testing.assert_array_max_ulp(shared, 1.0, maxulp=4096)
+    area = 18 * 1.5 * np.sqrt(3) * side**2
+    np.testing.assert_allclose(a.sum() * (6.0 / n) ** 2, area, rtol=1e-12, atol=0)
+
+
+@vv.case("outline-raster", "code-verification", basis="floating-point")
 def test_subpixel_strut_and_hole():
     """Fails if a 0.015-pixel strut or a radius-0.02 hole disappears.
 
