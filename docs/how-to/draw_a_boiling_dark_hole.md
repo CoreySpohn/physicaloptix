@@ -17,10 +17,9 @@ prepared `Sequence`. Every output below reads that one sequence, so none of
 them evaluates the field again, and they cannot disagree about the data.
 
 The preparation imports NumPy, hwoutils, and `eyepiece.prepared` only.
-Drawing is left to eyepiece's renderers: `eyepiece.mpl` for figures and
-movies, and `eyepiece.manim` for native Manim clips. The `viz` extra
-(`pip install 'physicaloptix[viz]'`) installs eyepiece with its Matplotlib
-renderer; the Manim renderer also needs `eyepiece[manim]`. The records, scales, and sample-and-hold time rules
+Drawing is left to eyepiece's renderer, `eyepiece.mpl`, for figures and
+movies. The `viz` extra (`pip install 'physicaloptix[viz]'`) installs eyepiece
+with its Matplotlib renderer. The records, scales, and sample-and-hold time rules
 are described in eyepiece's
 [prepared views guide](https://eyepiece.readthedocs.io/en/latest/prepared-views.html).
 
@@ -383,38 +382,6 @@ ax.set_xlabel("time since first frame (h)")
 ax.set_ylabel("correlation")
 plt.show()
 ```
-
-## In a talk
-
-The same sequence plays as a native Manim clip through `eyepiece.manim`,
-with a profile sized for slides. The code below is shown rather than run,
-because rendering Manim media needs system libraries a documentation builder
-does not have.
-
-Requires the prepared sequence above and native Manim system libraries.
-
-```python notest
-import manim
-import eyepiece.manim as em
-from matplotlib.colors import to_hex
-
-TALK = snapshot_profile()  # 24 pt text and 1.5 pt strokes
-
-
-class Boiling(manim.Scene):
-    def construct(self):
-        self.camera.background_color = manim.ManimColor(to_hex(TALK.background_color))
-        clip = em.animate(sequence, profile=TALK)
-        self.add(clip.mobject)
-        self.play(clip.playback(run_time=8))
-```
-
-Render it with Manim's caching disabled (`manim --disable_caching`). The
-playback follows the same physical-time schedule as the Matplotlib movie, so
-a slide and a movie of the same duration and frame rate show the same
-epochs. Eyepiece's
-[Manim guide](https://eyepiece.readthedocs.io/en/latest/manim.html) covers the
-parts, reveals, and Manim Slides.
 
 ## What you can do now, and the next page
 

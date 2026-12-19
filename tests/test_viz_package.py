@@ -78,12 +78,12 @@ def test_preparation_runs_without_either_renderer_interface():
         "                       trace=(0.5, 1.2), sample_kind='instantaneous',\n"
         "                       quantity='total')\n"
         "seq.frame(2); seq.strip([0, 2]); seq.at(1.5); seq.schedule(1.0, 10)\n"
-        "for name in ('matplotlib', 'manim', 'eyepiece.mpl', 'eyepiece.manim',\n"
+        "for name in ('matplotlib', 'eyepiece.mpl',\n"
         "             'physicaloptix.viz._legacy', 'physicaloptix.viz.boiling'):\n"
         "    assert name not in sys.modules, name\n"
         "print('prepared')\n"
     )
-    blocked = ["matplotlib", "manim", "eyepiece.mpl", "eyepiece.manim"]
+    blocked = ["matplotlib", "eyepiece.mpl"]
     assert _run_blocked(blocked, body) == "prepared"
 
 

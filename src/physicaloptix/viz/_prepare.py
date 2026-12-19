@@ -5,9 +5,8 @@ needs -- evaluating a speckle field at each epoch, adding the deterministic
 floor, peak referencing, choosing the shared display bounds, and computing
 the dark-zone trace -- exactly once, and returns an ``eyepiece`` prepared
 ``Sequence``. A still (``sequence.frame(i)``), a strip of epochs
-(``sequence.strip([...])``), a Matplotlib movie (``eyepiece.mpl.animate``),
-and a Manim clip (``eyepiece.manim.animate``) are then all views of that one
-prepared storage; none of them evaluates the field again.
+(``sequence.strip([...])``), and a Matplotlib movie (``eyepiece.mpl.animate``)
+are then all views of that one prepared storage; none of them evaluates the field again.
 
 This module imports NumPy, hwoutils, and ``eyepiece.prepared`` only. It
 never imports Matplotlib or a renderer.

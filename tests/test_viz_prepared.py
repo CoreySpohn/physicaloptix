@@ -7,8 +7,6 @@ then only index the prepared storage, so no renderer ever re-evaluates the
 field.
 """
 
-import os
-
 import matplotlib
 from conftest import analytic_from_density, speckle_grid
 
@@ -656,27 +654,6 @@ def test_matplotlib_hides_a_missing_trace_datum_without_losing_handles():
     assert not np.ma.getmaskarray(marker.get_offsets()).any()
     assert marker.get_offsets()[0, 1] == pytest.approx(4.0)
     plt.close("all")
-
-
-# Manim rendering needs system libraries available on the self-hosted slow runner.
-@pytest.mark.slow
-def test_manim_hides_a_missing_trace_datum_without_losing_handles(tmp_path):
-    # The render job sets EYEPIECE_REQUIRE_MANIM=1; there a missing Manim
-    # fails this test instead of skipping it.
-    if os.environ.get("EYEPIECE_REQUIRE_MANIM") == "1":
-        import manim
-    else:
-        manim = pytest.importorskip("manim")
-    import eyepiece.manim as em
-
-    sequence, _ = _gappy_sequence()
-    with manim.tempconfig({"media_dir": str(tmp_path / "media")}):
-        result = em.render(sequence.frame(1))
-        markers = list(result.parts["active"])
-        assert [m.has_points() for m in markers] == [False]
-        result.update(sequence.frame(2))
-        assert list(result.parts["active"]) == markers
-        assert all(m.has_points() for m in markers)
 
 
 # --- the clock format -------------------------------------------------------------
