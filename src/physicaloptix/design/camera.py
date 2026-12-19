@@ -28,6 +28,7 @@ class FinalPupil:
         support_radius_diam: Largest absolute coordinate on nonzero support.
         entrance_peak: Peak intensity of the entrance aperture alone.
         entering_energy_diam2: Incident power through the entrance opening.
+        mask_shapes: Names and actual raster shapes of sampled focal masks.
     """
 
     field: np.ndarray
@@ -36,6 +37,7 @@ class FinalPupil:
     support_radius_diam: float
     entrance_peak: float
     entering_energy_diam2: float
+    mask_shapes: tuple[tuple[str, tuple[int, int]], ...] = ()
 
     def __post_init__(self):
         """Validate the raster before taking an immutable host copy.
@@ -164,6 +166,7 @@ class CameraRecord:
         probe_points: Probe positions in lambda/D, empty until probed.
         second_interval: Interval obtained with the check order.
         second_witness: Check-order witness position, if applicable.
+        width_target_missed: Either peak search ended above the width target.
     """
 
     order: int
@@ -177,6 +180,7 @@ class CameraRecord:
     probe_points: tuple[tuple[float, float], ...]
     second_interval: Interval
     second_witness: tuple[float, float] | None
+    width_target_missed: bool = False
 
     def __post_init__(self):
         """Preserve probe and witness coordinates independently of the caller."""

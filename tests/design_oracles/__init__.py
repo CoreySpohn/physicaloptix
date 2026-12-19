@@ -126,3 +126,42 @@ def raster_integral(pupil, region, *, mean):
     scale = pupil.entrance_peak * area_lod2 if mean else pupil.entering_energy_diam2
     terms = correlation * phase * transform * (pupil.pitch_diam**4 / scale)
     return math.fsum(terms.real.flat), math.fsum(np.abs(terms).flat)
+
+
+def cut_intensity_bounds(coeffs, x_min_lod, x_max_lod, step_lod):
+    """Bounds on the peak intensity along the image x axis, in closed form.
+
+    For these strips alone on a unit square pupil, the focal field on the
+    x axis is the real slit integral
+    ``F(u) = sum_k c_k [sin(2 pi u e) / (pi u)]`` taken between the strip
+    edges ``e``, in units where the unobscured on-axis field is one and
+    ``u`` is in wavelengths per side length. The integral is evaluated
+    exactly on a mesh of pitch ``step_lod``; between mesh points the field
+    differs from its linear interpolant by at most ``M step^2 / 8`` with
+    ``M = (8 pi^2 / 3) sum_k c_k (e_{k+1}^3 - e_k^3)`` bounding ``|F''|``.
+
+    Args:
+        coeffs: Transmission of each mirrored strip pair, center outward.
+        x_min_lod: Lower end of the interval, in lambda/D, positive.
+        x_max_lod: Upper end of the interval, in lambda/D.
+        step_lod: Mesh pitch, in lambda/D.
+
+    Returns:
+        ``(lower, upper)`` host floats bracketing the maximum of ``F^2``
+        over the closed interval: the largest exact mesh value and the
+        interpolation bound.
+
+    Raises:
+        ValueError: A coefficient is negative.
+    """
+    coeffs = np.asarray(coeffs)
+    if np.any(coeffs < 0):
+        raise ValueError("the curvature bound needs non-negative coefficients")
+    edges = np.linspace(0.0, 0.5, len(coeffs) + 1)
+    count = max(1, round((x_max_lod - x_min_lod) / step_lod))
+    u = np.linspace(x_min_lod, x_max_lod, count + 1)
+    primitive = np.sin(2 * np.pi * u[:, None] * edges) / (np.pi * u[:, None])
+    mesh_peak = np.max(np.abs(np.diff(primitive, axis=1) @ coeffs))
+    curvature = 8 * np.pi**2 * (np.diff(edges**3) @ coeffs) / 3
+    upper = mesh_peak + curvature * (u[1] - u[0]) ** 2 / 8
+    return float(mesh_peak**2), float(upper**2)

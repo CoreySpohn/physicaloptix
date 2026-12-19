@@ -9,14 +9,12 @@ the solve sampling, with the listed constraint pixels. Whether the design
 meets its requirements is a separate question that ``verify`` answers.
 """
 
-import dataclasses
 import time
 
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.precision import require_float64
-from hwoutils.provenance import stamp_tree
 
 from physicaloptix.design.drawings import AbstractFreeDrawing, CentroidStop
 from physicaloptix.design.problem import LeakageCap, ThroughputFloor
@@ -246,7 +244,7 @@ def solve(
     record = SolveRecord(
         outcome=outcome,
         problem=problem,
-        problem_digest=stamp_tree(dataclasses.astuple(problem), label="problem"),
+        problem_digest=problem._stamp(),
         start_digest=prescription.digest(),
         solved_digest=solved.digest(),
         plan=plan,

@@ -1,277 +1,337 @@
-"""Independent judgment of a frozen prescription on a sampling ladder.
-
-``verify`` never reuses a solve: it redraws the prescription at each plan of
-a ladder and measures it again. The spread of those measurements is the
-numerical error of the value, and a requirement is called met only when the
-value plus that error is under its limit and the error is inside the
-requirement's declared allowance. A limit is never called met at a depth the
-ladder does not resolve.
-"""
+"""Independent continuum estimates from one- and two-axis sampling ladders."""
 
 import dataclasses
-import itertools
+import math
+from itertools import chain, pairwise
 
-import numpy as np
-from hwoutils.provenance import stamp_tree
-
-from physicaloptix.design.measure import LEGACY_RULE, evaluate
+from physicaloptix.design.camera import ImageStatistic
+from physicaloptix.design.drawings import DiscOcculter
+from physicaloptix.design.judgment import (
+    _judge,
+    check_charge,
+    interaction_charge,
+    refinement_error,
+)
+from physicaloptix.design.measure import (
+    _DEFAULT_POLICY,
+    _check_plan,
+    _gate,
+    _reach,
+    evaluate,
+)
 from physicaloptix.design.prescription import SamplingPlan
-from physicaloptix.design.problem import LeakageCap, Problem, ThroughputFloor
-from physicaloptix.design.record import RequirementVerdict, VerifyRecord
+from physicaloptix.design.problem import ThroughputFloor
+from physicaloptix.design.record import Verdict, VerifyRecord
 
-MIN_REFINEMENT_PLANS = 3
-# A ladder is converging when the ratio r of its last difference to the one
-# before is at most this. The remaining error of a geometric sequence is the
-# last difference times r / (1 - r); first-order convergence has r = 1 / 2.
-MAX_CONTRACTION = 0.75
+_RULE = "continuum-refinement-v2"
+_PUPIL = "n_pupil"
+_MASK = "mask_samples_per_lod"
+
+
+def _derive(base, names, levels):
+    """Generate all plan roles by exact dyadic coarsening of the base.
+
+    Args:
+        base: Finest plan.
+        names: Ordered active axes.
+        levels: Number of samples along each axis.
+
+    Returns:
+        Named axes, paired corners and the shifted check.
+
+    Raises:
+        ValueError: Unsupported axes, invalid sampling or inexact doubling.
+    """
+    _check_plan(base)
+    if names not in ((_PUPIL,), (_PUPIL, _MASK)):
+        raise ValueError("expected one pupil axis and at most one mask axis")
+    if not isinstance(levels, int) or levels < 3:
+        raise ValueError("need at least three levels per axis")
+    if levels > int(base.n_pupil).bit_length() or base.n_pupil % 2 ** (levels - 1):
+        raise ValueError("pupil samples must be divisible by the coarsening factor")
+    factors = tuple(2**i for i in reversed(range(levels)))
+    pupils = tuple(
+        dataclasses.replace(base, n_pupil=base.n_pupil // f) for f in factors
+    )
+    axes = ((_PUPIL, pupils),)
+    corners = ()
+    if _MASK in names:
+        densities = tuple(base.mask_samples_per_lod / f for f in factors[:-1])
+        densities = (*densities, base.mask_samples_per_lod)
+        if densities[0] <= 0 or any(b != 2 * a for a, b in pairwise(densities)):
+            raise ValueError("mask levels must be positive exact doublings")
+        masks = tuple(
+            dataclasses.replace(base, mask_samples_per_lod=d) for d in densities
+        )
+        axes += ((_MASK, masks),)
+        corner = dataclasses.replace(pupils[-2], mask_samples_per_lod=densities[-2])
+        corners = ((names, corner),)
+    x_px, y_px = base.pupil_offset_px
+    check = dataclasses.replace(
+        base,
+        pupil_offset_px=(x_px + 0.37, y_px + 0.21),
+        pupil_guard_px=base.pupil_guard_px + 1,
+    )
+    return axes, corners, check
 
 
 @dataclasses.dataclass(frozen=True)
 class Ladder:
-    """The plans a prescription is replayed on.
+    """One axis per active sampling parameter and a separate phase check.
 
     Attributes:
-        refinement: Plans in order of increasing resolution.
-        variants: Plans that should agree with the finest refinement plan in
-            the continuum: shifted, re-sampled or finer in one plane.
+        base: Finest plan shared by all axes.
+        axes: Pairs of axis name and plans, coarse to fine.
+        corners: Pairs of axis names with their jointly coarsened plan.
+        check: Shifted base with an extra guard pixel.
     """
 
-    refinement: tuple[SamplingPlan, ...]
-    variants: tuple[SamplingPlan, ...] = ()
+    base: SamplingPlan
+    axes: tuple[tuple[str, tuple[SamplingPlan, ...]], ...]
+    corners: tuple[tuple[tuple[str, str], SamplingPlan], ...]
+    check: SamplingPlan
+
+    def __post_init__(self):
+        """Refuse any departure from the standard plan graph.
+
+        Raises:
+            ValueError: An axis, corner or check is missing or inconsistent.
+        """
+        names = tuple(name for name, _ in self.axes)
+        levels = len(self.axes[0][1]) if self.axes else 0
+        if (self.axes, self.corners, self.check) != _derive(self.base, names, levels):
+            raise ValueError("axes, corners and check must match the standard ladder")
+        for plan in self.plans():
+            _check_plan(plan)
 
     @classmethod
-    def doubling(cls, base, levels=3, *, parity=True):
-        """Pupil and mask sampling doubling from a base plan, with variants.
-
-        The variants of the finest plan are a half-pixel pupil offset (with
-        one guard pixel so the raster still holds the aperture), a doubled
-        mask sampling, a halved image pitch over the same field and,
-        with ``parity``, one more image pixel per side at the same pitch.
+    def standard(cls, prescription, base, *, levels=3) -> "Ladder":
+        """Derive and validate a ladder without drawing any large pupils.
 
         Args:
-            base: The coarsest plan.
-            levels: Number of refinement plans.
-            parity: Include the opposite-parity image grid. Leave it out when
-                a region is a cut that exists only on the base parity.
+            prescription: Optics defining the active sampling axes.
+            base: Finest sampling plan.
+            levels: Number of levels, including the base.
 
         Returns:
-            The ladder.
+            Standard ladder for this prescription.
+
+        Raises:
+            ValueError: Invalid sampling, repeated operators or unsupported axes.
         """
-        refinement = tuple(
-            dataclasses.replace(
-                base,
-                n_pupil=base.n_pupil * 2**k,
-                mask_samples_per_lod=base.mask_samples_per_lod * 2**k,
-            )
-            for k in range(levels)
-        )
-        fine = refinement[-1]
-        odd = fine.n_image % 2
-        variants = [
-            dataclasses.replace(fine, pupil_offset_px=(0.5, 0.5), pupil_guard_px=1),
-            dataclasses.replace(
-                fine, mask_samples_per_lod=2 * fine.mask_samples_per_lod
-            ),
-            dataclasses.replace(
-                fine,
-                n_image=2 * fine.n_image - odd,
-                image_step_lod=fine.image_step_lod / 2,
-            ),
-        ]
-        if parity:
-            variants.append(dataclasses.replace(fine, n_image=fine.n_image + 1))
-        return cls(refinement, tuple(variants))
+        names = prescription.numerical_axes()
+        ladder = cls(base, *_derive(base, names, levels))
+        if _MASK in names:
+            for _, drawing in prescription.stages:
+                if isinstance(drawing, DiscOcculter) and drawing.radius_lod > 0:
+                    sizes = tuple(
+                        drawing._grid_size(plan.mask_samples_per_lod)
+                        for plan in dict(ladder.axes)[_MASK]
+                    )
+                    if sizes[0] <= 0 or any(a >= b for a, b in pairwise(sizes)):
+                        raise ValueError(
+                            "mask grid sizes must be positive and distinct"
+                        )
+        return ladder
+
+    def plans(self) -> tuple[SamplingPlan, ...]:
+        """List each distinct plan once in comparison order.
+
+        Returns:
+            Axis plans, corners and check, keeping the first occurrence.
+        """
+        plans = [plan for _, row in self.axes for plan in row]
+        plans.extend(plan for _, plan in self.corners)
+        plans.append(self.check)
+        return tuple(dict.fromkeys(plans))
 
 
-def _judge(requirement, values, variant_values, finer_image, bracket):
-    floor = isinstance(requirement, ThroughputFloor)
-    limit, allowance = requirement.limit, requirement.allowance
-    measurable = all(v is not None and np.isfinite(v) for v in values + variant_values)
-    differences = ()
-    if measurable:
-        differences = tuple(float(abs(b - a)) for a, b in itertools.pairwise(values))
-    common = {
-        "requirement": requirement.name,
-        "limit": limit,
-        "allowance": allowance,
-        "refinement_values": values,
-        "bracket": bracket,
-    }
+def _verdict(requirement, axes, corners, check) -> Verdict:
+    """Combine one requirement's measured intervals without propagating optics.
 
-    value = error = converging = None
-    variant_differences = ()
-    if measurable and values:
-        value = values[-1]
-        variant_differences = tuple(float(abs(v - value)) for v in variant_values)
-    if measurable and len(values) >= MIN_REFINEMENT_PLANS:
-        last, previous = differences[-1], differences[-2]
-        ratio = last / previous if previous > 0 else float(last > 0)
-        converging = bool(ratio <= MAX_CONTRACTION)
-        tail = last * max(1.0, ratio / (1 - ratio)) if converging else last
-        error = float(max((tail, *variant_differences)))
-    common |= {
-        "value": value,
-        "error": error,
-        "converging": converging,
-        "refinement_differences": differences,
-        "variant_differences": variant_differences,
-    }
-    beyond = error is None or not converging or error > allowance
-
-    if bracket is not None:
-        low, high = bracket.lower, bracket.upper
-        met = low >= limit if floor else high <= limit
-        violated = high < limit if floor else low > limit
-        status = "pass" if met else "fail" if violated else "unresolved"
-        reason = (
-            f"closed-form bracket [{low:.6e}, {high:.6e}] on the continuous "
-            f"maximum: {bracket.basis}"
-        )
-        # A maximum over pixel centers cannot exceed the continuous maximum.
-        replays = [v for v in values + variant_values if v is not None]
-        if any(not v <= high for v in replays):
-            status = "unresolved"
-            reason = f"a replayed value exceeds the bracket upper end {high:.6e}"
-        return RequirementVerdict(
-            status=status,
-            evidence="guaranteed",
-            reason=reason,
-            beyond_accuracy=beyond,
-            **common,
-        )
-    if not measurable:
-        return RequirementVerdict(
-            status="unknown",
-            evidence="none",
-            reason="not measurable on every plan of the ladder",
-            beyond_accuracy=True,
-            **common,
-        )
-    if len(values) < MIN_REFINEMENT_PLANS:
-        return RequirementVerdict(
-            status="unknown",
-            evidence="none",
-            reason=f"fewer than {MIN_REFINEMENT_PLANS} refinement plans",
-            beyond_accuracy=True,
-            **common,
-        )
-
-    margin = (value - limit) if floor else (limit - value)
-    needs_finer = (
-        isinstance(requirement, LeakageCap)
-        and requirement.statistic == "max"
-        and not finer_image
-    )
-    sampled_peak = (
-        isinstance(requirement, LeakageCap) and requirement.statistic == "max"
-    )
-    if not converging:
-        status, reason = "unresolved", "ladder not converging"
-    elif sampled_peak and max(variant_values, default=value) - differences[-1] > limit:
-        # Every replay samples the same continuous maximum from below.
-        status, reason = "fail", "a variant replay exceeds the limit"
-    elif margin < -error:
-        status, reason = "fail", "violation exceeds the measured numerical error"
-    elif margin < error:
-        status, reason = "unresolved", "limit within the measured numerical error"
-    elif error > allowance:
-        status, reason = "unresolved", "numerical error exceeds the allowance"
-    elif needs_finer:
-        status, reason = "unresolved", "maximum not replayed at a finer image pitch"
-    else:
-        status, reason = "pass", "value plus numerical error within the limit"
-    return RequirementVerdict(
-        status=status,
-        evidence="replayed",
-        reason=reason,
-        beyond_accuracy=beyond,
-        **common,
-    )
-
-
-def verify(prescription, problem, ladder, *, fit_record=None, brackets=()):
-    """Judge every requirement of a problem for a frozen prescription.
+    Each role contains an ImageStatistic or a failure token. The base is
+    the last reading of each axis. Only the last three levels estimate the
+    tail, but every level must be measurable. The caller stamps the complete
+    problem after this per-requirement calculation.
 
     Args:
-        prescription: The design, replayed as given.
-        problem: The requirements.
-        ladder: Refinement plans and variants of the finest.
-        fit_record: Optional record of the solve that produced the design;
-            the caps of the problem it fitted are replayed at the solve plan
-            and reported.
-        brackets: Closed-form brackets on the continuous maximum of leakage
-            over the region of a maximum cap. A bracket decides its
-            requirement with ``"guaranteed"`` evidence.
+        requirement: A cap or floor.
+        axes: Pairs of axis name and readings in coarse-to-fine order.
+        corners: Pairs of axis names with their joint reading.
+        check: Offset reading.
 
     Returns:
-        The verification record with one verdict per requirement.
+        A decision with the named linear error budget or the first failure.
+    """
+    rows = dict(axes)
+    base = axes[0][1][-1]
+    readings = tuple(chain(*rows.values(), (v for _, v in corners), (check,)))
+    flags = []
+    if any(
+        isinstance(s, ImageStatistic) and s.camera.width_target_missed for s in readings
+    ):
+        flags.append("width_target_missed")
+    common = dict(
+        requirement=requirement.name,
+        bound="floor" if isinstance(requirement, ThroughputFloor) else "cap",
+        limit=requirement.limit,
+        allowance=requirement.allowance,
+        base=base.interval if isinstance(base, ImageStatistic) else None,
+        witness_lod=base.witness_lod if isinstance(base, ImageStatistic) else None,
+        problem_stamp="",
+    )
+    failures = [s or "missing" for s in readings if not isinstance(s, ImageStatistic)]
+    if failures:
+        if "orders_disagree" in failures:
+            flags.append("orders_disagree")
+        return Verdict(
+            **common,
+            status="unknown",
+            reason=failures[0],
+            evidence="none",
+            continuum=None,
+            error=None,
+            uncertainty=None,
+            error_terms=(),
+            flags=tuple(flags),
+        )
+
+    estimates = tuple(
+        refinement_error(
+            tuple(s.midpoint for s in row), tuple(s.width for s in row), axis=name
+        )
+        for name, row in axes
+    )
+    terms = [(estimate.axis, estimate.error) for estimate in estimates]
+    for (first, second), corner in corners:
+        group = (base, rows[first][-2], rows[second][-2], corner)
+        mixed = interaction_charge(
+            *(s.midpoint for s in group), widths=tuple(s.width for s in group)
+        )
+        terms.append((f"interaction:{first}:{second}", mixed))
+        if mixed:
+            flags.append("interaction_charged")
+    offset = check_charge(base.midpoint, check.midpoint, (base.width, check.width))
+    terms.append(("check", offset))
+    if offset:
+        flags.append("check_charged")
+    error = math.fsum(value for _, value in terms)
+    decision = _judge(
+        base.interval,
+        error,
+        terms,
+        bound=common["bound"],
+        limit=requirement.limit,
+        allowance=requirement.allowance,
+    )
+    return Verdict(
+        **common,
+        status=decision.status,
+        evidence="refinement",
+        reason=decision.reason,
+        continuum=decision.continuum,
+        error=error,
+        error_terms=tuple(terms),
+        uncertainty=decision.uncertainty,
+        flags=tuple(flags),
+        axis_errors=estimates,
+    )
+
+
+def _comparisons(ladder, measurements):
+    """Validate the actual operators and identify each comparison by stamp.
+
+    Args:
+        ladder: Standard graph of sampling roles.
+        measurements: Mapping from distinct plan to its replay.
+
+    Returns:
+        Named sequences of plan stamps, including mixed and offset comparisons.
 
     Raises:
-        hwoutils.PrecisionError: Not running in float64.
-        ValueError: A bracket or the fit record belongs to another design.
+        ValueError: Successive realized operators repeat.
     """
-    digest = prescription.digest()
-    by_name = {}
-    requirements = {r.name: r for r in problem.requirements}
-    for bracket in brackets:
-        target = requirements.get(bracket.requirement)
-        if (
-            bracket.prescription_digest != digest
-            or not isinstance(target, LeakageCap)
-            or target.statistic != "max"
-            or target.region != bracket.region
-            or bracket.requirement in by_name
-        ):
-            raise ValueError(
-                f"bracket for {bracket.requirement!r} does not belong to this "
-                "prescription and a maximum cap on the same region"
-            )
-        if not bracket.lower <= bracket.upper:
-            raise ValueError("bracket lower end exceeds its upper end")
-        by_name[bracket.requirement] = bracket
+    edges = []
+    middle = {}
+    base = measurements[ladder.base].plan_stamp
+    for name, plans in ladder.axes:
+        row = [measurements[p] for p in plans]
+        key = "pupil" if name == _PUPIL else "masks"
+        for a, b in pairwise(row):
+            if (
+                a.realized
+                and b.realized
+                and dict(a.realized)[key] == dict(b.realized)[key]
+            ):
+                raise ValueError(f"repeated realized operator on {name}")
+        edges.append((name, tuple(m.plan_stamp for m in row)))
+        middle[name] = row[-2].plan_stamp
+    for (first, second), plan in ladder.corners:
+        group = (base, middle[first], middle[second], measurements[plan].plan_stamp)
+        edges.append((f"interaction:{first}:{second}", group))
+    edges.append(("check", (base, measurements[ladder.check].plan_stamp)))
+    return tuple(edges)
 
-    refinement = tuple(evaluate(prescription, problem, p) for p in ladder.refinement)
-    variants = tuple(evaluate(prescription, problem, p) for p in ladder.variants)
-    finest = ladder.refinement[-1] if ladder.refinement else None
-    finer_image = finest is not None and any(
-        np.isclose(p.image_step_lod, finest.image_step_lod / 2, rtol=1e-3, atol=0.0)
-        or p.image_step_lod < finest.image_step_lod / 2
-        for p in ladder.variants
-    )
-    verdicts = tuple(
-        _judge(
-            requirement,
-            tuple(m.values[requirement.name] for m in refinement),
-            tuple(m.values[requirement.name] for m in variants),
-            finer_image,
-            by_name.get(requirement.name),
+
+def verify(prescription, problem, ladder, *, policy=_DEFAULT_POLICY) -> VerifyRecord:
+    """Judge a frozen design by independent refinement of its active axes.
+
+    A pass or fail assumes resolved optics, uniform field arithmetic within
+    the pad, halving errors and a mixed difference covered by the corner.
+    Slow contraction and phase sensitivity carry empirical charges. Finite
+    refinement cannot exclude a later jump or a bias shared by all plans.
+
+    Args:
+        prescription: Frozen optical drawings.
+        problem: Requirements to judge.
+        ladder: Standard sampling graph for those optics.
+        policy: Numerical camera policy used on every plan.
+
+    Returns:
+        All measurements and one independent verdict per requirement.
+
+    Raises:
+        hwoutils.PrecisionError: Double precision is unavailable.
+        ValueError: Malformed ladder, prescription or sampling.
+    """
+    levels = len(ladder.axes[0][1])
+    if ladder != Ladder.standard(prescription, ladder.base, levels=levels):
+        raise ValueError("ladder axes must match the prescription")
+    measurements = {
+        plan: evaluate(prescription, problem, plan, policy=policy)
+        for plan in ladder.plans()
+    }
+    edges = _comparisons(ladder, measurements)
+    problem_stamp = problem._stamp()
+    n_min = ladder.axes[0][1][0].n_pupil
+    mask_min = min(plan.mask_samples_per_lod for plan in measurements)
+    common = _gate(prescription, n_min, mask_min)
+    by_plan = {}
+    for plan, measurement in measurements.items():
+        results = dict(measurement.statistics)
+        results.update((name, reason) for name, reason, _ in measurement.failures)
+        by_plan[plan] = results
+    verdicts = []
+    for requirement in problem.requirements:
+        readings = {p: results[requirement.name] for p, results in by_plan.items()}
+        failure = common or _reach(requirement, n_min)
+        if failure:
+            # Keep any valid base measurement for diagnostics. The coarsest
+            # level is indispensable even on a history longer than three.
+            readings[ladder.axes[0][1][0]] = failure[0]
+        axes = tuple(
+            (name, tuple(readings[p] for p in plans)) for name, plans in ladder.axes
         )
-        for requirement in problem.requirements
-    )
-
-    fit_replay = None
-    if fit_record is not None:
-        if fit_record.solved_digest != digest:
-            raise ValueError("the fit record belongs to another prescription")
-        peaks = Problem(
-            tuple(
-                dataclasses.replace(r, statistic="max")
-                for r in fit_record.problem.requirements
-                if r.name in fit_record.forward_peak
-            )
-        )
-        replayed = evaluate(prescription, peaks, fit_record.plan)
-        fit_replay = {
-            name: (recorded, replayed.values[name])
-            for name, recorded in fit_record.forward_peak.items()
-        }
-
+        corners = tuple((pair, readings[p]) for pair, p in ladder.corners)
+        decision = _verdict(requirement, axes, corners, readings[ladder.check])
+        verdicts.append(dataclasses.replace(decision, problem_stamp=problem_stamp))
     return VerifyRecord(
-        prescription_digest=digest,
-        problem_digest=stamp_tree(dataclasses.astuple(problem), label="problem"),
-        rule=LEGACY_RULE,
-        refinement=refinement,
-        variants=variants,
-        verdicts=verdicts,
-        fit_replay=fit_replay,
+        prescription_stamp=prescription.digest(),
+        problem_stamp=problem_stamp,
+        rule=_RULE,
+        policy=policy,
+        ladder=ladder,
+        comparison_edges=edges,
+        measurements=tuple(measurements.values()),
+        verdicts=tuple(verdicts),
     )

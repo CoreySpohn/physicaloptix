@@ -8,6 +8,7 @@ import dataclasses
 import math
 
 import numpy as np
+from hwoutils.provenance import stamp_tree
 from scipy.special import roots_legendre
 
 # Largest allowance, as a fraction of the limit, a requirement may declare.
@@ -364,40 +365,6 @@ class AnnulusRegion:
         return MaximumChart(*self._polar_grid(radii, phase), polar_degree)
 
 
-@dataclasses.dataclass(frozen=True)
-class BandRegion:
-    """Sky angles with ``x_min_lod <= x <= x_max_lod`` and ``|y| <= half_height_lod``.
-
-    With a half height below half an image pixel this is the cut along the x
-    axis, which exists only on an image grid with an odd pixel count.
-
-    Attributes:
-        x_min_lod: Lower x bound in lambda/D.
-        x_max_lod: Upper x bound in lambda/D.
-        half_height_lod: Half height in lambda/D.
-    """
-
-    x_min_lod: float
-    x_max_lod: float
-    half_height_lod: float
-
-    def contains(self, x_lod, y_lod):
-        """Membership of sky positions.
-
-        Args:
-            x_lod: Host x positions in lambda/D.
-            y_lod: Host y positions in lambda/D.
-
-        Returns:
-            Boolean host array.
-        """
-        return (
-            (x_lod >= self.x_min_lod)
-            & (x_lod <= self.x_max_lod)
-            & (np.abs(y_lod) <= self.half_height_lod)
-        )
-
-
 def _check_allowance(limit, allowance):
     """Check the numerical budget against a positive requirement.
 
@@ -433,7 +400,7 @@ class LeakageCap:
 
     name: str
     statistic: str
-    region: RectangleRegion | AnnulusRegion | BandRegion
+    region: RectangleRegion | AnnulusRegion
     limit: float
     allowance: float
 
@@ -516,3 +483,12 @@ class Problem:
         names = [r.name for r in self.requirements]
         if len(set(names)) != len(names):
             raise ValueError(f"requirement names must be unique: {names}")
+
+    def _stamp(self) -> str:
+        """Identify requirements including the geometry of their regions.
+
+        Returns:
+            Typed tree stamp with named fields. An annulus and a rectangle
+            can have the same four numbers in the same positional order.
+        """
+        return stamp_tree(dataclasses.asdict(self), label="problem")

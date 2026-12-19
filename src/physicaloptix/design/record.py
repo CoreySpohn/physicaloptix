@@ -1,29 +1,47 @@
 """Host-side records of measurements, solves and verifications."""
 
 import dataclasses
+from types import MappingProxyType
+from typing import TYPE_CHECKING
+
+from physicaloptix.design.camera import CameraPolicy, ImageStatistic
+from physicaloptix.design.judgment import AxisError, Interval
+
+if TYPE_CHECKING:
+    from physicaloptix.design.verify import Ladder
 
 
 @dataclasses.dataclass(frozen=True)
 class Measurement:
-    """Requirement values of one prescription at one sampling plan.
+    """One replay per source at a single sampling.
 
     Attributes:
-        prescription_digest: Identity of the measured design.
-        drawn_digest: Hash of the arrays drawn for this plan.
-        plan: The sampling plan.
-        rule: Name of the measurement rule.
-        values: Requirement name to measured value; None when the requirement
-            cannot be measured on this plan (no image pixel in its region).
-        telescope_peak: On-axis peak intensity of the entrance aperture alone,
-            the normalization of every leakage value.
+        prescription_stamp: Identity of the optics and drawing rule.
+        plan_stamp: Identity of the requested sampling.
+        camera_stamp: Identity of the numerical camera policy.
+        realized: Actual pupil shape and named mask shapes in pixels.
+        statistics: Requirement names and results in problem order.
+        failures: Name, reason and numeric diagnostics for each absent result.
+        entrance_peak: Unocculted peak, absent when no replay succeeded.
+        entering_energy_diam2: Power through the entrance, if available.
     """
 
-    prescription_digest: str
-    drawn_digest: str
-    plan: object
-    rule: str
-    values: dict
-    telescope_peak: float
+    prescription_stamp: str
+    plan_stamp: str
+    camera_stamp: str
+    realized: tuple
+    statistics: tuple[tuple[str, ImageStatistic | None], ...]
+    failures: tuple[tuple[str, str, MappingProxyType], ...]
+    entrance_peak: float | None
+    entering_energy_diam2: float | None
+
+    def __post_init__(self):
+        """Keep a private read-only copy of each failure's deciding numbers."""
+        failures = tuple(
+            (name, reason, MappingProxyType(dict(detail)))
+            for name, reason, detail in self.failures
+        )
+        object.__setattr__(self, "failures", failures)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -85,95 +103,69 @@ class SolveRecord:
 
 
 @dataclasses.dataclass(frozen=True)
-class Bracket:
-    """A closed-form bracket on the continuous maximum of leakage in a region.
-
-    The bracket is on the maximum over every sky position of the region, not
-    over image pixel centers, so it can only decide a maximum cap.
+class Verdict:
+    """Decision for one requirement on a fixed design.
 
     Attributes:
-        requirement: Name of the maximum cap it bounds.
-        region: The region the bracket covers; must equal the cap's region.
-        prescription_digest: Identity of the design it was derived for.
-        lower: Value the statistic is at least.
-        upper: Value the statistic is at most.
-        basis: How the bracket was derived, including its arithmetic.
-    """
-
-    requirement: str
-    region: object
-    prescription_digest: str
-    lower: float
-    upper: float
-    basis: str
-
-
-@dataclasses.dataclass(frozen=True)
-class RequirementVerdict:
-    """The judgment of one requirement.
-
-    Attributes:
-        requirement: Requirement name.
-        status: ``"pass"``, ``"fail"``, ``"unresolved"`` or ``"unknown"``.
-        evidence: ``"replayed"`` (same states on other discretizations),
-            ``"guaranteed"`` (closed-form bracket) or ``"none"``.
-        reason: Why the status was assigned.
-        value: Value at the finest refinement plan, or None.
-        error: Measured numerical error of ``value``, or None: the larger of
-            the geometric-tail estimate of the refinement sequence (never less
-            than its last difference) and the variant differences.
-        limit: The requirement limit.
-        allowance: The requirement allowance.
-        converging: Whether the last refinement difference is at most three
-            quarters of the one before it; None with fewer than three plans.
-        beyond_accuracy: True when the ladder does not resolve this value to
-            within the allowance.
-        refinement_values: Value at each refinement plan, in order.
-        refinement_differences: Absolute successive differences.
-        variant_differences: Absolute difference of each variant plan from
-            the finest refinement plan.
-        bracket: The closed-form bracket used, or None.
+        requirement: Unique name in the problem.
+        status: pass, fail, unresolved or unknown.
+        evidence: refinement for measurable cases, otherwise none.
+        reason: Explanation or first failure token.
+        bound: cap or floor.
+        limit: Required upper or lower limit.
+        allowance: Uncertainty budget for a pass.
+        base: Interval at the finest plan, if measured.
+        continuum: Base interval widened by the total error, if available.
+        error: Sum of the refinement charges, if available.
+        error_terms: Named contributions to the sum.
+        uncertainty: Error plus base width, rounded up.
+        witness_lod: Base maximum witness in lambda/D, if applicable.
+        flags: Charge and camera diagnostics.
+        problem_stamp: Identity of the full verified problem.
+        axis_errors: Branch, signed changes and widths of each axis estimate.
     """
 
     requirement: str
     status: str
     evidence: str
     reason: str
-    value: float | None
-    error: float | None
+    bound: str
     limit: float
     allowance: float
-    converging: bool | None
-    beyond_accuracy: bool
-    refinement_values: tuple
-    refinement_differences: tuple
-    variant_differences: tuple
-    bracket: Bracket | None
+    base: Interval | None
+    continuum: Interval | None
+    error: float | None
+    error_terms: tuple[tuple[str, float], ...]
+    uncertainty: float | None
+    witness_lod: tuple[float, float] | None
+    flags: tuple[str, ...]
+    problem_stamp: str
+    axis_errors: tuple[AxisError, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
 class VerifyRecord:
-    """An independent judgment of a frozen prescription.
+    """Independent judgments and all the measurements used to make them.
 
     Attributes:
-        prescription_digest: Identity of the judged design.
-        problem_digest: Identity of the problem.
-        rule: Name of the measurement rule.
-        refinement: Measurement at each refinement plan, in order.
-        variants: Measurement at each variant plan.
-        verdicts: One verdict per requirement, in problem order.
-        fit_replay: For a supplied solve record, requirement name to
-            ``(value recorded by the solve, value replayed here)`` at the
-            solve plan; None without a record.
+        prescription_stamp: Identity of the frozen prescription.
+        problem_stamp: Identity of the requirements and free stage.
+        rule: Verification rule token.
+        policy: Numerical camera policy.
+        ladder: Validated sampling plans.
+        comparison_edges: Named comparisons with their ordered plan stamps.
+        measurements: One measurement per plan in ladder order.
+        verdicts: Decisions in problem order.
     """
 
-    prescription_digest: str
-    problem_digest: str
+    prescription_stamp: str
+    problem_stamp: str
     rule: str
-    refinement: tuple
-    variants: tuple
-    verdicts: tuple
-    fit_replay: dict | None
+    policy: CameraPolicy
+    ladder: "Ladder"
+    comparison_edges: tuple
+    measurements: tuple[Measurement, ...]
+    verdicts: tuple[Verdict, ...]
 
     def statuses(self):
         """Requirement name to status.

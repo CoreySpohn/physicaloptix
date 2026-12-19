@@ -510,7 +510,9 @@ class StripApodizer(AbstractFreeDrawing):
 
     Strip ``k`` covers ``k / (2 m) <= |x| < (k + 1) / (2 m)`` in units of the
     pupil diameter, for ``m`` coefficients, at every ``y``. Pixels are drawn
-    by their exact one-dimensional overlap with each strip.
+    by their exact one-dimensional overlap with each strip, conditional on
+    the part of the column inside the unit pupil. The entrance supplies
+    the fractional area of a cut edge.
 
     Attributes:
         coeffs: Transmission of each mirrored strip pair, center outward, shape (m,).
@@ -530,17 +532,37 @@ class StripApodizer(AbstractFreeDrawing):
         return np.linspace(0.0, 0.5, self.coeffs.shape[0] + 1)
 
     def _weights(self, x, pitch):
-        """Fraction of each pixel column inside each strip pair, shape (m, n)."""
+        """Average strip transmissions over the supported part of a column.
+
+        Args:
+            x: Pixel centers in pupil diameters, shape (1, n).
+            pitch: Pixel width in pupil diameters.
+
+        Returns:
+            Fraction of each supported column in each strip pair, shape (m, n).
+        """
         edges = self._edges()
         low = x[0][None, :] - pitch / 2
         high = x[0][None, :] + pitch / 2
 
         def overlap(start, stop):
+            """Intersect columns with a set of strip intervals.
+
+            Args:
+                start: Lower edges in pupil diameters.
+                stop: Upper edges in pupil diameters.
+
+            Returns:
+                Overlap lengths in pupil diameters.
+            """
             return np.clip(np.minimum(high, stop) - np.maximum(low, start), 0.0, None)
 
         right = overlap(edges[:-1, None], edges[1:, None])
         left = overlap(-edges[1:, None], -edges[:-1, None])
-        return (right + left) / pitch
+        # The entrance already weights the part of an edge pixel inside
+        # the pupil. Average over that part so its area enters only once.
+        span = np.minimum(high, 0.5) - np.maximum(low, -0.5)
+        return (right + left) / np.where(span > 0, span, 1.0)
 
     def draw(self, x, y, pitch):
         """Transmission on pixel centers, differentiable in ``coeffs``.
@@ -573,43 +595,6 @@ class StripApodizer(AbstractFreeDrawing):
             weights[:, None, :], (weights.shape[0], y.shape[0], x.shape[1])
         ).copy()
 
-    def cut_intensity_bounds(self, x_min_lod, x_max_lod, step_lod):
-        """Bounds on the peak intensity along the image x axis, in closed form.
-
-        For these strips alone on a unit square pupil, the focal field on the
-        x axis is the real slit integral
-        ``F(u) = sum_k c_k [sin(2 pi u e) / (pi u)]`` taken between the strip
-        edges ``e``, in units where the unobscured on-axis field is one and
-        ``u`` is in wavelengths per side length. The integral is evaluated
-        exactly on a mesh of pitch ``step_lod``; between mesh points the field
-        differs from its linear interpolant by at most ``M step^2 / 8`` with
-        ``M = (8 pi^2 / 3) sum_k c_k (e_{k+1}^3 - e_k^3)`` bounding ``|F''|``.
-
-        Args:
-            x_min_lod: Lower end of the interval, in lambda/D, positive.
-            x_max_lod: Upper end of the interval, in lambda/D.
-            step_lod: Mesh pitch, in lambda/D.
-
-        Returns:
-            ``(lower, upper)`` host floats bracketing the maximum of ``F^2``
-            over the closed interval: the largest exact mesh value and the
-            interpolation bound.
-
-        Raises:
-            ValueError: A coefficient is negative.
-        """
-        coeffs = np.asarray(self.coeffs)
-        if np.any(coeffs < 0):
-            raise ValueError("the curvature bound needs non-negative coefficients")
-        edges = self._edges()
-        count = round((x_max_lod - x_min_lod) / step_lod)
-        u = np.linspace(x_min_lod, x_max_lod, count + 1)
-        primitive = np.sin(2 * np.pi * u[:, None] * edges) / (np.pi * u[:, None])
-        mesh_peak = np.max(np.abs(np.diff(primitive, axis=1) @ coeffs))
-        curvature = 8 * np.pi**2 * (np.diff(edges**3) @ coeffs) / 3
-        upper = mesh_peak + curvature * (u[1] - u[0]) ** 2 / 8
-        return float(mesh_peak**2), float(upper**2)
-
 
 class DiscOcculter(AbstractFocalDrawing):
     """An opaque hard-edged disc at the focal plane, with gray edge pixels.
@@ -630,6 +615,17 @@ class DiscOcculter(AbstractFocalDrawing):
         """
         return 2 * self.radius_lod
 
+    def _grid_size(self, mask_samples_per_lod):
+        """Round the mask half window to an integer number of pixels.
+
+        Args:
+            mask_samples_per_lod: Focal samples per lambda/D.
+
+        Returns:
+            Side length of the drawn mask raster.
+        """
+        return 2 * round((self.radius_lod + self.margin_lod) * mask_samples_per_lod)
+
     def stage_op(self, pupil_grid, frame, mask_samples_per_lod):
         """The occulter as a mask applied on a window around the disc.
 
@@ -644,7 +640,7 @@ class DiscOcculter(AbstractFocalDrawing):
         Raises:
             ValueError: The disc or its focal sampling is invalid.
         """
-        n_mask = 2 * round((self.radius_lod + self.margin_lod) * mask_samples_per_lod)
+        n_mask = self._grid_size(mask_samples_per_lod)
         window = PixelGrid.focal(n_mask, 1.0 / mask_samples_per_lod, frame)
         mas_per_lod = arcsec_to_mas(frame.lod_to_arcsec(frame.reference_wavelength_nm))
         start = (self.radius_lod * mas_per_lod, 0.0)

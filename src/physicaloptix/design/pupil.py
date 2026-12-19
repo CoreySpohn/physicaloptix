@@ -203,6 +203,11 @@ def final_pupil(prescription, plan, *, source_lod=(0.0, 0.0)) -> FinalPupil:
     axis_diam = grid_axis(pupil.grid)
     occupied = np.any(field, axis=0) | np.any(field, axis=1)
     radius_diam = float(np.max(abs(axis_diam[occupied]), initial=0.0))
+    mask_shapes = tuple(
+        (name, drawn.path.stage(name).transmission.shape)
+        for name, drawing in prescription.stages
+        if isinstance(drawing, DiscOcculter) and drawing.radius_lod > 0
+    )
     return FinalPupil(
-        field, axis_diam, pupil.grid.step, radius_diam, peak, energy_diam2
+        field, axis_diam, pupil.grid.step, radius_diam, peak, energy_diam2, mask_shapes
     )

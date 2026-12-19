@@ -28,7 +28,7 @@ from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.transforms import Fraunhofer
 
 # Include the rasterization rule in the identity of an unsampled design.
-DRAW_RULE = "draw-v2"
+DRAW_RULE = "draw-v3"
 
 CAMERA_STAGE = "camera"
 

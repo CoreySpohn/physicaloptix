@@ -22,7 +22,6 @@ from physicaloptix.core.stage import (
     stage_norm_bound,
 )
 from physicaloptix.design import (
-    LEGACY_RULE,
     AnnulusRegion,
     CentroidStop,
     DiscOcculter,
@@ -41,7 +40,7 @@ from physicaloptix.design import (
     square_outline,
     verify,
 )
-from physicaloptix.design.measure import image_axes
+from physicaloptix.design.solve import image_axes
 from physicaloptix.elements import Element
 from physicaloptix.elements.stop_renderer import outline_coverage, outline_moments
 
@@ -75,19 +74,15 @@ def _lyot_design(stop):
 
 @pytest.mark.float64_only(reason="design functions require float64")
 @vv.case("airy-fraunhofer", "code-verification", basis="exact-algebra")
-def test_open_circle_matches_airy_and_legacy_core_is_labeled():
-    """An open circle images to the Airy pattern; the legacy core reads low.
+def test_open_circle_matches_airy_and_encircled_energy():
+    """Fails if the image scale, normalization or core aperture is wrong.
 
-    Fails if the entrance-peak normalization or the image scale is wrong, or
-    if the whole-pixel core rule silently became true aperture photometry.
-    The gray-edge raster is the aperture averaged over one pixel, which
-    multiplies the image intensity by about 1 - (pi r / n)^2 / 3; the
-    tolerance is 3 times the largest such change inside 5 lambda/D (about
-    1e-4 of the peak at n = 128), the margin covering the sampling replicas,
-    and is far below a normalization error. The legacy core counts the 24
-    quarter-pitch pixels whose centers lie within 0.7 lambda/D (area 1.50
-    against pi 0.7^2 = 1.539, 2.5 percent less), so it must read below the
-    closed-form encircled energy, by about one percent, and not equal it.
+    The pixel-mean raster depresses intensity by about (pi r / n)^2 / 3.
+    Allow three times the largest such change within five lambda/D to
+    cover sampling replicas. The integrated core must contain the Airy
+    encircled energy at each separation after refinement. An attenuator
+    with continuum throughput 0.48 must fail a floor of 0.481 even though
+    dividing by squared coverage would have met it at 128 samples.
     """
     design = Prescription(circular_outline(3.0), (), WAVELENGTH_NM, DIAMETER_M)
     plan = SamplingPlan(128)
@@ -99,19 +94,30 @@ def test_open_circle_matches_airy_and_legacy_core_is_labeled():
     smear = 3 * np.max(airy * (np.pi * r[inner] / plan.n_pupil) ** 2 / 3)
     np.testing.assert_allclose(image[inner], airy, rtol=0, atol=smear)
 
-    problem = Problem((ThroughputFloor("core", 8.0, 0.5, 0.05),))
-    measured = evaluate(design, problem, plan)
-    assert measured.rule == LEGACY_RULE
+    problem = Problem(
+        tuple(ThroughputFloor(str(s), s, 0.5, 0.05) for s in (0.0, 2.0, 8.0, 12.0))
+    )
+    record = verify(design, problem, Ladder.standard(design, SamplingPlan(256)))
+    assert record.rule == "continuum-refinement-v2"
     encircled = 1 - j0(np.pi * 0.7) ** 2 - j1(np.pi * 0.7) ** 2
-    ratio = measured.values["core"] / encircled
-    assert 0.985 < ratio < 0.995
+    for result in record.verdicts:
+        assert result.status == "pass"
+        assert result.continuum.lower <= encircled <= result.continuum.upper
+
+    amplitude = 0.8411108518335346
+    stages = (("gray", StripApodizer([amplitude])),)
+    attenuated = Prescription(design.entrance, stages, WAVELENGTH_NM, DIAMETER_M)
+    problem = Problem((ThroughputFloor("core", 8.0, 0.481, 0.048),))
+    result = verify(attenuated, problem, record.ladder).verdicts[0]
+    assert result.status == "fail"
+    assert result.continuum.lower <= encircled * amplitude**2 <= result.continuum.upper
 
 
 @pytest.mark.medium(reason="seven sampling plans, each compiled once")
 @pytest.mark.float64_only(reason="design functions require float64")
 @vv.case("design-requirement-controls", "code-verification", basis="exact-algebra")
-def test_blocked_lyot_stop_meets_the_cap_and_fails_the_floor():
-    """A fully blocked Lyot stop is dark, and the throughput floor says fail.
+def test_blocked_lyot_train_meets_the_cap_and_fails_the_floor():
+    """A fully blocked Lyot train is dark, and the throughput floor says fail.
 
     Fails if a leakage cap alone can make a design acceptable: an opaque
     downstream optic meets any cap exactly, so only the floor can reject it.
@@ -122,11 +128,19 @@ def test_blocked_lyot_stop_meets_the_cap_and_fails_the_floor():
             ThroughputFloor("core", 8.0, 0.2, 0.02),
         )
     )
-    ladder = Ladder.doubling(SamplingPlan(64, mask_samples_per_lod=4.0))
-    record = verify(_lyot_design(StripApodizer(np.zeros(1))), problem, ladder)
+    stages = (
+        ("opaque", StripApodizer([0.0])),
+        ("occulter", DiscOcculter(5.0)),
+        ("lyot", circular_outline(2.76)),
+    )
+    design = Prescription(circular_outline(3.0), stages, WAVELENGTH_NM, DIAMETER_M)
+    ladder = Ladder.standard(design, SamplingPlan(256, mask_samples_per_lod=16.0))
+    record = verify(design, problem, ladder)
     assert record.statuses() == {"hole_mean": "pass", "core": "fail"}
-    assert {v.evidence for v in record.verdicts} == {"replayed"}
-    assert record.verdicts[1].value == 0.0
+    for result in record.verdicts:
+        assert result.evidence == "refinement"
+        assert result.continuum.lower == result.continuum.upper == 0.0
+        assert result.uncertainty == 0.0
 
 
 @pytest.mark.float64_only(reason="design functions require float64")
@@ -152,8 +166,14 @@ def test_even_charge_vortex_reaches_its_null(charge):
     problem = Problem(
         (LeakageCap("null", "mean", AnnulusRegion(3.0, 10.0), 1e-10, 1e-11),)
     )
-    measured = evaluate(design, problem, SamplingPlan(128))
-    assert 0 <= measured.values["null"] < 1e-10
+    plan = SamplingPlan(128)
+    drawn = design.draw(plan)
+    image, _ = normalized_image(drawn, design.frame())
+    region = problem.requirements[0].region
+    assert 0 <= image[region.contains(*image_axes(drawn.image_grid))].mean() < 1e-10
+    measured = evaluate(design, problem, plan)
+    assert measured.statistics == (("null", None),)
+    assert measured.failures[0][1] == "unsupported_vortex"
 
 
 @pytest.mark.float64_only(reason="design functions require float64")
@@ -502,6 +522,7 @@ def test_free_drawings_refuse_coefficients_off_the_working_precision():
 
 
 @pytest.mark.float32_only(reason="checks the float64 refusal")
+@vv.case("design-requirement-controls", "code-verification", basis="exact-algebra")
 def test_design_functions_refuse_float32():
     """Design functions raise instead of running in float32.
 
@@ -512,3 +533,5 @@ def test_design_functions_refuse_float32():
     problem = Problem((ThroughputFloor("core", 8.0, 0.5, 0.05),))
     with pytest.raises(PrecisionError):
         evaluate(design, problem, SamplingPlan(32))
+    with pytest.raises(PrecisionError):
+        verify(design, problem, Ladder.standard(design, SamplingPlan(128)))

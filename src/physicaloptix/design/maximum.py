@@ -268,6 +268,10 @@ def region_maximum(interpolants, region, *, allowance, policy) -> ImageStatistic
         probe_points=(),
         second_interval=second.interval,
         second_witness=second.witness_lod,
+        width_target_missed=(
+            max(peak.interval.width, second.interval.width)
+            > allowance / policy.width_divisor
+        ),
     )
     interval = peak.interval
     return ImageStatistic(
