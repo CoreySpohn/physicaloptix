@@ -149,7 +149,9 @@ def test_even_charge_vortex_reaches_its_null(charge):
         WAVELENGTH_NM,
         DIAMETER_M,
     )
-    problem = Problem((LeakageCap("null", "mean", AnnulusRegion(3.0, 10.0), 1e-10, 0),))
+    problem = Problem(
+        (LeakageCap("null", "mean", AnnulusRegion(3.0, 10.0), 1e-10, 1e-11),)
+    )
     measured = evaluate(design, problem, SamplingPlan(128))
     assert 0 <= measured.values["null"] < 1e-10
 
