@@ -27,6 +27,7 @@ from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.chromatic import ChromaticTable
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.core.stage import LinearStage, apply, stage_norm_bound
+from physicaloptix.design.drawings import CentroidStop
 from physicaloptix.elements import (
     CoordinateInversion,
     DispersiveScreen,
@@ -338,6 +339,9 @@ def _norm_cases(grid):
         ),
         CoordinateInversion: lambda: (CoordinateInversion(grid, axis="x"),),
         SampledOptic: lambda: (SampledOptic(0.2 * (1 + xx + yy), grid, plane),),
+        CentroidStop: lambda: (
+            CentroidStop((1 + xx + yy) / 7, (xx - 1.5) / 4, (1.5 - yy) / 4),
+        ),
         GeometricStop: lambda: (
             GeometricStop.from_sampled(np.asarray(xx >= 2, dtype=float), grid, plane),
         ),

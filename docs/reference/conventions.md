@@ -10,7 +10,7 @@ kernelspec:
 This page is the reference for the choices every grid, field, and propagator in
 physicaloptix shares. The tutorials introduce each one on a worked case first; this page states
 them in full so that a result can be checked against them. Terms are defined in the
-[glossary](glossary). The sections are, in order: coordinates and units, the half-pixel grid, signs and phases,
+[glossary](glossary). The sections are, in order: coordinates and units, the half-pixel grid, what a raster value holds, signs and phases,
 orientation and parity, transform normalization and sampling gates, wavelength binding, plane tags, validation at
 construction, intensity and contrast, wavefront error, the speckle process, precision, the image boundaries of
 coronagraph products, and the PROPER-style operations.
@@ -103,6 +103,25 @@ for ax, grid, unit in ((axes[0], pupil8, "pupil diameters"), (axes[1], focal8, r
 axes[0].set_ylabel("y")
 plt.show()
 ```
+
+## What a raster value holds
+
+An amplitude raster built from geometry holds **pixel means**: the fraction of each
+pixel's area that the aperture or stop leaves open (`outline_coverage` computes it
+exactly from the outline; `rasterize_pupil` estimates it by counting a lattice of
+points in each pixel).
+Phases, mode bases and source tilts hold the value of the function at the **pixel
+center**. A `SampledOptic` holds the array it was given, and a delivered design is
+that array: no drawing rule applies on top of it.
+
+A raster of pixel means propagates to the true far field times
+$\operatorname{sinc}(u/n)\,\operatorname{sinc}(v/n)$, for `n` pixels across the
+pupil diameter and $(u, v)$ in $\lambda/D$, plus aliases every $n$ $\lambda/D$.
+One such factor is harmless. A cancellation between optics drawn in different ways
+is not, and a hard stop that multiplies an already structured field carries a
+first-order error on the pixels its edge crosses.
+[What a raster value means](../explanation/raster_values) derives and measures
+both statements.
 
 ## Signs and phases
 

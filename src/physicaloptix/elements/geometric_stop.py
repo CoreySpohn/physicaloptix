@@ -526,22 +526,24 @@ class GeometricStopRenderer(AbstractStopRenderer):
         grid,
         *,
         pupil_diameter_m=None,
-        oversample=8,
         band_px=DEFAULT_BAND_PX,
     ):
-        """Rasterize ``outline`` on ``grid`` by area coverage.
+        """Build a signed-distance stop from exact pixel area fractions.
 
         Args:
-            outline: A pupil ``Outline`` in metres.
-            grid: The pupil grid.
-            pupil_diameter_m: Pupil diameter in metres for a pupil-diameter grid.
-            oversample: Coverage sub-samples per axis.
+            outline: A pupil ``Outline`` in meters.
+            grid: A square-pixel pupil grid containing the entire boundary.
+            pupil_diameter_m: Pupil diameter in meters for a pupil-diameter grid.
             band_px: Clamp of the stored distance in samples.
 
         Returns:
             A ``GeometricStopRenderer``.
+
+        Raises:
+            ValueError: The outline cannot be rasterized on the grid, the coverage
+                has no 0.5 crossing, or the distance band is too narrow.
         """
-        coverage = outline_coverage(outline, grid, pupil_diameter_m, oversample)
+        coverage = outline_coverage(outline, grid, pupil_diameter_m)
         stop = GeometricStop.from_sampled(
             coverage, grid, PlaneKind.PUPIL, band_px=band_px
         )

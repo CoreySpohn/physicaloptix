@@ -47,16 +47,24 @@ autoapi_options = [
 autodoc_typehints = "description"
 
 
-def _skip_linearize_reexport(app, what, name, obj, skip, options):
+# Functions re-exported beside the module of the same name that defines them.
+_MODULE_NAMED_REEXPORTS = {
+    "physicaloptix.linearize",
+    "physicaloptix.design.solve",
+    "physicaloptix.design.verify",
+}
+
+
+def _skip_module_named_reexport(app, what, name, obj, skip, options):
     """Document the function in its module to avoid the module-name collision."""
-    if what == "function" and name == "physicaloptix.linearize":
+    if what == "function" and name in _MODULE_NAMED_REEXPORTS:
         return True
     return None
 
 
 def setup(app):
-    """Keep other re-exports while excluding only the conflicting function alias."""
-    app.connect("autoapi-skip-member", _skip_linearize_reexport)
+    """Keep other re-exports while excluding only the conflicting function aliases."""
+    app.connect("autoapi-skip-member", _skip_module_named_reexport)
 
 
 # Render Google-style ``Attributes:`` sections as inline ``:ivar:`` fields, so
