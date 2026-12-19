@@ -14,6 +14,10 @@ from scipy.optimize import linprog
 # bound, so it is a fraction of the field bound.
 FEASIBILITY_TOLERANCE = 1e-10  # tol: algorithm, fraction of the scaled row bound
 
+# HiGHS meets its tolerance on an internally scaled model, so a point it
+# returns as optimal can exceed the unit rows by more than that tolerance.
+ROW_TOLERANCE = 1e-8  # tol: algorithm, accepted excess over a unit row
+
 # HiGHS treats a matrix entry of this magnitude as a model error.
 _MAX_ENTRY = 1e15
 

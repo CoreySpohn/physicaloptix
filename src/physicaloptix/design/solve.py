@@ -295,9 +295,7 @@ def solve(prescription, problem, policy, *, polygon_m=4, chunk_size=64):
     }
     seconds = {"jacobian": time.perf_counter() - started, "solver": 0.0}
     witnesses = {name: () for name in nodes}
-    tolerance = max(
-        host_lp.FEASIBILITY_TOLERANCE, 8 * len(weights) * np.finfo(np.float64).eps
-    )
+    tolerance = max(host_lp.ROW_TOLERANCE, 8 * len(weights) * np.finfo(np.float64).eps)
     previous_excess = math.inf
     round_status = "stalled"
     outcome = "fit_not_reproduced"

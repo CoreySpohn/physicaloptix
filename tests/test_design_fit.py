@@ -302,6 +302,10 @@ def test_stored_primal_after_clipping():
     The raw negative entry cancels 5e-5 of excess. The stored point
     meets the circular bound but violates the inscribed square. Allow
     sixteen roundings at unit row scale for normalization and subtraction.
+
+    Also fails if a point within the solver's own scaling error of a unit
+    row is refused: an excess of 5e-10 is above the tolerance handed to
+    the solver and below the accepted row excess.
     """
     design = _square(strips=2, fixed=StripApodizer([2e-6, 1.0]))
     cap = dataclasses.replace(DC, limit=2e-12, allowance=2e-13)
@@ -321,6 +325,14 @@ def test_stored_primal_after_clipping():
     assert record.scaled_row_excess > record.feasibility_tolerance
     assert record.outcome == "fit_not_reproduced"
     assert record.round_status == "stalled"
+    noisy = host_lp.HostLP(
+        "optimal", "injected", np.array([0.5 * (1 + 5e-10), 0.0]), -0.25
+    )
+    with patch.object(host_lp, "solve_box_lp", return_value=noisy):
+        _, accepted = solve(design, Problem((cap,), "free"), POLICY, polygon_m=2)
+    assert host_lp.FEASIBILITY_TOLERANCE < accepted.scaled_row_excess
+    assert accepted.scaled_row_excess < accepted.feasibility_tolerance
+    assert accepted.outcome == "met_on_fit_model"
 
 
 @pytest.mark.float64_only(reason="double precision pupil modes and objective")
