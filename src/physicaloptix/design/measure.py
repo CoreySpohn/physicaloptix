@@ -12,6 +12,7 @@ from physicaloptix.design.integrate import core_throughput, region_mean
 from physicaloptix.design.maximum import region_maximum
 from physicaloptix.design.problem import AnnulusRegion, LeakageCap, ThroughputFloor
 from physicaloptix.design.pupil import (
+    _image_samples,
     entrance_peak,
     final_pupil,
     region_reach_gate,
@@ -21,24 +22,32 @@ from physicaloptix.design.pupil import (
     unsupported_path_gate,
 )
 from physicaloptix.design.record import Measurement
-from physicaloptix.design.solve import _propagate
 
 _DEFAULT_POLICY = CameraPolicy()
 FAR_RANGE_LOD = (14.0, 16.0)
 
 
-def normalized_image(drawn, frame):
+def normalized_image(drawn, frame, image_grid):
     """Display a picture on a pixel grid. This is not a measurement.
 
     Args:
         drawn: The drawn prescription.
         frame: Frame defining lambda/D.
+        image_grid: Centered square of display positions in that frame.
 
     Returns:
         ``(image, peak)``: host array of shape (n, n) and the peak used.
+
+    Raises:
+        ValueError: Invalid grid or entrance normalization.
+        hwoutils.PrecisionError: Double precision is required.
     """
+    require_float64("normalized image", drawn.entrance.data)
     peak = entrance_peak(drawn, frame)
-    field = np.asarray(_propagate(drawn.path, drawn.entrance))
+    if not 0 < peak < math.inf:
+        raise ValueError("entrance peak must be finite and positive")
+    pupil, _ = drawn.path.propagate(drawn.entrance)
+    field = np.asarray(_image_samples(pupil.data, pupil.grid, image_grid, frame))
     return np.abs(field) ** 2 / peak, peak
 
 

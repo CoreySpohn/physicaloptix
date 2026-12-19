@@ -2,7 +2,7 @@
 
 A prescription holds no sampled array. ``draw`` binds it to a sampling plan
 and returns the entrance field and the optical path for that plan, so the
-same saved coefficients are replayed at any pupil, mask and image sampling.
+same saved coefficients are replayed at any pupil and mask sampling.
 """
 
 import dataclasses
@@ -25,12 +25,9 @@ from physicaloptix.design.drawings import (
 from physicaloptix.elements import SampledOptic
 from physicaloptix.elements.stop_renderer import outline_moments
 from physicaloptix.path import OpticalPath, Stage
-from physicaloptix.transforms import Fraunhofer
 
 # Include the rasterization rule in the identity of an unsampled design.
 DRAW_RULE = "draw-v3"
-
-CAMERA_STAGE = "camera"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -40,8 +37,6 @@ class SamplingPlan:
     Attributes:
         n_pupil: Pupil samples across one diameter.
         mask_samples_per_lod: Focal-mask samples per lambda/D.
-        n_image: Image samples per side; an odd count puts a row on each axis.
-        image_step_lod: Image pixel pitch in lambda/D.
         pupil_offset_px: ``(x, y)`` added to the drawing coordinates in pixels.
             A positive offset moves the drawing toward smaller pixel indices.
             The propagation grid remains centered.
@@ -53,8 +48,6 @@ class SamplingPlan:
 
     n_pupil: int
     mask_samples_per_lod: float = 8.0
-    n_image: int = 160
-    image_step_lod: float = 0.25
     pupil_offset_px: tuple[float, float] = (0.0, 0.0)
     pupil_guard_px: int = 0
 
@@ -80,13 +73,11 @@ class Drawn(eqx.Module):
 
     Attributes:
         entrance: On-axis entrance field carrying the aperture transmission.
-        path: Optical path to the final pupil or through the camera.
-        image_grid: Image grid of the camera stage, or None at the final pupil.
+        path: Optical path to the final pupil.
     """
 
     entrance: Field
     path: OpticalPath
-    image_grid: PixelGrid | None
 
 
 def _pupil_moments(outline, grid, diameter_m, name):
@@ -144,8 +135,8 @@ class Prescription(eqx.Module):
         if not isinstance(self.entrance, Outline) or self.entrance.unit != "m":
             raise ValueError("the entrance must be an Outline in meters")
         names = [name for name, _ in self.stages]
-        if len(set(names)) != len(names) or CAMERA_STAGE in names:
-            raise ValueError(f"stage names must be unique and not 'camera': {names}")
+        if len(set(names)) != len(names):
+            raise ValueError(f"stage names must be unique: {names}")
         after_focal = False
         for name, drawing in self.stages:
             if isinstance(drawing, AbstractFocalDrawing):
@@ -234,17 +225,16 @@ class Prescription(eqx.Module):
             if not isinstance(self.stages[-1][1], Outline):
                 raise ValueError("a path with a focal drawing must end in a hard stop")
 
-    def draw(self, plan, *, omit=(), camera=True) -> Drawn:
+    def draw(self, plan, *, omit=()) -> Drawn:
         """Bind the prescription to a sampling plan.
 
         Args:
             plan: The sampling plan.
             omit: Names of stages to leave out of the path (the free stage of
                 a solve, whose modes are injected at the entrance instead).
-            camera: Append the image transform. If false, stop at the final pupil.
 
         Returns:
-            The drawn entrance field, path and optional image grid.
+            The entrance field and optical path ending at the final pupil.
 
         Raises:
             ValueError: The plan clips a pupil outline or has invalid sampling.
@@ -278,12 +268,7 @@ class Prescription(eqx.Module):
             else:
                 op = drawing.stage_op(grid, frame, plan.mask_samples_per_lod)
             stages.append(Stage(name, op))
-        image_grid = None
-        if camera:
-            image_grid = PixelGrid.focal(plan.n_image, plan.image_step_lod, frame)
-            transform = Fraunhofer(grid, image_grid, on_undersampled="raise")
-            stages.append(Stage(CAMERA_STAGE, transform))
-        return Drawn(entrance, OpticalPath(tuple(stages)), image_grid)
+        return Drawn(entrance, OpticalPath(tuple(stages)))
 
     def with_coeffs(self, name, coeffs):
         """A copy with the coefficients of one free stage replaced.

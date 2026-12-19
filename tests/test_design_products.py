@@ -4,6 +4,8 @@ import ineedvalidation as vv
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.testing import ulps
+from optixstuff.grids import PixelGrid
 
 from physicaloptix.design import (
     DiscOcculter,
@@ -32,7 +34,8 @@ def test_field_derivatives_match_signed_finite_differences():
     propagated from the entrance. A central difference of the phasor has
     relative truncation error (2 pi h / wavelength)^2 / 6 = 2.6e-5 at
     h = 1 nm; the tolerance is ten times that of the largest derivative. The
-    amplitude map is linear, so its difference is exact to roundoff.
+    amplitude map is linear. Allow 32 roundings per pupil row at unit
+    incident amplitude for propagation, differencing and summation.
     """
     design = Prescription(
         circular_outline(3.0),
@@ -40,7 +43,8 @@ def test_field_derivatives_match_signed_finite_differences():
         WAVELENGTH_NM,
         6.0,
     )
-    plan = SamplingPlan(64, n_image=48, image_step_lod=0.5)
+    plan = SamplingPlan(64)
+    image_grid = PixelGrid.focal(48, 0.5, design.frame())
     x, y, _ = plan.pupil_axes()
     modes = jnp.asarray(np.stack([x + 0 * y, x * y + 0.3 * y, x**2 - y]))
     zeros = jnp.zeros(3)
@@ -57,20 +61,42 @@ def test_field_derivatives_match_signed_finite_differences():
                 ModeBasis(B=modes, coeffs=zeros, kind="amplitude"),
             ),
         ),
+        image_grid=image_grid,
     )
     assert products.derivative_units["lyot_opd"] == "per nm of optical path difference"
 
     drawn = design.draw(plan)
     grid = drawn.entrance.grid
+    axis_diam = (np.arange(64) - 31.5) / 64
+    sky_lod = (np.arange(48) - 23.5) / 2
+    kernel = np.exp(-2j * np.pi * np.outer(sky_lod, axis_diam)) / 64
 
     def image(before, factor):
+        """Propagate an inserted screen and form an independent finite sum.
+
+        Args:
+            before: Stage following the screen.
+            factor: Amplitude or phase multiplier.
+
+        Returns:
+            Complex sky samples from two matrix products.
+        """
         index = [s.name for s in drawn.path.stages].index(before)
         extra = Stage("extra", SampledOptic(factor, grid, drawn.entrance.plane))
         stages = drawn.path.stages
         path = OpticalPath((*stages[:index], extra, *stages[index:]))
-        return np.asarray(path.propagate(drawn.entrance)[0].data)
+        return kernel @ np.asarray(path.propagate(drawn.entrance)[0].data) @ kernel.T
 
     def phasor(mode, sign):
+        """Perturb the optical path with the positive phase convention.
+
+        Args:
+            mode: Sampled shape of the perturbation.
+            sign: Direction of the finite difference.
+
+        Returns:
+            Unit amplitude screen.
+        """
         return jnp.exp(sign * 2j * jnp.pi * STEP_NM * mode / WAVELENGTH_NM)
 
     truncation = 10 * (2 * np.pi * STEP_NM / WAVELENGTH_NM) ** 2 / 6
@@ -93,11 +119,11 @@ def test_field_derivatives_match_signed_finite_differences():
         "occulter", 1 - 0.5 * modes[1] + 0j
     )
     np.testing.assert_allclose(
-        amplitude[1], difference, rtol=0, atol=1e-12 * np.abs(amplitude).max()
+        amplitude[1], difference, rtol=0, atol=ulps(32 * plan.n_pupil, 1.0)
     )
     np.testing.assert_allclose(
         np.asarray(products.nominal),
         image("occulter", jnp.ones_like(modes[0]) + 0j),
         rtol=0,
-        atol=1e-13 * np.abs(np.asarray(products.nominal)).max(),
+        atol=ulps(32 * plan.n_pupil, 1.0),
     )

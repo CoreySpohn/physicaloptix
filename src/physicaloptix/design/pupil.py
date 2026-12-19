@@ -11,8 +11,31 @@ from physicaloptix.design.camera import FinalPupil
 from physicaloptix.design.drawings import AbstractFocalDrawing, DiscOcculter, VortexMask
 from physicaloptix.design.problem import AnnulusRegion, RectangleRegion
 from physicaloptix.sources import point_source
+from physicaloptix.transforms import cmft_fwd
 
 _Failure = tuple[str, dict[str, float]]
+
+
+def _image_samples(field, pupil_grid, image_grid, frame):
+    """Evaluate the pupil sum on an explicit square of sky positions.
+
+    Args:
+        field: Pupil amplitudes, optionally with a leading mode index.
+        pupil_grid: Centered pupil grid in diameters.
+        image_grid: Centered square in lambda/D.
+        frame: Required wavelength and aperture convention.
+
+    Returns:
+        Complex field values with the same leading dimensions.
+
+    Raises:
+        ValueError: Incompatible grids or frame.
+        hwoutils.PrecisionError: Pupil samples are below double precision.
+    """
+    require_float64("image samples", field)
+    if image_grid.unit != "lod" or image_grid.frame != frame:
+        raise ValueError("image grid must use the prescription's lambda/D frame")
+    return cmft_fwd(field, grid_axis(pupil_grid), grid_axis(image_grid))
 
 
 def entrance_peak(drawn, frame):
@@ -188,7 +211,7 @@ def final_pupil(prescription, plan, *, source_lod=(0.0, 0.0)) -> FinalPupil:
     failure = unsupported_path_gate(prescription) or terminal_support_gate(prescription)
     if failure:
         raise ValueError(*failure)
-    drawn = prescription.draw(plan, camera=False)
+    drawn = prescription.draw(plan)
     require_float64("final pupil", drawn.entrance.data)
     peak = entrance_peak(drawn, prescription.frame())
     coverage = np.asarray(drawn.entrance.data).real

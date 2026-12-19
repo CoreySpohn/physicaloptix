@@ -36,11 +36,11 @@ from physicaloptix.design import (
     VortexMask,
     circular_outline,
     evaluate,
+    field_products,
     normalized_image,
     square_outline,
     verify,
 )
-from physicaloptix.design.solve import image_axes
 from physicaloptix.elements import Element
 from physicaloptix.elements.stop_renderer import outline_coverage, outline_moments
 
@@ -86,9 +86,10 @@ def test_open_circle_matches_airy_and_encircled_energy():
     """
     design = Prescription(circular_outline(3.0), (), WAVELENGTH_NM, DIAMETER_M)
     plan = SamplingPlan(128)
-    image, _ = normalized_image(design.draw(plan), design.frame())
-    x, y = image_axes(design.draw(plan).image_grid)
-    r = np.hypot(x, y)
+    grid = PixelGrid.focal(160, 0.25, design.frame())
+    image, _ = normalized_image(design.draw(plan), design.frame(), grid)
+    axis_lod = (np.arange(160) - 79.5) / 4
+    r = np.hypot(axis_lod, axis_lod[:, None])
     inner = r <= 5.0
     airy = (2 * j1(np.pi * r[inner]) / (np.pi * r[inner])) ** 2
     smear = 3 * np.max(airy * (np.pi * r[inner] / plan.n_pupil) ** 2 / 3)
@@ -168,9 +169,11 @@ def test_even_charge_vortex_reaches_its_null(charge):
     )
     plan = SamplingPlan(128)
     drawn = design.draw(plan)
-    image, _ = normalized_image(drawn, design.frame())
+    grid = PixelGrid.focal(160, 0.25, design.frame())
+    image, _ = normalized_image(drawn, design.frame(), grid)
     region = problem.requirements[0].region
-    assert 0 <= image[region.contains(*image_axes(drawn.image_grid))].mean() < 1e-10
+    sky = grid.coordinates()
+    assert 0 <= image[region.contains(sky.x, sky.y)].mean() < 1e-10
     measured = evaluate(design, problem, plan)
     assert measured.statistics == (("null", None),)
     assert measured.failures[0][1] == "unsupported_vortex"
@@ -531,6 +534,11 @@ def test_design_functions_refuse_float32():
     """
     design = Prescription(circular_outline(3.0), (), WAVELENGTH_NM, DIAMETER_M)
     problem = Problem((ThroughputFloor("core", 8.0, 0.5, 0.05),))
+    grid = PixelGrid.focal(9, 0.5, design.frame())
+    with pytest.raises(PrecisionError):
+        field_products(design, SamplingPlan(32), (), image_grid=grid)
+    with pytest.raises(PrecisionError):
+        normalized_image(design.draw(SamplingPlan(32)), design.frame(), grid)
     with pytest.raises(PrecisionError):
         evaluate(design, problem, SamplingPlan(32))
     with pytest.raises(PrecisionError):

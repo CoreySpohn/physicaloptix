@@ -1,266 +1,404 @@
-"""One fixed-stop linear program for the coefficients of a free pupil stage.
+"""Fit one pupil drawing by linear constraints on complex field samples.
 
-The on-axis image field is linear in the coefficients of a pupil-plane
-apodizer, so its exact Jacobian comes from ``linearize`` with an amplitude
-basis on the path without the apodizer. The program maximizes a linear
-stand-in for throughput under per-pixel bounds on that field. Its solution
-is the best point of this discrete problem only: the stand-in objective at
-the solve sampling, with the listed constraint pixels. Whether the design
-meets its requirements is a separate question that ``verify`` answers.
+Each solve uses one pupil and mask sampling. A peak enclosure on the same
+model supplies additional constraint positions. Only independent refinement
+of the frozen prescription can judge the requirements.
 """
 
+import dataclasses
+import math
 import time
 
-import equinox as eqx
-import jax.numpy as jnp
 import numpy as np
 from hwoutils.precision import require_float64
 
-from physicaloptix.design.drawings import AbstractFreeDrawing, CentroidStop
-from physicaloptix.design.problem import LeakageCap, ThroughputFloor
-from physicaloptix.design.pupil import entrance_peak
+from physicaloptix.design import _host_lp
+from physicaloptix.design._fit import (
+    _fit_nodes,
+    _mode_pupils,
+    _point_sum,
+    _polygon_rows,
+)
+from physicaloptix.design.camera import CameraPolicy
+from physicaloptix.design.drawings import AbstractFreeDrawing
+from physicaloptix.design.measure import _check_plan, _gate, _measure, _reach, evaluate
+from physicaloptix.design.prescription import SamplingPlan
+from physicaloptix.design.problem import (
+    LeakageCap,
+    Problem,
+    ThroughputFloor,
+    _check_allowance,
+)
+from physicaloptix.design.pupil import final_pupil
 from physicaloptix.design.record import SolveRecord
-from physicaloptix.elements import ModeBasis, SampledOptic
-from physicaloptix.linearize import linearize
-
-# The real-pair bound is allowed only when the imaginary part of the field
-# Jacobian is below this fraction of its real part.
-REAL_PAIR_IMAGINARY_FRACTION = 1e-9  # tol: algorithm, ratio of Jacobian norms
-
-# Relative excess over a limit, at the fitted pixels of a fresh propagation,
-# above which the fit is reported as not reproduced.
-FORWARD_EXCESS_FRACTION = 1e-6  # tol: algorithm, 1 ppm of the intensity limit
 
 OBJECTIVE = (
     "summed stopped amplitude sum(entrance * apodizer * pupil stops), as a "
     "fraction of its value at unit coefficients"
 )
+_CAMERA = CameraPolicy()
 
 
-@eqx.filter_jit
-def _propagate(path, field):
-    """Apply the camera path at the fitting sampling.
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class FitPolicy:
+    """Specify one discrete design program and its peak search.
 
-    Args:
-        path: Optical path including its camera.
-        field: Incident pupil field.
-
-    Returns:
-        Complex image samples.
+    Attributes:
+        plan: Sampling of the pupil and focal masks.
+        field_margin: Fraction of the root intensity limit allowed per node.
+        margin_basis: Description of the field error estimate or chosen reserve.
+        node_pitch_lod: Lattice pitch and maximum boundary gap in lambda/D.
+        witness_tolerance: Fractional intensity slack for accepting a peak.
+        max_rounds: Maximum number of linear programs including the first.
     """
-    return path.propagate(field)[0].data
+
+    plan: SamplingPlan
+    field_margin: float
+    margin_basis: str
+    node_pitch_lod: float = 0.25
+    witness_tolerance: float = 0.02
+    max_rounds: int = 6
+
+    def __post_init__(self):
+        """Validate the sampling and bounds before constructing any rows.
+
+        Raises:
+            ValueError: Invalid sampling, margin, basis or search budget.
+        """
+        _check_plan(self.plan)
+        if self.plan.n_raster < 2:
+            raise ValueError("the Fourier sum needs at least two pupil samples")
+        if not 0 < self.field_margin <= 1:
+            raise ValueError("field_margin must lie in (0, 1]")
+        if not isinstance(self.margin_basis, str) or not self.margin_basis.strip():
+            raise ValueError("describe the margin_basis")
+        if not 0 < self.node_pitch_lod < math.inf:
+            raise ValueError("node_pitch_lod must be finite and positive")
+        if not 0 <= self.witness_tolerance < math.inf:
+            raise ValueError("witness_tolerance must be finite and nonnegative")
+        if type(self.max_rounds) is not int or self.max_rounds < 1:
+            raise ValueError("max_rounds must be a positive integer")
 
 
-def image_axes(image_grid):
-    """Host pixel-center coordinates of a square image grid, in lambda/D.
+def field_margin(limit, allowance, field_error, witness_tolerance=0.02) -> float:
+    """Reserve both a field error and the slack of a peak search.
+
+    At the accepted peak, adding the estimated field error in phase must
+    leave at least the allowance below the intensity limit. Use an estimate
+    for this aperture, region, normalization and fit plan, for example from
+    a refinement study of a frozen prescription.
 
     Args:
-        image_grid: The image grid.
+        limit: Positive normalized intensity limit.
+        allowance: Intensity reserved for verification.
+        field_error: Absolute error estimate in normalized complex amplitude.
+        witness_tolerance: Fractional intensity slack allowed above the node cap.
 
     Returns:
-        ``(x, y)`` of shapes (1, n) and (n, 1).
-    """
-    axis = np.asarray(image_grid.coordinates().x[0])
-    return axis[None, :], axis[:, None]
-
-
-def normalized_field(drawn, frame):
-    """On-axis complex image field over the root of the entrance-aperture peak.
-
-    Args:
-        drawn: The drawn prescription.
-        frame: Frame defining lambda/D.
-
-    Returns:
-        Complex host array of shape (n, n); its squared modulus is the
-        normalized intensity.
-    """
-    peak = entrance_peak(drawn, frame)
-    return np.asarray(_propagate(drawn.path, drawn.entrance)) / np.sqrt(peak)
-
-
-def _field_jacobian(prescription, free_stage, plan, chunk_size):
-    """Image-field Jacobian of the free coefficients, over sqrt(entrance peak).
-
-    Args:
-        prescription: Design with a free pupil stage.
-        free_stage: Name of that stage.
-        plan: Sampling of the pupil, focal mask and image.
-        chunk_size: Modes per propagation batch.
-
-    Returns:
-        Normalized Jacobian, pupil mode stack and path drawn without the free stage.
+        Multiplier of the square root of the limit for the node field bound.
 
     Raises:
-        hwoutils.PrecisionError: The entrance field is not float64.
+        ValueError: Invalid budget or no positive field radius remains.
     """
-    x, y, pitch = plan.pupil_axes()
-    free = prescription.stage(free_stage)
-    modes = free.modes(x, y, pitch)
-    core = prescription.draw(plan, omit=(free_stage,))
-    require_float64("design solve", core.entrance.data)
-    basis = ModeBasis(
-        B=jnp.asarray(modes), coeffs=jnp.zeros(modes.shape[0]), kind="amplitude"
-    )
-    lin = linearize(
-        core.path,
-        core.entrance,
-        basis,
-        wavelength_nm=prescription.wavelength_nm,
-        chunk_size=chunk_size,
-    )
-    peak = entrance_peak(core, prescription.frame())
-    return np.asarray(lin.G).reshape(modes.shape[0], -1) / np.sqrt(peak), modes, core
+    _check_allowance(limit, allowance)
+    if not 0 <= field_error < math.inf or not 0 <= witness_tolerance < math.inf:
+        raise ValueError("expect finite nonnegative field error and tolerance")
+    remaining = math.sqrt(1 - allowance / limit) - field_error / math.sqrt(limit)
+    margin = remaining / math.sqrt(1 + witness_tolerance)
+    if margin <= 0:
+        raise ValueError("field budget leaves no positive margin")
+    return float(margin)
 
 
-def solve(
-    problem,
-    prescription,
-    plan,
-    *,
-    bound_form="auto",
-    margin=1.0,
-    chunk_size=64,
-):
-    """Solve the free stage's coefficients on one sampling plan.
+def _requirements(problem, plan):
+    """Separate fitted maxima from independently measured floors.
 
     Args:
-        problem: Requirements and the name of the free stage. Every leakage
-            cap becomes per-pixel field bounds; at least one throughput floor
-            is required, because an opaque mask meets any cap.
-        prescription: The design; its free stage must be the first stage and
-            a pupil drawing linear in its coefficients.
-        plan: Sampling plan the problem is discretized on.
-        bound_form: ``"real_pair"`` (``|Re E| <= margin sqrt(C)``),
-            ``"inscribed_square"`` (``|Re E|`` and ``|Im E|`` each
-            ``<= margin sqrt(C / 2)``) or ``"auto"``, which uses the real
-            pair only when the Jacobian's imaginary part is negligible.
-        margin: Factor in (0, 1] applied to the field bound.
-        chunk_size: Modes per propagation batch of the Jacobian.
+        problem: Original named requirements.
+        plan: Sampling used for the fit.
 
     Returns:
-        ``(prescription, record)``: the design with solved coefficients (the
-        input design when the solver did not return a solution) and the
-        solve record.
+        Maximum constraints, floors and a description of each reduction.
 
     Raises:
-        hwoutils.PrecisionError: Not running in float64.
-        ValueError: The problem or prescription cannot be posed as this program.
+        ValueError: Unknown requirement, missing cap or unreachable region.
     """
-    # The solver module is imported on use so that the design types stay
-    # importable without touching the host solver.
-    from physicaloptix.design import _host_lp
+    caps, floors, reduction = [], [], {}
+    for requirement in problem.requirements:
+        if isinstance(requirement, LeakageCap):
+            if _reach(requirement, plan.n_pupil):
+                raise ValueError(f"fit plan does not cover region {requirement.name!r}")
+            caps.append(dataclasses.replace(requirement, statistic="max"))
+            reduction[requirement.name] = (
+                "maximum constraint (stricter surrogate for mean)"
+                if requirement.statistic == "mean"
+                else "maximum constraint"
+            )
+        elif isinstance(requirement, ThroughputFloor):
+            floors.append(requirement)
+            reduction[requirement.name] = "verification-only throughput floor"
+        else:
+            raise ValueError(f"unsupported requirement {requirement.name!r}")
+    if not caps:
+        raise ValueError("a solve needs a leakage cap")
+    return caps, floors, reduction
 
+
+def _new_witness(nodes_lod, witness_lod):
+    """Distinguish a new point from rounding of an existing chart boundary.
+
+    Args:
+        nodes_lod: Existing (x, y) positions.
+        witness_lod: Candidate peak position.
+
+    Returns:
+        True unless a node agrees to eight roundings at the coordinate scale.
+    """
+    scale_lod = np.maximum(1.0, np.maximum(abs(nodes_lod), np.abs(witness_lod)))
+    same = abs(nodes_lod - witness_lod) <= 8 * np.finfo(np.float64).eps * scale_lod
+    return not np.any(np.all(same, axis=1))
+
+
+def _peaks(pupil, caps, nodes, bounds):
+    """Enclose all fitted maxima from one propagation, sharing common boxes.
+
+    Args:
+        pupil: Replayed star at the stored coefficients.
+        caps: Maximum constraints, including surrogates for means.
+        nodes: Current sky positions by cap.
+        bounds: Intensity targets including the peak tolerance.
+
+    Returns:
+        Intervals and distinct violating witnesses keyed by cap.
+
+    Raises:
+        ValueError: A required maximum could not be enclosed.
+    """
+    intervals, additions, boxes = {}, {}, {}
+    for cap in caps:
+        name = cap.name
+        peak, failure = _measure(cap, pupil, boxes, _CAMERA)
+        if failure:
+            raise ValueError(f"cannot measure fit maximum {name!r}", failure)
+        if peak.interval.upper <= bounds[name]:
+            intervals[name] = peak.interval
+            continue
+        if (
+            peak.interval.lower <= bounds[name]
+            and not _new_witness(nodes[name], peak.witness_lod)
+            and peak.camera.padded_length < max(_CAMERA.padded_lengths)
+        ):
+            # No new row can improve this witness. Spend the remaining
+            # padding and harmonic budget on the same pair of interpolants.
+            tight = dataclasses.replace(
+                _CAMERA,
+                padded_lengths=(max(_CAMERA.padded_lengths),),
+                retained_degrees=(max(_CAMERA.retained_degrees),),
+            )
+            peak, failure = _measure(cap, pupil, boxes, tight)
+            if failure:
+                raise ValueError(f"cannot tighten fit maximum {name!r}", failure)
+        intervals[name] = peak.interval
+        if peak.interval.upper > bounds[name] and _new_witness(
+            nodes[name], peak.witness_lod
+        ):
+            additions[name] = peak.witness_lod
+    return intervals, additions
+
+
+def _replay_nodes(pupil, nodes, responses, coeffs):
+    """Compare the stored drawing's complex field with its mode expansion.
+
+    Args:
+        pupil: Fresh final pupil.
+        nodes: Positions per cap.
+        responses: Complex node-by-mode matrices per cap.
+        coeffs: Stored coefficients.
+
+    Returns:
+        Replayed node peaks, worst complex residual and its tolerance.
+    """
+    amplitude = math.sqrt(pupil.entrance_peak)
+    peaks, residual = {}, 0.0
+    for name, positions in nodes.items():
+        values = _point_sum(pupil.field[None], pupil.axis_diam, positions, amplitude)
+        field = values[:, 0]
+        peaks[name] = float(np.max(abs(field)) ** 2)
+        residual = max(residual, float(np.max(abs(field - responses[name] @ coeffs))))
+    # Normalize to incident amplitude even in a deep cancellation. Allow
+    # complex products and reductions on both routes through the optics.
+    mass = np.sum(abs(pupil.field)) * pupil.pitch_diam**2 / amplitude
+    operations = 64 * (len(pupil.axis_diam) + len(coeffs))
+    tolerance = operations * np.finfo(np.float64).eps * max(1.0, mass)
+    return peaks, residual, float(tolerance)
+
+
+def solve(problem, start, policy, *, polygon_m=4, chunk_size=64):
+    """Fit a linear apodizer on its caps' closed sky regions.
+
+    Every node gets a regular inscribed polygon with twice ``polygon_m``
+    sides. Its absolute rows are scaled to unit bound. After each solve
+    the stored coefficients must reproduce the linear program and a fresh
+    propagation must enclose each region maximum below its fit bound.
+    Floors are measured separately and do not change the program.
+
+    Args:
+        problem: Named leakage caps, optional throughput floors and free stage.
+        start: Prescription whose first stage is the free pupil drawing.
+        policy: Sampling, field reserve and peak search settings.
+        polygon_m: Number of opposite side pairs, at least two.
+        chunk_size: Maximum modes per propagation batch.
+
+    Returns:
+        Updated prescription and a SolveRecord. Solver failure returns the
+        input prescription without a primal solution.
+
+    Raises:
+        hwoutils.PrecisionError: Double precision is required.
+        ValueError: Invalid fit inputs, degenerate optics or unmeasurable cap.
+    """
     require_float64("design solve")
-    caps = [r for r in problem.requirements if isinstance(r, LeakageCap)]
-    floors = [r for r in problem.requirements if isinstance(r, ThroughputFloor)]
-    if not caps or not floors:
-        raise ValueError("a solve needs a leakage cap and a throughput floor")
-    if not 0 < margin <= 1:
-        raise ValueError(f"margin must be in (0, 1], got {margin}")
-    if bound_form not in ("auto", "real_pair", "inscribed_square"):
-        raise ValueError(f"unknown bound_form {bound_form!r}")
-    names = [name for name, _ in prescription.stages]
-    if problem.free_stage is None or names[:1] != [problem.free_stage]:
+    if type(polygon_m) is not int or polygon_m < 2:
+        raise ValueError("polygon_m must be an integer of at least two")
+    if type(chunk_size) is not int or chunk_size < 1:
+        raise ValueError("chunk_size must be a positive integer")
+    plan = policy.plan
+    caps, floors, reduction = _requirements(problem, plan)
+    if not start.stages or start.stages[0][0] != problem.free_stage:
         raise ValueError("the free stage must be the first stage of the prescription")
-    free = prescription.stage(problem.free_stage)
+    free = start.stages[0][1]
     if not isinstance(free, AbstractFreeDrawing):
         raise ValueError("the free stage must be linear in a coefficient vector")
-
-    frame = prescription.frame()
+    if not free.coeffs.size:
+        raise ValueError("empty objective weight vector")
+    failure = _gate(start, plan.n_pupil, plan.mask_samples_per_lod)
+    if failure:
+        raise ValueError(*failure)
+    radii = {cap.name: policy.field_margin * math.sqrt(cap.limit) for cap in caps}
+    bounds = {
+        cap.name: (1 + policy.witness_tolerance) * policy.field_margin**2 * cap.limit
+        for cap in caps
+    }
+    if not all(0 < value < math.inf for value in bounds.values()):
+        raise ValueError("fit bounds must be finite and positive")
     started = time.perf_counter()
-    jacobian, modes, core = _field_jacobian(
-        prescription, problem.free_stage, plan, chunk_size
+    fields, axis_diam, amplitude, weights = _mode_pupils(
+        start, problem.free_stage, plan, chunk_size
     )
-    jacobian_seconds = time.perf_counter() - started
+    nodes = {cap.name: _fit_nodes(cap.region, policy.node_pitch_lod) for cap in caps}
+    responses = {
+        name: _point_sum(fields, axis_diam, points, amplitude)
+        for name, points in nodes.items()
+    }
+    seconds = {"jacobian": time.perf_counter() - started, "solver": 0.0}
+    witnesses = {name: () for name in nodes}
+    tolerance = max(
+        _host_lp.FEASIBILITY_TOLERANCE, 8 * len(weights) * np.finfo(np.float64).eps
+    )
+    previous_excess = math.inf
+    round_status = "stalled"
+    outcome = "fit_not_reproduced"
+    for rounds in range(1, policy.max_rounds + 1):
+        blocks = [
+            _polygon_rows(matrix, radii[name], polygon_m)
+            for name, matrix in responses.items()
+        ]
+        rows = blocks[0] if len(blocks) == 1 else np.concatenate(blocks)
+        started = time.perf_counter()
+        lp = _host_lp.solve_box_lp(-weights, rows)
+        seconds["solver"] += time.perf_counter() - started
+        if lp.status != "optimal":
+            outcome = "solver_failure"
+            solved = start
+            objective = gap = excess = coefficient_bounds = residual = field_tol = None
+            peaks, intervals = {}, {}
+            break
 
-    image_x, image_y = image_axes(core.image_grid)
-    masks = {cap.name: cap.region.contains(image_x, image_y) for cap in caps}
-    for name, mask in masks.items():
-        if not mask.any():
-            raise ValueError(f"cap {name!r} has no image pixel on this plan")
-    union = np.any(list(masks.values()), axis=0).ravel()
-    real_norm = np.linalg.norm(jacobian[:, union].real)
-    imaginary_fraction = float(np.linalg.norm(jacobian[:, union].imag) / real_norm)
-    if bound_form == "auto":
-        bound_form = (
-            "real_pair"
-            if imaginary_fraction < REAL_PAIR_IMAGINARY_FRACTION
-            else "inscribed_square"
+        solved = start.with_coeffs(problem.free_stage, np.clip(lp.x, 0.0, 1.0))
+        coeffs = np.asarray(solved.stage(problem.free_stage).coeffs)
+        objective = float(weights @ coeffs)
+        gap = abs(-objective - lp.dual_objective)
+        coefficient_bounds = (float(np.min(coeffs)), float(np.max(coeffs)))
+        excess = float(np.max(abs(rows @ coeffs)) - 1)
+        pupil = final_pupil(solved, plan)
+        peaks, residual, field_tol = _replay_nodes(pupil, nodes, responses, coeffs)
+        intervals, additions = _peaks(pupil, caps, nodes, bounds)
+        if not (
+            coefficient_bounds[0] >= -tolerance
+            and coefficient_bounds[1] <= 1 + tolerance
+            and excess <= tolerance
+            and residual <= field_tol
+        ):
+            break
+        if all(intervals[name].upper <= bound for name, bound in bounds.items()):
+            round_status = "converged"
+            outcome = "met_on_fit_model"
+            break
+        # Compare unlike caps as fractions of their own intensity budgets.
+        peak_excess = max(
+            intervals[name].upper / bound - 1 for name, bound in bounds.items()
         )
-    elif bound_form == "real_pair" and not (
-        imaginary_fraction < REAL_PAIR_IMAGINARY_FRACTION
-    ):
-        raise ValueError(
-            f"real_pair needs a real Jacobian; imaginary fraction {imaginary_fraction}"
-        )
+        if not additions or peak_excess >= previous_excess:
+            break
+        previous_excess = peak_excess
+        if rounds == policy.max_rounds:
+            round_status = "exhausted"
+            break
 
-    rows, reduction = [], {}
-    for cap in caps:
-        pixels = jacobian[:, masks[cap.name].ravel()].T
-        if bound_form == "real_pair":
-            bound = margin * np.sqrt(cap.limit)
-            rows.append(pixels.real / bound)
-        else:
-            bound = margin * np.sqrt(cap.limit / 2)
-            rows.extend([pixels.real / bound, pixels.imag / bound])
-        reduction[cap.name] = (
-            f"{bound_form} field bound {bound:.6e} at {pixels.shape[0]} pixels"
-            + (
-                " (per-pixel bound, sufficient for the mean)"
-                * (cap.statistic == "mean")
-            )
-        )
-    rows = np.concatenate(rows)
+        started = time.perf_counter()
+        for name, witness_lod in additions.items():
+            witnesses[name] += (witness_lod,)
+            position = np.asarray([witness_lod])
+            row = _point_sum(fields, axis_diam, position, amplitude)
+            nodes[name] = np.concatenate((nodes[name], position))
+            responses[name] = np.concatenate((responses[name], row))
+        seconds["jacobian"] += time.perf_counter() - started
 
-    # The objective uses geometric overlap. The Jacobian uses the full stop.
-    stops = np.asarray(core.entrance.data.real)
-    for stage in core.path.stages:
-        if isinstance(stage.op, CentroidStop):
-            stops = stops * np.asarray(stage.op.coverage)
-        elif isinstance(stage.op, SampledOptic):
-            stops = stops * np.asarray(stage.op.transmission)
-    weights = (modes * stops[None]).sum(axis=(1, 2))
-    weights = weights / np.abs(weights).sum()
-
-    started = time.perf_counter()
-    lp = _host_lp.solve_box_lp(-weights, rows)
-    solver_seconds = time.perf_counter() - started
-
-    solved = prescription
-    forward_peak = {}
-    outcome = {"infeasible": "infeasible", "failure": "solver_failure"}.get(lp.status)
-    if lp.status == "optimal":
-        solved = prescription.with_coeffs(problem.free_stage, lp.x)
-        field = normalized_field(solved.draw(plan), frame)
-        image = np.abs(field) ** 2
-        forward_peak = {cap.name: float(image[masks[cap.name]].max()) for cap in caps}
-        reproduced = all(
-            forward_peak[cap.name] <= cap.limit * (1 + FORWARD_EXCESS_FRACTION)
-            for cap in caps
-        )
-        outcome = "met_on_fit_states" if reproduced else "fit_not_reproduced"
-
+    throughputs, failures = {}, {}
+    if floors and lp.status == "optimal":
+        measured = evaluate(solved, Problem(tuple(floors)), plan)
+        throughputs = {
+            name: stat.interval if stat is not None else None
+            for name, stat in measured.statistics
+        }
+        failures = {name: reason for name, reason, _ in measured.failures}
     record = SolveRecord(
         outcome=outcome,
         problem=problem,
         problem_digest=problem._stamp(),
-        start_digest=prescription.digest(),
+        start_digest=start.digest(),
         solved_digest=solved.digest(),
         plan=plan,
+        field_margin=policy.field_margin,
+        margin_basis=policy.margin_basis,
+        node_pitch_lod=policy.node_pitch_lod,
+        witness_tolerance=policy.witness_tolerance,
+        max_rounds=policy.max_rounds,
+        rounds=rounds,
+        round_status=round_status,
+        witness_nodes=witnesses,
+        fit_model_interval=intervals,
+        fit_bound=bounds,
+        fit_throughput=throughputs,
+        floor_failures=failures,
         objective=OBJECTIVE,
-        objective_value=-lp.objective,
+        objective_value=objective,
         constraint_reduction=reduction,
-        bound_form=bound_form,
-        margin=margin,
-        imaginary_fraction=imaginary_fraction,
-        n_coefficients=int(modes.shape[0]),
-        n_constraints=int(2 * rows.shape[0]),
-        scaled_row_excess=lp.row_excess,
-        duality_gap=lp.duality_gap,
-        forward_peak=forward_peak,
+        polygon_m=polygon_m,
+        inscribed_radius_factor=math.cos(math.pi / (2 * polygon_m)),
+        n_coefficients=len(weights),
+        n_nodes={name: len(points) for name, points in nodes.items()},
+        n_constraints=2 * len(rows),
+        raw_vector=lp.x,
+        coefficient_bounds=coefficient_bounds,
+        scaled_row_excess=excess,
+        feasibility_tolerance=tolerance,
+        duality_gap=gap,
+        forward_peak=peaks,
+        field_residual=residual,
+        field_tolerance=field_tol,
         solver=_host_lp.SOLVER_NAME,
         solver_message=lp.message,
-        seconds={"jacobian": jacobian_seconds, "solver": solver_seconds},
+        seconds=seconds,
     )
     return solved, record

@@ -23,11 +23,10 @@ from jaxtyping import Array
 from optixstuff.grids import PixelGrid
 
 from physicaloptix.design.prescription import SamplingPlan
-from physicaloptix.design.pupil import entrance_peak
+from physicaloptix.design.pupil import _image_samples, entrance_peak
 from physicaloptix.elements import ModeBasis
 from physicaloptix.linearize import linearize
 from physicaloptix.path import OpticalPath
-from physicaloptix.transforms import Fraunhofer
 
 ENTRANCE_PLANE = "entrance"
 
@@ -78,13 +77,14 @@ class FieldProducts(eqx.Module):
     )
 
 
-def field_products(prescription, plan, perturbations):
+def field_products(prescription, plan, perturbations, *, image_grid):
     """Nominal image field and its derivatives per perturbation plane.
 
     Args:
         prescription: The design.
         plan: The sampling plan.
         perturbations: The perturbations to differentiate.
+        image_grid: Centered square of sky coordinates in the design's lambda/D.
 
     Returns:
         The field products.
@@ -92,10 +92,13 @@ def field_products(prescription, plan, perturbations):
     Raises:
         hwoutils.PrecisionError: Not running in float64.
         KeyError: A perturbation names a plane the prescription does not have.
+        ValueError: The image grid is incompatible with the design.
     """
     require_float64("design field products")
     drawn = prescription.draw(plan)
     require_float64("design field products", drawn.entrance.data)
+    frame = prescription.frame()
+    grid = drawn.entrance.grid
     stages = drawn.path.stages
     names = [name for name, _ in prescription.stages]
     derivatives, units, nominal = {}, {}, None
@@ -106,10 +109,8 @@ def field_products(prescription, plan, perturbations):
             index = names.index(perturbation.plane)
         else:
             raise KeyError(f"no pupil plane named {perturbation.plane!r}")
-        field = drawn.entrance
-        for stage in stages[:index]:
-            op = stage.op
-            field = op.forward(field) if isinstance(op, Fraunhofer) else op(field)
+        require_float64("field product basis", perturbation.basis.B)
+        field, _ = OpticalPath(stages[:index]).propagate(drawn.entrance)
         lin = linearize(
             OpticalPath(stages[index:]),
             field,
@@ -117,7 +118,7 @@ def field_products(prescription, plan, perturbations):
             wavelength_nm=prescription.wavelength_nm,
         )
         nominal = lin.e_nom
-        derivatives[perturbation.name] = lin.G
+        derivatives[perturbation.name] = _image_samples(lin.G, grid, image_grid, frame)
         units[perturbation.name] = (
             "per nm of optical path difference"
             if perturbation.basis.kind == "opd"
@@ -126,11 +127,11 @@ def field_products(prescription, plan, perturbations):
     if nominal is None:
         nominal = drawn.path.propagate(drawn.entrance)[0].data
     return FieldProducts(
-        nominal=nominal,
+        nominal=_image_samples(nominal, grid, image_grid, frame),
         derivatives=derivatives,
         derivative_units=units,
-        image_grid=drawn.image_grid,
-        telescope_peak=entrance_peak(drawn, prescription.frame()),
+        image_grid=image_grid,
+        telescope_peak=entrance_peak(drawn, frame),
         wavelength_nm=prescription.wavelength_nm,
         prescription_digest=prescription.digest(),
         plan=plan,

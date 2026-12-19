@@ -1,11 +1,16 @@
 """Host-side records of measurements, solves and verifications."""
 
 import dataclasses
+from collections.abc import Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
+import numpy as np
+
 from physicaloptix.design.camera import CameraPolicy, ImageStatistic
 from physicaloptix.design.judgment import AxisError, Interval
+from physicaloptix.design.prescription import SamplingPlan
+from physicaloptix.design.problem import Problem, _readonly_array
 
 if TYPE_CHECKING:
     from physicaloptix.design.verify import Ladder
@@ -46,60 +51,107 @@ class Measurement:
 
 @dataclasses.dataclass(frozen=True)
 class SolveRecord:
-    """What a solve did. It states no pass: only ``verify`` judges a design.
+    """One fit on a single plan. Only verification judges the requirements.
 
     Attributes:
-        outcome: ``"met_on_fit_states"`` (every fitted pixel bound holds and a
-            fresh propagation reproduces it), ``"infeasible"`` (the solver
-            proved the discrete problem has no solution),
-            ``"solver_failure"``, or ``"fit_not_reproduced"`` (the solver
-            reported success but the fresh propagation exceeds a limit).
-        problem: The fitted problem. Its regions may be wider than those of
-            the requirements the design is later verified against.
-        problem_digest: Identity of the fitted problem.
-        start_digest: Identity of the prescription given to the solve.
+        outcome: ``met_on_fit_model`` for feasible stored coefficients and
+            enclosed cap maxima within the fit bounds, ``fit_not_reproduced``
+            otherwise, or ``solver_failure`` without a usable solution.
+            Throughput floors never enter this decision.
+        problem: Original requirements and free stage.
+        problem_digest: Identity of the problem.
+        start_digest: Identity of the input prescription.
         solved_digest: Identity of the returned prescription.
-        plan: The sampling plan the problem was discretized on.
+        plan: Sampling of the pupil and focal masks.
+        field_margin: Multiplier on each cap's field radius.
+        margin_basis: Origin of that multiplier.
+        node_pitch_lod: Lattice pitch and maximum boundary gap.
+        witness_tolerance: Fractional intensity slack for the maximum.
+        max_rounds: Limit on solver calls.
+        rounds: Actual number of attempts.
+        round_status: ``converged`` if the fit is reproduced, ``exhausted``
+            at the round limit, or ``stalled`` if no feasible progress is made.
+        witness_nodes: Added (x, y) positions in lambda/D by cap, in solve order.
+        fit_model_interval: Last enclosed maximum by cap, including mean surrogates.
+        fit_bound: Upper limit for each enclosed maximum, including witness slack.
+        fit_throughput: Core throughput intervals by floor, None if unmeasurable.
+        floor_failures: Measurement failure reasons by floor.
         objective: Name of the maximized quantity.
-        objective_value: Its value at the solution.
-        constraint_reduction: How each cap became linear constraints.
-        bound_form: ``"real_pair"`` or ``"inscribed_square"``.
-        margin: Factor applied to the field bound.
-        imaginary_fraction: Norm of the imaginary part of the field Jacobian
-            over the norm of its real part, at the constrained pixels.
+        objective_value: Value at the stored coefficients, absent on solver failure.
+        constraint_reduction: Treatment of each named requirement.
+        polygon_m: Number of pairs of opposite sides of the inscribed polygon.
+        inscribed_radius_factor: Ratio of polygon apothem to field radius.
         n_coefficients: Number of free coefficients.
-        n_constraints: Number of inequality rows.
-        scaled_row_excess: Largest row value minus one, rows scaled so each
-            bound is one.
-        duality_gap: Absolute primal minus dual objective, in the units of
-            ``objective_value``.
-        forward_peak: Requirement name to the largest normalized intensity at
-            the constrained pixels from a fresh draw and propagation.
+        n_nodes: Number of fitted sky positions per cap, including witnesses.
+        n_constraints: Number of signed inequality rows, excluding the box.
+        raw_vector: Last solver vector before conversion, absent on failure.
+        coefficient_bounds: Minimum and maximum stored coefficients.
+        scaled_row_excess: Largest absolute scaled row value minus one.
+        feasibility_tolerance: Allowed excess in unit row and coefficient bounds.
+        duality_gap: Absolute stored objective minus dual value, diagnostic only.
+        forward_peak: Largest replayed intensity among each cap's nodes.
+        field_residual: Maximum complex discrepancy between replay and prediction.
+        field_tolerance: Absolute normalized field tolerance for that discrepancy.
         solver: Solver name and version.
-        solver_message: The solver's termination message.
-        seconds: Wall time of the Jacobian and of the solver call.
+        solver_message: Last termination message.
+        seconds: Cumulative wall times for response construction and solves.
     """
 
     outcome: str
-    problem: object
+    problem: Problem
     problem_digest: str
     start_digest: str
     solved_digest: str
-    plan: object
+    plan: SamplingPlan
+    field_margin: float
+    margin_basis: str
+    node_pitch_lod: float
+    witness_tolerance: float
+    max_rounds: int
+    rounds: int
+    round_status: str
+    witness_nodes: Mapping[str, tuple[tuple[float, float], ...]]
+    fit_model_interval: Mapping[str, Interval]
+    fit_bound: Mapping[str, float]
+    fit_throughput: Mapping[str, Interval | None]
+    floor_failures: Mapping[str, str]
     objective: str
-    objective_value: float
-    constraint_reduction: dict
-    bound_form: str
-    margin: float
-    imaginary_fraction: float
+    objective_value: float | None
+    constraint_reduction: Mapping[str, str]
+    polygon_m: int
+    inscribed_radius_factor: float
     n_coefficients: int
+    n_nodes: Mapping[str, int]
     n_constraints: int
-    scaled_row_excess: float
-    duality_gap: float
-    forward_peak: dict
+    raw_vector: np.ndarray | None = dataclasses.field(compare=False)
+    coefficient_bounds: tuple[float, float] | None
+    scaled_row_excess: float | None
+    feasibility_tolerance: float
+    duality_gap: float | None
+    forward_peak: Mapping[str, float]
+    field_residual: float | None
+    field_tolerance: float | None
     solver: str
     solver_message: str
-    seconds: dict
+    seconds: Mapping[str, float]
+
+    def __post_init__(self):
+        """Freeze the diagnostics independently of the solver's work arrays."""
+        if self.raw_vector is not None:
+            raw = _readonly_array(self.raw_vector, np.float64)
+            object.__setattr__(self, "raw_vector", raw)
+        for name in (
+            "witness_nodes",
+            "fit_model_interval",
+            "fit_bound",
+            "fit_throughput",
+            "floor_failures",
+            "constraint_reduction",
+            "n_nodes",
+            "forward_peak",
+            "seconds",
+        ):
+            object.__setattr__(self, name, MappingProxyType(dict(getattr(self, name))))
 
 
 @dataclasses.dataclass(frozen=True)

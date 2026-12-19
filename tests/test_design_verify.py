@@ -131,7 +131,7 @@ def test_reject_invalid_graph_and_repeated_operators():
         (base, base, base),
         (middle, coarse, base),
         (coarse, SamplingPlan(63, 16.0), base),
-        (coarse, middle, dataclasses.replace(base, n_image=161)),
+        (coarse, middle, dataclasses.replace(base, pupil_guard_px=1)),
     ):
         with pytest.raises(ValueError, match="standard"):
             dataclasses.replace(ladder, axes=((AXES[0], row), mask))
@@ -310,8 +310,7 @@ def test_shared_replays_and_probes():
     assert boxes.call_count == 4
     assert not measurement.failures
     assert measurement.entrance_peak == measurement.entering_energy_diam2 == 1
-    no_image = dataclasses.replace(plan, n_image=0, image_step_lod=-1.0)
-    same = evaluate(design, Problem(problem.requirements[:1]), no_image, policy=policy)
+    same = evaluate(design, Problem(problem.requirements[:1]), plan, policy=policy)
     assert same.statistics == measurement.statistics[:1]
     assert measurement.prescription_stamp == design.digest()
     assert measurement.plan_stamp == stamp_tree(dataclasses.astuple(plan))
@@ -433,7 +432,6 @@ def test_coarsest_reach_is_scoped_to_each_requirement():
     """Fails if the base admits a distant core or one failure vetoes a valid mean.
 
     The far corner exceeds eight despite each coordinate fitting separately.
-    The coarse display grid contains no core pixels even on the finer ladder.
     """
     problem = Problem(
         (
@@ -445,7 +443,7 @@ def test_coarsest_reach_is_scoped_to_each_requirement():
         )
     )
     design = _square()
-    small = SamplingPlan(128, n_image=9, image_step_lod=0.25)
+    small = SamplingPlan(128)
     record = verify(design, problem, Ladder.standard(design, small))
     assert record.statuses() == {
         "mean": "pass",

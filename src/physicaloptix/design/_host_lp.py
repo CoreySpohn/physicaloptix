@@ -14,6 +14,9 @@ from scipy.optimize import linprog
 # bound, so it is a fraction of the field bound.
 FEASIBILITY_TOLERANCE = 1e-10  # tol: algorithm, fraction of the scaled row bound
 
+# HiGHS treats a matrix entry of this magnitude as a model error.
+_MAX_ENTRY = 1e15
+
 SOLVER_NAME = f"HiGHS via scipy.optimize.linprog {scipy.__version__}"
 
 
@@ -22,20 +25,16 @@ class HostLP:
     """Result of one host linear program.
 
     Attributes:
-        status: ``"optimal"``, ``"infeasible"`` or ``"failure"``.
-        message: The solver's termination message.
-        x: Solution vector, or None unless optimal.
-        objective: Minimized objective at ``x``, or NaN.
-        duality_gap: Absolute primal minus dual objective, or NaN.
-        row_excess: Largest ``|rows @ x|`` minus one, or NaN.
+        status: ``"optimal"`` or ``"failure"``.
+        message: Termination message or failed input check.
+        x: Raw solution vector, or None when the solve failed.
+        dual_objective: Minimized dual objective, for diagnostics only.
     """
 
     status: str
     message: str
-    x: np.ndarray | None
-    objective: float
-    duality_gap: float
-    row_excess: float
+    x: np.ndarray | None = None
+    dual_objective: float | None = None
 
 
 def solve_box_lp(cost, rows):
@@ -48,8 +47,15 @@ def solve_box_lp(cost, rows):
     Returns:
         The solver result.
     """
-    cost = np.asarray(cost)
-    rows = np.asarray(rows)
+    cost = np.asarray(cost, dtype=np.float64)
+    rows = np.asarray(rows, dtype=np.float64)
+    if not np.isfinite(cost).all() or not np.isfinite(rows).all():
+        return HostLP("failure", "nonfinite objective or constraint matrix")
+    if max(np.max(abs(cost)), np.max(rows), -np.min(rows)) >= _MAX_ENTRY:
+        return HostLP("failure", "model error: coefficient outside solver range")
+    # Both signs of every finite row vanish at zero, and the box includes
+    # zero. Status 2 cannot certify infeasibility for this formulation.
+    zero_feasible = np.all(rows @ np.zeros_like(cost) == 0)
     result = linprog(
         cost,
         A_ub=np.concatenate([rows, -rows]),
@@ -61,16 +67,13 @@ def solve_box_lp(cost, rows):
             "dual_feasibility_tolerance": FEASIBILITY_TOLERANCE,
         },
     )
-    if result.status == 0:
-        dual = float(np.sum(result.ineqlin.marginals) + np.sum(result.upper.marginals))
-        return HostLP(
-            status="optimal",
-            message=str(result.message),
-            x=np.clip(result.x, 0.0, 1.0),
-            objective=float(result.fun),
-            duality_gap=abs(float(result.fun) - dual),
-            row_excess=float(np.max(np.abs(rows @ result.x)) - 1.0),
-        )
-    status = "infeasible" if result.status == 2 else "failure"
-    nan = float("nan")
-    return HostLP(status, str(result.message), None, nan, nan, nan)
+    message = str(result.message)
+    if result.status == 2 and zero_feasible:
+        return HostLP("failure", f"{message} (zero vector is feasible)")
+    if result.status != 0 or "model error" in message.lower():
+        return HostLP("failure", message)
+    if result.x is None or not np.isfinite(result.x).all():
+        return HostLP("failure", "solver returned no finite vector")
+    # Each signed inequality and upper bound has right hand side one.
+    dual = float(np.sum(result.ineqlin.marginals) + np.sum(result.upper.marginals))
+    return HostLP("optimal", message, result.x, dual)

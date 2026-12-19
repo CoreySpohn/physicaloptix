@@ -1,6 +1,6 @@
 """Fit and verify coronagraph prescriptions.
 
-A solve fits a free pupil drawing on a pixel grid. Verification independently
+A solve fits a free pupil drawing on closed sky regions. Verification independently
 replays the frozen optics in double precision. Each plan measures leakage
 over closed sky regions and throughput over circular cores directly from
 the last pupil. Refinement of those intervals gives a pass, fail, unresolved
@@ -46,7 +46,7 @@ from physicaloptix.design.problem import (
 from physicaloptix.design.products import FieldProducts, Perturbation, field_products
 from physicaloptix.design.pupil import final_pupil
 from physicaloptix.design.record import Measurement, SolveRecord, Verdict, VerifyRecord
-from physicaloptix.design.solve import solve
+from physicaloptix.design.solve import FitPolicy, field_margin, solve
 from physicaloptix.design.verify import Ladder, verify
 
 __all__ = [
@@ -62,6 +62,7 @@ __all__ = [
     "Drawn",
     "FieldProducts",
     "FinalPupil",
+    "FitPolicy",
     "ImageInterpolant",
     "ImageStatistic",
     "Interval",
@@ -87,6 +88,7 @@ __all__ = [
     "core_throughput",
     "evaluate",
     "evaluate_interpolant",
+    "field_margin",
     "field_products",
     "final_pupil",
     "half_far_crossing",

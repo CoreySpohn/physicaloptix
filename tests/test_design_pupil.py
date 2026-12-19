@@ -3,13 +3,13 @@
 import dataclasses
 import math
 
-import equinox as eqx
 import ineedvalidation as vv
 import numpy as np
 import pytest
 from hwoutils import PrecisionError
 from hwoutils.testing import ulps
 from optixstuff import Outline
+from optixstuff.grids import PixelGrid
 from optixstuff.placement import Segment
 
 from physicaloptix.design.drawings import (
@@ -20,7 +20,7 @@ from physicaloptix.design.drawings import (
     circular_outline,
     square_outline,
 )
-from physicaloptix.design.prescription import CAMERA_STAGE, Prescription, SamplingPlan
+from physicaloptix.design.prescription import Prescription, SamplingPlan
 from physicaloptix.design.problem import AnnulusRegion, RectangleRegion
 from physicaloptix.design.pupil import (
     final_pupil,
@@ -32,6 +32,7 @@ from physicaloptix.design.pupil import (
     unsupported_path_gate,
 )
 from physicaloptix.sources import point_source
+from physicaloptix.transforms import Fraunhofer
 
 
 @pytest.fixture(scope="module")
@@ -39,7 +40,7 @@ def offset_train():
     """An asymmetric sampling of a full-width square with a focal spot and stop.
 
     Returns:
-        The prescription, sampling plan and full camera path.
+        The prescription, sampling plan and path to the last pupil.
     """
     design = Prescription(
         square_outline(3.0),
@@ -50,8 +51,6 @@ def offset_train():
     plan = SamplingPlan(
         32,
         mask_samples_per_lod=4.0,
-        n_image=9,
-        image_step_lod=0.5,
         pupil_offset_px=(0.375, -0.25),
         pupil_guard_px=1,
     )
@@ -73,7 +72,9 @@ def test_tilted_point_sum_matches_camera(offset_train):
     design, plan, drawn = offset_train
     source_lod = (1.5, -0.5)
     incident = point_source(drawn.entrance, position_lod=source_lod)
-    image = np.asarray(drawn.path.propagate(incident)[0].data)
+    last, _ = drawn.path.propagate(incident)
+    camera = Fraunhofer(last.grid, PixelGrid.focal(9, 0.5, design.frame()))
+    image = np.asarray(camera.forward(last).data)
     pupil = final_pupil(design, plan, source_lod=source_lod)
     assert pupil.pitch_diam == 1 / 32
     assert pupil.entrance_peak == pupil.entering_energy_diam2 == 1
@@ -110,7 +111,7 @@ def test_tilted_point_sum_matches_camera(offset_train):
 @pytest.mark.float64_only(reason="compare the same double precision optical stages")
 @vv.case("design-stop-edge", "code-verification", basis="exact-algebra")
 def test_camera_free_draw_and_guard_coverage(offset_train):
-    """Fails if skipping the camera builds its grid or clips a shifted edge.
+    """Fails if the path continues past the stop or clips a shifted edge.
 
     The dyadic offsets put 3/8 of a column and 1/4 of a row into the guards.
     All edge areas and the total area are exactly representable.
@@ -118,14 +119,9 @@ def test_camera_free_draw_and_guard_coverage(offset_train):
     Args:
         offset_train: A square entrance spanning a full diameter.
     """
-    design, plan, drawn = offset_train
-    no_image = dataclasses.replace(plan, n_image=0, image_step_lod=-1.0)
-    bare = design.draw(no_image, camera=False)
-    assert bare.image_grid is None
-    stages = tuple(s for s in drawn.path.stages if s.name != CAMERA_STAGE)
-    assert eqx.tree_equal(bare.path.stages, stages)
-    assert eqx.tree_equal(bare.entrance, drawn.entrance)
-    coverage = np.asarray(bare.entrance.data).real
+    _, _, drawn = offset_train
+    assert tuple(stage.name for stage in drawn.path.stages) == ("spot", "stop")
+    coverage = np.asarray(drawn.entrance.data).real
     assert coverage.sum() == 32**2
     assert coverage[16, 0] == 3 / 8
     assert coverage[-1, 16] == 1 / 4
