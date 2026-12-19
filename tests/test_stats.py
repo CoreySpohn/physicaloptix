@@ -25,7 +25,7 @@ from physicaloptix.stats import (
     pixel_sf,
 )
 
-_integrate = getattr(np, "trapezoid", None) or np.trapz
+_integrate = np.trapezoid
 
 
 @pytest.mark.float64_only(reason="physicaloptix.stats requires float64")
