@@ -168,6 +168,7 @@ how-to/draw_a_ray_train
 
 explanation/architecture
 explanation/near_and_far_field
+explanation/raster_values
 explanation/cross-band-statistics
 explanation/validation
 explanation/related-work
