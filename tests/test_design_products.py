@@ -6,11 +6,11 @@ import numpy as np
 import pytest
 
 from physicaloptix.design import (
-    CircularAperture,
     DiscOcculter,
     Perturbation,
     Prescription,
     SamplingPlan,
+    circular_outline,
     field_products,
 )
 from physicaloptix.elements import ModeBasis, SampledOptic
@@ -35,8 +35,8 @@ def test_field_derivatives_match_signed_finite_differences():
     amplitude map is linear, so its difference is exact to roundoff.
     """
     design = Prescription(
-        CircularAperture(0.5),
-        (("occulter", DiscOcculter(3.0)), ("lyot", CircularAperture(0.4))),
+        circular_outline(3.0),
+        (("occulter", DiscOcculter(3.0)), ("lyot", circular_outline(2.4))),
         WAVELENGTH_NM,
         6.0,
     )

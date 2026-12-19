@@ -15,8 +15,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.precision import require_float64
+from hwoutils.provenance import stamp_tree
 
-from physicaloptix.design.prescription import digest_of
 from physicaloptix.design.problem import LeakageCap, ThroughputFloor
 from physicaloptix.design.record import Measurement
 from physicaloptix.sources import point_source
@@ -188,7 +188,7 @@ def evaluate(prescription, problem, plan):
             values[requirement.name] = None
     return Measurement(
         prescription_digest=prescription.digest(),
-        drawn_digest=digest_of(tuple(jax.tree_util.tree_leaves(drawn))),
+        drawn_digest=stamp_tree(tuple(jax.tree_util.tree_leaves(drawn)), label="drawn"),
         plan=plan,
         rule=LEGACY_RULE,
         values=values,

@@ -12,9 +12,10 @@ import dataclasses
 import itertools
 
 import numpy as np
+from hwoutils.provenance import stamp_tree
 
 from physicaloptix.design.measure import LEGACY_RULE, evaluate
-from physicaloptix.design.prescription import SamplingPlan, digest_of
+from physicaloptix.design.prescription import SamplingPlan
 from physicaloptix.design.problem import LeakageCap, Problem, ThroughputFloor
 from physicaloptix.design.record import RequirementVerdict, VerifyRecord
 
@@ -267,7 +268,7 @@ def verify(prescription, problem, ladder, *, fit_record=None, brackets=()):
 
     return VerifyRecord(
         prescription_digest=digest,
-        problem_digest=digest_of(problem),
+        problem_digest=stamp_tree(dataclasses.astuple(problem), label="problem"),
         rule=LEGACY_RULE,
         refinement=refinement,
         variants=variants,

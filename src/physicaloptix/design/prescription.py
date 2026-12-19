@@ -6,28 +6,27 @@ same saved coefficients are replayed at any pupil, mask and image sampling.
 """
 
 import dataclasses
-import hashlib
 
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.provenance import stamp_tree
+from optixstuff import Outline
 from optixstuff.grids import Frame, PixelGrid
 
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.design.drawings import (
-    AbstractAperture,
     AbstractFocalDrawing,
-    AbstractFreeDrawing,
     AbstractPupilDrawing,
     CentroidStop,
 )
 from physicaloptix.elements import SampledOptic
+from physicaloptix.elements.stop_renderer import outline_moments
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.transforms import Fraunhofer
 
-# Stands in the digest for drawing behavior that is not a field: hats sampled
-# at pixel centers, sub-pixel coverage rasters, strip overlaps.
-DRAW_RULE = "draw-v1"
+# Include the rasterization rule in the identity of an unsampled design.
+DRAW_RULE = "draw-v2"
 
 CAMERA_STAGE = "camera"
 
@@ -41,10 +40,9 @@ class SamplingPlan:
         mask_samples_per_lod: Focal-mask samples per lambda/D.
         n_image: Image samples per side; an odd count puts a row on each axis.
         image_step_lod: Image pixel pitch in lambda/D.
-        pupil_offset_px: ``(x, y)`` offset, in pupil pixels, of every pupil
-            drawing relative to the raster. The continuous image intensity
-            does not depend on it, provided the raster still contains the
-            entrance aperture.
+        pupil_offset_px: ``(x, y)`` added to the drawing coordinates in pixels.
+            A positive offset moves the drawing toward smaller pixel indices.
+            The propagation grid remains centered.
         pupil_guard_px: Extra pixels on every side of the pupil raster, which
             then spans ``(n_pupil + 2 * pupil_guard_px) / n_pupil`` diameters
             at the same pitch. An aperture that fills the diameter needs a
@@ -89,72 +87,76 @@ class Drawn(eqx.Module):
     image_grid: PixelGrid
 
 
-def _canonical(value, out):
-    if isinstance(value, eqx.Module):
-        out.append(type(value).__name__)
-        for field in dataclasses.fields(value):
-            out.append(field.name)
-            _canonical(getattr(value, field.name), out)
-    elif isinstance(value, tuple | list):
-        out.append(f"seq{len(value)}")
-        for item in value:
-            _canonical(item, out)
-    elif isinstance(value, float) and not isinstance(value, bool):
-        out.append(repr(float(value)))
-    elif isinstance(value, bool | int | str) or value is None:
-        out.append(repr(value))
-    else:
-        array = np.ascontiguousarray(np.asarray(value))
-        tag = hashlib.sha256(array.tobytes()).hexdigest()
-        out.append(f"array{array.shape}{array.dtype}:{tag}")
-
-
-def digest_of(*values):
-    """Hex sha256 of a canonical description of static values and arrays.
+def _pupil_moments(outline, grid, diameter_m, name):
+    """Rasterize a pupil outline and identify a clipped optic by name.
 
     Args:
-        *values: Modules, tuples, scalars, strings or arrays.
+        outline: Pupil outline in meters.
+        grid: Drawing grid including the pupil offset.
+        diameter_m: Pupil diameter in meters.
+        name: Optic to identify in the clipping error.
 
     Returns:
-        The hex digest.
+        Coverage and both covered-centroid offsets in pixels.
+
+    Raises:
+        ValueError: The boundary leaves the raster or the outline is invalid.
     """
-    out = []
-    for value in values:
-        _canonical(
-            dataclasses.astuple(value)
-            if dataclasses.is_dataclass(value) and not isinstance(value, eqx.Module)
-            else value,
-            out,
-        )
-    return hashlib.sha256("|".join(out).encode()).hexdigest()
+    try:
+        return outline_moments(outline, grid, diameter_m)
+    except ValueError as exc:
+        if "outside the raster" not in str(exc):
+            raise
+        raise ValueError(
+            f"the pupil raster clips {name}; add pupil_guard_px or remove "
+            "the pupil offset"
+        ) from exc
 
 
 class Prescription(eqx.Module):
     """An entrance aperture and the ordered optics behind it.
 
     Attributes:
-        entrance: Drawing of the entrance aperture.
+        entrance: Entrance outline in meters.
         stages: Ordered ``(name, drawing)`` pairs between the entrance and the
-            camera; pupil drawings and focal drawings.
+            camera. Hard stops are outlines in meters following a focal drawing.
         wavelength_nm: Design wavelength in nm.
         diameter_m: Telescope diameter in meters, in ``diameter_convention``.
         diameter_convention: ``"circumscribed"`` or ``"inscribed"``; names the
             diameter that one pupil raster width, and one lambda/D, refer to.
     """
 
-    entrance: AbstractPupilDrawing
+    entrance: Outline
     stages: tuple
     wavelength_nm: float = eqx.field(static=True)
     diameter_m: float = eqx.field(static=True)
     diameter_convention: str = eqx.field(static=True, default="circumscribed")
 
     def __check_init__(self):
-        """Validate stage names and drawing types."""
+        """Validate the pupil units, stage names and ordering of hard stops.
+
+        Raises:
+            ValueError: The entrance or stages are invalid, or a hard stop
+                shares the entrance plane.
+        """
+        if not isinstance(self.entrance, Outline) or self.entrance.unit != "m":
+            raise ValueError("the entrance must be an Outline in meters")
         names = [name for name, _ in self.stages]
         if len(set(names)) != len(names) or CAMERA_STAGE in names:
             raise ValueError(f"stage names must be unique and not 'camera': {names}")
+        after_focal = False
         for name, drawing in self.stages:
-            if not isinstance(drawing, AbstractPupilDrawing | AbstractFocalDrawing):
+            if isinstance(drawing, AbstractFocalDrawing):
+                after_focal = True
+            elif isinstance(drawing, Outline):
+                if drawing.unit != "m":
+                    raise ValueError(f"stop {name!r} must be an Outline in meters")
+                if not after_focal:
+                    raise ValueError(
+                        f"stop {name!r} shares the entrance plane; put that stop "
+                        "into the entrance outline"
+                    )
+            elif not isinstance(drawing, AbstractPupilDrawing):
                 raise ValueError(f"stage {name!r} is not a drawing")
 
     def frame(self):
@@ -182,39 +184,13 @@ class Prescription(eqx.Module):
                 return drawing
         raise KeyError(f"no stage named {name!r}")
 
-    def aperture_in_front(self, name):
-        """The entrance aperture, when the named stage shares its plane.
-
-        Args:
-            name: Stage name.
-
-        Returns:
-            The entrance drawing if it is an aperture and no focal drawing
-            lies between it and the named stage; otherwise None.
-        """
-        if not isinstance(self.entrance, AbstractAperture):
-            return None
-        for stage_name, drawing in self.stages:
-            if stage_name == name:
-                return self.entrance
-            if isinstance(drawing, AbstractFocalDrawing):
-                return None
-        raise KeyError(f"no stage named {name!r}")
-
     def digest(self):
-        """Identity of the design: entrance, stages, frame and draw rule.
+        """Identity of the entrance, stages, frame and drawing rule.
 
         Returns:
-            Hex sha256 digest.
+            Typed tree stamp of the prescription and drawing rule.
         """
-        return digest_of(
-            DRAW_RULE,
-            self.entrance,
-            self.stages,
-            self.wavelength_nm,
-            self.diameter_m,
-            self.diameter_convention,
-        )
+        return stamp_tree((DRAW_RULE, self), label="prescription")
 
     def draw(self, plan, *, omit=()):
         """Bind the prescription to a sampling plan.
@@ -228,38 +204,30 @@ class Prescription(eqx.Module):
             The drawn entrance field, path and image grid.
 
         Raises:
-            ValueError: The pupil raster of the plan clips the entrance aperture.
+            ValueError: The plan clips a pupil outline or has invalid sampling.
         """
         x, y, pitch = plan.pupil_axes()
         grid = PixelGrid.regular(
             (plan.n_raster, plan.n_raster), pitch, "pupil_diameter"
         )
         frame = self.frame()
-        if isinstance(self.entrance, AbstractAperture):
-            # One more pixel on every side must be empty, or the raster clips
-            # the aperture and the drawn design is not the prescribed one.
-            wide = dataclasses.replace(plan, pupil_guard_px=plan.pupil_guard_px + 1)
-            outer_x, outer_y, _ = wide.pupil_axes()
-            ring = self.entrance.draw(outer_x, outer_y, pitch)
-            ring[1:-1, 1:-1] = 0.0
-            if ring.any():
-                raise ValueError(
-                    "the pupil raster clips the entrance aperture; add "
-                    "pupil_guard_px or remove the pupil offset"
-                )
-        aperture = jnp.asarray(self.entrance.draw(x, y, pitch))
-        entrance = Field(aperture + 0j, grid, PlaneKind.PUPIL)
+        dx_px, dy_px = plan.pupil_offset_px
+        drawing_grid = dataclasses.replace(
+            grid, center_x=grid.center_x - dx_px, center_y=grid.center_y - dy_px
+        )
+        coverage = _pupil_moments(
+            self.entrance, drawing_grid, self.diameter_m, "the entrance aperture"
+        )[0]
+        entrance = Field(jnp.asarray(coverage) + 0j, grid, PlaneKind.PUPIL)
         stages = []
         for name, drawing in self.stages:
             if name in omit:
                 continue
-            if isinstance(drawing, AbstractFreeDrawing):
-                behind = self.aperture_in_front(name)
-                values = drawing.draw(x, y, pitch, behind=behind)
-                op = SampledOptic(jnp.asarray(values), grid, PlaneKind.PUPIL)
-            elif isinstance(drawing, AbstractAperture) and drawing.edge == "centroid":
-                moments = drawing.moments(x, y, pitch)
-                op = CentroidStop(*(jnp.asarray(m) for m in moments))
+            if isinstance(drawing, Outline):
+                moments = _pupil_moments(
+                    drawing, drawing_grid, self.diameter_m, f"stop {name!r}"
+                )
+                op = CentroidStop(*moments)
             elif isinstance(drawing, AbstractPupilDrawing):
                 op = SampledOptic(
                     jnp.asarray(drawing.draw(x, y, pitch)), grid, PlaneKind.PUPIL
@@ -282,6 +250,9 @@ class Prescription(eqx.Module):
 
         Returns:
             The new prescription.
+
+        Raises:
+            ValueError: The stage is missing or the coefficient shape differs.
         """
         index = [stage_name for stage_name, _ in self.stages].index(name)
         old = self.stages[index][1].coeffs

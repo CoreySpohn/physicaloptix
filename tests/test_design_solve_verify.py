@@ -3,7 +3,7 @@
 The fixtures have known answers: a stripe apodizer whose leakage along one
 image axis has an exact slit integral, a clear-aperture apodized Lyot design
 with a reference optimum, and a frozen obscured-aperture design that is
-dark at one pupil sampling and bright at the next.
+crosses a leakage threshold between two pupil samplings.
 """
 
 import dataclasses
@@ -17,7 +17,6 @@ from physicaloptix.design import (
     AnnulusRegion,
     BandRegion,
     Bracket,
-    CircularAperture,
     DiscOcculter,
     Ladder,
     LatticeApodizer,
@@ -25,12 +24,13 @@ from physicaloptix.design import (
     Prescription,
     Problem,
     SamplingPlan,
-    SquareAperture,
     StripApodizer,
     ThroughputFloor,
+    circular_outline,
     evaluate,
     half_far_crossing,
     solve,
+    square_outline,
     verify,
 )
 from physicaloptix.design.verify import _judge
@@ -46,11 +46,22 @@ BRACKET_BASIS = (
 
 
 def _stripe_case(limit, image_step_lod, n_image, margin):
+    """Solve the square-pupil strip design and bound its continuous peak.
+
+    Args:
+        limit: Upper limit on the normalized cut intensity.
+        image_step_lod: Spacing of the constraint samples in lambda/D.
+        n_image: Image samples per side.
+        margin: Fraction of the field limit allowed at each sample.
+
+    Returns:
+        Solved design, requirements, plan, solve record and continuous bracket.
+    """
     design = Prescription(
-        SquareAperture(0.5),
+        square_outline(3.0),
         (("strips", StripApodizer(np.ones(16))),),
         500.0,
-        1.0,
+        6.0,
         "inscribed",
     )
     cut = BandRegion(4.0, 10.0, image_step_lod / 4)
@@ -191,20 +202,29 @@ def test_status_rule(values, variants, finer, status, beyond):
 
 
 def _clear_lyot(n_lattice):
-    aperture = CircularAperture(0.5)
+    """Build the clear circular pupil and the fixed Lyot train.
+
+    Args:
+        n_lattice: Nodes per side of the apodizer.
+
+    Returns:
+        A prescription with unit coefficients.
+    """
+    aperture = circular_outline(3.0)
+    apodizer = LatticeApodizer.from_aperture(aperture, 6.0, n_lattice, "d4", 128)
     return Prescription(
         aperture,
         (
-            ("apodizer", LatticeApodizer.covering(aperture, n_lattice, "d4", 128)),
+            ("apodizer", apodizer),
             ("occulter", DiscOcculter(5.0)),
-            ("lyot", CircularAperture(0.46)),
+            ("lyot", circular_outline(2.76)),
         ),
         500.0,
         6.0,
     )
 
 
-@pytest.mark.medium(reason="one 247-coefficient linear program with 38000 rows")
+@pytest.mark.medium(reason="one 250-coefficient linear program with 38000 rows")
 @vv.case("design-fixed-stop-program", "code-verification", basis="literature")
 def test_clear_aperture_program_reproduces_reference_optimum():
     """The fixed-stop program reaches the reference optimum, and never a pass.
@@ -234,6 +254,7 @@ def test_clear_aperture_program_reproduces_reference_optimum():
     assert record.start_digest == design.digest() != record.solved_digest
 
     replay = verify(solved, problem, Ladder((plan,)), fit_record=record)
+    assert replay.problem_digest == record.problem_digest
     assert replay.statuses() == {"hole_max": "unknown", "core": "unknown"}
     assert replay.refinement[0].values["core"] == pytest.approx(0.478, abs=5e-4)
     recorded, replayed = replay.fit_replay["hole_max"]
@@ -250,26 +271,32 @@ def test_clear_aperture_program_reproduces_reference_optimum():
     refined_parameter="pupil samples across the diameter",
 )
 def test_obscured_design_is_not_passed_beyond_its_solve_sampling():
-    """A design dark at its solve sampling is not passed when the ladder moves.
+    """One sampled value below a cap cannot establish a pass.
 
-    Fails if a requirement can pass at the sampling it was fitted on: these
-    saved coefficients give a hole mean of 7.6e-11 at 128 pupil samples and
-    2.4e-8 at 256 (frozen reference values of this design), so a 1e-10 mean
-    requirement must come back fail or unresolved, flagged as beyond the
-    accuracy of the ladder.
+    Fails if the ladder passes the 2e-8 cap met at 128 samples but exceeded
+    at 256. The 1e-10 cap is exceeded by more than the estimated error.
+    Both errors exceed their allowances. The frozen means are the average
+    image intensity in the annulus divided by the entrance peak, with a
+    relative regression tolerance of 0.001 at each sampling.
     """
     saved = np.load(OBSCURED_COEFFS)
     apodizer = LatticeApodizer(
         saved["coeffs"], 48, "d4", tuple(bool(k) for k in saved["keep"])
     )
-    aperture = CircularAperture(0.5, 0.06, 0.02)
-    assert LatticeApodizer.covering(aperture, 48, "d4", 128).keep == apodizer.keep
+    aperture = circular_outline(3.0, 0.36, 0.12)
+    current = LatticeApodizer.from_aperture(aperture, 6.0, 48, "d4", 128)
+    # These three orbits overlap the pupil but carry no saved coefficient.
+    expected = list(apodizer.keep)
+    for index in (36, 56, 94):
+        assert not expected[index]
+        expected[index] = True
+    assert current.keep == tuple(expected)
     design = Prescription(
         aperture,
         (
             ("apodizer", apodizer),
             ("occulter", DiscOcculter(5.0)),
-            ("lyot", CircularAperture(0.46, 0.10, 0.04)),
+            ("lyot", circular_outline(2.76, 0.6, 0.24)),
         ),
         500.0,
         6.0,
@@ -277,16 +304,21 @@ def test_obscured_design_is_not_passed_beyond_its_solve_sampling():
     problem = Problem(
         (
             LeakageCap("hole_mean", "mean", HOLE, 1e-10, 1e-11),
+            LeakageCap("crossing", "mean", HOLE, 2e-8, 2e-9),
             ThroughputFloor("core", 8.0, 0.2, 0.02),
         )
     )
     at_solve = evaluate(design, problem, SamplingPlan(128))
-    assert at_solve.values["hole_mean"] == pytest.approx(7.617e-11, rel=1e-3)
+    assert at_solve.values["hole_mean"] == pytest.approx(1.843868e-8, rel=1e-3, abs=0)
 
     ladder = Ladder.doubling(SamplingPlan(64, mask_samples_per_lod=4.0))
-    verdict = verify(design, problem, ladder).verdicts[0]
-    assert verdict.refinement_values[1] == pytest.approx(7.617e-11, rel=1e-3)
-    assert verdict.refinement_values[2] == pytest.approx(2.371e-8, rel=1e-3)
-    assert verdict.status in ("fail", "unresolved")
-    assert verdict.beyond_accuracy
-    assert verdict.evidence == "replayed"
+    strict, crossing, _ = verify(design, problem, ladder).verdicts
+    assert strict.refinement_values[1] == at_solve.values["hole_mean"]
+    assert strict.refinement_values[2] == pytest.approx(2.284111e-8, rel=1e-3, abs=0)
+    assert strict.status == "fail"
+    _, at_128, at_256 = crossing.refinement_values
+    assert at_128 < crossing.limit < at_256
+    assert crossing.status == "unresolved"
+    for verdict in (strict, crossing):
+        assert verdict.beyond_accuracy
+        assert verdict.evidence == "replayed"

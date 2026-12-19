@@ -6,18 +6,25 @@ optimized design.
 """
 
 import ineedvalidation as vv
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils import PrecisionError
-from scipy.interpolate import RegularGridInterpolator
+from hwoutils.testing import ulps
+from optixstuff.grids import PixelGrid
 from scipy.special import j0, j1
 
-from physicaloptix.core import Field, PlaneKind
+from physicaloptix.core import Field, PlaneKind, inner
+from physicaloptix.core.stage import (
+    is_field_linear,
+    preserves_spectrum,
+    stage_norm_bound,
+)
 from physicaloptix.design import (
     LEGACY_RULE,
     AnnulusRegion,
-    CircularAperture,
+    CentroidStop,
     DiscOcculter,
     Ladder,
     LatticeApodizer,
@@ -25,29 +32,41 @@ from physicaloptix.design import (
     Prescription,
     Problem,
     SamplingPlan,
-    SquareAperture,
     StripApodizer,
     ThroughputFloor,
     VortexMask,
+    circular_outline,
     evaluate,
     normalized_image,
+    square_outline,
     verify,
 )
-from physicaloptix.design.measure import image_axes, normalized_field
+from physicaloptix.design.measure import image_axes
+from physicaloptix.elements import Element
+from physicaloptix.elements.stop_renderer import outline_coverage, outline_moments
 
 WAVELENGTH_NM = 500.0
 DIAMETER_M = 6.0
 HOLE = AnnulusRegion(6.0, 15.0)
 
 
-def _lyot_design(lyot_radius):
-    aperture = CircularAperture(0.5)
+def _lyot_design(stop):
+    """Build a clear entrance and a disc occulter followed by a pupil stop.
+
+    Args:
+        stop: Lyot-plane drawing or outline.
+
+    Returns:
+        The prescription with a fully transmitting apodizer.
+    """
+    aperture = circular_outline(3.0)
+    apodizer = LatticeApodizer.from_aperture(aperture, DIAMETER_M, 12, "d4", 64)
     return Prescription(
         aperture,
         (
-            ("apodizer", LatticeApodizer.covering(aperture, 12, "d4", 64)),
+            ("apodizer", apodizer),
             ("occulter", DiscOcculter(5.0)),
-            ("lyot", CircularAperture(lyot_radius)),
+            ("lyot", stop),
         ),
         WAVELENGTH_NM,
         DIAMETER_M,
@@ -59,7 +78,7 @@ def _lyot_design(lyot_radius):
 def test_open_circle_matches_airy_and_legacy_core_is_labeled():
     """An open circle images to the Airy pattern; the legacy core reads low.
 
-        Fails if the entrance-peak normalization or the image scale is wrong, or
+    Fails if the entrance-peak normalization or the image scale is wrong, or
     if the whole-pixel core rule silently became true aperture photometry.
     The gray-edge raster is the aperture averaged over one pixel, which
     multiplies the image intensity by about 1 - (pi r / n)^2 / 3; the
@@ -70,7 +89,7 @@ def test_open_circle_matches_airy_and_legacy_core_is_labeled():
     against pi 0.7^2 = 1.539, 2.5 percent less), so it must read below the
     closed-form encircled energy, by about one percent, and not equal it.
     """
-    design = Prescription(CircularAperture(0.5), (), WAVELENGTH_NM, DIAMETER_M)
+    design = Prescription(circular_outline(3.0), (), WAVELENGTH_NM, DIAMETER_M)
     plan = SamplingPlan(128)
     image, _ = normalized_image(design.draw(plan), design.frame())
     x, y = image_axes(design.draw(plan).image_grid)
@@ -104,7 +123,7 @@ def test_blocked_lyot_stop_meets_the_cap_and_fails_the_floor():
         )
     )
     ladder = Ladder.doubling(SamplingPlan(64, mask_samples_per_lod=4.0))
-    record = verify(_lyot_design(0.0), problem, ladder)
+    record = verify(_lyot_design(StripApodizer(np.zeros(1))), problem, ladder)
     assert record.statuses() == {"hole_mean": "pass", "core": "fail"}
     assert {v.evidence for v in record.verdicts} == {"replayed"}
     assert record.verdicts[1].value == 0.0
@@ -120,10 +139,13 @@ def test_even_charge_vortex_reaches_its_null(charge):
     leakage normalization is off by a large factor. The exact answer is zero
     (Mawet et al. 2005); the residual limit of 1e-10 was fixed beforehand as
     the deepest leakage requirement these design functions are used at.
+
+    Args:
+        charge: Even topological charge of the vortex.
     """
     design = Prescription(
-        CircularAperture(0.5),
-        (("vortex", VortexMask(charge)), ("lyot", CircularAperture(0.4))),
+        circular_outline(3.0),
+        (("vortex", VortexMask(charge)), ("lyot", circular_outline(2.4))),
         WAVELENGTH_NM,
         DIAMETER_M,
     )
@@ -138,25 +160,19 @@ def test_identity_binds_the_entrance_and_redraw_is_grid_free():
     """The digest covers the entrance; coefficients redraw at any sampling.
 
     Fails if the same stages behind a different aperture share an identity,
-    if an offset that pushes the aperture off the raster is drawn silently,
     if a coefficient change leaves the identity unchanged, or if redrawing
-    the lattice at twice the sampling does not reproduce the same function
-    (the coarse pixel centers interleave the fine ones, so the mean of each
-    2 x 2 block of a bilinear function equals the coarse sample wherever no
-    lattice node falls inside the block).
+    the lattice at twice the sampling changes the block means when all
+    lattice nodes fall on coarse pixel boundaries. Allow 40 ULPs at unit
+    transmission for hat integration, mode summation and averaging.
     """
-    design = _lyot_design(0.46)
+    design = _lyot_design(circular_outline(2.76))
     obscured = Prescription(
-        CircularAperture(0.5, 0.06, 0.02), design.stages, WAVELENGTH_NM, DIAMETER_M
+        circular_outline(3.0, 0.36, 0.12), design.stages, WAVELENGTH_NM, DIAMETER_M
     )
     apodizer = design.stage("apodizer")
     coeffs = np.linspace(0.2, 1.0, apodizer.coeffs.shape[0])
     changed = design.with_coeffs("apodizer", coeffs)
     assert len({design.digest(), obscured.digest(), changed.digest()}) == 3
-    with pytest.raises(ValueError, match="clips the entrance"):
-        design.draw(SamplingPlan(64, pupil_offset_px=(0.5, 0.0)))
-    guarded = SamplingPlan(64, pupil_offset_px=(0.5, 0.0), pupil_guard_px=1)
-    assert design.draw(guarded).entrance.data.shape == (66, 66)
     assert changed.with_coeffs("apodizer", coeffs).digest() == changed.digest()
 
     drawing = changed.stage("apodizer")
@@ -165,11 +181,11 @@ def test_identity_binds_the_entrance_and_redraw_is_grid_free():
     blocks = fine.reshape(44, 2, 44, 2).mean(axis=(1, 3))
     modes = drawing.modes(*SamplingPlan(44).pupil_axes())
     np.testing.assert_allclose(
-        np.tensordot(coeffs, modes, axes=1), coarse, rtol=0, atol=1e-14
+        np.tensordot(coeffs, modes, axes=1), coarse, rtol=0, atol=ulps(40, 1.0)
     )
     # 12 lattice nodes span 11 cells of 4 coarse pixels: nodes sit on coarse
     # pixel edges, never inside a 2 x 2 fine block.
-    np.testing.assert_allclose(blocks, coarse, rtol=0, atol=1e-14)
+    np.testing.assert_allclose(blocks, coarse, rtol=0, atol=ulps(40, 1.0))
 
 
 @pytest.mark.float64_only(reason="design functions require float64")
@@ -181,81 +197,176 @@ def test_pixel_mean_lattice_nests_exactly_across_samplings():
     function over each pixel (a wrong primitive, kink handling or pitch).
     Exact means nest: the mean of each 2 x 2 block at 106 samples is the
     pixel mean at 53 samples, for a 13-node lattice whose nodes fall inside
-    pixels at both samplings. Point sampling does not have this property,
-    which the control asserts. The mode stack must give the same drawing.
+    pixels at both samplings. The mode stack must give the same drawing.
+    Allow 40 ULPs at unit transmission for the primitive differences,
+    summation and block means.
     """
-    aperture = CircularAperture(0.5)
-    start = LatticeApodizer.covering(aperture, 13, "d4", 53)
+    aperture = circular_outline(3.0)
+    start = LatticeApodizer.from_aperture(aperture, DIAMETER_M, 13, "d4", 53)
     coeffs = np.linspace(0.1, 1.0, start.coeffs.shape[0]) ** 2
-    exact = LatticeApodizer(coeffs, 13, "d4", start.keep, "pixel_mean")
-    centers = LatticeApodizer(coeffs, 13, "d4", start.keep)
-    assert exact != centers
-
-    def block_error(drawing):
-        coarse = np.asarray(drawing.draw(*SamplingPlan(53).pupil_axes()))
-        fine = np.asarray(drawing.draw(*SamplingPlan(106).pupil_axes()))
-        return np.abs(fine.reshape(53, 2, 53, 2).mean(axis=(1, 3)) - coarse).max()
-
-    assert block_error(exact) < 1e-14
-    assert block_error(centers) > 1e-4
+    exact = LatticeApodizer(coeffs, 13, "d4", start.keep)
+    coarse = np.asarray(exact.draw(*SamplingPlan(53).pupil_axes()))
+    fine = np.asarray(exact.draw(*SamplingPlan(106).pupil_axes()))
+    blocks = fine.reshape(53, 2, 53, 2).mean(axis=(1, 3))
+    np.testing.assert_allclose(blocks, coarse, rtol=0, atol=ulps(40, 1.0))
     axes = SamplingPlan(53, pupil_offset_px=(0.3, -0.2)).pupil_axes()
     np.testing.assert_allclose(
         np.tensordot(coeffs, exact.modes(*axes), axes=1),
         np.asarray(exact.draw(*axes)),
         rtol=0,
-        atol=1e-14,
+        atol=ulps(40, 1.0),
     )
+
+
+@vv.case("design-edge-area", "code-verification", basis="floating-point")
+@pytest.mark.parametrize(
+    ("inner_radius_m", "width_m"),
+    [(0.0, 0.0), (0.36, 0.0), (0.36, 0.12), (0.04, 0.12)],
+)
+def test_circular_outline_area(inner_radius_m, width_m):
+    """Fails if a hole winds forward or struts cut the wrong area at a tip.
+
+    Integrate each strip across the disc. Their intersection is a square
+    of side width_m. It lies inside the hole for the annular petals and
+    covers the hole for the pointed petals. Allow 32 ULPs for intersections
+    and the sum of the raster.
+
+    Args:
+        inner_radius_m: Radius of the obstruction in meters.
+        width_m: Full diagonal strut width in meters.
+    """
+    outer_m = DIAMETER_M / 2
+    half_m = width_m / 2
+
+    def band_area_m2(radius_m):
+        """Integrate a chord across a strip centered on the disc.
+
+        Args:
+            radius_m: Disc radius in meters.
+
+        Returns:
+            Area of one strip within the disc, in square meters.
+        """
+        return 2 * (
+            half_m * np.sqrt(radius_m**2 - half_m**2)
+            + radius_m**2 * np.arcsin(half_m / radius_m)
+        )
+
+    area_m2 = np.pi * outer_m**2 - 2 * band_area_m2(outer_m)
+    if inner_radius_m > width_m / np.sqrt(2):
+        area_m2 -= np.pi * inner_radius_m**2 - 2 * band_area_m2(inner_radius_m)
+    else:
+        area_m2 += width_m**2
+    outline = circular_outline(outer_m, inner_radius_m, width_m)
+    coverage = outline_coverage(outline, PixelGrid.pupil(64), DIAMETER_M)
+    np.testing.assert_array_max_ulp(
+        coverage.sum() * (DIAMETER_M / 64) ** 2, area_m2, maxulp=32
+    )
+
+
+@vv.case("design-edge-area", "code-verification", basis="floating-point")
+def test_square_outline_area():
+    """Fails if half width is treated as side length or the winding is reversed.
+
+    Allow eight ULPs for coordinate conversion and summing the cut pixels.
+    """
+    half_width_m = 2.4
+    coverage = outline_coverage(
+        square_outline(half_width_m), PixelGrid.pupil(64), DIAMETER_M
+    )
+    np.testing.assert_array_max_ulp(
+        coverage.sum() * (DIAMETER_M / 64) ** 2, (2 * half_width_m) ** 2, maxulp=8
+    )
+
+
+@vv.case("design-edge-area", "code-verification", basis="exact-algebra")
+def test_circular_outline_rejects_invalid_openings():
+    """Fails if negative dimensions or struts closing the petals are accepted."""
+    with pytest.raises(ValueError, match="radii"):
+        circular_outline(3.0, -0.1)
+    with pytest.raises(ValueError, match="radii"):
+        circular_outline(3.0, 3.0)
+    with pytest.raises(ValueError, match="strut_width_m"):
+        circular_outline(3.0, strut_width_m=-0.1)
+    with pytest.raises(ValueError, match="strut_width_m"):
+        circular_outline(3.0, strut_width_m=3.0 * np.sqrt(2))
 
 
 @pytest.mark.float64_only(reason="design functions require float64")
-@vv.case("design-identity", "code-verification", basis="exact-algebra")
-def test_covered_mean_makes_the_edge_product_a_pixel_mean():
-    """Coverage times a covered-mean apodizer is the mean of the product.
+@vv.case("design-edge-area", "code-verification", basis="floating-point")
+def test_disc_occulter_blocks_the_exact_disc_area():
+    """Fails if the mask uses point counts or a radius in the wrong units.
 
-    Fails if the apodizer on aperture edge pixels is averaged over the wrong
-    region or with the wrong node weights, or if the mode stack disagrees
-    with the drawing. The reference averages aperture times apodizer over
-    the same 8 x 8 sub-pixel points, with the apodizer evaluated by an
-    independent bilinear interpolator on node values read off a drawing at
-    the node positions. Pixels the edge does not cut must hold the pixel
-    mean. The offset plan puts the edge at generic sub-pixel positions.
+    A nonintegral radius cuts the focal pixels. Allow 16 ULPs for the
+    angular conversion, circle intersections and the transmission sum.
     """
-    aperture = CircularAperture(0.5, 0.11, 0.03)
-    start = LatticeApodizer.covering(aperture, 13, "d4", 48)
-    coeffs = np.linspace(0.1, 1.0, start.coeffs.shape[0]) ** 2
-    edge = LatticeApodizer(coeffs, 13, "d4", start.keep, "covered_mean")
-    plain = LatticeApodizer(coeffs, 13, "d4", start.keep, "pixel_mean")
-    design = Prescription(aperture, (("apodizer", edge),), WAVELENGTH_NM, DIAMETER_M)
-    plan = SamplingPlan(48, pupil_offset_px=(0.3, -0.2), pupil_guard_px=1)
-    x, y, pitch = plan.pupil_axes()
-
-    nodes_at = np.linspace(-0.5, 0.5, 13)
-    centers = LatticeApodizer(coeffs, 13, "d4", start.keep)
-    node_values = np.asarray(centers.draw(nodes_at[None, :], nodes_at[:, None], 1.0))
-    interpolate = RegularGridInterpolator((nodes_at, nodes_at), node_values)
-    sub = ((np.arange(8) + 0.5) / 8 - 0.5) * pitch
-    product = np.zeros((50, 50))
-    for dy in sub:
-        for dx in sub:
-            px, py = np.broadcast_arrays(x + dx, y + dy)
-            inside = aperture.inside(px, py)
-            points = np.stack([py[inside], px[inside]], axis=-1)
-            product[inside] += interpolate(points) / 64
-
-    cover = aperture.draw(x, y, pitch)
-    drawn = np.asarray(design.draw(plan).path.stage("apodizer").transmission)
-    cut = (cover > 0) & (cover < 1)
-    assert cut.sum() > 300
-    np.testing.assert_allclose((cover * drawn)[cut], product[cut], rtol=0, atol=1e-14)
-    np.testing.assert_allclose(
-        drawn[~cut], np.asarray(plain.draw(x, y, pitch))[~cut], rtol=0, atol=1e-14
+    radius_lod = 2.37
+    design = Prescription(
+        circular_outline(3.0), (("mask", DiscOcculter(radius_lod)),), 620.0, DIAMETER_M
     )
-    np.testing.assert_allclose(
-        np.tensordot(coeffs, edge.modes(x, y, pitch, behind=aperture), axes=1),
-        drawn,
-        rtol=0,
-        atol=1e-14,
+    plan = SamplingPlan(64, mask_samples_per_lod=5.0)
+    mask = design.draw(plan).path.stage("mask")
+    blocked = 1 - np.asarray(mask.transmission)
+    np.testing.assert_array_max_ulp(
+        blocked.sum() / plan.mask_samples_per_lod**2, np.pi * radius_lod**2, maxulp=16
     )
+
+
+@vv.case("design-stop-edge", "code-verification", basis="exact-algebra")
+def test_same_plane_stop_belongs_in_the_entrance_outline():
+    """Fails if a pupil multiplier permits a second coverage on the same plane."""
+    entrance = circular_outline(3.0)
+    stages = (("strips", StripApodizer([1.0])), ("stop", entrance))
+    with pytest.raises(ValueError, match="entrance outline"):
+        Prescription(entrance, stages, WAVELENGTH_NM, DIAMETER_M)
+
+
+@pytest.mark.float64_only(reason="design functions require float64")
+@vv.case("design-stop-edge", "code-verification", basis="exact-algebra")
+def test_pupil_offset_requires_guard_for_entrance_and_stop():
+    """Fails if an offset can silently crop either pupil outline."""
+    disc = circular_outline(3.0)
+    plan = SamplingPlan(64, pupil_offset_px=(0.5, 0.0))
+    design = Prescription(disc, (), WAVELENGTH_NM, DIAMETER_M)
+    with pytest.raises(ValueError, match=r"clips the entrance.*pupil_guard_px"):
+        design.draw(plan)
+    stages = (("mask", DiscOcculter(3.0)), ("lyot", disc))
+    small = Prescription(circular_outline(2.4), stages, WAVELENGTH_NM, DIAMETER_M)
+    with pytest.raises(ValueError, match=r"clips stop 'lyot'.*pupil_guard_px"):
+        small.draw(plan)
+    guarded = SamplingPlan(64, pupil_offset_px=(0.5, 0.0), pupil_guard_px=1)
+    assert design.draw(guarded).entrance.data.shape == (66, 66)
+    assert small.draw(guarded).path.stage("lyot").coverage.shape == (66, 66)
+
+
+@pytest.mark.float64_only(reason="design functions require float64")
+@vv.case("design-identity", "code-verification", basis="floating-point")
+def test_disc_and_lattice_share_the_pupil_offset():
+    """Fails if either drawing swaps or reverses the offset or shifts the field.
+
+    A disc's first moment includes the centroid offsets of its cut pixels.
+    The central hat spans an integer number of pixels on each side, so its
+    pixel-center weighted mean is exact. Allow 32 ULPs at unit pixel scale
+    for the cancellations about the raster center and the two divisions.
+    """
+    disc = circular_outline(3.0)
+    hat = LatticeApodizer([1.0], 3, "d4", (False, False, True))
+    stages = (("hat", hat), ("mask", DiscOcculter(3.0)), ("stop", disc))
+    design = Prescription(disc, stages, WAVELENGTH_NM, DIAMETER_M)
+    plan = SamplingPlan(64, pupil_offset_px=(0.3, -0.2), pupil_guard_px=1)
+    drawn = design.draw(plan)
+    grid = drawn.entrance.grid
+    assert grid.is_geometric
+    rows, cols = np.indices(grid.shape)
+    coords_px = np.array([cols - grid.center_x, rows - grid.center_y])
+    stop = drawn.path.stage("stop")
+    coverage = np.asarray(drawn.entrance.data.real)
+    np.testing.assert_array_equal(coverage, stop.coverage)
+    inside_px = coords_px + np.array([stop.centroid_x_px, stop.centroid_y_px])
+    lattice = np.asarray(drawn.path.stage("hat").transmission)
+    for weights, points_px in ((coverage, inside_px), (lattice, coords_px)):
+        center_px = (weights * points_px).sum(axis=(1, 2)) / weights.sum()
+        np.testing.assert_allclose(center_px, [-0.3, 0.2], rtol=0, atol=ulps(32, 1.0))
 
 
 @pytest.mark.float64_only(reason="design functions require float64")
@@ -264,117 +375,111 @@ def test_centroid_stop_is_the_pixel_mean_of_a_stopped_linear_field():
     """A centroid stop returns the exact pixel mean of stop times a linear field.
 
     Fails if the centroid moments have the wrong sign, axis or unit, or if
-    the stop multiplies by coverage alone. For a field a + b x + c y the
-    covered-part mean is the field at the covered centroid, so the stop's
-    output must equal the brute-force mean of stop times field over the same
-    8 x 8 sub-pixel points, on every pixel. Plain coverage must not, which
-    the control asserts.
+    the stop multiplies by coverage alone. A square clips each pixel to a
+    rectangle. The integral is its area times the field at its midpoint.
+    Allow 40 ULPs at unit amplitude for clipping and central differences.
     """
-    stop = CircularAperture(0.4, 0.13, 0.05, edge="centroid")
-    design = Prescription(
-        SquareAperture(0.5), (("stop", stop),), WAVELENGTH_NM, DIAMETER_M
-    )
+    half_width_m = 2.4
+    design = _lyot_design(square_outline(half_width_m))
     plan = SamplingPlan(40, pupil_offset_px=(0.3, -0.2), pupil_guard_px=1)
     x, y, pitch = plan.pupil_axes()
 
     def linear(px, py):
+        """Evaluate a complex affine field.
+
+        Args:
+            px: Horizontal position in pupil diameters.
+            py: Vertical position in pupil diameters.
+
+        Returns:
+            Field amplitude.
+        """
         return (0.7 - 0.2j) + (1.3 + 0.4j) * px + (-0.6 + 0.9j) * py
 
     drawn = design.draw(plan)
-    field = Field(jnp.asarray(linear(x, y)), drawn.entrance.grid, PlaneKind.PUPIL)
-    stopped = np.asarray(drawn.path.stage("stop")(field).data)
-
-    sub = ((np.arange(8) + 0.5) / 8 - 0.5) * pitch
-    mean = np.zeros((42, 42), dtype=complex)
-    for dy in sub:
-        for dx in sub:
-            mean += stop.inside(x + dx, y + dy) * linear(x + dx, y + dy) / 64
-    np.testing.assert_allclose(stopped, mean, rtol=0, atol=1e-14)
-    cover = stop.draw(x, y, pitch)
-    assert np.abs(cover * linear(x, y) - mean).max() > 1e-3
+    field = Field(linear(x, y), drawn.entrance.grid, PlaneKind.PUPIL)
+    stop = drawn.path.stage("lyot")
+    half = half_width_m / DIAMETER_M
+    left, right = np.clip([x - pitch / 2, x + pitch / 2], -half, half)
+    bottom, top = np.clip([y - pitch / 2, y + pitch / 2], -half, half)
+    area = (right - left) * (top - bottom)
+    mean = area / pitch**2 * linear((left + right) / 2, (bottom + top) / 2)
+    np.testing.assert_allclose(stop(field).data, mean, rtol=0, atol=ulps(40, 1.0))
+    assert np.abs(stop.coverage * linear(x, y) - mean).max() > 1e-3
 
 
-@pytest.mark.medium(reason="four propagations up to 512 pupil samples")
+@pytest.fixture
+def edge_stop():
+    """Build a small stop with cut pixels on all four raster edges.
+
+    Returns:
+        The pupil grid and its stop.
+    """
+    grid = PixelGrid.pupil(6)
+    disc = circular_outline(3.0)
+    return grid, CentroidStop(*outline_moments(disc, grid, DIAMETER_M))
+
+
 @pytest.mark.float64_only(reason="design functions require float64")
-@vv.case(
-    "design-stop-edge",
-    "solution-verification",
-    refined_parameter="pupil samples across the diameter",
-)
-def test_centroid_stop_cuts_the_lyot_edge_error():
-    """A centroid Lyot stop lowers the hole-field error at fixed sampling.
+@vv.case("design-stop-edge", "code-verification", basis="floating-point")
+def test_centroid_stop_adjoint(edge_stop, chromatic_field):
+    """Fails if the transpose drops replicated edge terms or mixes wavelengths.
 
-    Fails if the centroid stop stops correcting the field at the Lyot edge
-    (the leading sampling error of an apodized Lyot path, whose Lyot-plane
-    field is of order one at the stop edge). The error is the hole mean of
-    the squared field difference from the same design at 512 samples, after
-    dividing out the sinc(x / n) sinc(y / n) factor of a pixel-mean raster.
-    Measured for this non-dark apodizer: 6.6e-10 with coverage and 2.5e-11
-    with centroids at 128 samples, a factor of 26; the test asks for 10.
+    Allow 32 ULPs at the Cauchy-Schwarz scale for the complex products,
+    differences and reductions.
+
+    Args:
+        edge_stop: Grid and pupil stop with cut edge pixels.
+        chromatic_field: Supplies a three-node spectrum.
     """
-    hole = AnnulusRegion(6.0, 15.0)
-
-    def hole_field(edge, n):
-        aperture = CircularAperture(0.5)
-        start = LatticeApodizer.covering(aperture, 24, "d4", 128)
-        coeffs = 0.55 + 0.45 * np.cos(0.37 * np.arange(start.coeffs.shape[0]))
-        design = Prescription(
-            aperture,
-            (
-                (
-                    "apodizer",
-                    LatticeApodizer(coeffs, 24, "d4", start.keep, "covered_mean"),
-                ),
-                ("occulter", DiscOcculter(5.0)),
-                ("lyot", CircularAperture(0.46, edge=edge)),
-            ),
-            WAVELENGTH_NM,
-            DIAMETER_M,
-        )
-        drawn = design.draw(SamplingPlan(n, mask_samples_per_lod=n / 16))
-        x, y = image_axes(drawn.image_grid)
-        field = normalized_field(drawn, design.frame())
-        return (field / (np.sinc(x / n) * np.sinc(y / n)))[hole.contains(x, y)]
-
-    reference = hole_field("centroid", 512)
-    errors = {
-        edge: np.mean(np.abs(hole_field(edge, 128) - reference) ** 2)
-        for edge in ("coverage", "centroid")
-    }
-    assert errors["coverage"] == pytest.approx(6.6e-10, rel=0.2)
-    assert errors["centroid"] < errors["coverage"] / 10
+    grid, stop = edge_stop
+    assert isinstance(stop, Element) and is_field_linear(stop)
+    assert preserves_spectrum(stop) and not stop.pointwise
+    spectrum = chromatic_field.spectrum
+    rng = np.random.default_rng(0)
+    shape = (2, spectrum.nodes_nm.shape[1], *grid.shape)
+    samples = rng.normal(size=shape) + 1j * rng.normal(size=shape)
+    u, v = (Field(data, grid, PlaneKind.PUPIL, spectrum) for data in samples)
+    forward = stop(u)
+    adjoint = stop.adjoint(v)
+    assert forward.spectrum is adjoint.spectrum is spectrum
+    mono = Field(u.data[1], grid, PlaneKind.PUPIL)
+    np.testing.assert_array_equal(forward.data[1], stop(mono).data)
+    lhs, rhs = inner(forward, v), inner(u, adjoint)
+    scale = jnp.sqrt(inner(forward, forward).real * inner(v, v).real)
+    np.testing.assert_allclose(lhs, rhs, rtol=0, atol=ulps(32, scale))
 
 
-@vv.case("design-edge-area", "code-verification", basis="exact-algebra")
-def test_row_quadrature_draws_a_strutted_aperture_to_its_closed_form_area():
-    """Row integration reproduces the area of an obscured, strutted circle.
+@pytest.mark.float64_only(reason="design functions require float64")
+@vv.case("design-stop-edge", "code-verification", basis="floating-point")
+def test_centroid_stop_norm_bound(edge_stop):
+    """Fails if the declared gain ignores amplification by the differences.
 
-    Fails if the row breakpoints miss an edge, if a sliver along a pixel
-    boundary is dropped, or if point counting is silently used. The area is
-    pi (R^2 - r^2) minus the two strut bands between the circles, each band
-    2 [h sqrt(q^2 - h^2) + q^2 asin(h / q)] evaluated at q = R minus q = r for
-    half width h (the struts cross inside the obscuration). Rows sample only
-    y, with error from the square-root ends of the chords, measured 7e-7
-    relative at 128 samples and 32 rows; the test allows 1e-5. Point counts
-    on the same lattice are off by 1.5e-4, which the control asserts.
+    The singular values are unchanged by the common pixel area. Allow
+    36 ULPs for the dense singular value calculation on 36 columns.
+
+    Args:
+        edge_stop: Grid and pupil stop with cut edge pixels.
     """
-    outer, inner, width = 0.5, 0.06, 0.02
-    half = width / 2
+    grid, stop = edge_stop
+    size = np.prod(grid.shape)
 
-    def band(q):
-        return 2 * (half * np.sqrt(q**2 - half**2) + q**2 * np.arcsin(half / q))
+    def column(vector):
+        """Apply the stop to one coordinate vector.
 
-    area = np.pi * (outer**2 - inner**2) - 2 * (band(outer) - band(inner))
-    x, y, pitch = SamplingPlan(
-        128, pupil_offset_px=(0.3, -0.2), pupil_guard_px=1
-    ).pupil_axes()
+        Args:
+            vector: Flattened unit impulse.
 
-    def drawn(quadrature):
-        aperture = CircularAperture(outer, inner, width, 32, quadrature=quadrature)
-        return aperture.draw(x, y, pitch).sum() * pitch**2
+        Returns:
+            One column of the dense operator.
+        """
+        field = Field(vector.reshape(grid.shape), grid, PlaneKind.PUPIL)
+        return stop(field).data.ravel()
 
-    assert drawn("rows") == pytest.approx(area, rel=1e-5)
-    assert abs(drawn("points") / area - 1) > 5e-5
+    matrix = jax.vmap(column, out_axes=1)(jnp.eye(size))
+    largest = np.linalg.svd(np.asarray(matrix), compute_uv=False)[0]
+    bound = stage_norm_bound(stop)
+    assert 1.0 < largest <= bound + ulps(size, largest)
 
 
 @vv.case("design-identity", "code-verification", basis="exact-algebra")
@@ -401,7 +506,7 @@ def test_design_functions_refuse_float32():
     Fails if a design could be measured at a precision that cannot represent
     1e-10 leakage.
     """
-    design = Prescription(CircularAperture(0.5), (), WAVELENGTH_NM, DIAMETER_M)
+    design = Prescription(circular_outline(3.0), (), WAVELENGTH_NM, DIAMETER_M)
     problem = Problem((ThroughputFloor("core", 8.0, 0.5, 0.05),))
     with pytest.raises(PrecisionError):
         evaluate(design, problem, SamplingPlan(32))

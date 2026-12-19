@@ -12,17 +12,16 @@ The design functions need float64 and refuse to run without it.
 """
 
 from physicaloptix.design.drawings import (
-    AbstractAperture,
     AbstractFocalDrawing,
     AbstractFreeDrawing,
     AbstractPupilDrawing,
     CentroidStop,
-    CircularAperture,
     DiscOcculter,
     LatticeApodizer,
-    SquareAperture,
     StripApodizer,
     VortexMask,
+    circular_outline,
+    square_outline,
 )
 from physicaloptix.design.measure import (
     CORE_RADIUS_LOD,
@@ -54,7 +53,6 @@ from physicaloptix.design.verify import Ladder, verify
 __all__ = [
     "CORE_RADIUS_LOD",
     "LEGACY_RULE",
-    "AbstractAperture",
     "AbstractFocalDrawing",
     "AbstractFreeDrawing",
     "AbstractPupilDrawing",
@@ -62,7 +60,6 @@ __all__ = [
     "BandRegion",
     "Bracket",
     "CentroidStop",
-    "CircularAperture",
     "DiscOcculter",
     "Drawn",
     "FieldProducts",
@@ -76,16 +73,17 @@ __all__ = [
     "RequirementVerdict",
     "SamplingPlan",
     "SolveRecord",
-    "SquareAperture",
     "StripApodizer",
     "ThroughputFloor",
     "VerifyRecord",
     "VortexMask",
+    "circular_outline",
     "core_throughput",
     "evaluate",
     "field_products",
     "half_far_crossing",
     "normalized_image",
     "solve",
+    "square_outline",
     "verify",
 ]

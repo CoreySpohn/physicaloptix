@@ -9,22 +9,23 @@ the solve sampling, with the listed constraint pixels. Whether the design
 meets its requirements is a separate question that ``verify`` answers.
 """
 
+import dataclasses
 import time
 
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.precision import require_float64
+from hwoutils.provenance import stamp_tree
 
-from physicaloptix.design.drawings import AbstractFreeDrawing, AbstractPupilDrawing
+from physicaloptix.design.drawings import AbstractFreeDrawing, CentroidStop
 from physicaloptix.design.measure import (
     entrance_peak,
     image_axes,
     normalized_field,
 )
-from physicaloptix.design.prescription import digest_of
 from physicaloptix.design.problem import LeakageCap, ThroughputFloor
 from physicaloptix.design.record import SolveRecord
-from physicaloptix.elements import ModeBasis
+from physicaloptix.elements import ModeBasis, SampledOptic
 from physicaloptix.linearize import linearize
 
 # The real-pair bound is allowed only when the imaginary part of the field
@@ -42,10 +43,23 @@ OBJECTIVE = (
 
 
 def _field_jacobian(prescription, free_stage, plan, chunk_size):
-    """Image-field Jacobian of the free coefficients, over sqrt(entrance peak)."""
+    """Image-field Jacobian of the free coefficients, over sqrt(entrance peak).
+
+    Args:
+        prescription: Design with a free pupil stage.
+        free_stage: Name of that stage.
+        plan: Sampling of the pupil, focal mask and image.
+        chunk_size: Modes per propagation batch.
+
+    Returns:
+        Normalized Jacobian, pupil mode stack and path drawn without the free stage.
+
+    Raises:
+        hwoutils.PrecisionError: The entrance field is not float64.
+    """
     x, y, pitch = plan.pupil_axes()
     free = prescription.stage(free_stage)
-    modes = free.modes(x, y, pitch, behind=prescription.aperture_in_front(free_stage))
+    modes = free.modes(x, y, pitch)
     core = prescription.draw(plan, omit=(free_stage,))
     require_float64("design solve", core.entrance.data)
     basis = ModeBasis(
@@ -122,7 +136,6 @@ def solve(
         prescription, problem.free_stage, plan, chunk_size
     )
     jacobian_seconds = time.perf_counter() - started
-    x, y, pitch = plan.pupil_axes()
 
     image_x, image_y = image_axes(core.image_grid)
     masks = {cap.name: cap.region.contains(image_x, image_y) for cap in caps}
@@ -163,10 +176,13 @@ def solve(
         )
     rows = np.concatenate(rows)
 
+    # The objective uses geometric overlap. The Jacobian uses the full stop.
     stops = np.asarray(core.entrance.data.real)
-    for _, drawing in prescription.stages[1:]:
-        if isinstance(drawing, AbstractPupilDrawing):
-            stops = stops * np.asarray(drawing.draw(x, y, pitch))
+    for stage in core.path.stages:
+        if isinstance(stage.op, CentroidStop):
+            stops = stops * np.asarray(stage.op.coverage)
+        elif isinstance(stage.op, SampledOptic):
+            stops = stops * np.asarray(stage.op.transmission)
     weights = (modes * stops[None]).sum(axis=(1, 2))
     weights = weights / np.abs(weights).sum()
 
@@ -191,7 +207,7 @@ def solve(
     record = SolveRecord(
         outcome=outcome,
         problem=problem,
-        problem_digest=digest_of(problem),
+        problem_digest=stamp_tree(dataclasses.astuple(problem), label="problem"),
         start_digest=prescription.digest(),
         solved_digest=solved.digest(),
         plan=plan,
