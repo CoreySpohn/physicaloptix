@@ -852,7 +852,8 @@ def detector_scene(
                 like(first_x[:, i], tiles),
             ),
         )
-        fine = jnp.abs(canvas) ** 2
+        # The norm loses the second derivative at exact field nulls.
+        fine = canvas.real**2 + canvas.imag**2
         pixels = pixel_integrate(fine, ovs, ovs)
         total = total + like(w[i], pixels) * pixels
     return total

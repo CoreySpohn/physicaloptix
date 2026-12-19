@@ -1,7 +1,9 @@
 """Tests for the wave-optics lenslet IFS chain and PSFlet pack emission."""
 
 import json
+from typing import NamedTuple
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -538,6 +540,38 @@ class TestPack:
 
 
 class TestArrayScene:
+    def test_null_field_curvature(self):
+        """A single complex detector sample has Hessian 2I even at zero."""
+
+        class IdentityChain(NamedTuple):
+            pupil_field: jax.Array
+
+            def tile_fields(self, lam, centers, pupil):
+                return self.pupil_field[None]
+
+            def detector_patch(self, tile, lam, y, x):
+                return jnp.broadcast_to(tile, (2, 2))
+
+        def intensity(xy):
+            chain = IdentityChain(jax.lax.complex(*xy).reshape(1, 1))
+            return detector_scene(
+                chain,
+                [[0, 0]],
+                [[1]],
+                [[1]],
+                [LAM_REF],
+                det_shape=(2, 2),
+                oversample=1,
+                patch_half_px=1,
+            )[0, 0]
+
+        origin = jnp.zeros(2)
+        direction = jnp.array([1.0, -2.0])
+        gradient, hvp = jax.jvp(jax.grad(intensity), (origin,), (direction,))
+        np.testing.assert_array_equal(gradient, origin)
+        np.testing.assert_array_equal(jax.hessian(intensity)(origin), 2 * np.eye(2))
+        np.testing.assert_array_equal(hvp, 2 * direction)
+
     @pytest.mark.parametrize("axis", [0, 1], ids=["rows", "columns"])
     def test_integer_translation_preserves_fractional_centroid(self, axis):
         """Identical lenslets at an integer separation have identical patches.
