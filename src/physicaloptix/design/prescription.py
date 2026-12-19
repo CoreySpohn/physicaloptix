@@ -15,12 +15,17 @@ from optixstuff import Outline
 from optixstuff.grids import Frame, PixelGrid
 
 from physicaloptix.core import Field, PlaneKind
+from physicaloptix.design._failure import (
+    PUPIL_CLIPPED,
+    TERMINAL_SUPPORT,
+    MeasurementError,
+)
+from physicaloptix.design._geometry import outline_scales_m
 from physicaloptix.design.drawings import (
     AbstractFocalDrawing,
     AbstractPupilDrawing,
     CentroidStop,
     DiscOcculter,
-    _shortest_edge_m,
 )
 from physicaloptix.elements import SampledOptic
 from physicaloptix.elements.stop_renderer import outline_moments
@@ -28,6 +33,8 @@ from physicaloptix.path import OpticalPath, Stage
 
 # Include the rasterization rule in the identity of an unsampled design.
 DRAW_RULE = "draw-v3"
+PUPIL_AXIS = "n_pupil"
+MASK_AXIS = "mask_samples_per_lod"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -93,17 +100,28 @@ def _pupil_moments(outline, grid, diameter_m, name):
         Coverage and both covered-centroid offsets in pixels.
 
     Raises:
-        ValueError: The boundary leaves the raster or the outline is invalid.
+        MeasurementError: The boundary leaves the raster.
+        ValueError: The outline or grid is invalid.
     """
     try:
         return outline_moments(outline, grid, diameter_m)
     except ValueError as exc:
-        if "outside the raster" not in str(exc):
-            raise
-        raise ValueError(
+        # The renderer has one exception type. Retry with only the clip
+        # check disabled so malformed outlines still raise their own error.
+        outline_moments(outline, grid, diameter_m, clip=True)
+        error = MeasurementError(
+            PUPIL_CLIPPED,
+            {
+                "n_raster": grid.shape[0],
+                "center_x_px": grid.center_x,
+                "center_y_px": grid.center_y,
+            },
+        )
+        error.add_note(
             f"the pupil raster clips {name}; add pupil_guard_px or remove "
             "the pupil offset"
-        ) from exc
+        )
+        raise error from exc
 
 
 class Prescription(eqx.Module):
@@ -177,7 +195,7 @@ class Prescription(eqx.Module):
                 return drawing
         raise KeyError(f"no stage named {name!r}")
 
-    def digest(self):
+    def stamp(self):
         """Identity of the entrance, stages, frame and drawing rule.
 
         Returns:
@@ -193,23 +211,24 @@ class Prescription(eqx.Module):
             sets its own window densities independently of the sampling plan.
         """
         if any(
-            isinstance(drawing, DiscOcculter) and drawing.radius_lod > 0
+            type(drawing) is DiscOcculter and drawing.radius_lod > 0
             for _, drawing in self.stages
         ):
-            return ("n_pupil", "mask_samples_per_lod")
-        return ("n_pupil",)
+            return (PUPIL_AXIS, MASK_AXIS)
+        return (PUPIL_AXIS,)
 
     def feature_scale_diam(self) -> float:
         """Find the smallest pupil feature across the entrance and all stages.
 
         Returns:
-            Minimum of outline edge lengths and apodizer widths, in diameters.
+            Shortest edge, boundary separation or apodizer width in diameters.
         """
-        scale_diam = _shortest_edge_m(self.entrance) / self.diameter_m
+        _, scale_m = outline_scales_m(self.entrance)
+        scale_diam = scale_m / self.diameter_m
         for _, drawing in self.stages:
             if isinstance(drawing, Outline):
-                edge_diam = _shortest_edge_m(drawing) / self.diameter_m
-                scale_diam = min(scale_diam, edge_diam)
+                _, width_m = outline_scales_m(drawing)
+                scale_diam = min(scale_diam, width_m / self.diameter_m)
             elif isinstance(drawing, AbstractPupilDrawing):
                 scale_diam = min(scale_diam, drawing.feature_scale_diam())
         return scale_diam
@@ -218,12 +237,22 @@ class Prescription(eqx.Module):
         """Require a finite physical opening after focal propagation.
 
         Raises:
-            ValueError: A path with a focal drawing ends without a hard stop.
+            MeasurementError: A path with a focal drawing ends without a hard stop.
                 The finite pupil raster would truncate the inverse transform.
         """
-        if any(isinstance(op, AbstractFocalDrawing) for _, op in self.stages):
-            if not isinstance(self.stages[-1][1], Outline):
-                raise ValueError("a path with a focal drawing must end in a hard stop")
+        if self.stages and isinstance(self.stages[-1][1], Outline):
+            return
+        for index in reversed(range(len(self.stages))):
+            if isinstance(self.stages[index][1], AbstractFocalDrawing):
+                error = MeasurementError(
+                    TERMINAL_SUPPORT,
+                    {
+                        "last_focal_index": index,
+                        "last_stage_index": len(self.stages) - 1,
+                    },
+                )
+                error.add_note("a path with a focal drawing must end in a hard stop")
+                raise error
 
     def draw(self, plan, *, omit=()) -> Drawn:
         """Bind the prescription to a sampling plan.

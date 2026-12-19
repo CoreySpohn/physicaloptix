@@ -19,6 +19,7 @@ from hwoutils.testing import ulps
 from optixstuff import Outline
 from optixstuff.placement import Segment
 
+import physicaloptix.design._host_lp as host_lp
 from physicaloptix.design import (
     AnnulusRegion,
     FitPolicy,
@@ -30,13 +31,12 @@ from physicaloptix.design import (
     SamplingPlan,
     StripApodizer,
     ThroughputFloor,
-    _host_lp,
     field_margin,
-    final_pupil,
     solve,
     square_outline,
 )
-from physicaloptix.design._fit import _fit_nodes, _polygon_rows
+from physicaloptix.design._fit import fit_nodes, polygon_rows
+from physicaloptix.design.pupil import final_pupil
 
 PLAN = SamplingPlan(16)
 POLICY = FitPolicy(plan=PLAN, field_margin=0.5, margin_basis="half the field radius")
@@ -99,7 +99,7 @@ def test_closed_region_nodes():
     """
     pitch_lod = 0.25
     box = RectangleRegion(0.12, 0.93, -0.73, 0.14)
-    points = _fit_nodes(box, pitch_lod)
+    points = fit_nodes(box, pitch_lod)
     assert np.all(box.contains(*points.T))
     pairs = set(map(tuple, points))
     assert len(points) == len(pairs)
@@ -116,7 +116,7 @@ def test_closed_region_nodes():
 
     for inner_lod in (0.0, 0.41):
         ring = AnnulusRegion(inner_lod, 1.07, 2.1, -0.37)
-        nodes = _fit_nodes(ring, pitch_lod)
+        nodes = fit_nodes(ring, pitch_lod)
         assert np.all(ring.contains(*nodes.T))
         assert (2.75, -0.5) in set(map(tuple, nodes))
         dx, dy = nodes.T - np.array([[2.1], [-0.37]])
@@ -139,7 +139,7 @@ def test_inscribed_octagon():
     violates the diagonal side despite satisfying both axial bounds.
     Allow eight roundings for trigonometry and two-term dot products.
     """
-    rows = _polygon_rows(np.array([[1.0, 1.0j]]), 1.0, 4)
+    rows = polygon_rows(np.array([[1.0, 1.0j]]), 1.0, 4)
     vertex = (math.cos(math.pi / 8), math.sin(math.pi / 8))
     np.testing.assert_array_max_ulp(np.max(abs(rows @ vertex)), 1.0, maxulp=8)
     assert np.max(abs(rows @ np.full(2, math.sqrt(0.5)))) > 1
@@ -163,8 +163,8 @@ def test_weak_imaginary_sidelobe_beside_bright_center():
         LeakageCap("side", "max", side, 4e-20, 4e-21),
     )
     solved, record = solve(
-        Problem(caps, "free"),
         _square(fixed=ramp),
+        Problem(caps, "free"),
         dataclasses.replace(POLICY, max_rounds=1),
     )
     harmonic = 1e-9 / (32 * np.sin(np.pi / 16))
@@ -172,9 +172,11 @@ def test_weak_imaginary_sidelobe_beside_bright_center():
     assert coefficient * harmonic == pytest.approx(
         1e-10 * math.cos(math.pi / 8), rel=1e-5, abs=0
     )
-    assert record.forward_peak["side"] <= 1e-20
+    assert dict(record.forward_peak)["side"] <= 1e-20
     assert record.outcome == "fit_not_reproduced"
-    assert record.fit_model_interval["side"].upper > record.fit_bound["side"]
+    assert (
+        dict(record.fit_model_interval)["side"].upper > dict(record.fit_bound)["side"]
+    )
 
 
 @pytest.mark.float64_only(reason="peak enclosure at a constrained node")
@@ -191,12 +193,12 @@ def test_existing_witness_can_converge_with_tighter_padding():
     box = RectangleRegion(-1.0, 1.0, -1.0, 1.0)
     cap = LeakageCap("dc", "max", box, 4.0, 0.4)
     policy = dataclasses.replace(POLICY, witness_tolerance=0.0)
-    _, fit = solve(Problem((cap,), "free"), _square(), policy, polygon_m=128)
-    interval = fit.fit_model_interval["dc"]
+    _, fit = solve(_square(), Problem((cap,), "free"), policy, polygon_m=128)
+    interval = dict(fit.fit_model_interval)["dc"]
     assert interval.lower <= math.cos(math.pi / 256) ** 2 <= interval.upper <= 1
     assert fit.outcome == "met_on_fit_model"
     assert (fit.rounds, fit.round_status) == (1, "converged")
-    assert fit.witness_nodes["dc"] == ()
+    assert dict(fit.witness_nodes)["dc"] == ()
 
 
 @pytest.mark.float64_only(reason="field pad comparable to the target amplitude")
@@ -209,11 +211,15 @@ def test_peak_slack_at_an_existing_node_stalls():
     takes the upper bound over the target even at maximum padding.
     """
     cap = dataclasses.replace(DC, limit=4e-18, allowance=4e-19)
-    _, fit = solve(Problem((cap,), "free"), _square(), POLICY)
-    assert fit.forward_peak["dc"] < fit.fit_bound["dc"]
-    assert fit.fit_bound["dc"] < fit.fit_model_interval["dc"].upper
+    _, fit = solve(_square(), Problem((cap,), "free"), POLICY)
+    assert dict(fit.forward_peak)["dc"] < dict(fit.fit_bound)["dc"]
+    assert dict(fit.fit_bound)["dc"] < dict(fit.fit_model_interval)["dc"].upper
     assert fit.outcome == "fit_not_reproduced"
-    assert (fit.rounds, fit.round_status, fit.witness_nodes["dc"]) == (1, "stalled", ())
+    assert (fit.rounds, fit.round_status, dict(fit.witness_nodes)["dc"]) == (
+        1,
+        "stalled",
+        (),
+    )
 
 
 @pytest.mark.float64_only(reason="core integral and LP diagnostics")
@@ -231,7 +237,7 @@ def test_floor_is_measured_separately_from_mean_surrogate():
     far = ThroughputFloor("far", 5.0, 0.8, 0.08)
     for requirements in ((mean,), (mean, floor, far)):
         solved, record = solve(
-            Problem(requirements, "free"), design, POLICY, polygon_m=2
+            design, Problem(requirements, "free"), POLICY, polygon_m=2
         )
         assert record.outcome == "met_on_fit_model"
         assert record.round_status == "converged"
@@ -239,25 +245,25 @@ def test_floor_is_measured_separately_from_mean_surrogate():
         np.testing.assert_array_max_ulp(
             record.inscribed_radius_factor, math.sqrt(0.5), maxulp=2
         )
-        assert "stricter" in record.constraint_reduction["dc"]
-        assert "maximum" in record.constraint_reduction["dc"]
+        assert "stricter" in dict(record.constraint_reduction)["dc"]
+        assert "maximum" in dict(record.constraint_reduction)["dc"]
         np.testing.assert_array_max_ulp(
             record.objective_value, math.sqrt(1 / 32), maxulp=8
         )
-        interval = record.fit_model_interval["dc"]
+        interval = dict(record.fit_model_interval)["dc"]
         assert interval.lower <= 1 / 32 <= interval.upper
-    assert "verification-only" in record.constraint_reduction["core"]
-    assert record.fit_throughput["far"] is None
-    assert record.floor_failures["far"] == "source_reach"
+    assert "verification-only" in dict(record.constraint_reduction)["core"]
+    assert dict(record.fit_throughput)["far"] is None
+    assert dict(record.floor_failures)["far"] == "source_reach"
     pupil = final_pupil(solved, PLAN, source_lod=(1.0, 0.0))
     reference, _ = raster_integral(pupil, AnnulusRegion(0, 0.7, 1.0), mean=False)
-    measured = record.fit_throughput["core"]
+    measured = dict(record.fit_throughput)["core"]
     assert measured.lower <= reference <= measured.upper < floor.minimum
     with pytest.raises(ValueError, match="unsupported requirement"):
-        solve(Problem((DC, SimpleNamespace(name="other")), "free"), design, POLICY)
+        solve(design, Problem((DC, SimpleNamespace(name="other")), "free"), POLICY)
     with pytest.raises(ValueError, match="cover region"):
         distant = dataclasses.replace(DC, region=AnnulusRegion(3, 5))
-        solve(Problem((distant,), "free"), design, POLICY)
+        solve(design, Problem((distant,), "free"), POLICY)
 
 
 @pytest.mark.float64_only(reason="deep limits and double precision LP scaling")
@@ -270,18 +276,18 @@ def test_invalid_scale_and_impossible_infeasibility():
     """
     design = _square()
     tiny = dataclasses.replace(DC, limit=1e-34, allowance=1e-36)
-    with patch.object(_host_lp, "linprog") as dispatch:
-        _, record = solve(Problem((tiny,), "free"), design, POLICY)
+    with patch.object(host_lp, "linprog") as dispatch:
+        _, record = solve(design, Problem((tiny,), "free"), POLICY)
         assert record.outcome == "solver_failure"
         assert record.raw_vector is record.objective_value is None
         assert "model error" in record.solver_message
         for bad in (np.nan, np.inf):
-            failure = _host_lp.solve_box_lp(np.array([-1.0]), np.array([[bad]]))
+            failure = host_lp.solve_box_lp(np.array([-1.0]), np.array([[bad]]))
             assert failure.status == "failure"
         dispatch.assert_not_called()
         for message in ("HiGHS Status 2: Model error", "infeasible"):
             dispatch.return_value = SimpleNamespace(status=2, message=message)
-            returned, record = solve(Problem((DC,), "free"), design, POLICY)
+            returned, record = solve(design, Problem((DC,), "free"), POLICY)
             assert returned is design
             assert record.outcome == "solver_failure"
             assert message in record.solver_message
@@ -300,9 +306,9 @@ def test_stored_primal_after_clipping():
     design = _square(strips=2, fixed=StripApodizer([2e-6, 1.0]))
     cap = dataclasses.replace(DC, limit=2e-12, allowance=2e-13)
     raw = np.array([0.500025, -5e-11])
-    result = _host_lp.HostLP("optimal", "injected", raw, -0.25)
-    with patch.object(_host_lp, "solve_box_lp", return_value=result):
-        solved, record = solve(Problem((cap,), "free"), design, POLICY, polygon_m=2)
+    result = host_lp.HostLP("optimal", "injected", raw, -0.25)
+    with patch.object(host_lp, "solve_box_lp", return_value=result):
+        solved, record = solve(design, Problem((cap,), "free"), POLICY, polygon_m=2)
     raw[:] = 0
     np.testing.assert_array_equal(record.raw_vector, [0.500025, -5e-11])
     np.testing.assert_array_equal(solved.stage("free").coeffs, [0.500025, 0.0])
@@ -311,7 +317,7 @@ def test_stored_primal_after_clipping():
     expected = 0.500025 / 500001
     np.testing.assert_array_max_ulp(record.objective_value, expected, maxulp=16)
     np.testing.assert_array_max_ulp(record.duality_gap, 0.25 - expected, maxulp=16)
-    assert record.fit_model_interval["dc"].upper < record.fit_bound["dc"]
+    assert dict(record.fit_model_interval)["dc"].upper < dict(record.fit_bound)["dc"]
     assert record.scaled_row_excess > record.feasibility_tolerance
     assert record.outcome == "fit_not_reproduced"
     assert record.round_status == "stalled"
@@ -331,21 +337,21 @@ def test_degenerate_optics_are_identified_before_dispatch():
     backward = [Segment(p, corners[i - 1]) for i, p in enumerate(corners)][::-1]
     empty = Outline.from_loops([forward, backward], unit="m", frame="pupil")
     problem = Problem((DC,), "free")
-    with patch.object(_host_lp, "linprog") as dispatch, np.errstate(all="raise"):
+    with patch.object(host_lp, "linprog") as dispatch, np.errstate(all="raise"):
         with pytest.raises(ValueError, match=r"empty.*entrance"):
-            solve(problem, _square(entrance=empty), POLICY)
+            solve(_square(entrance=empty), problem, POLICY)
         with pytest.raises(ValueError, match="empty objective"):
-            solve(problem, _square(strips=0), POLICY)
+            solve(_square(strips=0), problem, POLICY)
         with pytest.raises(ValueError, match="opaque downstream stop"):
-            solve(problem, _square(fixed=StripApodizer([0.0])), POLICY)
+            solve(_square(fixed=StripApodizer([0.0])), problem, POLICY)
         modes = np.zeros((1, 16, 16))
         with patch.object(StripApodizer, "modes", return_value=modes):
             with pytest.raises(ValueError, match="objective weight"):
-                solve(problem, _square(), POLICY)
+                solve(_square(), problem, POLICY)
             modes.fill(1)
             modes[0, 0, 0] = -1.0
             with pytest.raises(ValueError, match="nonnegative"):
-                solve(problem, _square(), POLICY)
+                solve(_square(), problem, POLICY)
         dispatch.assert_not_called()
 
 
@@ -354,4 +360,4 @@ def test_degenerate_optics_are_identified_before_dispatch():
 def test_fit_requires_double_precision():
     """Fails if a narrow field is widened after losing optical precision."""
     with pytest.raises(PrecisionError):
-        solve(Problem((DC,), "free"), _square(), POLICY)
+        solve(_square(), Problem((DC,), "free"), POLICY)

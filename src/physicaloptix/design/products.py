@@ -23,7 +23,7 @@ from jaxtyping import Array
 from optixstuff.grids import PixelGrid
 
 from physicaloptix.design.prescription import SamplingPlan
-from physicaloptix.design.pupil import _image_samples, entrance_peak
+from physicaloptix.design.pupil import entrance_peak, image_samples
 from physicaloptix.elements import ModeBasis
 from physicaloptix.linearize import linearize
 from physicaloptix.path import OpticalPath
@@ -31,7 +31,7 @@ from physicaloptix.path import OpticalPath
 ENTRANCE_PLANE = "entrance"
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, eq=False)
 class Perturbation:
     """A mode basis at one pupil plane of a prescription.
 
@@ -57,7 +57,7 @@ class FieldProducts(eqx.Module):
         image_grid: Grid of the image field.
         telescope_peak: On-axis peak intensity of the entrance aperture alone.
         wavelength_nm: Wavelength of the fields.
-        prescription_digest: Identity of the design.
+        prescription_stamp: Identity of the design.
         plan: The sampling plan.
         phase_convention: The sign conventions of the fields.
     """
@@ -68,7 +68,7 @@ class FieldProducts(eqx.Module):
     image_grid: PixelGrid
     telescope_peak: float = eqx.field(static=True)
     wavelength_nm: float = eqx.field(static=True)
-    prescription_digest: str = eqx.field(static=True)
+    prescription_stamp: str = eqx.field(static=True)
     plan: SamplingPlan = eqx.field(static=True)
     phase_convention: str = eqx.field(
         static=True,
@@ -118,7 +118,7 @@ def field_products(prescription, plan, perturbations, *, image_grid):
             wavelength_nm=prescription.wavelength_nm,
         )
         nominal = lin.e_nom
-        derivatives[perturbation.name] = _image_samples(lin.G, grid, image_grid, frame)
+        derivatives[perturbation.name] = image_samples(lin.G, grid, image_grid, frame)
         units[perturbation.name] = (
             "per nm of optical path difference"
             if perturbation.basis.kind == "opd"
@@ -127,12 +127,12 @@ def field_products(prescription, plan, perturbations, *, image_grid):
     if nominal is None:
         nominal = drawn.path.propagate(drawn.entrance)[0].data
     return FieldProducts(
-        nominal=_image_samples(nominal, grid, image_grid, frame),
+        nominal=image_samples(nominal, grid, image_grid, frame),
         derivatives=derivatives,
         derivative_units=units,
         image_grid=image_grid,
-        telescope_peak=entrance_peak(drawn, frame),
+        telescope_peak=entrance_peak(drawn),
         wavelength_nm=prescription.wavelength_nm,
-        prescription_digest=prescription.digest(),
+        prescription_stamp=prescription.stamp(),
         plan=plan,
     )

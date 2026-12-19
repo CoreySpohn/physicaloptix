@@ -11,13 +11,15 @@ import numpy as np
 from hwoutils.provenance import stamp_tree
 from scipy.special import roots_legendre
 
+from physicaloptix.design._failure import INVALID_WEIGHTS, NONFINITE, MeasurementError
+
 # Largest allowance, as a fraction of the limit, a requirement may declare.
 MAX_ALLOWANCE_FRACTION = 0.1
 
 _AREA_RTOL = 1e-12  # tol: algorithm, relative error allowed in total sky area
 
 
-def _readonly_array(values, dtype):
+def readonly_array(values, dtype):
     """Take a private host copy of numerical data.
 
     Args:
@@ -32,7 +34,7 @@ def _readonly_array(values, dtype):
     return array
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, eq=False)
 class QuadratureRule:
     """Paired sky positions and plain area weights, all one-dimensional.
 
@@ -50,20 +52,29 @@ class QuadratureRule:
         """Freeze coordinates and positive area weights.
 
         Raises:
-            ValueError: Invalid positions or weights.
+            ValueError: Invalid vector shape or number of weights.
+            MeasurementError: Nonfinite data or nonpositive area weights.
         """
         for name in ("x_lod", "y_lod", "weights_lod2"):
-            array = _readonly_array(getattr(self, name), np.float64)
-            if array.ndim != 1 or not np.all(np.isfinite(array)):
-                raise ValueError("quadrature needs finite vectors")
+            array = readonly_array(getattr(self, name), np.float64)
+            if array.ndim != 1:
+                raise ValueError("quadrature needs vectors")
+            if not np.all(np.isfinite(array)):
+                raise MeasurementError(NONFINITE, {"size": array.size})
             object.__setattr__(self, name, array)
         if not (self.x_lod.shape == self.y_lod.shape == self.weights_lod2.shape):
             raise ValueError("one area weight required per point")
         if not self.weights_lod2.size or np.any(self.weights_lod2 <= 0):
-            raise ValueError("area weights must be positive")
+            raise MeasurementError(
+                INVALID_WEIGHTS,
+                {
+                    "count": self.weights_lod2.size,
+                    "positive": int(np.sum(self.weights_lod2 > 0)),
+                },
+            )
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, eq=False)
 class MaximumChart:
     """Sky positions on two uniform full periods starting at phase zero.
 
@@ -85,13 +96,16 @@ class MaximumChart:
         """Store independent immutable grids.
 
         Raises:
-            ValueError: Invalid degree, shape or coordinates.
+            ValueError: Invalid degree or shape.
+            MeasurementError: Nonfinite coordinates.
         """
         size = 2 * (_check_degree(self.degree) + 1)
         for name in ("x_lod", "y_lod"):
-            grid = _readonly_array(getattr(self, name), np.float64)
-            if grid.shape != (size, size) or not np.all(np.isfinite(grid)):
+            grid = readonly_array(getattr(self, name), np.float64)
+            if grid.shape != (size, size):
                 raise ValueError("invalid chart grid")
+            if not np.all(np.isfinite(grid)):
+                raise MeasurementError(NONFINITE, {"degree": self.degree})
             object.__setattr__(self, name, grid)
 
 
@@ -141,12 +155,14 @@ def _area_rule(x_lod, y_lod, weights_lod2, area_lod2):
         The paired nodes and area weights.
 
     Raises:
-        ValueError: Invalid rule or incorrect total area.
+        MeasurementError: Invalid rule or incorrect total area.
     """
     rule = QuadratureRule(x_lod.ravel(), y_lod.ravel(), weights_lod2.ravel())
     total = math.fsum(rule.weights_lod2)
     if not math.isclose(total, area_lod2, rel_tol=_AREA_RTOL, abs_tol=0):
-        raise ValueError("weights do not integrate the region area")
+        raise MeasurementError(
+            INVALID_WEIGHTS, {"area_lod2": area_lod2, "total_lod2": total}
+        )
     return rule
 
 
@@ -365,7 +381,7 @@ class AnnulusRegion:
         return MaximumChart(*self._polar_grid(radii, phase), polar_degree)
 
 
-def _check_allowance(limit, allowance):
+def check_allowance(limit, allowance):
     """Check the numerical budget against a positive requirement.
 
     Args:
@@ -412,7 +428,7 @@ class LeakageCap:
         """
         if self.statistic not in ("mean", "max"):
             raise ValueError(f"statistic must be 'mean' or 'max': {self.statistic!r}")
-        _check_allowance(self.limit, self.allowance)
+        check_allowance(self.limit, self.allowance)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -446,7 +462,7 @@ class ThroughputFloor:
             raise ValueError("core radius must be finite and positive")
         if not 0 < self.minimum <= 1:
             raise ValueError("minimum must lie in (0, 1]")
-        _check_allowance(self.minimum, self.allowance)
+        check_allowance(self.minimum, self.allowance)
 
     @property
     def limit(self):
@@ -468,23 +484,31 @@ class Problem:
             sets, or None for a problem that is only measured.
     """
 
-    requirements: tuple
+    requirements: tuple[LeakageCap | ThroughputFloor, ...]
     free_stage: str | None = None
 
     def __post_init__(self):
         """Check names and retain an immutable sequence.
 
         Raises:
-            ValueError: Duplicate requirement name or multiple free stages.
+            ValueError: Unsupported type, duplicate name or multiple free stages.
         """
         if self.free_stage is not None and not isinstance(self.free_stage, str):
             raise ValueError("free_stage must be a single stage name")
         object.__setattr__(self, "requirements", tuple(self.requirements))
+        for requirement in self.requirements:
+            if type(requirement) not in (LeakageCap, ThroughputFloor):
+                raise ValueError("unsupported requirement type")
+            if type(requirement) is LeakageCap and type(requirement.region) not in (
+                RectangleRegion,
+                AnnulusRegion,
+            ):
+                raise ValueError("unsupported region type")
         names = [r.name for r in self.requirements]
         if len(set(names)) != len(names):
             raise ValueError(f"requirement names must be unique: {names}")
 
-    def _stamp(self) -> str:
+    def stamp(self) -> str:
         """Identify requirements including the geometry of their regions.
 
         Returns:

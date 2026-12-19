@@ -1,6 +1,7 @@
 """Host-side records of measurements, solves and verifications."""
 
 import dataclasses
+import math
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING
@@ -10,10 +11,48 @@ import numpy as np
 from physicaloptix.design.camera import CameraPolicy, ImageStatistic
 from physicaloptix.design.judgment import AxisError, Interval
 from physicaloptix.design.prescription import SamplingPlan
-from physicaloptix.design.problem import Problem, _readonly_array
+from physicaloptix.design.problem import Problem, readonly_array
 
 if TYPE_CHECKING:
     from physicaloptix.design.verify import Ladder
+
+
+def _plain(value):
+    """Convert evidence to JSON values, including absent or nonfinite data.
+
+    Args:
+        value: A record field or an element of a collection.
+
+    Returns:
+        Plain data with intervals as endpoint pairs and nonfinite numbers as null.
+    """
+    if isinstance(value, Interval):
+        return [_plain(value.lower), _plain(value.upper)]
+    if isinstance(value, (Measurement, Verdict, VerifyRecord, SolveRecord)):
+        return value.as_dict()
+    if dataclasses.is_dataclass(value):
+        return _record_dict(value)
+    if isinstance(value, Mapping):
+        return {key: _plain(item) for key, item in value.items()}
+    if isinstance(value, tuple | list):
+        return [_plain(item) for item in value]
+    if isinstance(value, np.ndarray | np.generic):
+        return _plain(value.tolist())
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def _record_dict(record) -> dict[str, object]:
+    """Serialize a dataclass without deep-copying immutable mapping proxies.
+
+    Args:
+        record: Record or nested configuration.
+
+    Returns:
+        Field names and their plain JSON values.
+    """
+    return {f.name: _plain(getattr(record, f.name)) for f in dataclasses.fields(record)}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -34,9 +73,11 @@ class Measurement:
     prescription_stamp: str
     plan_stamp: str
     camera_stamp: str
-    realized: tuple
+    realized: tuple[
+        tuple[str, tuple[int, int] | tuple[tuple[str, tuple[int, int]], ...]], ...
+    ]
     statistics: tuple[tuple[str, ImageStatistic | None], ...]
-    failures: tuple[tuple[str, str, MappingProxyType], ...]
+    failures: tuple[tuple[str, str, Mapping[str, float]], ...]
     entrance_peak: float | None
     entering_energy_diam2: float | None
 
@@ -48,8 +89,16 @@ class Measurement:
         )
         object.__setattr__(self, "failures", failures)
 
+    def as_dict(self) -> dict[str, object]:
+        """Export the measurements and failure diagnostics.
 
-@dataclasses.dataclass(frozen=True)
+        Returns:
+            JSON-compatible data with intervals represented by endpoint pairs.
+        """
+        return _record_dict(self)
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
 class SolveRecord:
     """One fit on a single plan. Only verification judges the requirements.
 
@@ -59,9 +108,9 @@ class SolveRecord:
             otherwise, or ``solver_failure`` without a usable solution.
             Throughput floors never enter this decision.
         problem: Original requirements and free stage.
-        problem_digest: Identity of the problem.
-        start_digest: Identity of the input prescription.
-        solved_digest: Identity of the returned prescription.
+        problem_stamp: Identity of the problem.
+        start_stamp: Identity of the input prescription.
+        solved_stamp: Identity of the returned prescription.
         plan: Sampling of the pupil and focal masks.
         field_margin: Multiplier on each cap's field radius.
         margin_basis: Origin of that multiplier.
@@ -99,9 +148,9 @@ class SolveRecord:
 
     outcome: str
     problem: Problem
-    problem_digest: str
-    start_digest: str
-    solved_digest: str
+    problem_stamp: str
+    start_stamp: str
+    solved_stamp: str
     plan: SamplingPlan
     field_margin: float
     margin_basis: str
@@ -110,48 +159,44 @@ class SolveRecord:
     max_rounds: int
     rounds: int
     round_status: str
-    witness_nodes: Mapping[str, tuple[tuple[float, float], ...]]
-    fit_model_interval: Mapping[str, Interval]
-    fit_bound: Mapping[str, float]
-    fit_throughput: Mapping[str, Interval | None]
-    floor_failures: Mapping[str, str]
+    witness_nodes: tuple[tuple[str, tuple[tuple[float, float], ...]], ...]
+    fit_model_interval: tuple[tuple[str, Interval], ...]
+    fit_bound: tuple[tuple[str, float], ...]
+    fit_throughput: tuple[tuple[str, Interval | None], ...]
+    floor_failures: tuple[tuple[str, str], ...]
     objective: str
     objective_value: float | None
-    constraint_reduction: Mapping[str, str]
+    constraint_reduction: tuple[tuple[str, str], ...]
     polygon_m: int
     inscribed_radius_factor: float
     n_coefficients: int
-    n_nodes: Mapping[str, int]
+    n_nodes: tuple[tuple[str, int], ...]
     n_constraints: int
-    raw_vector: np.ndarray | None = dataclasses.field(compare=False)
+    raw_vector: np.ndarray | None
     coefficient_bounds: tuple[float, float] | None
     scaled_row_excess: float | None
     feasibility_tolerance: float
     duality_gap: float | None
-    forward_peak: Mapping[str, float]
+    forward_peak: tuple[tuple[str, float], ...]
     field_residual: float | None
     field_tolerance: float | None
     solver: str
     solver_message: str
-    seconds: Mapping[str, float]
+    seconds: tuple[tuple[str, float], ...]
 
     def __post_init__(self):
         """Freeze the diagnostics independently of the solver's work arrays."""
         if self.raw_vector is not None:
-            raw = _readonly_array(self.raw_vector, np.float64)
+            raw = readonly_array(self.raw_vector, np.float64)
             object.__setattr__(self, "raw_vector", raw)
-        for name in (
-            "witness_nodes",
-            "fit_model_interval",
-            "fit_bound",
-            "fit_throughput",
-            "floor_failures",
-            "constraint_reduction",
-            "n_nodes",
-            "forward_peak",
-            "seconds",
-        ):
-            object.__setattr__(self, name, MappingProxyType(dict(getattr(self, name))))
+
+    def as_dict(self) -> dict[str, object]:
+        """Export the fit settings, solution and diagnostics.
+
+        Returns:
+            JSON-compatible data with intervals represented by endpoint pairs.
+        """
+        return _record_dict(self)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -175,6 +220,7 @@ class Verdict:
         flags: Charge and camera diagnostics.
         problem_stamp: Identity of the full verified problem.
         axis_errors: Branch, signed changes and widths of each axis estimate.
+        detail: Deciding numbers for the first failed measurement, if any.
     """
 
     requirement: str
@@ -193,6 +239,19 @@ class Verdict:
     flags: tuple[str, ...]
     problem_stamp: str
     axis_errors: tuple[AxisError, ...] = ()
+    detail: Mapping[str, float] = dataclasses.field(default_factory=dict)
+
+    def __post_init__(self):
+        """Preserve the numbers even if the caller changes its diagnostics."""
+        object.__setattr__(self, "detail", MappingProxyType(dict(self.detail)))
+
+    def as_dict(self) -> dict[str, object]:
+        """Export the status, error terms and failure details.
+
+        Returns:
+            JSON-compatible data with intervals represented by endpoint pairs.
+        """
+        return _record_dict(self)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -215,7 +274,7 @@ class VerifyRecord:
     rule: str
     policy: CameraPolicy
     ladder: "Ladder"
-    comparison_edges: tuple
+    comparison_edges: tuple[tuple[str, tuple[str, ...]], ...]
     measurements: tuple[Measurement, ...]
     verdicts: tuple[Verdict, ...]
 
@@ -226,3 +285,11 @@ class VerifyRecord:
             The mapping.
         """
         return {v.requirement: v.status for v in self.verdicts}
+
+    def as_dict(self) -> dict[str, object]:
+        """Export the ladder, measurements and verdicts.
+
+        Returns:
+            JSON-compatible data with intervals represented by endpoint pairs.
+        """
+        return _record_dict(self)

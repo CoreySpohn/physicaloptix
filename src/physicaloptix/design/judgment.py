@@ -4,7 +4,8 @@ import dataclasses
 import math
 from fractions import Fraction
 
-from physicaloptix.design.problem import _check_allowance
+from physicaloptix.design._failure import NONFINITE, MeasurementError
+from physicaloptix.design.problem import check_allowance
 
 
 @dataclasses.dataclass(frozen=True)
@@ -23,10 +24,13 @@ class Interval:
         """Check the endpoints.
 
         Raises:
-            ValueError: An endpoint is nonfinite or the interval is reversed.
+            MeasurementError: An endpoint is nonfinite.
+            ValueError: The interval is reversed.
         """
         if not math.isfinite(self.lower) or not math.isfinite(self.upper):
-            raise ValueError("interval endpoints must be finite")
+            raise MeasurementError(
+                NONFINITE, {"lower": self.lower, "upper": self.upper}
+            )
         if self.lower > self.upper:
             raise ValueError("lower endpoint exceeds upper endpoint")
 
@@ -177,7 +181,7 @@ def _difference_charge(terms, widths):
 
 
 @dataclasses.dataclass(frozen=True)
-class _Judgment:
+class Judgment:
     """Decision for one measurable requirement.
 
     Attributes:
@@ -209,7 +213,7 @@ def _outward(value, direction):
     return rounded
 
 
-def _judge(base, error, error_terms, *, bound, limit, allowance) -> _Judgment:
+def judge(base, error, error_terms, *, bound, limit, allowance) -> Judgment:
     """Compare a widened interval to a cap or floor.
 
     Args:
@@ -226,7 +230,7 @@ def _judge(base, error, error_terms, *, bound, limit, allowance) -> _Judgment:
     Raises:
         ValueError: Invalid bound, requirement or charge.
     """
-    _check_allowance(limit, allowance)
+    check_allowance(limit, allowance)
     if bound not in ("cap", "floor"):
         raise ValueError("bound must be 'cap' or 'floor'")
     if not math.isfinite(error) or error < 0:
@@ -252,4 +256,4 @@ def _judge(base, error, error_terms, *, bound, limit, allowance) -> _Judgment:
         largest = max(terms, key=lambda pair: pair[1])[0]
         cause = "uncertainty exceeds allowance" if met else "interval touches limit"
         reason = f"{cause}, largest term is {largest}"
-    return _Judgment(status, continuum, uncertainty, reason)
+    return Judgment(status, continuum, uncertainty, reason)

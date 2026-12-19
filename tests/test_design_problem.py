@@ -9,6 +9,7 @@ from hwoutils.testing import ulps
 from numpy.polynomial.chebyshev import chebval2d
 from numpy.polynomial.legendre import leggauss
 
+from physicaloptix.design._failure import MeasurementError
 from physicaloptix.design.problem import (
     AnnulusRegion,
     LeakageCap,
@@ -176,8 +177,9 @@ def test_rules_own_their_arrays():
     for array in (rule.x_lod, rule.y_lod, rule.weights_lod2, chart.x_lod, chart.y_lod):
         assert np.all(array == 1)
         assert not array.flags.writeable
-    with pytest.raises(ValueError, match="positive"):
+    with pytest.raises(MeasurementError) as invalid:
         QuadratureRule([1], [2], [0])
+    assert invalid.value.token == "invalid_weights"
 
 
 @vv.case("design-requirement-controls", "code-verification", basis="exact-algebra")
@@ -235,3 +237,17 @@ def test_requirement_contract():
             LeakageCap("loss", "max", RECTANGLE, 0.7, budget)
         with pytest.raises(ValueError, match="allowance"):
             ThroughputFloor("core", 2, 0.7, budget)
+
+
+@vv.case("design-requirement-controls", "code-verification", basis="mutation")
+def test_problem_refuses_subclass_semantics():
+    """Fails if an inherited type can redefine a requirement or its domain."""
+    cap = LeakageCap("star", "mean", RECTANGLE, 0.1, 0.01)
+    floor = ThroughputFloor("core", 2.0, 0.5, 0.05)
+    for base in (cap, floor, RECTANGLE, AnnulusRegion(0.5, 1.0)):
+        subclass = type("Variant", (type(base),), {})
+        variant = subclass(**vars(base))
+        if isinstance(base, RectangleRegion | AnnulusRegion):
+            variant = LeakageCap("star", "mean", variant, 0.1, 0.01)
+        with pytest.raises(ValueError, match="unsupported"):
+            Problem((variant,))

@@ -11,15 +11,16 @@ from hwoutils import PrecisionError
 from hwoutils.testing import ulps
 from numpy.polynomial.chebyshev import chebinterpolate
 from scipy.optimize import minimize_scalar
-from test_design_camera import _pupil
+from test_design_camera import synthetic_pupil
 
+from physicaloptix.design._failure import MeasurementError
 from physicaloptix.design.camera import (
     CameraPolicy,
     ImageInterpolant,
     build_interpolants,
 )
 from physicaloptix.design.judgment import Interval
-from physicaloptix.design.maximum import _enclose, _grid_maximum, region_maximum
+from physicaloptix.design.maximum import enclose_peak, grid_maximum, region_maximum
 from physicaloptix.design.problem import AnnulusRegion, RectangleRegion
 
 POLICY = CameraPolicy()
@@ -121,7 +122,7 @@ def test_square_band(region, cap, allowance):
         allowance: Declared intensity budget.
     """
     n = 128
-    pupil = _pupil(np.ones((n, n), dtype=np.complex128), 1 / n)
+    pupil = synthetic_pupil(np.ones((n, n), dtype=np.complex128), 1 / n)
     pair = build_interpolants(pupil, region.bounding_box_lod(), 1, POLICY)
     result = region_maximum(pair, region, allowance=allowance, policy=POLICY)
     model, _ = _band_peak(region, lambda x: np.sinc(x) / np.sinc(x / n))
@@ -216,7 +217,7 @@ def test_slit_peaks(edges_lod, width_diam, centers_diam, amplitude):
         left = np.maximum(edges[:-1], center - width_diam / 2)
         right = np.minimum(edges[1:], center + width_diam / 2)
         row += amplitude * n * np.maximum(0, right - left)
-    pupil = _pupil(np.tile(row, (n, 1)), 1 / n)
+    pupil = synthetic_pupil(np.tile(row, (n, 1)), 1 / n)
     pair = build_interpolants(pupil, region.bounding_box_lod(), 1, POLICY)
     raster = region_maximum(pair, region, allowance=1e-11, policy=POLICY)
     axis = (edges[1:] + edges[:-1]) / 2
@@ -259,7 +260,7 @@ def test_random_regions(n):
     rng = np.random.default_rng(0)
     real, imag = rng.normal(size=(2, n, n))
     field = real + 1j * imag
-    pupil = _pupil(field, 1 / n)
+    pupil = synthetic_pupil(field, 1 / n)
     policy = CameraPolicy(padded_lengths=(512,))
     cx, cy = rng.uniform(-1, 1, size=2)
     hx, hy = rng.uniform(0.4, 1.5, size=2)
@@ -302,7 +303,7 @@ def test_closed_boundaries():
     The triangle inequality is saturated at the origin of the open square.
     Allow four roundings at unit box scale for the cardinal angle mapping.
     """
-    pupil = _pupil(np.ones((16, 16)), 1 / 16)
+    pupil = synthetic_pupil(np.ones((16, 16)), 1 / 16)
     policy = CameraPolicy(padded_lengths=(256,))
     for region in (
         RectangleRegion(0, 1, -0.5, 0.5),
@@ -347,15 +348,26 @@ def test_translated_inner_witness():
 
     The field 1 - (x - 0.45)^2 - y^2 peaks on the inner circle at
     (0.4, 0). Subtracting 0.5 from the rounded coordinate loses a bit.
+    On a one-ULP ring translated by 16, neither radial endpoint is
+    representable along the positive x axis.
     """
     ring = AnnulusRegion(0.1, 0.5, 0.5, 0.0)
     terms = {(0, 0): -(0.45**2), (1, 0): 0.9, (2, 0): -0.5, (0, 2): -0.5}
     field = _polynomial(2, terms)
-    peak = _enclose(field, ring, allowance=0.1, policy=POLICY, padded_length=256)
+    peak = enclose_peak(field, ring, allowance=0.1, policy=POLICY, padded_length=256)
     x, y = peak.witness_lod
     assert 0.1 <= math.hypot(x - 0.5, y) <= 0.5
     witness = (1 - (x - 0.45) ** 2 - y**2) ** 2
     assert peak.interval.lower <= witness <= (1 - 0.05**2) ** 2 <= peak.interval.upper
+
+    thin = AnnulusRegion(math.nextafter(0.1, 0), 0.1, 16.0)
+    constant = dataclasses.replace(
+        _polynomial(0, {(0, 0): 1}), box_lod=thin.bounding_box_lod()
+    )
+    with pytest.raises(MeasurementError) as missing:
+        region_maximum((constant, constant), thin, allowance=0.1, policy=POLICY)
+    assert missing.value.token == "no_witness"
+    assert missing.value.detail == {"outer_lod": 0.1}
 
 
 @pytest.mark.float64_only(reason="field errors at a peak between grid samples")
@@ -369,7 +381,7 @@ def test_between_samples():
     1/(1-eta) by its linear term 1+eta must exclude the true peak.
     """
     field = _polynomial(2, {(2, 2): 1, (2, 0): -1 / 16, (0, 2): -1 / 16})
-    peak = _enclose(field, SQUARE, allowance=0.1, policy=POLICY, padded_length=18)
+    peak = enclose_peak(field, SQUARE, allowance=0.1, policy=POLICY, padded_length=18)
     x, y = peak.witness_lod
     u, v = 2 * x**2 - 1, 2 * y**2 - 1
     witness = (u * v - (u + v) / 16) ** 2
@@ -394,7 +406,7 @@ def test_omitted_mode():
     for sign in (-1, 1):
         terms = {(0, 0): 1j, (1, 0): 0.25j, (0, 1): 0.25j, (3, 2): sign * 0.125j}
         field = _polynomial(3, terms)
-        peak = _enclose(
+        peak = enclose_peak(
             field,
             SQUARE,
             allowance=0.1,
@@ -425,10 +437,12 @@ def test_injected_field_error():
     for sign in (-1, 1):
         measured = 1 + sign * 0.75 * POLICY.field_pad
         field = _polynomial(0, {(0, 0): measured})
-        peak = _enclose(field, SQUARE, allowance=0.1, policy=POLICY, padded_length=8)
+        peak = enclose_peak(
+            field, SQUARE, allowance=0.1, policy=POLICY, padded_length=8
+        )
         assert peak.interval.lower <= 1 <= peak.interval.upper
         unpadded = dataclasses.replace(field, pad_field=0.0)
-        wrong = _enclose(
+        wrong = enclose_peak(
             unpadded, SQUARE, allowance=0.1, policy=POLICY, padded_length=8
         )
         assert not wrong.interval.lower <= 1 <= wrong.interval.upper
@@ -479,7 +493,9 @@ def test_degree_schedule():
         (130, {(0, 0): 1, (130, 0): 0.25}, 128, 0.25),
     ):
         field = _polynomial(degree, terms)
-        peak = _enclose(field, SQUARE, allowance=0.1, policy=POLICY, padded_length=512)
+        peak = enclose_peak(
+            field, SQUARE, allowance=0.1, policy=POLICY, padded_length=512
+        )
         assert peak.retained_degree == expected
         assert peak.dropped_field > 0
         assert abs(peak.dropped_field - tail) <= ulps((2 * degree + 2) ** 2, 1.0)
@@ -498,26 +514,30 @@ def test_padding_schedule():
     """
     field = _polynomial(2, {(2, 0): 1})
     policy = CameraPolicy(padded_lengths=(4, 6, 32, 64, 128), width_divisor=4)
-    narrow = _enclose(field, SQUARE, allowance=0.1, policy=policy)
+    narrow = enclose_peak(field, SQUARE, allowance=0.1, policy=policy)
     assert narrow.padded_length == 64
     assert narrow.interval.width <= 0.025
-    wide = _enclose(field, SQUARE, allowance=1e-12, policy=policy)
+    wide = enclose_peak(field, SQUARE, allowance=1e-12, policy=policy)
     assert wide.padded_length == 128
     assert wide.interval.lower <= 1 <= wide.interval.upper
     assert wide.interval.width > 1e-12 / policy.width_divisor
     for lengths in ((), (4,), (6,)):
-        with pytest.raises(RuntimeError, match="exhausted"):
+        with pytest.raises(MeasurementError) as exhausted:
             invalid = CameraPolicy(padded_lengths=lengths)
-            _enclose(field, SQUARE, allowance=1, policy=invalid)
-    with pytest.raises(RuntimeError, match="exhausted"):
-        _enclose(field, SQUARE, allowance=1, policy=CameraPolicy(retained_degrees=()))
+            enclose_peak(field, SQUARE, allowance=1, policy=invalid)
+        assert exhausted.value.token == "padding_exhausted"
+    with pytest.raises(MeasurementError) as exhausted:
+        enclose_peak(
+            field, SQUARE, allowance=1, policy=CameraPolicy(retained_degrees=())
+        )
+    assert exhausted.value.token == "degree_exhausted"
 
 
 @pytest.mark.float64_only(reason="blocked double precision pupil")
 @vv.case("design-requirement-controls", "code-verification", basis="exact-algebra")
 def test_blocked_pupil_and_boxes():
     """Fails if a blocked path needs a grid or admits invalid geometry."""
-    pupil = _pupil(np.zeros((16, 16)), 1 / 16)
+    pupil = synthetic_pupil(np.zeros((16, 16)), 1 / 16)
     policy = CameraPolicy(retained_degrees=(), padded_lengths=())
     for region in (RectangleRegion(0, 1, -1, 0), AnnulusRegion(0.25, 0.5, 0.5, -0.5)):
         pair = build_interpolants(pupil, region.bounding_box_lod(), 1, policy)
@@ -561,7 +581,7 @@ def test_strip_memory(record_property):
     coefficients = np.exp(-2j * math.pi * phase / length) / phase.size
     tracemalloc.start()
     try:
-        maximum, i, j = _grid_maximum(coefficients, length)
+        maximum, i, j = grid_maximum(coefficients, length)
         _, allocated = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()

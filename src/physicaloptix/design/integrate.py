@@ -82,7 +82,7 @@ def _statistic(interpolants, region, *, mean) -> ImageStatistic:
         second_interval=_integral_interval(check, region, mean=mean),
         second_witness=None,
     )
-    return ImageStatistic(interval, interval.midpoint, interval.width, None, camera)
+    return ImageStatistic(interval, None, camera)
 
 
 def region_mean(interpolants, region) -> ImageStatistic:

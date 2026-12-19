@@ -12,22 +12,29 @@ import time
 import numpy as np
 from hwoutils.precision import require_float64
 
-from physicaloptix.design import _host_lp
+import physicaloptix.design._host_lp as host_lp
+from physicaloptix.design._failure import MeasurementError
 from physicaloptix.design._fit import (
-    _fit_nodes,
-    _mode_pupils,
-    _point_sum,
-    _polygon_rows,
+    fit_nodes,
+    mode_pupils,
+    point_sum,
+    polygon_rows,
 )
-from physicaloptix.design.camera import CameraPolicy
+from physicaloptix.design.camera import DEFAULT_POLICY
 from physicaloptix.design.drawings import AbstractFreeDrawing
-from physicaloptix.design.measure import _check_plan, _gate, _measure, _reach, evaluate
+from physicaloptix.design.measure import (
+    check_plan,
+    common_gate,
+    evaluate,
+    measure_requirement,
+    reach_gate,
+)
 from physicaloptix.design.prescription import SamplingPlan
 from physicaloptix.design.problem import (
     LeakageCap,
     Problem,
     ThroughputFloor,
-    _check_allowance,
+    check_allowance,
 )
 from physicaloptix.design.pupil import final_pupil
 from physicaloptix.design.record import SolveRecord
@@ -36,7 +43,6 @@ OBJECTIVE = (
     "summed stopped amplitude sum(entrance * apodizer * pupil stops), as a "
     "fraction of its value at unit coefficients"
 )
-_CAMERA = CameraPolicy()
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -65,7 +71,7 @@ class FitPolicy:
         Raises:
             ValueError: Invalid sampling, margin, basis or search budget.
         """
-        _check_plan(self.plan)
+        check_plan(self.plan)
         if self.plan.n_raster < 2:
             raise ValueError("the Fourier sum needs at least two pupil samples")
         if not 0 < self.field_margin <= 1:
@@ -100,7 +106,7 @@ def field_margin(limit, allowance, field_error, witness_tolerance=0.02) -> float
     Raises:
         ValueError: Invalid budget or no positive field radius remains.
     """
-    _check_allowance(limit, allowance)
+    check_allowance(limit, allowance)
     if not 0 <= field_error < math.inf or not 0 <= witness_tolerance < math.inf:
         raise ValueError("expect finite nonnegative field error and tolerance")
     remaining = math.sqrt(1 - allowance / limit) - field_error / math.sqrt(limit)
@@ -126,7 +132,7 @@ def _requirements(problem, plan):
     caps, floors, reduction = [], [], {}
     for requirement in problem.requirements:
         if isinstance(requirement, LeakageCap):
-            if _reach(requirement, plan.n_pupil):
+            if reach_gate(requirement, plan.n_pupil):
                 raise ValueError(f"fit plan does not cover region {requirement.name!r}")
             caps.append(dataclasses.replace(requirement, statistic="max"))
             reduction[requirement.name] = (
@@ -172,32 +178,28 @@ def _peaks(pupil, caps, nodes, bounds):
         Intervals and distinct violating witnesses keyed by cap.
 
     Raises:
-        ValueError: A required maximum could not be enclosed.
+        MeasurementError: A required maximum could not be enclosed.
     """
     intervals, additions, boxes = {}, {}, {}
     for cap in caps:
         name = cap.name
-        peak, failure = _measure(cap, pupil, boxes, _CAMERA)
-        if failure:
-            raise ValueError(f"cannot measure fit maximum {name!r}", failure)
+        peak = measure_requirement(cap, pupil, boxes, DEFAULT_POLICY)
         if peak.interval.upper <= bounds[name]:
             intervals[name] = peak.interval
             continue
         if (
             peak.interval.lower <= bounds[name]
             and not _new_witness(nodes[name], peak.witness_lod)
-            and peak.camera.padded_length < max(_CAMERA.padded_lengths)
+            and peak.camera.padded_length < max(DEFAULT_POLICY.padded_lengths)
         ):
             # No new row can improve this witness. Spend the remaining
             # padding and harmonic budget on the same pair of interpolants.
             tight = dataclasses.replace(
-                _CAMERA,
-                padded_lengths=(max(_CAMERA.padded_lengths),),
-                retained_degrees=(max(_CAMERA.retained_degrees),),
+                DEFAULT_POLICY,
+                padded_lengths=(max(DEFAULT_POLICY.padded_lengths),),
+                retained_degrees=(max(DEFAULT_POLICY.retained_degrees),),
             )
-            peak, failure = _measure(cap, pupil, boxes, tight)
-            if failure:
-                raise ValueError(f"cannot tighten fit maximum {name!r}", failure)
+            peak = measure_requirement(cap, pupil, boxes, tight)
         intervals[name] = peak.interval
         if peak.interval.upper > bounds[name] and _new_witness(
             nodes[name], peak.witness_lod
@@ -221,7 +223,7 @@ def _replay_nodes(pupil, nodes, responses, coeffs):
     amplitude = math.sqrt(pupil.entrance_peak)
     peaks, residual = {}, 0.0
     for name, positions in nodes.items():
-        values = _point_sum(pupil.field[None], pupil.axis_diam, positions, amplitude)
+        values = point_sum(pupil.field[None], pupil.axis_diam, positions, amplitude)
         field = values[:, 0]
         peaks[name] = float(np.max(abs(field)) ** 2)
         residual = max(residual, float(np.max(abs(field - responses[name] @ coeffs))))
@@ -233,7 +235,7 @@ def _replay_nodes(pupil, nodes, responses, coeffs):
     return peaks, residual, float(tolerance)
 
 
-def solve(problem, start, policy, *, polygon_m=4, chunk_size=64):
+def solve(prescription, problem, policy, *, polygon_m=4, chunk_size=64):
     """Fit a linear apodizer on its caps' closed sky regions.
 
     Every node gets a regular inscribed polygon with twice ``polygon_m``
@@ -243,8 +245,8 @@ def solve(problem, start, policy, *, polygon_m=4, chunk_size=64):
     Floors are measured separately and do not change the program.
 
     Args:
+        prescription: Prescription whose first stage is the free pupil drawing.
         problem: Named leakage caps, optional throughput floors and free stage.
-        start: Prescription whose first stage is the free pupil drawing.
         policy: Sampling, field reserve and peak search settings.
         polygon_m: Number of opposite side pairs, at least two.
         chunk_size: Maximum modes per propagation batch.
@@ -255,7 +257,8 @@ def solve(problem, start, policy, *, polygon_m=4, chunk_size=64):
 
     Raises:
         hwoutils.PrecisionError: Double precision is required.
-        ValueError: Invalid fit inputs, degenerate optics or unmeasurable cap.
+        ValueError: Invalid fit inputs or degenerate optics.
+        MeasurementError: The fit plan cannot enclose a required cap.
     """
     require_float64("design solve")
     if type(polygon_m) is not int or polygon_m < 2:
@@ -264,16 +267,16 @@ def solve(problem, start, policy, *, polygon_m=4, chunk_size=64):
         raise ValueError("chunk_size must be a positive integer")
     plan = policy.plan
     caps, floors, reduction = _requirements(problem, plan)
-    if not start.stages or start.stages[0][0] != problem.free_stage:
+    if not prescription.stages or prescription.stages[0][0] != problem.free_stage:
         raise ValueError("the free stage must be the first stage of the prescription")
-    free = start.stages[0][1]
+    free = prescription.stages[0][1]
     if not isinstance(free, AbstractFreeDrawing):
         raise ValueError("the free stage must be linear in a coefficient vector")
     if not free.coeffs.size:
         raise ValueError("empty objective weight vector")
-    failure = _gate(start, plan.n_pupil, plan.mask_samples_per_lod)
+    failure = common_gate(prescription, plan.n_pupil, plan.mask_samples_per_lod)
     if failure:
-        raise ValueError(*failure)
+        raise MeasurementError(*failure)
     radii = {cap.name: policy.field_margin * math.sqrt(cap.limit) for cap in caps}
     bounds = {
         cap.name: (1 + policy.witness_tolerance) * policy.field_margin**2 * cap.limit
@@ -282,39 +285,39 @@ def solve(problem, start, policy, *, polygon_m=4, chunk_size=64):
     if not all(0 < value < math.inf for value in bounds.values()):
         raise ValueError("fit bounds must be finite and positive")
     started = time.perf_counter()
-    fields, axis_diam, amplitude, weights = _mode_pupils(
-        start, problem.free_stage, plan, chunk_size
+    fields, axis_diam, amplitude, weights = mode_pupils(
+        prescription, problem.free_stage, plan, chunk_size
     )
-    nodes = {cap.name: _fit_nodes(cap.region, policy.node_pitch_lod) for cap in caps}
+    nodes = {cap.name: fit_nodes(cap.region, policy.node_pitch_lod) for cap in caps}
     responses = {
-        name: _point_sum(fields, axis_diam, points, amplitude)
+        name: point_sum(fields, axis_diam, points, amplitude)
         for name, points in nodes.items()
     }
     seconds = {"jacobian": time.perf_counter() - started, "solver": 0.0}
     witnesses = {name: () for name in nodes}
     tolerance = max(
-        _host_lp.FEASIBILITY_TOLERANCE, 8 * len(weights) * np.finfo(np.float64).eps
+        host_lp.FEASIBILITY_TOLERANCE, 8 * len(weights) * np.finfo(np.float64).eps
     )
     previous_excess = math.inf
     round_status = "stalled"
     outcome = "fit_not_reproduced"
     for rounds in range(1, policy.max_rounds + 1):
         blocks = [
-            _polygon_rows(matrix, radii[name], polygon_m)
+            polygon_rows(matrix, radii[name], polygon_m)
             for name, matrix in responses.items()
         ]
         rows = blocks[0] if len(blocks) == 1 else np.concatenate(blocks)
         started = time.perf_counter()
-        lp = _host_lp.solve_box_lp(-weights, rows)
+        lp = host_lp.solve_box_lp(-weights, rows)
         seconds["solver"] += time.perf_counter() - started
         if lp.status != "optimal":
             outcome = "solver_failure"
-            solved = start
+            solved = prescription
             objective = gap = excess = coefficient_bounds = residual = field_tol = None
             peaks, intervals = {}, {}
             break
 
-        solved = start.with_coeffs(problem.free_stage, np.clip(lp.x, 0.0, 1.0))
+        solved = prescription.with_coeffs(problem.free_stage, np.clip(lp.x, 0.0, 1.0))
         coeffs = np.asarray(solved.stage(problem.free_stage).coeffs)
         objective = float(weights @ coeffs)
         gap = abs(-objective - lp.dual_objective)
@@ -349,7 +352,7 @@ def solve(problem, start, policy, *, polygon_m=4, chunk_size=64):
         for name, witness_lod in additions.items():
             witnesses[name] += (witness_lod,)
             position = np.asarray([witness_lod])
-            row = _point_sum(fields, axis_diam, position, amplitude)
+            row = point_sum(fields, axis_diam, position, amplitude)
             nodes[name] = np.concatenate((nodes[name], position))
             responses[name] = np.concatenate((responses[name], row))
         seconds["jacobian"] += time.perf_counter() - started
@@ -365,9 +368,9 @@ def solve(problem, start, policy, *, polygon_m=4, chunk_size=64):
     record = SolveRecord(
         outcome=outcome,
         problem=problem,
-        problem_digest=problem._stamp(),
-        start_digest=start.digest(),
-        solved_digest=solved.digest(),
+        problem_stamp=problem.stamp(),
+        start_stamp=prescription.stamp(),
+        solved_stamp=solved.stamp(),
         plan=plan,
         field_margin=policy.field_margin,
         margin_basis=policy.margin_basis,
@@ -376,29 +379,29 @@ def solve(problem, start, policy, *, polygon_m=4, chunk_size=64):
         max_rounds=policy.max_rounds,
         rounds=rounds,
         round_status=round_status,
-        witness_nodes=witnesses,
-        fit_model_interval=intervals,
-        fit_bound=bounds,
-        fit_throughput=throughputs,
-        floor_failures=failures,
+        witness_nodes=tuple(witnesses.items()),
+        fit_model_interval=tuple(intervals.items()),
+        fit_bound=tuple(bounds.items()),
+        fit_throughput=tuple(throughputs.items()),
+        floor_failures=tuple(failures.items()),
         objective=OBJECTIVE,
         objective_value=objective,
-        constraint_reduction=reduction,
+        constraint_reduction=tuple(reduction.items()),
         polygon_m=polygon_m,
         inscribed_radius_factor=math.cos(math.pi / (2 * polygon_m)),
         n_coefficients=len(weights),
-        n_nodes={name: len(points) for name, points in nodes.items()},
+        n_nodes=tuple((name, len(points)) for name, points in nodes.items()),
         n_constraints=2 * len(rows),
         raw_vector=lp.x,
         coefficient_bounds=coefficient_bounds,
         scaled_row_excess=excess,
         feasibility_tolerance=tolerance,
         duality_gap=gap,
-        forward_peak=peaks,
+        forward_peak=tuple(peaks.items()),
         field_residual=residual,
         field_tolerance=field_tol,
-        solver=_host_lp.SOLVER_NAME,
+        solver=host_lp.SOLVER_NAME,
         solver_message=lp.message,
-        seconds=seconds,
+        seconds=tuple(seconds.items()),
     )
     return solved, record

@@ -7,6 +7,7 @@ crosses a leakage threshold between two pupil samplings.
 """
 
 import dataclasses
+import json
 from pathlib import Path
 
 import ineedvalidation as vv
@@ -31,13 +32,13 @@ from physicaloptix.design import (
     circular_outline,
     evaluate,
     field_margin,
-    final_pupil,
     half_far_crossing,
     solve,
     square_outline,
     verify,
 )
-from physicaloptix.design._fit import _fit_nodes
+from physicaloptix.design._fit import fit_nodes
+from physicaloptix.design.pupil import final_pupil
 
 pytestmark = pytest.mark.float64_only(reason="design functions require float64")
 
@@ -100,15 +101,15 @@ def test_stripe_solve_between_nodes(
         node_pitch_lod=pitch_lod,
         max_rounds=budget,
     )
-    solved, record = solve(problem, design, policy)
+    solved, record = solve(design, problem, policy)
     coeffs = np.asarray(solved.stage("strips").coeffs)
     assert coeffs.mean() == pytest.approx(objective, rel=1e-6, abs=0)
     assert record.rounds == rounds
-    witnesses = record.witness_nodes["cut_max"]
+    witnesses = dict(record.witness_nodes)["cut_max"]
     assert len(set(witnesses)) == len(witnesses) == rounds - 1
-    assert record.n_nodes["cut_max"] == 3 * (6 / pitch_lod + 1) + len(witnesses)
+    assert dict(record.n_nodes)["cut_max"] == 3 * (6 / pitch_lod + 1) + len(witnesses)
     side_squared = (2 + np.sqrt(2)) / 4 * margin**2 * 1e-8
-    assert record.forward_peak["cut_max"] == pytest.approx(
+    assert dict(record.forward_peak)["cut_max"] == pytest.approx(
         side_squared, rel=1e-6, abs=0
     )
     # Each strip covers exactly four whole columns on each side of the pupil.
@@ -122,10 +123,10 @@ def test_stripe_solve_between_nodes(
         value = np.cos(2 * np.pi * x_lod * x_diam) @ row / 64
         assert value**2 <= side_squared * (1 + 1e-6)
 
-    interval = record.fit_model_interval["cut_max"]
+    interval = dict(record.fit_model_interval)["cut_max"]
     assert interval.lower <= maximum <= interval.upper
     target = 1.02 * margin**2 * 1e-8
-    np.testing.assert_array_max_ulp(record.fit_bound["cut_max"], target, maxulp=2)
+    np.testing.assert_array_max_ulp(dict(record.fit_bound)["cut_max"], target, maxulp=2)
     bounds = cut_intensity_bounds(coeffs, 4.0, 10.0, 0.0005)
     lower, upper = bounds
     assert lower == pytest.approx(slit_peak, rel=1e-4, abs=0)
@@ -145,7 +146,7 @@ def test_stripe_solve_between_nodes(
     peak = result.verdicts[0]
     assert peak.evidence == "refinement"
     assert peak.continuum.lower <= lower <= upper <= peak.continuum.upper
-    assert result.problem_stamp == record.problem_digest
+    assert result.problem_stamp == record.problem_stamp
     with pytest.raises(TypeError, match="brackets"):
         verify(solved, problem, ladder, brackets=(bounds,))
     with pytest.raises(TypeError, match="fit_record"):
@@ -239,18 +240,18 @@ def test_clear_aperture_program_reproduces_reference_optimum():
         margin_basis="equal intensity budget per component",
         node_pitch_lod=0.375,
     )
-    solved, record = solve(problem, design, policy, polygon_m=2)
+    solved, record = solve(design, problem, policy, polygon_m=2)
     assert record.outcome == "met_on_fit_model"
     assert record.objective_value == pytest.approx(0.9504522350, rel=1e-6, abs=0)
     assert record.duality_gap < 1e-9
     assert record.scaled_row_excess <= record.feasibility_tolerance
     assert not hasattr(record, "status")
-    assert record.start_digest == design.digest() != record.solved_digest
+    assert record.start_stamp == design.stamp() != record.solved_stamp
 
     # Use distinct phase factors per paired position and a separate
     # contraction of the two pupil axes.
     pupil = final_pupil(solved, plan)
-    nodes = _fit_nodes(HOLE, policy.node_pitch_lod)
+    nodes = fit_nodes(HOLE, policy.node_pitch_lod)
     assert record.n_constraints == 4 * len(nodes)
     axis_diam = (np.arange(128) - 63.5) / 128
     x, y = nodes.T
@@ -260,17 +261,17 @@ def test_clear_aperture_program_reproduces_reference_optimum():
     assert np.max(abs(field.imag)) <= ulps(64 * plan.n_pupil, 1.0)
     peak = np.max(abs(field))
     assert peak**2 == pytest.approx(5e-11, rel=1e-6, abs=0)
-    assert abs(peak - np.sqrt(record.forward_peak["hole_max"])) <= ulps(
+    assert abs(peak - np.sqrt(dict(record.forward_peak)["hole_max"])) <= ulps(
         64 * plan.n_pupil, 1.0
     )
     replay = evaluate(solved, Problem(problem.requirements[1:]), plan)
     assert not hasattr(replay, "status")
-    assert replay.prescription_stamp == record.solved_digest
+    assert replay.prescription_stamp == record.solved_stamp
     pupil = final_pupil(solved, plan, source_lod=(8.0, 0.0))
     reference, _ = raster_integral(pupil, AnnulusRegion(0, 0.7, 8.0), mean=False)
     for core in (
         dict(replay.statistics)["core"].interval,
-        record.fit_throughput["core"],
+        dict(record.fit_throughput)["core"],
     ):
         assert core.lower <= reference <= core.upper
     assert reference == pytest.approx(0.483, abs=5e-4)
@@ -285,7 +286,8 @@ def test_small_lyot_fit_and_verification():
     """Fails if a solved Lyot train loses its cap or core on refinement.
 
     Regression snapshots allow one part in ten thousand for solver
-    variation in the peak, its refinement charge and the core. Check
+    variation in the peak, its refinement charge and the core.
+    Fails if nested records lose the measured intervals in JSON. Check
     the actual core against a separate autocorrelation integral and the
     base peak witness against a direct complex sum. The margin reserves
     seven percent of the field radius as an illustrative estimate.
@@ -298,17 +300,35 @@ def test_small_lyot_fit_and_verification():
         field_margin=field_margin(cap.limit, cap.allowance, 0.07 * np.sqrt(cap.limit)),
         margin_basis="seven percent estimated field error",
     )
-    solved, fit = solve(problem, design, policy)
+    solved, fit = solve(design, problem, policy)
     assert (fit.outcome, fit.round_status, fit.rounds) == (
         "met_on_fit_model",
         "converged",
         1,
     )
-    assert fit.fit_model_interval[cap.name].upper <= fit.fit_bound[cap.name]
+    assert dict(fit.fit_model_interval)[cap.name].upper <= dict(fit.fit_bound)[cap.name]
     base = SamplingPlan(128, mask_samples_per_lod=16.0)
     result = verify(solved, problem, Ladder.standard(solved, base))
     assert result.statuses() == {"hole_max": "pass", "core": "fail"}
     peak, floor = result.verdicts
+    records = [fit, result, peak, result.measurements[0]]
+    payload = [record.as_dict() for record in records]
+    exported = json.loads(json.dumps(payload, allow_nan=False))
+    assert exported == payload
+    fitted, verified, decision, measured = exported
+    assert fitted["raw_vector"] == fit.raw_vector.tolist()
+    assert fitted["fit_throughput"] == [
+        ["core", list(dataclasses.astuple(dict(fit.fit_throughput)["core"]))]
+    ]
+    assert verified["measurements"][0] == measured
+    assert verified["verdicts"][0] == decision
+    assert decision["base"] == [peak.base.lower, peak.base.upper]
+    assert verified["ladder"]["base"]["n_pupil"] == 128
+    assert measured["statistics"][0][1]["camera"]["second_interval"] == list(
+        dataclasses.astuple(
+            result.measurements[0].statistics[0][1].camera.second_interval
+        )
+    )
     assert peak.base.upper == pytest.approx(7.465569e-6, rel=1e-4, abs=0)
     assert peak.error == pytest.approx(8.9739241e-7, rel=1e-4, abs=0)
     assert floor.base.lower == pytest.approx(0.197163295, rel=1e-4, abs=0)

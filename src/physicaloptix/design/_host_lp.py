@@ -20,7 +20,7 @@ _MAX_ENTRY = 1e15
 SOLVER_NAME = f"HiGHS via scipy.optimize.linprog {scipy.__version__}"
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, eq=False)
 class HostLP:
     """Result of one host linear program.
 

@@ -6,11 +6,12 @@ import ineedvalidation as vv
 import numpy as np
 import pytest
 
+from physicaloptix.design._failure import MeasurementError
 from physicaloptix.design.judgment import (
     Interval,
-    _judge,
     check_charge,
     interaction_charge,
+    judge,
     refinement_error,
 )
 
@@ -20,9 +21,12 @@ ZERO_WIDTHS = (0, 0, 0)
 @vv.case("design-status-rule", "code-verification", basis="exact-algebra")
 def test_interval_endpoints():
     """Fails if a reversed or nonfinite interval can be used as evidence."""
-    for ends in ((1, 0), (math.nan, 1), (0, math.inf), (-math.inf, 1)):
-        with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="lower"):
+        Interval(1, 0)
+    for ends in ((math.nan, 1), (0, math.inf), (-math.inf, 1)):
+        with pytest.raises(MeasurementError) as invalid:
             Interval(*ends)
+        assert invalid.value.token == "nonfinite"
     point = Interval(1e308, 1e308)
     assert point.midpoint == 1e308
     assert point.width == 0
@@ -158,7 +162,7 @@ def test_mixed_differences_and_check():
     assert offset == 0.5
     base = Interval(1.5, 1.5)
     assert _decision(base, 0.25).status == "fail"
-    widened = _judge(
+    widened = judge(
         base,
         0.25 + offset,
         (("pupil", 0.25), ("offset", offset)),
@@ -187,7 +191,7 @@ def _decision(base, error, *, bound="cap", limit=1.0, allowance=1 / 16):
     Raises:
         ValueError: Invalid requirement or charge.
     """
-    return _judge(
+    return judge(
         base, error, (("pupil", error),), bound=bound, limit=limit, allowance=allowance
     )
 

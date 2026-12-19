@@ -2,21 +2,39 @@
 
 import math
 
+import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.precision import require_float64
 
 from physicaloptix.core.grid import grid_axis
+from physicaloptix.design._failure import (
+    INVALID_NORMALIZATION,
+    MASK_RESOLUTION,
+    NONFINITE,
+    NONPASSIVE_PUPIL,
+    PUPIL_RESOLUTION,
+    REGION_REACH,
+    SOURCE_REACH,
+    UNSUPPORTED_FOCAL,
+    UNSUPPORTED_VORTEX,
+    Failure,
+    MeasurementError,
+)
 from physicaloptix.design.camera import FinalPupil
 from physicaloptix.design.drawings import AbstractFocalDrawing, DiscOcculter, VortexMask
 from physicaloptix.design.problem import AnnulusRegion, RectangleRegion
+from physicaloptix.elements import SampledOptic
 from physicaloptix.sources import point_source
 from physicaloptix.transforms import cmft_fwd
 
-_Failure = tuple[str, dict[str, float]]
+# A pixel mean is a difference of antiderivatives divided by the pixel
+# width, so its rounding grows with the samples across the raster. Allow
+# this many roundings at unit amplitude plus one per sample.
+_PASSIVE_ULPS = 64
 
 
-def _image_samples(field, pupil_grid, image_grid, frame):
+def image_samples(field, pupil_grid, image_grid, frame):
     """Evaluate the pupil sum on an explicit square of sky positions.
 
     Args:
@@ -38,7 +56,7 @@ def _image_samples(field, pupil_grid, image_grid, frame):
     return cmft_fwd(field, grid_axis(pupil_grid), grid_axis(image_grid))
 
 
-def entrance_peak(drawn, frame):
+def entrance_peak(drawn):
     """On-axis peak intensity of the entrance aperture alone.
 
     The on-axis field of a pupil is its integral, so the peak is
@@ -46,7 +64,6 @@ def entrance_peak(drawn, frame):
 
     Args:
         drawn: The drawn prescription.
-        frame: Frame defining lambda/D (unused: the pupil is in diameters).
 
     Returns:
         The peak intensity density as a float.
@@ -57,7 +74,7 @@ def entrance_peak(drawn, frame):
 
 def region_reach_gate(
     region: RectangleRegion | AnnulusRegion, n_min: int
-) -> _Failure | None:
+) -> Failure | None:
     """Check the farthest point of a closed sky region against the pupil period.
 
     Args:
@@ -77,12 +94,12 @@ def region_reach_gate(
         )
     if reach_lod <= n_min / 4:
         return None
-    return "region_reach", {"reach_lod": reach_lod, "limit_lod": n_min / 4}
+    return Failure(REGION_REACH, {"reach_lod": reach_lod, "limit_lod": n_min / 4})
 
 
 def source_reach_gate(
     source_lod: tuple[float, float], core_radius_lod: float, n_min: int
-) -> _Failure | None:
+) -> Failure | None:
     """Check the entire core disc, including its outermost point.
 
     Args:
@@ -96,12 +113,12 @@ def source_reach_gate(
     reach_lod = math.hypot(*source_lod) + core_radius_lod
     if reach_lod <= n_min / 4:
         return None
-    return "source_reach", {"reach_lod": reach_lod, "limit_lod": n_min / 4}
+    return Failure(SOURCE_REACH, {"reach_lod": reach_lod, "limit_lod": n_min / 4})
 
 
 def resolution_gate(
     prescription, n_min: int, mask_samples_per_lod: float
-) -> _Failure | None:
+) -> Failure | None:
     """Require at least one pixel across each pupil and focal feature.
 
     Args:
@@ -114,20 +131,25 @@ def resolution_gate(
     """
     scale_diam = prescription.feature_scale_diam()
     if not 1 <= scale_diam * n_min < math.inf:
-        return "pupil_resolution", {"feature_scale_diam": scale_diam, "n_min": n_min}
+        return Failure(
+            PUPIL_RESOLUTION, {"feature_scale_diam": scale_diam, "n_min": n_min}
+        )
     for index, (_, drawing) in enumerate(prescription.stages):
-        if isinstance(drawing, DiscOcculter) and drawing.radius_lod != 0:
+        if type(drawing) is DiscOcculter and drawing.radius_lod != 0:
             scale_lod = drawing.feature_scale_lod()
             if not 1 <= scale_lod * mask_samples_per_lod < math.inf:
-                return "mask_resolution", {
-                    "stage_index": index,
-                    "feature_scale_lod": scale_lod,
-                    "mask_samples_per_lod": mask_samples_per_lod,
-                }
+                return Failure(
+                    MASK_RESOLUTION,
+                    {
+                        "stage_index": index,
+                        "feature_scale_lod": scale_lod,
+                        "mask_samples_per_lod": mask_samples_per_lod,
+                    },
+                )
     return None
 
 
-def terminal_support_gate(prescription) -> _Failure | None:
+def terminal_support_gate(prescription) -> Failure | None:
     """Check for physical truncation of the last inverse focal transform.
 
     Args:
@@ -138,38 +160,65 @@ def terminal_support_gate(prescription) -> _Failure | None:
     """
     try:
         prescription.check_terminal_support()
-    except ValueError:
-        last_focal = max(
-            index
-            for index, (_, drawing) in enumerate(prescription.stages)
-            if isinstance(drawing, AbstractFocalDrawing)
-        )
-        return "terminal_support", {
-            "last_focal_index": last_focal,
-            "last_stage_index": len(prescription.stages) - 1,
-        }
+    except MeasurementError as exc:
+        return Failure(exc.token, exc.detail)
     return None
 
 
-def unsupported_path_gate(prescription) -> _Failure | None:
-    """Identify a vortex whose internal window ladder cannot be refined.
+def unsupported_path_gate(prescription) -> Failure | None:
+    """Identify focal drawings without a supported refinement rule.
 
     Args:
         prescription: Optical drawings with a hard entrance outline.
 
     Returns:
-        The first unsupported vortex index and charge, or None.
+        The first unsupported stage index and any vortex charge, or None.
     """
     for index, (_, drawing) in enumerate(prescription.stages):
-        if isinstance(drawing, VortexMask):
-            return "unsupported_vortex", {
-                "stage_index": index,
-                "charge": drawing.charge,
-            }
+        if type(drawing) is VortexMask:
+            return Failure(
+                UNSUPPORTED_VORTEX,
+                {
+                    "stage_index": index,
+                    "charge": drawing.charge,
+                },
+            )
+        if (
+            isinstance(drawing, AbstractFocalDrawing)
+            and type(drawing) is not DiscOcculter
+        ):
+            return Failure(UNSUPPORTED_FOCAL, {"stage_index": index})
     return None
 
 
-def normalization_gate(peak: float, entering_energy_diam2: float) -> _Failure | None:
+def passivity_gate(drawn) -> Failure | None:
+    """Check the modulus of each drawn pupil transmission before propagation.
+
+    Args:
+        drawn: Sampled optical path with its pupil transmissions.
+
+    Returns:
+        Index and peak modulus of the first invalid drawing, or None.
+
+    Raises:
+        hwoutils.PrecisionError: A transmission uses insufficient precision.
+    """
+    for index, stage in enumerate(drawn.path.stages):
+        if isinstance(stage.op, SampledOptic):
+            transmission = stage.op.transmission
+            require_float64("pupil transmission", transmission)
+            modulus = float(np.max(np.abs(np.asarray(transmission))))
+            if not math.isfinite(modulus):
+                return Failure(NONFINITE, {"stage_index": index})
+            roundings = _PASSIVE_ULPS + max(transmission.shape)
+            if modulus > 1.0 + roundings * np.finfo(np.float64).eps:
+                return Failure(
+                    NONPASSIVE_PUPIL, {"stage_index": index, "modulus": modulus}
+                )
+    return None
+
+
+def normalization_gate(peak: float, entering_energy_diam2: float) -> Failure | None:
     """Require finite positive denominators for leakage and core throughput.
 
     Args:
@@ -181,10 +230,28 @@ def normalization_gate(peak: float, entering_energy_diam2: float) -> _Failure | 
     """
     if 0 < peak < math.inf and 0 < entering_energy_diam2 < math.inf:
         return None
-    return "invalid_normalization", {
-        "entrance_peak": peak,
-        "entering_energy_diam2": entering_energy_diam2,
-    }
+    return Failure(
+        INVALID_NORMALIZATION,
+        {
+            "entrance_peak": peak,
+            "entering_energy_diam2": entering_energy_diam2,
+        },
+    )
+
+
+@eqx.filter_jit
+def _propagate(drawn, source_lod):
+    """Compile the existing source and path together for each raster geometry.
+
+    Args:
+        drawn: Sampled optics.
+        source_lod: Array of two source coordinates in lambda/D.
+
+    Returns:
+        Field in the last pupil.
+    """
+    source = point_source(drawn.entrance, position_lod=source_lod)
+    return drawn.path.propagate(source)[0]
 
 
 def final_pupil(prescription, plan, *, source_lod=(0.0, 0.0)) -> FinalPupil:
@@ -205,23 +272,23 @@ def final_pupil(prescription, plan, *, source_lod=(0.0, 0.0)) -> FinalPupil:
 
     Raises:
         hwoutils.PrecisionError: The replay requires double precision.
-        ValueError: Unsupported path, invalid sampling, field or normalization.
+        ValueError: Malformed sampling or optics.
+        MeasurementError: Unsupported path, active pupil or invalid normalization.
     """
     require_float64("final pupil")
     failure = unsupported_path_gate(prescription) or terminal_support_gate(prescription)
     if failure:
-        raise ValueError(*failure)
+        raise MeasurementError(*failure)
     drawn = prescription.draw(plan)
     require_float64("final pupil", drawn.entrance.data)
-    peak = entrance_peak(drawn, prescription.frame())
+    peak = entrance_peak(drawn)
     coverage = np.asarray(drawn.entrance.data).real
     energy_diam2 = float(coverage.sum() * drawn.entrance.grid.pixel_area)
-    failure = normalization_gate(peak, energy_diam2)
+    failure = normalization_gate(peak, energy_diam2) or passivity_gate(drawn)
     if failure:
-        raise ValueError(*failure)
+        raise MeasurementError(*failure)
 
-    source = point_source(drawn.entrance, position_lod=source_lod)
-    pupil, _ = drawn.path.propagate(source)
+    pupil = _propagate(drawn, np.asarray(source_lod, dtype=np.float64))
     field = np.asarray(pupil.data)
     axis_diam = grid_axis(pupil.grid)
     occupied = np.any(field, axis=0) | np.any(field, axis=1)
@@ -229,7 +296,7 @@ def final_pupil(prescription, plan, *, source_lod=(0.0, 0.0)) -> FinalPupil:
     mask_shapes = tuple(
         (name, drawn.path.stage(name).transmission.shape)
         for name, drawing in prescription.stages
-        if isinstance(drawing, DiscOcculter) and drawing.radius_lod > 0
+        if type(drawing) is DiscOcculter and drawing.radius_lod > 0
     )
     return FinalPupil(
         field, axis_diam, pupil.grid.step, radius_diam, peak, energy_diam2, mask_shapes

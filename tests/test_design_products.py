@@ -63,6 +63,7 @@ def test_field_derivatives_match_signed_finite_differences():
         ),
         image_grid=image_grid,
     )
+    assert products.prescription_stamp == design.stamp()
     assert products.derivative_units["lyot_opd"] == "per nm of optical path difference"
 
     drawn = design.draw(plan)

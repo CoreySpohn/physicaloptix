@@ -11,7 +11,10 @@ from hwoutils.testing import ulps
 from optixstuff import Outline
 from optixstuff.grids import PixelGrid
 from optixstuff.placement import Segment
+from optixstuff.pupil import SegmentedPupil
 
+from physicaloptix.design._failure import MeasurementError
+from physicaloptix.design._geometry import outline_scales_m
 from physicaloptix.design.drawings import (
     DiscOcculter,
     LatticeApodizer,
@@ -25,6 +28,7 @@ from physicaloptix.design.problem import AnnulusRegion, RectangleRegion
 from physicaloptix.design.pupil import (
     final_pupil,
     normalization_gate,
+    passivity_gate,
     region_reach_gate,
     resolution_gate,
     source_reach_gate,
@@ -253,8 +257,12 @@ def test_lyot_resolution_and_mask_axis():
     assert design.numerical_axes() == ("n_pupil", "mask_samples_per_lod")
     assert terminal_support_gate(design) is None
     assert resolution_gate(design, 512, 32) is None
-    assert resolution_gate(design, 46, 32)[0] == "pupil_resolution"
-    assert resolution_gate(design, 47, 32) is None
+    # The 0.12 m strut is narrower than the hat. Remove just that strut
+    # to isolate the lattice threshold at 47 samples per diameter.
+    assert resolution_gate(design, 47, 32).token == "pupil_resolution"
+    lattice = Prescription(circular_outline(3.0, 0.36), stages, 500.0, 6.0)
+    assert resolution_gate(lattice, 46, 32).token == "pupil_resolution"
+    assert resolution_gate(lattice, 47, 32) is None
 
     extra = (("spot", DiscOcculter(1 / 64)), ("stop", circular_outline(2.4)))
     pair = Prescription(aperture, stages + extra, 500.0, 6.0)
@@ -272,15 +280,20 @@ def test_shortest_stop_arc_is_measured_in_diameters():
 
     The hole has radius 0.5 m. Struts of width 0.5 m remove 30 degrees
     from either end of each quadrant. Allow eight ULPs for the trigonometric
-    intersections and angle subtraction across the branch cut.
+    intersections and angle subtraction across the branch cut. The smaller
+    gap is the radial width for the ring and a chord between the strut
+    ends for the cut ring. The two arc polylines can shift the distance
+    by at most the sum of their sagittas.
     """
     for width_m, arc_rad in ((0.0, math.tau), (0.5, math.pi / 6)):
         stop = circular_outline(2.4, 0.5, width_m)
         stages = (("spot", DiscOcculter(1.0)), ("stop", stop))
         design = Prescription(square_outline(3.0), stages, 500.0, 6.0)
-        np.testing.assert_array_max_ulp(
-            design.feature_scale_diam(), 0.5 * arc_rad / 6, maxulp=8
-        )
+        length_m, _ = outline_scales_m(stop)
+        np.testing.assert_array_max_ulp(length_m / 6, 0.5 * arc_rad / 6, maxulp=8)
+        gap_m = 1.9 if width_m == 0 else math.sin(arc_rad / 2)
+        sagitta_m = (2.4 + 0.5) * (1 - math.cos(math.pi / 4096))
+        assert abs(design.feature_scale_diam() - gap_m / 6) <= sagitta_m / 6
 
 
 @vv.case("design-requirement-controls", "code-verification", basis="exact-algebra")
@@ -298,8 +311,9 @@ def test_terminal_masks_and_unsupported_paths():
     assert resolution_gate(terminal, 32, 24)[0] == "mask_resolution"
     stages = (mask, ("stop", opening), ("second", DiscOcculter(1.0)))
     repeated = Prescription(opening, stages, 500.0, 1.0)
-    with pytest.raises(ValueError, match="hard stop"):
+    with pytest.raises(MeasurementError, match="hard stop") as missing:
         repeated.check_terminal_support()
+    assert missing.value.token == "terminal_support"
     assert terminal_support_gate(repeated)[1]["last_focal_index"] == 2
 
     vortex = Prescription(
@@ -356,3 +370,80 @@ def test_final_pupil_refuses_single_precision():
     design = Prescription(square_outline(0.5), (), 500.0, 1.0)
     with pytest.raises(PrecisionError):
         final_pupil(design, SamplingPlan(32))
+
+
+@vv.case("design-edge-area", "code-verification", basis="floating-point")
+def test_separated_boundaries_limit_resolution():
+    """Fails if a strut or a thin ring is assigned its shortest edge length.
+
+    Each chord departs from the circle by at most the sagitta for its
+    radius. The sum of the two radii is bounded by one diameter.
+    """
+    tolerance_diam = 1 - math.cos(math.pi / 4096)
+    for aperture, width_diam in (
+        (circular_outline(0.5, 0.1, 0.002), 0.002),
+        (circular_outline(0.5, 0.499), 0.001),
+    ):
+        design = Prescription(aperture, (), 500.0, 1.0)
+        assert abs(design.feature_scale_diam() - width_diam) <= tolerance_diam
+        assert resolution_gate(design, 128, 8).token == "pupil_resolution"
+
+
+@vv.case("design-edge-area", "code-verification", basis="floating-point")
+def test_abutting_hexagons_keep_their_side_length():
+    """Fails if a shared side or vertex becomes a microscopic gap.
+
+    Two rings have 18 abutting hexagons. Allow 32 roundings at side
+    scale for independent vertex coordinates, projections and norms.
+    """
+    side_m = 0.68
+    pupil = SegmentedPupil(n_rings=2, segment_point_to_point_m=2 * side_m)
+    angles_rad = np.arange(6) * math.pi / 3
+    offsets_m = side_m * np.column_stack((np.cos(angles_rad), np.sin(angles_rad)))
+    loops = []
+    for center_m in pupil.segment_centers_m[1:]:
+        vertices_m = center_m + offsets_m
+        loops.append([Segment(vertices_m[i - 1], p) for i, p in enumerate(vertices_m)])
+    assert len(loops) == 18
+    outline = Outline.from_loops(loops, unit="m", frame="pupil")
+    design = Prescription(outline, (), 500.0, 6.0)
+    np.testing.assert_array_max_ulp(design.feature_scale_diam(), side_m / 6, maxulp=32)
+
+
+@vv.case("design-edge-area", "code-verification", basis="exact-algebra")
+def test_gap_between_staggered_segments():
+    """Fails if only vertices or edges in the same block are compared.
+
+    Offset the last square by a quarter side along the facing edges.
+    The closest pair is on the first and last loops, with exactly
+    representable endpoints and perpendicular projections.
+    """
+    gap_m = 1 / 2048
+    origins_m = [(2 * i, 0) for i in range(128)] + [(-1 - gap_m, 0.25)]
+    loops = []
+    for x, y in origins_m:
+        corners = [(x, y), (x + 1, y), (x + 1, y + 1), (x, y + 1)]
+        loops.append([Segment(corners[i - 1], p) for i, p in enumerate(corners)])
+    outline = Outline.from_loops(loops, unit="m", frame="pupil")
+    assert outline_scales_m(outline) == (1, gap_m)
+
+
+@pytest.mark.float64_only(reason="the drawn transmission is a float64 pixel mean")
+@vv.case("design-requirement-controls", "code-verification", basis="floating-point")
+def test_fine_raster_rounding_is_not_gain():
+    """Fails if the rounding of pixel means on a fine raster is read as gain.
+
+    A lattice with every coefficient at one is a partition of unity, so its
+    transmission is one inside the aperture up to rounding. The pixel mean
+    divides a difference of antiderivatives by the pixel width, so the
+    excess over one grows with the samples across the raster: about 80
+    spacings of one at 2048 samples, where a fixed 64 refuses the design.
+    """
+    aperture = circular_outline(3.0, 0.0, 0.0)
+    lattice = LatticeApodizer.from_aperture(aperture, 6.0, 48, "d4", 128)
+    ones = dataclasses.replace(lattice, coeffs=np.ones_like(lattice.coeffs))
+    design = Prescription(aperture, (("apodizer", ones),), 500.0, 6.0)
+    drawn = design.draw(SamplingPlan(2048))
+    modulus = np.abs(np.asarray(drawn.path.stage("apodizer").transmission))
+    assert 1.0 < modulus.max() < 1.0 + ulps(512, 1.0)
+    assert passivity_gate(drawn) is None

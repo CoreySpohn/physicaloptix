@@ -15,6 +15,7 @@ from hwoutils.testing import ulps
 from optixstuff.grids import PixelGrid
 from scipy.special import j0, j1
 
+import physicaloptix.design as design_api
 from physicaloptix.core import Field, PlaneKind, inner
 from physicaloptix.core.stage import (
     is_field_linear,
@@ -41,6 +42,7 @@ from physicaloptix.design import (
     square_outline,
     verify,
 )
+from physicaloptix.design._failure import MeasurementError
 from physicaloptix.elements import Element
 from physicaloptix.elements.stop_renderer import outline_coverage, outline_moments
 
@@ -182,7 +184,7 @@ def test_even_charge_vortex_reaches_its_null(charge):
 @pytest.mark.float64_only(reason="design functions require float64")
 @vv.case("design-identity", "code-verification", basis="exact-algebra")
 def test_identity_binds_the_entrance_and_redraw_is_grid_free():
-    """The digest covers the entrance; coefficients redraw at any sampling.
+    """The stamp covers the entrance; coefficients redraw at any sampling.
 
     Fails if the same stages behind a different aperture share an identity,
     if a coefficient change leaves the identity unchanged, or if redrawing
@@ -197,8 +199,8 @@ def test_identity_binds_the_entrance_and_redraw_is_grid_free():
     apodizer = design.stage("apodizer")
     coeffs = np.linspace(0.2, 1.0, apodizer.coeffs.shape[0])
     changed = design.with_coeffs("apodizer", coeffs)
-    assert len({design.digest(), obscured.digest(), changed.digest()}) == 3
-    assert changed.with_coeffs("apodizer", coeffs).digest() == changed.digest()
+    assert len({design.stamp(), obscured.stamp(), changed.stamp()}) == 3
+    assert changed.with_coeffs("apodizer", coeffs).stamp() == changed.stamp()
 
     drawing = changed.stage("apodizer")
     coarse = np.asarray(drawing.draw(*SamplingPlan(44).pupil_axes()))
@@ -353,12 +355,18 @@ def test_pupil_offset_requires_guard_for_entrance_and_stop():
     disc = circular_outline(3.0)
     plan = SamplingPlan(64, pupil_offset_px=(0.5, 0.0))
     design = Prescription(disc, (), WAVELENGTH_NM, DIAMETER_M)
-    with pytest.raises(ValueError, match=r"clips the entrance.*pupil_guard_px"):
+    with pytest.raises(
+        MeasurementError, match=r"clips the entrance.*pupil_guard_px"
+    ) as clipped:
         design.draw(plan)
+    assert clipped.value.token == "pupil_clipped"
     stages = (("mask", DiscOcculter(3.0)), ("lyot", disc))
     small = Prescription(circular_outline(2.4), stages, WAVELENGTH_NM, DIAMETER_M)
-    with pytest.raises(ValueError, match=r"clips stop 'lyot'.*pupil_guard_px"):
+    with pytest.raises(
+        MeasurementError, match=r"clips stop 'lyot'.*pupil_guard_px"
+    ) as clipped:
         small.draw(plan)
+    assert clipped.value.token == "pupil_clipped"
     guarded = SamplingPlan(64, pupil_offset_px=(0.5, 0.0), pupil_guard_px=1)
     assert design.draw(guarded).entrance.data.shape == (66, 66)
     assert small.draw(guarded).path.stage("lyot").coverage.shape == (66, 66)
@@ -543,3 +551,51 @@ def test_design_functions_refuse_float32():
         evaluate(design, problem, SamplingPlan(32))
     with pytest.raises(PrecisionError):
         verify(design, problem, Ladder.standard(design, SamplingPlan(128)))
+
+
+@vv.case("design-identity", "code-verification", basis="exact-algebra")
+def test_public_design_api():
+    """Fails if a user entry vanishes or a camera implementation leaks out."""
+    expected = {
+        "AbstractFocalDrawing",
+        "AbstractFreeDrawing",
+        "AbstractPupilDrawing",
+        "AnnulusRegion",
+        "AxisError",
+        "CameraPolicy",
+        "CameraRecord",
+        "CentroidStop",
+        "DiscOcculter",
+        "Drawn",
+        "FieldProducts",
+        "FitPolicy",
+        "ImageStatistic",
+        "Interval",
+        "Ladder",
+        "LatticeApodizer",
+        "LeakageCap",
+        "Measurement",
+        "MeasurementError",
+        "Perturbation",
+        "Prescription",
+        "Problem",
+        "RectangleRegion",
+        "SamplingPlan",
+        "SolveRecord",
+        "StripApodizer",
+        "ThroughputFloor",
+        "Verdict",
+        "VerifyRecord",
+        "VortexMask",
+        "circular_outline",
+        "evaluate",
+        "field_margin",
+        "field_products",
+        "half_far_crossing",
+        "normalized_image",
+        "solve",
+        "square_outline",
+        "verify",
+    }
+    assert sorted(design_api.__all__) == sorted(expected)
+    assert all(hasattr(design_api, name) for name in expected)

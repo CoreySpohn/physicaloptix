@@ -3,21 +3,29 @@
 import dataclasses
 import math
 
+import jax
 import numpy as np
 from hwoutils import PrecisionError
 from hwoutils.precision import require_float64
 from numpy.polynomial.chebyshev import chebvander
 from scipy.fft import dctn
 
+from physicaloptix.design._failure import NONFINITE, ORDER_EXHAUSTED, MeasurementError
 from physicaloptix.design.judgment import Interval
-from physicaloptix.design.problem import RectangleRegion, _readonly_array
+from physicaloptix.design.problem import RectangleRegion, readonly_array
 from physicaloptix.transforms import cmft_fwd
 
+# Each order and raster shape needs a different transform. Compile the whole
+# transform once per shape instead of dispatching every kernel operation.
+camera_transform = jax.jit(cmft_fwd)
+
 _FIELD_PAD = 1e-10  # tol: algorithm, empirical floor for normalized field arithmetic
+MAX_DEGREE = 128
+MAX_LENGTH = 8192
 _BATCH_SIZE = 4096  # Limit the size of the two Chebyshev basis matrices.
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, eq=False)
 class FinalPupil:
     """Square complex raster immediately before image formation.
 
@@ -44,7 +52,8 @@ class FinalPupil:
 
         Raises:
             PrecisionError: Double precision is unavailable or the raster is narrow.
-            ValueError: Invalid geometry, field or entrance normalization.
+            ValueError: Invalid geometry or entrance normalization.
+            MeasurementError: The field or axis contains nonfinite samples.
         """
         require_float64("final pupil", self.field, self.axis_diam)
         field = np.asarray(self.field)
@@ -53,10 +62,10 @@ class FinalPupil:
             raise PrecisionError("final pupil requires float64 or complex128 data")
         if axis.ndim != 1 or not axis.size or field.shape != (axis.size, axis.size):
             raise ValueError("expected a square field matching the pupil axis")
+        if not np.all(np.isfinite(field)) or not np.all(np.isfinite(axis)):
+            raise MeasurementError(NONFINITE, {"n_raster": axis.size})
         if axis.size == 1 and axis[0] != 0:
             raise ValueError("a single pupil sample must be centered")
-        if not np.all(np.isfinite(field)) or not np.all(np.isfinite(axis)):
-            raise ValueError("pupil field and axis must be finite")
         if not 0 < self.pitch_diam < math.inf:
             raise ValueError("pitch must be finite and positive")
         if not 0 <= self.support_radius_diam < math.inf:
@@ -68,8 +77,8 @@ class FinalPupil:
             0 < self.entering_energy_diam2 < math.inf
         ):
             raise ValueError("entrance peak and energy must be finite and positive")
-        object.__setattr__(self, "field", _readonly_array(field, np.complex128))
-        object.__setattr__(self, "axis_diam", _readonly_array(axis, np.float64))
+        object.__setattr__(self, "field", readonly_array(field, np.complex128))
+        object.__setattr__(self, "axis_diam", readonly_array(axis, np.float64))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -90,27 +99,44 @@ class CameraPolicy:
     order_offset: int = 7
     max_order: int = 400
     remainder_divisor: float = 10.0
-    retained_degrees: tuple[int, ...] = (32, 48, 64, 96, 128)
-    padded_lengths: tuple[int, ...] = (2048, 4096, 8192)
+    retained_degrees: tuple[int, ...] = (32, 48, 64, 96, MAX_DEGREE)
+    padded_lengths: tuple[int, ...] = (2048, 4096, MAX_LENGTH)
     width_divisor: float = 16.0
 
     def __post_init__(self):
         """Check the order search and freeze the schedules.
 
         Raises:
-            ValueError: Invalid pad, divisor, cap or offset.
+            ValueError: Invalid pad, divisor, cap, offset or maximum schedule.
         """
         for value in (self.field_pad, self.remainder_divisor, self.width_divisor):
             if not 0 < value < math.inf:
                 raise ValueError("field pad and divisors must be finite and positive")
-        for count in (self.order_offset, self.max_order):
-            if not isinstance(count, int) or count < 1:
-                raise ValueError("order offset and cap must be positive integers")
-        object.__setattr__(self, "retained_degrees", tuple(self.retained_degrees))
-        object.__setattr__(self, "padded_lengths", tuple(self.padded_lengths))
+        if type(self.order_offset) is not int or self.order_offset < 3:
+            raise ValueError("order offset must be an integer of at least 3")
+        if type(self.max_order) is not int or self.max_order < 1:
+            raise ValueError("order cap must be a positive integer")
+        for name, minimum, maximum in (
+            ("retained_degrees", 0, MAX_DEGREE),
+            ("padded_lengths", 1, MAX_LENGTH),
+        ):
+            schedule = tuple(getattr(self, name))
+            if any(
+                isinstance(k, bool)
+                or not isinstance(k, int | np.integer)
+                or not minimum <= k <= maximum
+                for k in schedule
+            ):
+                raise ValueError(
+                    f"{name} must contain integers in [{minimum}, {maximum}]"
+                )
+            object.__setattr__(self, name, tuple(map(int, schedule)))
 
 
-@dataclasses.dataclass(frozen=True)
+DEFAULT_POLICY = CameraPolicy()
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
 class ImageInterpolant:
     """Tensor Chebyshev representation of a normalized complex field.
 
@@ -134,17 +160,20 @@ class ImageInterpolant:
         """Copy coefficients and check the dimensions and bounds.
 
         Raises:
-            ValueError: Invalid box, coefficients or error estimates.
+            ValueError: Invalid box, coefficient shape or negative bound.
+            MeasurementError: Nonfinite coefficients or invalid error estimates.
         """
         box = RectangleRegion(*self.box_lod)
-        coefficients = _readonly_array(self.coefficients, np.complex128)
+        coefficients = readonly_array(self.coefficients, np.complex128)
         if self.order < 1 or coefficients.shape != (self.order, self.order):
             raise ValueError("coefficient shape must match the order")
         if not np.all(np.isfinite(coefficients)):
-            raise ValueError("field coefficients must be finite")
+            raise MeasurementError(NONFINITE, {"order": self.order})
         for value in (self.remainder_field, self.pad_field, self.l1_mass):
-            if not 0 <= value < math.inf:
-                raise ValueError("field bounds must be finite and nonnegative")
+            if not math.isfinite(value):
+                raise MeasurementError(NONFINITE, {"order": self.order, "bound": value})
+            if value < 0:
+                raise ValueError("field bounds must be nonnegative")
         object.__setattr__(self, "box_lod", box.bounding_box_lod())
         object.__setattr__(self, "coefficients", coefficients)
 
@@ -195,15 +224,11 @@ class ImageStatistic:
 
     Attributes:
         interval: Enclosure at the primary order.
-        midpoint: Center of that interval.
-        width: Length of that interval.
         witness_lod: Witness sky position for a maximum, otherwise None.
         camera: Interpolation and measurement diagnostics.
     """
 
     interval: Interval
-    midpoint: float
-    width: float
     witness_lod: tuple[float, float] | None
     camera: CameraRecord
 
@@ -212,8 +237,26 @@ class ImageStatistic:
         if self.witness_lod is not None:
             object.__setattr__(self, "witness_lod", tuple(self.witness_lod))
 
+    @property
+    def midpoint(self) -> float:
+        """Center of the primary interval.
 
-def _remainder_field(order, support_radius_diam, half_widths_lod, l1_mass):
+        Returns:
+            Midpoint used for refinement.
+        """
+        return self.interval.midpoint
+
+    @property
+    def width(self) -> float:
+        """Length of the primary interval.
+
+        Returns:
+            Uncertainty from the two endpoints.
+        """
+        return self.interval.width
+
+
+def remainder_field(order, support_radius_diam, half_widths_lod, l1_mass):
     """Bound the tensor interpolation remainder along the cheaper axis order.
 
     The scalar bound is twice the mass times (pi X H)^m / m!. Of the
@@ -243,7 +286,7 @@ def _remainder_field(order, support_radius_diam, half_widths_lod, l1_mass):
         return math.inf
 
 
-def _box_geometry(box_lod):
+def box_geometry(box_lod):
     """Extract centers and half widths of a positive-area box.
 
     Args:
@@ -280,7 +323,7 @@ def _coefficients(pupil, centers_lod, half_widths_lod, normalization, order):
     roots = np.cos((np.arange(order) + 0.5) * math.pi / order)
     x_lod = centers_lod[0] + half_widths_lod[0] * roots
     y_lod = centers_lod[1] + half_widths_lod[1] * roots
-    samples = cmft_fwd(pupil.field, pupil.axis_diam, y_lod, x_lod)
+    samples = camera_transform(pupil.field, pupil.axis_diam, y_lod, x_lod)
     # The forward-normalized DCT gives averages. Each nonconstant mode
     # has mean square 1/2, and the camera returns rows (y) first.
     coefficients = dctn(np.asarray(samples).T / normalization, type=2, norm="forward")
@@ -305,18 +348,18 @@ def build_interpolants(
 
     Raises:
         PrecisionError: The pupil requires double precision.
-        ValueError: Invalid geometry, normalization or nonfinite field.
-        RuntimeError: No primary order meets the target within the cap.
+        ValueError: Invalid geometry, normalization or underflowed mass.
+        MeasurementError: Nonfinite mass or exhausted order search.
     """
     require_float64("camera interpolation", pupil.field)
     if not 0 < normalization < math.inf:
         raise ValueError("field normalization must be finite and positive")
-    centers, half = _box_geometry(box_lod)
+    centers, half = box_geometry(box_lod)
     radius = float(pupil.support_radius_diam)
     absolute_sum = float(np.abs(pupil.field).sum())
     mass = absolute_sum * pupil.pitch_diam**2 / normalization
     if not math.isfinite(mass):
-        raise ValueError("normalized pupil mass must be finite")
+        raise MeasurementError(NONFINITE, {"normalization": normalization})
     if mass == 0 and absolute_sum > 0:
         raise ValueError("normalized pupil mass underflowed")
     pad = policy.field_pad * max(1, mass)
@@ -327,17 +370,17 @@ def build_interpolants(
         threshold = 1 + math.pi * radius * max(half)
         start = math.floor(min(threshold, policy.max_order)) + 1
         for order in range(start, policy.max_order + 1):
-            remainder = _remainder_field(order, radius, half, mass)
+            remainder = remainder_field(order, radius, half, mass)
             if remainder <= pad / policy.remainder_divisor:
                 break
         else:
-            raise RuntimeError(f"interpolation order exhausted at {policy.max_order}")
+            raise MeasurementError(ORDER_EXHAUSTED, {"max_order": policy.max_order})
 
     pair = []
     check = order + policy.order_offset
     for count, bound in (
         (order, remainder),
-        (check, _remainder_field(check, radius, half, mass)),
+        (check, remainder_field(check, radius, half, mass)),
     ):
         if mass == 0 or pupil.field.size == 1:
             coefficients = np.zeros((count, count), dtype=np.complex128)
@@ -363,7 +406,7 @@ def evaluate_interpolant(interpolant, x_lod, y_lod):
         Complex values of the broadcast shape. The remainder applies only
         inside the box.
     """
-    centers, half = _box_geometry(interpolant.box_lod)
+    centers, half = box_geometry(interpolant.box_lod)
     x, y = np.broadcast_arrays(
         np.asarray(x_lod, dtype=np.float64), np.asarray(y_lod, dtype=np.float64)
     )
@@ -395,7 +438,8 @@ def probe_residual(pupil, interpolant, points_lod, normalization) -> float:
 
     Raises:
         PrecisionError: The pupil requires double precision.
-        ValueError: Invalid normalization, points or nonfinite residual.
+        ValueError: Invalid normalization or points.
+        MeasurementError: A probe residual is nonfinite.
     """
     require_float64("camera probes", pupil.field)
     if not 0 < normalization < math.inf:
@@ -416,6 +460,6 @@ def probe_residual(pupil, interpolant, points_lod, normalization) -> float:
         direct = total * pupil.pitch_diam**2 / normalization
         residual = float(abs(direct - value))
         if not math.isfinite(residual):
-            raise ValueError("nonfinite probe residual")
+            raise MeasurementError(NONFINITE, {"x_lod": x, "y_lod": y})
         worst = max(worst, residual)
     return worst

@@ -7,14 +7,27 @@ import numpy as np
 from hwoutils.precision import require_float64
 from hwoutils.provenance import stamp_tree
 
-from physicaloptix.design.camera import CameraPolicy, build_interpolants, probe_residual
+from physicaloptix.design._failure import (
+    COLLAPSED_BOX,
+    NONFINITE,
+    ORDER_EXHAUSTED,
+    ORDERS_DISAGREE,
+    PROBE_EXCEEDED,
+    Failure,
+    MeasurementError,
+)
+from physicaloptix.design.camera import (
+    DEFAULT_POLICY,
+    build_interpolants,
+    probe_residual,
+)
 from physicaloptix.design.integrate import core_throughput, region_mean
 from physicaloptix.design.maximum import region_maximum
 from physicaloptix.design.problem import AnnulusRegion, LeakageCap, ThroughputFloor
 from physicaloptix.design.pupil import (
-    _image_samples,
     entrance_peak,
     final_pupil,
+    image_samples,
     region_reach_gate,
     resolution_gate,
     source_reach_gate,
@@ -23,7 +36,6 @@ from physicaloptix.design.pupil import (
 )
 from physicaloptix.design.record import Measurement
 
-_DEFAULT_POLICY = CameraPolicy()
 FAR_RANGE_LOD = (14.0, 16.0)
 
 
@@ -43,11 +55,11 @@ def normalized_image(drawn, frame, image_grid):
         hwoutils.PrecisionError: Double precision is required.
     """
     require_float64("normalized image", drawn.entrance.data)
-    peak = entrance_peak(drawn, frame)
+    peak = entrance_peak(drawn)
     if not 0 < peak < math.inf:
         raise ValueError("entrance peak must be finite and positive")
     pupil, _ = drawn.path.propagate(drawn.entrance)
-    field = np.asarray(_image_samples(pupil.data, pupil.grid, image_grid, frame))
+    field = np.asarray(image_samples(pupil.data, pupil.grid, image_grid, frame))
     return np.abs(field) ** 2 / peak, peak
 
 
@@ -77,7 +89,7 @@ def half_far_crossing(separations_lod, throughputs, far_range_lod=FAR_RANGE_LOD)
     return float(seps[i - 1] + (0.5 * far - thr[i - 1]) / slope), float(far)
 
 
-def _check_plan(plan):
+def check_plan(plan):
     """Reject malformed sampling before applying any measurability gate.
 
     Args:
@@ -102,7 +114,7 @@ def _check_plan(plan):
         raise ValueError("expected two finite pupil offsets")
 
 
-def _gate(prescription, n_min, mask_samples_per_lod):
+def common_gate(prescription, n_min, mask_samples_per_lod) -> Failure | None:
     """Check conditions shared by all sources.
 
     Args:
@@ -120,7 +132,7 @@ def _gate(prescription, n_min, mask_samples_per_lod):
     )
 
 
-def _reach(requirement, n_min):
+def reach_gate(requirement, n_min) -> Failure | None:
     """Check the entire region or core against the coarsest pupil period.
 
     Args:
@@ -174,7 +186,10 @@ def _checked_statistic(requirement, region, pair, pupil, normalization, policy):
         policy: Maximum search settings.
 
     Returns:
-        Statistic and no failure, or no statistic and a failure.
+        Probed statistic with overlapping orders.
+
+    Raises:
+        MeasurementError: Nonfinite statistic, failed probe or disjoint orders.
     """
     if isinstance(requirement, ThroughputFloor):
         result = core_throughput(
@@ -194,13 +209,21 @@ def _checked_statistic(requirement, region, pair, pupil, normalization, policy):
     )
     budget = camera.pad_field / 10 + camera.remainder_field
     if not all(map(math.isfinite, (result.midpoint, result.width, residual, budget))):
-        return None, ("nonfinite", {"midpoint": result.midpoint, "residual": residual})
+        raise MeasurementError(
+            NONFINITE,
+            {
+                "midpoint": result.midpoint,
+                "width": result.width,
+                "residual": residual,
+                "budget": budget,
+            },
+        )
     if residual > budget:
-        return None, ("probe_exceeded", {"residual": residual, "budget": budget})
+        raise MeasurementError(PROBE_EXCEEDED, {"residual": residual, "budget": budget})
     first, second = result.interval, camera.second_interval
     if first.lower > second.upper or second.lower > first.upper:
-        return None, (
-            "orders_disagree",
+        raise MeasurementError(
+            ORDERS_DISAGREE,
             {
                 "lower": first.lower,
                 "upper": first.upper,
@@ -208,7 +231,7 @@ def _checked_statistic(requirement, region, pair, pupil, normalization, policy):
                 "second_upper": second.upper,
             },
         )
-    return dataclasses.replace(result, camera=camera), None
+    return dataclasses.replace(result, camera=camera)
 
 
 def _replay(prescription, plan, source_lod):
@@ -227,19 +250,11 @@ def _replay(prescription, plan, source_lod):
     """
     try:
         return final_pupil(prescription, plan, source_lod=source_lod), None
-    except ValueError as exc:
-        if len(exc.args) == 2 and exc.args[0] in (
-            "invalid_normalization",
-            "terminal_support",
-            "unsupported_vortex",
-        ):
-            return None, exc.args
-        if str(exc) == "pupil field and axis must be finite":
-            return None, ("nonfinite", {"n_pupil": plan.n_pupil})
-        raise
+    except MeasurementError as exc:
+        return None, Failure(exc.token, exc.detail)
 
 
-def _measure(requirement, pupil, boxes, policy):
+def measure_requirement(requirement, pupil, boxes, policy):
     """Share each leakage interpolation across statistics on the same box.
 
     Args:
@@ -249,11 +264,11 @@ def _measure(requirement, pupil, boxes, policy):
         policy: Interpolation and maximum budgets.
 
     Returns:
-        Statistic and no failure, or no statistic and a failure.
+        Probed statistic with overlapping orders.
 
     Raises:
         ValueError: Invalid geometry or settings.
-        RuntimeError: Unexpected camera failure.
+        MeasurementError: The camera cannot enclose this requirement.
     """
     if isinstance(requirement, LeakageCap):
         region = requirement.region
@@ -265,47 +280,21 @@ def _measure(requirement, pupil, boxes, policy):
         normalization = math.sqrt(pupil.entering_energy_diam2)
     box = region.bounding_box_lod()
     if (box[1] - box[0]) / 2 <= 0 or (box[3] - box[2]) / 2 <= 0:
-        return None, ("collapsed_box", {"x_lod": box[0], "y_lod": box[2]})
-    try:
-        if box not in boxes:
+        raise MeasurementError(COLLAPSED_BOX, {"x_lod": box[0], "y_lod": box[2]})
+    if box not in boxes:
+        try:
             boxes[box] = build_interpolants(pupil, box, normalization, policy)
-        if boxes[box] is None:
-            return None, ("order_exhausted", {"max_order": policy.max_order})
-        return _checked_statistic(
-            requirement, region, boxes[box], pupil, normalization, policy
-        )
-    except RuntimeError as exc:
-        message = str(exc)
-        if message == f"interpolation order exhausted at {policy.max_order}":
-            boxes[box] = None
-            return None, ("order_exhausted", {"max_order": policy.max_order})
-        if message == "retained degree schedule exhausted":
-            return None, ("degree_exhausted", {"count": len(policy.retained_degrees)})
-        if message == "padded length schedule exhausted without a valid bound":
-            return None, ("padding_exhausted", {"count": len(policy.padded_lengths)})
-        if message == "cannot represent a witness inside the annulus":
-            return None, ("no_witness", {"outer_lod": region.outer_lod})
-        raise
-    except ValueError as exc:
-        if str(exc) in (
-            "field coefficients must be finite",
-            "field bounds must be finite and nonnegative",
-            "normalized pupil mass must be finite",
-            "nonfinite field on the padded grid",
-            "interval endpoints must be finite",
-            "nonfinite probe residual",
-            "quadrature needs finite vectors",
-        ):
-            return None, ("nonfinite", {"normalization": normalization})
-        if str(exc) in (
-            "area weights must be positive",
-            "weights do not integrate the region area",
-        ):
-            return None, ("invalid_weights", {"area_lod2": region.area_lod2()})
-        raise
+        except MeasurementError as exc:
+            if exc.token == ORDER_EXHAUSTED:
+                boxes[box] = Failure(exc.token, exc.detail)
+            raise
+    pair = boxes[box]
+    if isinstance(pair, Failure):
+        raise MeasurementError(*pair)
+    return _checked_statistic(requirement, region, pair, pupil, normalization, policy)
 
 
-def evaluate(prescription, problem, plan, *, policy=_DEFAULT_POLICY) -> Measurement:
+def evaluate(prescription, problem, plan, *, policy=DEFAULT_POLICY) -> Measurement:
     """Measure every requirement on a single plan without assigning a status.
 
     Args:
@@ -322,15 +311,15 @@ def evaluate(prescription, problem, plan, *, policy=_DEFAULT_POLICY) -> Measurem
         ValueError: The prescription or sampling plan is malformed.
     """
     require_float64("design evaluation")
-    _check_plan(plan)
-    common = _gate(prescription, plan.n_pupil, plan.mask_samples_per_lod)
+    check_plan(plan)
+    common = common_gate(prescription, plan.n_pupil, plan.mask_samples_per_lod)
     star = None
     boxes = {}
     statistics, failures = [], []
     peak = energy_diam2 = None
     realized = ()
     for requirement in problem.requirements:
-        failure = common or _reach(requirement, plan.n_pupil)
+        failure = common or reach_gate(requirement, plan.n_pupil)
         statistic = None
         if failure is None:
             if isinstance(requirement, LeakageCap):
@@ -347,12 +336,15 @@ def evaluate(prescription, problem, plan, *, policy=_DEFAULT_POLICY) -> Measurem
                 peak = pupil.entrance_peak
                 energy_diam2 = pupil.entering_energy_diam2
                 realized = (("pupil", pupil.field.shape), ("masks", pupil.mask_shapes))
-                statistic, failure = _measure(requirement, pupil, cache, policy)
+                try:
+                    statistic = measure_requirement(requirement, pupil, cache, policy)
+                except MeasurementError as exc:
+                    failure = Failure(exc.token, exc.detail)
         statistics.append((requirement.name, statistic))
         if failure is not None:
             failures.append((requirement.name, *failure))
     return Measurement(
-        prescription_stamp=prescription.digest(),
+        prescription_stamp=prescription.stamp(),
         plan_stamp=stamp_tree(dataclasses.astuple(plan), label="plan"),
         camera_stamp=stamp_tree(dataclasses.astuple(policy), label="camera"),
         realized=realized,

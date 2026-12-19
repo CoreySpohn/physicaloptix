@@ -116,40 +116,6 @@ def square_outline(half_width_m, *, frame="pupil") -> Outline:
     return Outline.from_loops([loop], unit="m", frame=frame)
 
 
-def _shortest_edge_m(outline: Outline) -> float:
-    """Measure the shortest straight or curved edge of a pupil outline.
-
-    Args:
-        outline: Directed boundary loops in meters.
-
-    Returns:
-        Minimum edge length in meters, counting a one-arc loop as a full turn.
-    """
-    vertices_m = outline.vertices.values
-    shortest_m = math.inf
-    first = 0
-    for size in outline.loop_sizes:
-        for index in range(first, first + size):
-            start_m = vertices_m[index]
-            end_m = vertices_m[first + (index - first + 1) % size]
-            direction = outline.kinds[index]
-            if direction:
-                center_m = outline.centers.values[index]
-                x0_m, y0_m = start_m - center_m
-                x1_m, y1_m = end_m - center_m
-                sweep_rad = math.tau
-                if size > 1:
-                    start_rad = math.atan2(y0_m, x0_m)
-                    end_rad = math.atan2(y1_m, x1_m)
-                    sweep_rad = (direction * (end_rad - start_rad)) % math.tau
-                length_m = math.hypot(x0_m, y0_m) * sweep_rad
-            else:
-                length_m = math.dist(start_m, end_m)
-            shortest_m = min(shortest_m, length_m)
-        first += size
-    return shortest_m
-
-
 class CentroidStop(Element):
     """A hard stop that samples the field at each covered centroid.
 
@@ -529,6 +495,11 @@ class StripApodizer(AbstractFreeDrawing):
         return 0.5 / self.coeffs.size
 
     def _edges(self):
+        """Locate boundaries of the mirrored strips.
+
+        Returns:
+            Nonnegative strip edge positions in pupil diameters.
+        """
         return np.linspace(0.0, 0.5, self.coeffs.shape[0] + 1)
 
     def _weights(self, x, pitch):
@@ -615,7 +586,7 @@ class DiscOcculter(AbstractFocalDrawing):
         """
         return 2 * self.radius_lod
 
-    def _grid_size(self, mask_samples_per_lod):
+    def grid_size(self, mask_samples_per_lod):
         """Round the mask half window to an integer number of pixels.
 
         Args:
@@ -640,7 +611,7 @@ class DiscOcculter(AbstractFocalDrawing):
         Raises:
             ValueError: The disc or its focal sampling is invalid.
         """
-        n_mask = self._grid_size(mask_samples_per_lod)
+        n_mask = self.grid_size(mask_samples_per_lod)
         window = PixelGrid.focal(n_mask, 1.0 / mask_samples_per_lod, frame)
         mas_per_lod = arcsec_to_mas(frame.lod_to_arcsec(frame.reference_wavelength_nm))
         start = (self.radius_lod * mas_per_lod, 0.0)

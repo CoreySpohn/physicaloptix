@@ -6,22 +6,29 @@ import math
 import numpy as np
 from hwoutils.precision import require_float64
 
+from physicaloptix.design._failure import (
+    DEGREE_EXHAUSTED,
+    NO_WITNESS,
+    NONFINITE,
+    PADDING_EXHAUSTED,
+    MeasurementError,
+)
 from physicaloptix.design.camera import (
+    MAX_DEGREE,
+    MAX_LENGTH,
     CameraRecord,
     ImageStatistic,
-    _box_geometry,
+    box_geometry,
     evaluate_interpolant,
 )
 from physicaloptix.design.judgment import Interval
 from physicaloptix.design.problem import AnnulusRegion
 
-_MAX_DEGREE = 128
-_MAX_LENGTH = 8192
 _STRIP_ROWS = 128
 
 
 @dataclasses.dataclass(frozen=True)
-class _Peak:
+class Peak:
     """Maximum and search diagnostics for one interpolation order.
 
     Attributes:
@@ -52,14 +59,12 @@ def _retain(interpolant, region, degrees, target):
         Centered square of retained coefficients and omitted absolute sum.
 
     Raises:
-        RuntimeError: No supported cutoff is available.
+        MeasurementError: No supported cutoff is available.
     """
     chart = region.maximum_chart(interpolant.order - 1)
-    candidates = sorted(
-        {min(k, chart.degree) for k in degrees if 0 <= k <= _MAX_DEGREE}
-    )
+    candidates = sorted({min(k, chart.degree) for k in degrees if 0 <= k <= MAX_DEGREE})
     if not candidates:
-        raise RuntimeError("retained degree schedule exhausted")
+        raise MeasurementError(DEGREE_EXHAUSTED, {"count": len(degrees)})
     samples = evaluate_interpolant(interpolant, chart.x_lod, chart.y_lod)
     spectrum = np.fft.fftshift(np.fft.fft2(samples, norm="forward"))
     # The grid has an extra Nyquist bin on each axis. Even at full degree
@@ -77,7 +82,7 @@ def _retain(interpolant, region, degrees, target):
     return spectrum[window, window].copy(), dropped
 
 
-def _grid_maximum(coefficients, length):
+def grid_maximum(coefficients, length):
     """Evaluate a centered Fourier series in strips, keeping one witness.
 
     Treating modes -k through k as 0 through 2k multiplies the series by
@@ -92,10 +97,15 @@ def _grid_maximum(coefficients, length):
         Largest field magnitude, row and column on the padded grid.
 
     Raises:
-        ValueError: Nonfinite field magnitude.
+        hwoutils.PrecisionError: The field requires double precision.
+        MeasurementError: Nonfinite field magnitude.
     """
+    require_float64("padded maximum", coefficients)
     if coefficients.size == 1:
-        return float(abs(coefficients[0, 0])), 0, 0
+        value = float(abs(coefficients[0, 0]))
+        if not math.isfinite(value):
+            raise MeasurementError(NONFINITE, {"padded_length": length})
+        return value, 0, 0
     columns = np.fft.ifft(coefficients, n=length, axis=0, norm="forward")
     height = min(_STRIP_ROWS, max(1, length // 2))
     strip = np.empty((height, length), dtype=np.complex128)
@@ -109,7 +119,7 @@ def _grid_maximum(coefficients, length):
         index = magnitude.argmax()
         value = float(magnitude.flat[index])
         if not math.isfinite(value):
-            raise ValueError("nonfinite field on the padded grid")
+            raise MeasurementError(NONFINITE, {"padded_length": length})
         if value > maximum:
             maximum = value
             row, column = divmod(int(index), length)
@@ -131,7 +141,7 @@ def _witness_lod(region, row, column, length):
         Horizontal and vertical sky coordinates in lambda/D.
 
     Raises:
-        RuntimeError: Rounding cannot place the witness in a thin annulus.
+        MeasurementError: Rounding cannot place the witness in a thin annulus.
     """
     fraction = (1 + math.cos(math.tau * row / length)) / 2
     phase_rad = math.tau * column / length
@@ -155,7 +165,7 @@ def _witness_lod(region, row, column, length):
             x_lod = cx_lod + radius_lod * cosine
             y_lod = cy_lod + radius_lod * sine
             if not inner_lod <= math.hypot(x_lod - cx_lod, y_lod - cy_lod) <= outer_lod:
-                raise RuntimeError("cannot represent a witness inside the annulus")
+                raise MeasurementError(NO_WITNESS, {"outer_lod": outer_lod})
         return float(x_lod), float(y_lod)
     left, right, bottom, top = region.bounding_box_lod()
     horizontal = (1 + math.cos(phase_rad)) / 2
@@ -164,9 +174,9 @@ def _witness_lod(region, row, column, length):
     return float(x_lod), float(y_lod)
 
 
-def _enclose(
+def enclose_peak(
     interpolant, region, *, allowance, policy, retained_degree=None, padded_length=None
-) -> _Peak:
+) -> Peak:
     """Search one order until the intensity interval meets the width budget.
 
     Args:
@@ -182,10 +192,10 @@ def _enclose(
 
     Raises:
         ValueError: Invalid geometry, field or interval.
-        RuntimeError: No supported cutoff, valid padded grid or in-region witness.
+        MeasurementError: No supported cutoff, valid padded grid or in-region witness.
     """
     box_lod = region.bounding_box_lod()
-    center_lod, _ = _box_geometry(box_lod)
+    center_lod, _ = box_geometry(box_lod)
     left, right, bottom, top = interpolant.box_lod
     if not (
         left <= box_lod[0]
@@ -197,7 +207,7 @@ def _enclose(
     if interpolant.l1_mass == 0:
         if isinstance(region, AnnulusRegion):
             center_lod = (region.center_x_lod, region.center_y_lod)
-        return _Peak(Interval(0.0, 0.0), center_lod)
+        return Peak(Interval(0.0, 0.0), center_lod)
 
     degrees = policy.retained_degrees if retained_degree is None else (retained_degree,)
     lengths = policy.padded_lengths if padded_length is None else (padded_length,)
@@ -208,7 +218,7 @@ def _enclose(
     error = interpolant.remainder_field + interpolant.pad_field
     peak = None
     for length in lengths:
-        if not 2 * degree < length <= _MAX_LENGTH:
+        if not 2 * degree < length <= MAX_LENGTH:
             continue
         # Linear interpolation costs (2 pi k / N)^2 / 8 per axis times
         # the unknown supremum. Move that term to the left before adding
@@ -216,16 +226,16 @@ def _enclose(
         eta = (math.pi * degree / length) ** 2
         if eta >= 1:
             continue
-        maximum, row, column = _grid_maximum(coefficients, length)
+        maximum, row, column = grid_maximum(coefficients, length)
         lower = max(0.0, maximum - dropped - error)
         upper = maximum / (1 - eta) + dropped + error
         interval = Interval(lower * lower, upper * upper)
         witness_lod = _witness_lod(region, row, column, length)
-        peak = _Peak(interval, witness_lod, degree, dropped, length)
+        peak = Peak(interval, witness_lod, degree, dropped, length)
         if interval.width <= allowance / policy.width_divisor:
             break
     if peak is None:
-        raise RuntimeError("padded length schedule exhausted without a valid bound")
+        raise MeasurementError(PADDING_EXHAUSTED, {"count": len(lengths)})
     return peak
 
 
@@ -248,14 +258,14 @@ def region_maximum(interpolants, region, *, allowance, policy) -> ImageStatistic
     Raises:
         PrecisionError: Double precision is unavailable.
         ValueError: Invalid allowance, geometry, field or interval.
-        RuntimeError: No valid enclosure or representable witness.
+        MeasurementError: No valid enclosure or representable witness.
     """
     primary, check = interpolants
     require_float64("region maximum", primary.coefficients, check.coefficients)
     if not 0 < allowance < math.inf:
         raise ValueError("allowance must be finite and positive")
-    peak = _enclose(primary, region, allowance=allowance, policy=policy)
-    second = _enclose(check, region, allowance=allowance, policy=policy)
+    peak = enclose_peak(primary, region, allowance=allowance, policy=policy)
+    second = enclose_peak(check, region, allowance=allowance, policy=policy)
     camera = CameraRecord(
         order=primary.order,
         order_check=check.order,
@@ -273,7 +283,4 @@ def region_maximum(interpolants, region, *, allowance, policy) -> ImageStatistic
             > allowance / policy.width_divisor
         ),
     )
-    interval = peak.interval
-    return ImageStatistic(
-        interval, interval.midpoint, interval.width, peak.witness_lod, camera
-    )
+    return ImageStatistic(peak.interval, peak.witness_lod, camera)

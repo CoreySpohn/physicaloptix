@@ -11,14 +11,15 @@ from hwoutils.testing import ulps
 from optixstuff.grids import PixelGrid
 
 from physicaloptix.core.grid import grid_axis
+from physicaloptix.design._failure import MeasurementError
 from physicaloptix.design.camera import (
     CameraPolicy,
     FinalPupil,
     ImageInterpolant,
-    _remainder_field,
     build_interpolants,
     evaluate_interpolant,
     probe_residual,
+    remainder_field,
 )
 from physicaloptix.transforms import cmft_fwd
 
@@ -26,7 +27,7 @@ BOX = (-15.0, 15.0, -15.0, 15.0)
 POLICY = CameraPolicy()
 
 
-def _pupil(field, pitch_diam):
+def synthetic_pupil(field, pitch_diam):
     """Place a synthetic field on the camera axis of an open unit square.
 
     Args:
@@ -75,13 +76,13 @@ def test_order_and_remainder():
     """
     field = np.zeros((17, 17), dtype=np.complex128)
     field[:-1, :-1] = 1
-    pupil = _pupil(field, 1 / 16)
+    pupil = synthetic_pupil(field, 1 / 16)
     primary, check = build_interpolants(pupil, BOX, 1, POLICY)
     assert primary.l1_mass == 1
     assert primary.pad_field == 1e-10
     assert (primary.order, check.order) == (89, 96)
     for order in (49, 88, 89, 96, 97):
-        bound = _remainder_field(order, 0.5, (15, 15), 1)
+        bound = remainder_field(order, 0.5, (15, 15), 1)
         reference = 4 * order * (7.5 * math.pi) ** order / math.factorial(order)
         assert abs(bound - reference) <= ulps(512, reference)
         assert (reference <= 1e-11) == (order >= 89)
@@ -89,12 +90,16 @@ def test_order_and_remainder():
             assert primary.remainder_field == bound
         if order == check.order:
             assert check.remainder_field == bound
-    with pytest.raises(RuntimeError, match="exhausted"):
+    with pytest.raises(MeasurementError) as exhausted:
         build_interpolants(pupil, BOX, 1, CameraPolicy(max_order=88))
-    with pytest.raises(RuntimeError, match="400"):
+    assert exhausted.value.token == "order_exhausted"
+    assert exhausted.value.detail == {"max_order": 88}
+    with pytest.raises(MeasurementError) as exhausted:
         build_interpolants(pupil, (-300, 300, 0, 1), 1, POLICY)
+    assert exhausted.value.token == "order_exhausted"
+    assert exhausted.value.detail == {"max_order": 400}
     # A small enough mass would meet the target before the tails decrease.
-    tiny = _pupil(field * 1e-30, 1 / 16)
+    tiny = synthetic_pupil(field * 1e-30, 1 / 16)
     early, other = build_interpolants(tiny, BOX, 1, CameraPolicy(order_offset=3))
     assert (early.order, other.order) == (25, 28)
 
@@ -116,7 +121,7 @@ def test_random_fields_and_boxes(n):
     rng = np.random.default_rng(0)
     real, imag = rng.normal(size=(2, n, n))
     pitch = 1 / (n - 2)
-    pupil = _pupil(real + 1j * imag, pitch)
+    pupil = synthetic_pupil(real + 1j * imag, pitch)
     normalization = 2.5 if n == 31 else 0.75
     mass = math.fsum(np.hypot(real, imag).flat) * pitch**2 / normalization
     center = rng.uniform(-1, 1, size=2)
@@ -154,7 +159,7 @@ def test_probe_rejects_coordinate_orientation_and_scale_errors():
     """
     rng = np.random.default_rng(0)
     real, imag = rng.normal(size=(2, 16, 16))
-    pupil = _pupil(real + 1j * imag, 1 / 16)
+    pupil = synthetic_pupil(real + 1j * imag, 1 / 16)
     normalization = math.sqrt(2)
     box = (-1.5, 2.5, -3.0, 1.0)
     points = _probes(box)
@@ -184,9 +189,9 @@ def test_probe_rejects_coordinate_orientation_and_scale_errors():
 def test_zero_mass_and_zero_radius():
     """Fails if a blocked path pays a pad or a central pixel loses its phase."""
     field = np.zeros((5, 5), dtype=np.complex128)
-    blocked = _pupil(field, 0.25)
+    blocked = synthetic_pupil(field, 0.25)
     field[2, 2] = 1 - 2j
-    point = _pupil(field, 0.25)
+    point = synthetic_pupil(field, 0.25)
     for pupil, expected in ((blocked, 0j), (point, (1 - 2j) / 32)):
         for polynomial in build_interpolants(pupil, BOX, 2, POLICY):
             assert polynomial.remainder_field == 0
@@ -215,8 +220,11 @@ def test_camera_inputs_and_ownership():
         dataclasses.replace(pupil, field=field.astype(np.complex64))
     with pytest.raises(ValueError, match="radius"):
         dataclasses.replace(pupil, support_radius_diam=0.1)
-    with pytest.raises(ValueError, match="finite"):
+    assert pupil != dataclasses.replace(pupil)
+    assert polynomial != dataclasses.replace(polynomial)
+    with pytest.raises(MeasurementError) as invalid:
         dataclasses.replace(pupil, field=np.full_like(field, math.nan))
+    assert invalid.value.token == "nonfinite"
     for divisor in (0, -1, math.inf, math.nan):
         with pytest.raises(ValueError, match="normalization"):
             build_interpolants(pupil, BOX, divisor, POLICY)
@@ -237,4 +245,51 @@ def test_camera_inputs_and_ownership():
 def test_camera_refuses_single_precision_lane():
     """Fails if a camera can silently narrow a double precision pupil."""
     with pytest.raises(PrecisionError):
-        _pupil(np.eye(2, dtype=np.complex128), 0.5)
+        synthetic_pupil(np.eye(2, dtype=np.complex128), 0.5)
+
+
+@vv.case("design-requirement-controls", "code-verification", basis="mutation")
+def test_camera_schedule_limits():
+    """Fails if a policy admits an unsupported size or near-identical orders."""
+    CameraPolicy(retained_degrees=(0, 128), padded_lengths=(1, 8192), order_offset=3)
+    for name, values in (
+        ("retained_degrees", (-1, 129, 1.5, True)),
+        ("padded_lengths", (0, 8193, 2.5, False)),
+    ):
+        for value in values:
+            with pytest.raises(ValueError, match=name):
+                dataclasses.replace(POLICY, **{name: (value,)})
+    for offset in (1, 2):
+        with pytest.raises(ValueError, match="offset"):
+            CameraPolicy(order_offset=offset)
+
+
+@pytest.mark.float64_only(reason="separate analytic remainder from field roundoff")
+@vv.case("airy-fraunhofer", "code-verification", basis="mutation")
+def test_remainder_needs_full_support_radius():
+    """Fails if the bound uses half the occupied radius in the pupil.
+
+    A unit mass at a corner and two half masses at opposite edges give
+    an exponential and a cosine on y = 0. Use a loose pad to force order
+    20 on an eight-lambda/D span. The error must exceed a million times
+    the usual field pad to distinguish truncation from roundoff.
+    """
+    box_lod = (-4.0, 4.0, -0.25, 0.25)
+    x_lod = np.linspace(-4.0, 4.0, 257)
+    corner = np.zeros((17, 17), dtype=np.complex128)
+    corner[-1, -1] = 1.0
+    pair = np.zeros_like(corner)
+    pair[8, [0, -1]] = 0.5
+    for field, reference in (
+        (corner, np.exp(-1j * math.pi * x_lod)),
+        (pair, np.cos(math.pi * x_lod)),
+    ):
+        pupil = synthetic_pupil(field, 1 / 16)
+        primary, _ = build_interpolants(
+            pupil, box_lod, 1 / 256, CameraPolicy(field_pad=0.1)
+        )
+        assert primary.order == 20
+        error = np.max(abs(evaluate_interpolant(primary, x_lod, 0.0) - reference))
+        halved = remainder_field(primary.order, 0.25, (4.0, 0.25), 1.0)
+        assert error > 1_000_000 * POLICY.field_pad
+        assert halved < error <= primary.remainder_field

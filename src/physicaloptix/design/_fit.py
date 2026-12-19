@@ -8,12 +8,12 @@ from hwoutils import PrecisionError
 from hwoutils.precision import require_float64
 
 from physicaloptix.core.grid import grid_axis
+from physicaloptix.design.camera import camera_transform
 from physicaloptix.design.drawings import CentroidStop
 from physicaloptix.design.problem import AnnulusRegion, RectangleRegion
 from physicaloptix.design.pupil import entrance_peak
 from physicaloptix.elements import ModeBasis, SampledOptic
 from physicaloptix.linearize import linearize
-from physicaloptix.transforms import cmft_fwd
 
 
 def _circle_nodes(region, radius_lod, pitch_lod):
@@ -44,7 +44,7 @@ def _circle_nodes(region, radius_lod, pitch_lod):
     return map(tuple, points)
 
 
-def _fit_nodes(region, pitch_lod):
+def fit_nodes(region, pitch_lod):
     """Cover the closed region with a sky lattice and all its boundaries.
 
     Args:
@@ -84,7 +84,7 @@ def _fit_nodes(region, pitch_lod):
     return nodes
 
 
-def _mode_pupils(start, free_stage, plan, chunk_size):
+def mode_pupils(start, free_stage, plan, chunk_size):
     """Propagate the amplitude basis once, retaining the last pupil per mode.
 
     Args:
@@ -104,7 +104,7 @@ def _mode_pupils(start, free_stage, plan, chunk_size):
     free = start.stage(free_stage)
     core = start.draw(plan, omit=(free_stage,))
     require_float64("design solve", core.entrance.data, free.coeffs)
-    peak = entrance_peak(core, start.frame())
+    peak = entrance_peak(core)
     if not 0 < peak < math.inf:
         raise ValueError("empty or nonfinite entrance aperture")
     modes = np.asarray(free.modes(*plan.pupil_axes()))
@@ -156,7 +156,7 @@ def _mode_pupils(start, free_stage, plan, chunk_size):
     return linear.G, grid_axis(core.entrance.grid), math.sqrt(peak), weights / total
 
 
-def _point_sum(fields, axis_diam, nodes_lod, normalization):
+def point_sum(fields, axis_diam, nodes_lod, normalization):
     """Evaluate paired coordinates without a sampled image or interpolation.
 
     The transform accepts independent row and column lists. Reuse the row
@@ -188,19 +188,19 @@ def _point_sum(fields, axis_diam, nodes_lod, normalization):
             continue
         # Repeating a coordinate keeps one transform shape for ragged rows.
         columns = np.resize(x_lod[indices], width)
-        values = cmft_fwd(fields, axis_diam, y_lod[indices[:1]], columns)
+        values = camera_transform(fields, axis_diam, y_lod[indices[:1]], columns)
         result[indices] = np.asarray(values)[:, 0, : len(indices)].T
     batch = min(32, len(scattered))
     for start in range(0, len(scattered), 32):
         indices = scattered[start : start + batch]
         padded = np.resize(indices, batch)
-        values = cmft_fwd(fields, axis_diam, y_lod[padded], x_lod[padded])
+        values = camera_transform(fields, axis_diam, y_lod[padded], x_lod[padded])
         pairs = np.diagonal(np.asarray(values), axis1=1, axis2=2).T
         result[indices] = pairs[: len(indices)]
     return result / normalization
 
 
-def _polygon_rows(response, radius, polygon_m):
+def polygon_rows(response, radius, polygon_m):
     """Project the complex field on the normals of an inscribed polygon.
 
     Opposite sides share an absolute-value row. The apothem is smaller

@@ -12,10 +12,13 @@ import pytest
 from design_oracles import square_mean
 from hwoutils.provenance import stamp_tree
 from hwoutils.testing import ulps
+from optixstuff import Outline
+from optixstuff.placement import Segment
 from scipy.optimize import brentq
 from scipy.special import eval_chebyt, j0, j1, roots_legendre
 
 from physicaloptix.design import (
+    AbstractFocalDrawing,
     AnnulusRegion,
     CameraPolicy,
     CameraRecord,
@@ -30,15 +33,16 @@ from physicaloptix.design import (
     SamplingPlan,
     StripApodizer,
     ThroughputFloor,
-    build_interpolants,
     circular_outline,
     evaluate,
-    final_pupil,
-    region_mean,
     square_outline,
     verify,
 )
-from physicaloptix.design.verify import _verdict
+from physicaloptix.design._failure import Failure, MeasurementError
+from physicaloptix.design.camera import build_interpolants
+from physicaloptix.design.integrate import region_mean
+from physicaloptix.design.pupil import final_pupil
+from physicaloptix.design.verify import requirement_verdict
 
 BAND = RectangleRegion(1.36, 1.52, -0.14, 0.14)
 MEAN = RectangleRegion(0.601, 1.501, -1.501, 1.501)
@@ -154,7 +158,7 @@ def test_problem_stamp_distinguishes_region_geometry():
     values = (1.0, 2.0, 3.0, 4.0)
     cap = LeakageCap("hole", "mean", RectangleRegion(*values), 0.1, 0.01)
     ring = dataclasses.replace(cap, region=AnnulusRegion(*values))
-    assert Problem((cap,))._stamp() != Problem((ring,))._stamp()
+    assert Problem((cap,)).stamp() != Problem((ring,)).stamp()
 
 
 def _reading(lower, upper=None):
@@ -169,7 +173,7 @@ def _reading(lower, upper=None):
     """
     interval = Interval(lower, lower if upper is None else upper)
     camera = CameraRecord(1, 8, 0.0, 0.0, None, None, None, 0.0, (), interval, None)
-    return ImageStatistic(interval, interval.midpoint, interval.width, None, camera)
+    return ImageStatistic(interval, None, camera)
 
 
 @vv.case("design-status-rule", "code-verification", basis="exact-algebra")
@@ -191,7 +195,13 @@ def test_corner_multipliers_and_sum():
             (AXES[0], tuple(map(_reading, (p**2, p, 1)))),
             (AXES[1], tuple(map(_reading, (q**2, q, 1)))),
         )
-        result = _verdict(cap, axes, ((AXES, _reading(corner)),), _reading(1))
+        result = requirement_verdict(
+            cap,
+            axes,
+            ((AXES, _reading(corner)),),
+            _reading(1),
+            problem_stamp="synthetic",
+        )
         terms = dict(result.error_terms)
         assert terms["interaction:n_pupil:mask_samples_per_lod"] == expected
         assert ("interaction_charged" in result.flags) == bool(expected)
@@ -200,7 +210,9 @@ def test_corner_multipliers_and_sum():
     # Every one of the four half widths contributes even on a flat ladder.
     reading = _reading(1, 3)
     axes = tuple((name, (reading,) * 3) for name in AXES)
-    result = _verdict(cap, axes, ((AXES, reading),), reading)
+    result = requirement_verdict(
+        cap, axes, ((AXES, reading),), reading, problem_stamp="synthetic"
+    )
     assert tuple(dict(result.error_terms).values()) == (1, 1, 4, 2)
     assert result.error == 8 and result.uncertainty == 10
     assert result.status == "pass"
@@ -212,7 +224,9 @@ def test_phase_charge_and_missing_roles():
     cap = LeakageCap("peak", "max", BAND, 10.0, 1.0)
     readings = (_reading(10, 12), _reading(8.5, 9.5), _reading(7.75, 8.25))
     axes = (("n_pupil", readings),)
-    result = _verdict(cap, axes, (), _reading(11.5, 12.5))
+    result = requirement_verdict(
+        cap, axes, (), _reading(11.5, 12.5), problem_stamp="synthetic"
+    )
     assert result.status == "unresolved" and "check" in result.reason
     assert result.error_terms == (("n_pupil", 1.75), ("check", 4.75))
     assert result.error == 6.5 and result.uncertainty == 7
@@ -221,21 +235,36 @@ def test_phase_charge_and_missing_roles():
     assert result.axis_errors[0].widths == (2, 1, 0.5)
     assert result.axis_errors[0].branch == "contracting"
     high = (("n_pupil", (_reading(20),) * 3),)
-    assert _verdict(cap, high, (), _reading(22)).status == "fail"
-    bad = (("n_pupil", ("order_exhausted", *readings[1:])),)
+    assert (
+        requirement_verdict(
+            cap, high, (), _reading(22), problem_stamp="synthetic"
+        ).status
+        == "fail"
+    )
+    bad = (("n_pupil", (Failure("order_exhausted", {"max_order": 3}), *readings[1:])),)
     for row, corner, check, reason in (
-        (bad, (), "orders_disagree", "order_exhausted"),
-        (axes, ((AXES, "probe_exceeded"),), readings[-1], "probe_exceeded"),
-        (axes, (), "nonfinite", "nonfinite"),
+        (bad, (), Failure("orders_disagree", {}), "order_exhausted"),
+        (
+            axes,
+            ((AXES, Failure("probe_exceeded", {})),),
+            readings[-1],
+            "probe_exceeded",
+        ),
+        (axes, (), Failure("nonfinite", {}), "nonfinite"),
         (axes, (), None, "missing"),
     ):
-        unknown = _verdict(cap, row, corner, check)
+        unknown = requirement_verdict(
+            cap, row, corner, check, problem_stamp="synthetic"
+        )
         assert (unknown.status, unknown.evidence, unknown.reason) == (
             "unknown",
             "none",
             reason,
         )
         assert unknown.continuum is unknown.error is unknown.uncertainty is None
+        assert unknown.problem_stamp == "synthetic"
+        if row is bad:
+            assert unknown.detail == {"max_order": 3}
 
 
 @vv.case("design-status-rule", "code-verification", basis="mutation")
@@ -268,7 +297,9 @@ def test_between_node_peak_charges_every_interval():
     ratio = (1 - (math.pi * 96 / n) ** 2) ** -2
     assert 0.92 * ratio + 0.08 < cap.limit < (witness / grid) ** 4 <= ratio
     row = tuple(_reading(g, g * ratio) for g in (0.68, 0.84, 0.92))
-    result = _verdict(cap, (("n_pupil", row),), (), row[-1])
+    result = requirement_verdict(
+        cap, (("n_pupil", row),), (), row[-1], problem_stamp="synthetic"
+    )
     assert result.status == "unresolved"
     assert result.continuum.upper >= (witness / grid) ** 4
     assert result.error > 0.08 and result.uncertainty > cap.allowance
@@ -312,7 +343,7 @@ def test_shared_replays_and_probes():
     assert measurement.entrance_peak == measurement.entering_energy_diam2 == 1
     same = evaluate(design, Problem(problem.requirements[:1]), plan, policy=policy)
     assert same.statistics == measurement.statistics[:1]
-    assert measurement.prescription_stamp == design.digest()
+    assert measurement.prescription_stamp == design.stamp()
     assert measurement.plan_stamp == stamp_tree(dataclasses.astuple(plan))
     assert measurement.camera_stamp == stamp_tree(dataclasses.astuple(policy))
     results = dict(measurement.statistics)
@@ -331,8 +362,16 @@ def test_shared_replays_and_probes():
             <= camera.pad_field / 10 + camera.remainder_field
         )
     assert peak.width > 0.1 / policy.width_divisor
-    decision = _verdict(problem.requirements[1], (("n_pupil", (peak,) * 3),), (), peak)
+    decision = requirement_verdict(
+        problem.requirements[1],
+        (("n_pupil", (peak,) * 3),),
+        (),
+        peak,
+        problem_stamp=problem.stamp(),
+        policy=policy,
+    )
     assert "width_target_missed" in decision.flags
+    assert "non_default_policy" in decision.flags
     assert decision.status == "pass"
 
 
@@ -366,9 +405,12 @@ def test_scoped_camera_failures_and_exceptions():
             measurement = evaluate(design, one, plan)
         assert measurement.statistics == (("small", None),)
         assert measurement.failures[0][:2] == ("small", reason)
+        if math.isnan(value):
+            assert measurement.as_dict()["failures"][0][2]["residual"] is None
     detail = {"entrance_peak": 0.0, "entering_energy_diam2": 0.0}
     with patch(
-        MEASURE + "final_pupil", side_effect=ValueError("invalid_normalization", detail)
+        MEASURE + "final_pupil",
+        side_effect=MeasurementError("invalid_normalization", detail),
     ):
         failure = evaluate(design, one, plan).failures[0]
     detail["entrance_peak"] = 1.0
@@ -380,8 +422,18 @@ def test_scoped_camera_failures_and_exceptions():
         with patch(MEASURE + function, side_effect=error("unexpected")):
             with pytest.raises(error, match="unexpected"):
                 evaluate(design, one, plan)
-    with pytest.raises(ValueError, match="clips"):
-        evaluate(design, one, dataclasses.replace(plan, pupil_offset_px=(0.5, 0.0)))
+    shifted = dataclasses.replace(plan, pupil_offset_px=(0.5, 0.0))
+    clipped = evaluate(design, one, shifted)
+    assert clipped.failures[0][:2] == ("small", "pupil_clipped")
+    assert clipped.failures[0][2]["n_raster"] == 64
+    for function, error in (
+        ("final_pupil", ValueError("invalid_normalization", detail)),
+        ("build_interpolants", ValueError("field coefficients must be finite")),
+    ):
+        with patch(MEASURE + function, side_effect=error):
+            with pytest.raises(ValueError) as malformed:
+                evaluate(design, one, plan)
+        assert malformed.value is error
 
 
 @pytest.mark.float64_only(reason="distinguish independent order intervals")
@@ -412,7 +464,13 @@ def test_disjoint_orders_cannot_decide():
         )
     )
     with patch(MEASURE + "region_mean", side_effect=change_check):
-        record = verify(design, problem, Ladder.standard(design, SamplingPlan(128)))
+        record = verify(
+            design,
+            problem,
+            Ladder.standard(design, SamplingPlan(128)),
+            policy=CameraPolicy(width_divisor=8.0),
+        )
+    assert all("non_default_policy" in v.flags for v in record.verdicts)
     bad, good = record.verdicts
     assert (bad.status, bad.evidence, bad.reason) == (
         "unknown",
@@ -420,6 +478,8 @@ def test_disjoint_orders_cannot_decide():
         "orders_disagree",
     )
     assert "orders_disagree" in bad.flags
+    assert bad.detail["second_lower"] == 2
+    assert bad.detail["second_upper"] == 3
     assert good.status == "pass" and good.base.upper < good.limit
     for measurement in record.measurements:
         assert dict(measurement.statistics)["disjoint"] is None
@@ -454,6 +514,11 @@ def test_coarsest_reach_is_scoped_to_each_requirement():
     issues = record.measurements[0].failures
     assert issues[0][2] == {"reach_lod": 12.7, "limit_lod": 8}
     assert issues[1][2] == {"reach_lod": math.hypot(6, 6), "limit_lod": 8}
+    assert record.verdicts[1].detail == issues[0][2]
+    assert record.as_dict()["verdicts"][1]["detail"] == {
+        "reach_lod": 12.7,
+        "limit_lod": 8,
+    }
     assert not record.measurements[1].failures
     assert (
         record.verdicts[1].base
@@ -588,7 +653,7 @@ def test_square_caps_and_floor():
     assert record.rule == "continuum-refinement-v2"
     assert len(record.measurements) == 4
     assert record.problem_stamp == stamp_tree(dataclasses.asdict(problem))
-    assert record.prescription_stamp == design.digest()
+    assert record.prescription_stamp == design.stamp()
     assert [v.status for v in record.verdicts] == ["fail"] * 3 + ["pass"] * 3
     references = (_square_peak(), square_mean(math.inf, MEAN), _square_core())
     for result, reference in zip(record.verdicts, references * 2, strict=True):
@@ -661,7 +726,9 @@ def test_strip_edge_enters_once():
     for x_lod, offset_px in ((0.99, 0.5), (0.989, 0.37)):
         wrong = _double_coverage(x_lod, offset_px)
         assert wrong > cap.limit and wrong - row[-1].midpoint > 7 * cap.allowance
-        changed = _verdict(cap, (("n_pupil", row),), (), _reading(wrong))
+        changed = requirement_verdict(
+            cap, (("n_pupil", row),), (), _reading(wrong), problem_stamp="synthetic"
+        )
         assert changed.status == "unresolved"
         assert changed.uncertainty > cap.allowance
         assert changed.continuum.lower <= cap.limit < changed.continuum.upper
@@ -775,3 +842,90 @@ def test_concentric_lyot_reference():
     for name, charge in result.error_terms:
         assert abs(charge - expected[name]) <= ulps(8, cap.limit)
     assert abs(result.error - sum(expected.values())) <= ulps(8, cap.limit)
+
+
+@pytest.mark.float64_only(reason="narrow gaps can reverse a 1e-10 decision")
+@vv.case("design-stripe-bound", "code-verification", basis="mutation")
+def test_four_gaps_in_a_square():
+    """Fails if long rectangle edges obscure a gap narrower than a pixel.
+
+    At four cycles the full square has a null. Subtract the four exact
+    strip integrals and normalize by the remaining area. All edge
+    locations and the gap width are exact binary fractions.
+    """
+    width_diam = 1 / 2048
+    centers = np.array([-24.125, -8.25, 8.25, 24.125]) / 128
+    left = [-0.5, *(centers + width_diam / 2)]
+    right = [*(centers - width_diam / 2), 0.5]
+    loops = []
+    for a, b in zip(left, right, strict=True):
+        vertices = [(a, -0.5), (b, -0.5), (b, 0.5), (a, 0.5)]
+        loops.append([Segment(vertices[i - 1], p) for i, p in enumerate(vertices)])
+    outline = Outline.from_loops(loops, unit="m", frame="pupil")
+    design = Prescription(outline, (), 500.0, 1.0)
+    region = RectangleRegion(4 - 1e-5, 4 + 1e-5, -1e-5, 1e-5)
+    cap = LeakageCap("peak", "max", region, 1e-10, 1e-11)
+    removed = width_diam * np.sinc(4 * width_diam) * np.cos(8 * math.pi * centers).sum()
+    assert (removed / (1 - 4 * width_diam)) ** 2 > cap.limit
+    assert design.feature_scale_diam() == width_diam
+    ladder = Ladder.standard(design, SamplingPlan(128))
+    result = verify(design, Problem((cap,)), ladder)
+    verdict = result.verdicts[0]
+    assert (verdict.status, verdict.reason) == ("unknown", "pupil_resolution")
+    assert verdict.detail == {"feature_scale_diam": width_diam, "n_min": 32}
+    assert all(m.failures[0][1] == "pupil_resolution" for m in result.measurements)
+
+
+@pytest.mark.float64_only(reason="measure the modulus before source replay")
+@vv.case("design-requirement-controls", "code-verification", basis="mutation")
+def test_active_pupil_invalidates_every_source():
+    """Fails if gain of either sign passes or one rounding counts as gain."""
+    problem = Problem(
+        (
+            LeakageCap("star", "mean", BAND, 1.0, 0.1),
+            ThroughputFloor("planet", 2.0, 0.9, 0.09),
+        )
+    )
+    design = _square(2.0)
+    record = verify(design, problem, Ladder.standard(design, SamplingPlan(128)))
+    assert record.statuses() == {"star": "unknown", "planet": "unknown"}
+    for verdict in record.verdicts:
+        assert verdict.reason == "nonpassive_pupil"
+        assert verdict.detail == {"stage_index": 0, "modulus": 2.0}
+    assert all(len(m.failures) == 2 for m in record.measurements)
+    plan = SamplingPlan(64)
+    negative = evaluate(_square(-2.0), problem, plan)
+    assert negative.failures[0][1] == "nonpassive_pupil"
+    rounded = evaluate(_square(math.nextafter(1.0, 2.0)), problem, plan)
+    assert not rounded.failures
+
+
+@pytest.mark.float64_only(reason="verify refuses an uncalibrated mask before drawing")
+@vv.case("design-requirement-controls", "code-verification", basis="mutation")
+def test_unrecognized_focal_drawing_is_unsupported():
+    """Fails if a mask without a refinement axis can receive a verdict."""
+
+    class UnknownMask(AbstractFocalDrawing):
+        """A mask whose sampling has no refinement rule."""
+
+        def stage_op(self, pupil_grid, frame, mask_samples_per_lod):
+            """Reject any attempt to build this unsupported stage.
+
+            Args:
+                pupil_grid: Pupil geometry.
+                frame: Angular convention.
+                mask_samples_per_lod: Mask density.
+
+            Raises:
+                AssertionError: The path should have been refused first.
+            """
+            raise AssertionError("unexpected mask replay")
+
+    opening = square_outline(0.5)
+    stages = (("spot", UnknownMask()), ("stop", opening))
+    design = Prescription(opening, stages, 500.0, 1.0)
+    problem = Problem((LeakageCap("star", "mean", BAND, 1.0, 0.1),))
+    result = verify(design, problem, Ladder.standard(design, SamplingPlan(128)))
+    verdict = result.verdicts[0]
+    assert (verdict.status, verdict.reason) == ("unknown", "unsupported_focal")
+    assert verdict.detail == {"stage_index": 0}
