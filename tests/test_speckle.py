@@ -733,7 +733,8 @@ class TestExposureNeff:
             field = proc.draw(key, renormalize=False)
             return jax.vmap(lambda t: field.coefficients(elapsed_s=t))(times)
 
-        eps = jax.vmap(trajectory)(keys)  # (n, t, m)
+        # Bound the temporary (draw, time, mode, frequency) phase array.
+        eps = jax.lax.map(trajectory, keys, batch_size=100)  # (n, t, m)
         measured = np.asarray(eps.mean(axis=1).var(axis=0) / eps[:, 0, :].var(axis=0))
         predicted = 1.0 / np.asarray(proc.exposure_neff(exposure))
         np.testing.assert_allclose(measured, predicted, rtol=0.12)
@@ -778,9 +779,20 @@ class TestExposureNeff:
         assert at_hundred > 2.0 * exact(100.0)
 
     def test_broadcasts_over_an_exposure_array(self):
+        """Fails if a shared spectrum loses a time axis or swaps modes and times."""
         proc = _small_process(knee_hz=self.KNEE)
-        neff = proc.exposure_neff(jnp.array([1.0, 10.0, 100.0]))
+        times = jnp.array([1.0, 10.0, 100.0])
+        neff = proc.exposure_neff(times)
         assert neff.shape == (_M, 3)
+        mixed = _small_process(knee_hz=jnp.array([1e-2, self.KNEE, 1e-4]))
+        for name in ("autocorrelation", "exposure_neff"):
+            shared = getattr(proc, name)(times[:, None])
+            per_mode = getattr(mixed, name)(times[:, None])
+            # The two reduction layouts sum the same frequency lines.
+            expected = np.broadcast_to(np.asarray(per_mode[1]), (_M, 3, 1))
+            np.testing.assert_allclose(
+                shared, expected, rtol=0, atol=ulps(proc.n_freq, np.max(abs(expected)))
+            )
 
 
 class TestRealizedSpectrum:
@@ -841,14 +853,7 @@ class TestRealizedSpectrum:
         """
         proc = _small_process(knee_hz=self.KNEE)
         spec = self._intended_csdf(proc)
-        monkeypatch.setattr(
-            type(proc),
-            "line_weights",
-            lambda self: jnp.broadcast_to(
-                self.psd(self.frequencies_hz()),
-                (self.response.G.shape[-3], self.n_freq),
-            ),
-        )
+        monkeypatch.setattr("physicaloptix.speckle.trapezoid_weights", jnp.ones_like)
         assert np.abs(self._realized_csdf(proc) - spec).max() > 0.30
 
 

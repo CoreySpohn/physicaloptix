@@ -41,7 +41,7 @@ from physicaloptix.design import (
 from physicaloptix.design._failure import Failure, MeasurementError
 from physicaloptix.design.camera import build_interpolants
 from physicaloptix.design.integrate import region_mean
-from physicaloptix.design.pupil import final_pupil
+from physicaloptix.design.pupil import replay_pupil
 from physicaloptix.design.verify import requirement_verdict
 
 BAND = RectangleRegion(1.36, 1.52, -0.14, 0.14)
@@ -329,10 +329,12 @@ def test_shared_replays_and_probes():
     design = _square()
     policy = CameraPolicy(padded_lengths=(512,), width_divisor=1000.0)
     with (
-        patch(MEASURE + "final_pupil", wraps=final_pupil) as replays,
+        patch.object(Prescription, "draw", wraps=design.draw) as draw,
+        patch(MEASURE + "replay_pupil", wraps=replay_pupil) as replays,
         patch(MEASURE + "build_interpolants", wraps=build_interpolants) as boxes,
     ):
         measurement = evaluate(design, problem, plan, policy=policy)
+    draw.assert_called_once_with(plan)
     assert [call.kwargs["source_lod"] for call in replays.call_args_list] == [
         (0, 0),
         (0, 0),
@@ -408,15 +410,32 @@ def test_scoped_camera_failures_and_exceptions():
         if math.isnan(value):
             assert measurement.as_dict()["failures"][0][2]["residual"] is None
     detail = {"entrance_peak": 0.0, "entering_energy_diam2": 0.0}
+    mixed = Problem(
+        (
+            *one.requirements,
+            ThroughputFloor("far", 40.0, 0.5, 0.05),
+            ThroughputFloor("near", 2.0, 0.5, 0.05),
+        )
+    )
     with patch(
-        MEASURE + "final_pupil",
+        MEASURE + "prepare_pupil",
         side_effect=MeasurementError("invalid_normalization", detail),
-    ):
-        failure = evaluate(design, one, plan).failures[0]
+    ) as prepare:
+        evaluate(design, Problem((mixed.requirements[1],)), plan)
+        prepare.assert_not_called()
+        failed = evaluate(design, mixed, plan)
+    prepare.assert_called_once_with(design, plan)
+    assert [(name, code) for name, code, _ in failed.failures] == [
+        ("small", "invalid_normalization"),
+        ("far", "source_reach"),
+        ("near", "invalid_normalization"),
+    ]
+    failure = failed.failures[0]
     detail["entrance_peak"] = 1.0
     assert failure[1] == "invalid_normalization" and failure[2]["entrance_peak"] == 0
     for function, error in (
-        ("final_pupil", ValueError),
+        ("prepare_pupil", ValueError),
+        ("replay_pupil", ValueError),
         ("build_interpolants", RuntimeError),
     ):
         with patch(MEASURE + function, side_effect=error("unexpected")):
@@ -427,7 +446,7 @@ def test_scoped_camera_failures_and_exceptions():
     assert clipped.failures[0][:2] == ("small", "pupil_clipped")
     assert clipped.failures[0][2]["n_raster"] == 64
     for function, error in (
-        ("final_pupil", ValueError("invalid_normalization", detail)),
+        ("replay_pupil", ValueError("invalid_normalization", detail)),
         ("build_interpolants", ValueError("field coefficients must be finite")),
     ):
         with patch(MEASURE + function, side_effect=error):

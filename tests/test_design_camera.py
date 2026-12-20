@@ -19,8 +19,10 @@ from physicaloptix.design.camera import (
     build_interpolants,
     evaluate_interpolant,
     probe_residual,
+    region_samples,
     remainder_field,
 )
+from physicaloptix.design.problem import RectangleRegion
 from physicaloptix.transforms import cmft_fwd
 
 BOX = (-15.0, 15.0, -15.0, 15.0)
@@ -147,6 +149,18 @@ def test_random_fields_and_boxes(n):
         assert abs(polynomial.remainder_field - bound) <= ulps(256, bound)
         residual = np.max(abs(evaluate_interpolant(polynomial, x, y) - reference))
         assert residual <= polynomial.remainder_field + ulps(64 * n, mass)
+
+        # A transposed Gauss mesh can leave the weighted mean unchanged.
+        # Allow two length-order contractions at the field mass scale.
+        region = RectangleRegion(*box)
+        for samples in (region.mean_rule(order - 1), region.maximum_chart(order - 1)):
+            paired = evaluate_interpolant(polynomial, samples.x_lod, samples.y_lod)
+            np.testing.assert_allclose(
+                region_samples(polynomial, region, samples),
+                paired,
+                rtol=0,
+                atol=ulps(2 * order, mass),
+            )
 
 
 @pytest.mark.float64_only(reason="independent double precision phase and scale probes")

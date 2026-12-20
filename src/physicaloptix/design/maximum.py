@@ -19,7 +19,7 @@ from physicaloptix.design.camera import (
     CameraRecord,
     ImageStatistic,
     box_geometry,
-    evaluate_interpolant,
+    region_samples,
 )
 from physicaloptix.design.judgment import Interval
 from physicaloptix.design.problem import AnnulusRegion
@@ -65,7 +65,7 @@ def _retain(interpolant, region, degrees, target):
     candidates = sorted({min(k, chart.degree) for k in degrees if 0 <= k <= MAX_DEGREE})
     if not candidates:
         raise MeasurementError(DEGREE_EXHAUSTED, {"count": len(degrees)})
-    samples = evaluate_interpolant(interpolant, chart.x_lod, chart.y_lod)
+    samples = region_samples(interpolant, region, chart)
     spectrum = np.fft.fftshift(np.fft.fft2(samples, norm="forward"))
     # The grid has an extra Nyquist bin on each axis. Even at full degree
     # its numerical residual belongs to the omitted sum. Summing the tail

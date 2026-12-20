@@ -394,6 +394,32 @@ def build_interpolants(
     return pair[0], pair[1]
 
 
+def region_samples(interpolant, region, samples):
+    """Evaluate the field on an area rule or a periodic maximum chart.
+
+    Args:
+        interpolant: Field polynomial in its enclosing box.
+        region: Region that generated the samples.
+        samples: Flat quadrature rule or two-dimensional chart.
+
+    Returns:
+        Complex field in the same layout as the sample coordinates.
+    """
+    x, y = samples.x_lod, samples.y_lod
+    if not isinstance(region, RectangleRegion):
+        return evaluate_interpolant(interpolant, x, y)
+
+    # Both rectangle grids have x along columns. The area rule flattens
+    # its order-by-order mesh to match the weights.
+    width = interpolant.order if x.ndim == 1 else x.shape[1]
+    (cx, cy), (hx, hy) = box_geometry(interpolant.box_lod)
+    degree = interpolant.order - 1
+    tx = chebvander((x.flat[:width] - cx) / hx, degree)
+    ty = chebvander((y.flat[::width] - cy) / hy, degree)
+    field = (tx @ interpolant.coefficients) @ ty.T
+    return field.T.reshape(x.shape)
+
+
 def evaluate_interpolant(interpolant, x_lod, y_lod):
     """Evaluate the normalized complex polynomial at paired sky coordinates.
 

@@ -26,9 +26,10 @@ from physicaloptix.design.maximum import region_maximum
 from physicaloptix.design.problem import AnnulusRegion, LeakageCap, ThroughputFloor
 from physicaloptix.design.pupil import (
     entrance_peak,
-    final_pupil,
     image_samples,
+    prepare_pupil,
     region_reach_gate,
+    replay_pupil,
     resolution_gate,
     source_reach_gate,
     terminal_support_gate,
@@ -234,12 +235,11 @@ def _checked_statistic(requirement, region, pair, pupil, normalization, policy):
     return dataclasses.replace(result, camera=camera)
 
 
-def _replay(prescription, plan, source_lod):
+def _replay(prepared, source_lod):
     """Separate replay failures from malformed optics or sampling.
 
     Args:
-        prescription: Frozen optics.
-        plan: Requested sampling.
+        prepared: Sampled optics and entrance scales.
         source_lod: Source coordinates in lambda/D.
 
     Returns:
@@ -249,7 +249,7 @@ def _replay(prescription, plan, source_lod):
         ValueError: Invalid prescription or plan.
     """
     try:
-        return final_pupil(prescription, plan, source_lod=source_lod), None
+        return replay_pupil(prepared, source_lod=source_lod), None
     except MeasurementError as exc:
         return None, Failure(exc.token, exc.detail)
 
@@ -313,6 +313,7 @@ def evaluate(prescription, problem, plan, *, policy=DEFAULT_POLICY) -> Measureme
     require_float64("design evaluation")
     check_plan(plan)
     common = common_gate(prescription, plan.n_pupil, plan.mask_samples_per_lod)
+    prepared = None
     star = None
     boxes = {}
     statistics, failures = [], []
@@ -321,16 +322,21 @@ def evaluate(prescription, problem, plan, *, policy=DEFAULT_POLICY) -> Measureme
     for requirement in problem.requirements:
         failure = common or reach_gate(requirement, plan.n_pupil)
         statistic = None
+        if failure is None and prepared is None:
+            try:
+                prepared = prepare_pupil(prescription, plan)
+            except MeasurementError as exc:
+                prepared = Failure(exc.token, exc.detail)
+        if failure is None and isinstance(prepared, Failure):
+            failure = prepared
         if failure is None:
             if isinstance(requirement, LeakageCap):
                 if star is None:
-                    star = _replay(prescription, plan, (0.0, 0.0))
+                    star = _replay(prepared, (0.0, 0.0))
                 pupil, failure = star
                 cache = boxes
             else:
-                pupil, failure = _replay(
-                    prescription, plan, (requirement.separation_lod, 0.0)
-                )
+                pupil, failure = _replay(prepared, (requirement.separation_lod, 0.0))
                 cache = {}
             if pupil is not None:
                 peak = pupil.entrance_peak

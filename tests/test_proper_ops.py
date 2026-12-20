@@ -70,11 +70,22 @@ def test_cubic_conv_weights_follow_the_c_edge_rule():
     assert np.allclose(w @ (np.arange(n, dtype=float) ** 2), expect, atol=1e-3)
 
 
-def test_resample_map_identity_on_interior():
+def test_resample_map_matches_dense_weights():
+    """Fails if sparse application moves a tap or swaps axes at fractional shifts.
+
+    The two separable products each sum at most five nonzero taps per axis.
+    """
     rng = np.random.default_rng(3)
     m = rng.standard_normal((41, 41))
     out = resample_map(m, 1.0, 1.0, 64)
     assert np.abs(out[14:51, 14:51] - m[2:39, 2:39]).max() < 1e-15
+
+    grid = (np.arange(64) - 32) * 0.75
+    wx = cubic_conv_weights(grid + 20.25, 41)
+    wy = cubic_conv_weights(grid + 17.5, 37)
+    expected = wy @ m[:37] @ wx.T
+    shifted = resample_map(m[:37], 1.0, 0.75, 64, xc=20.25, yc=17.5)
+    np.testing.assert_allclose(shifted, expected, rtol=0, atol=ulps(20, np.max(abs(m))))
 
 
 def test_resample_map_keeps_rows_as_y():

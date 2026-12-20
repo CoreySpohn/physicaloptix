@@ -1,18 +1,11 @@
 """Uniform illumination by an incoherent ensemble of complex pupil screens."""
 
-from dataclasses import replace
-
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.conversions import lambda_d_to_arcsec
 from hwoutils.precision import like
-from optixstuff.grids import (
-    Image,
-    Measure,
-    footprint_overlap,
-    integrate_footprints,
-)
+from optixstuff.grids import Image, Measure
 from optixstuff.spectral import Band, Quadrature
 
 from physicaloptix.core import Field
@@ -56,21 +49,8 @@ def entrance_energy(field):
         scalar).
     """
     intensity = field.intensity()
-    ny, nx = intensity.grid.shape
-    # Total power is translation invariant. Centre both footprints on the
-    # sample rectangle to keep their edges aligned even for fractional centres.
-    grid = replace(intensity.grid, center_x=(nx - 1) / 2, center_y=(ny - 1) / 2)
-    footprint = replace(
-        grid,
-        shape=(1, 1),
-        center_x=0,
-        center_y=0,
-        basis=tuple((xx * nx, yy * ny) for xx, yy in grid.basis),
-    )
-    total = integrate_footprints(
-        replace(intensity, grid=grid), footprint_overlap(grid, footprint)
-    )
-    return total.data[0, 0]
+    area = intensity.grid.cell_area(intensity.measure.area)
+    return jnp.sum(intensity.data, axis=(-2, -1)) * area
 
 
 def unit_energy(field):

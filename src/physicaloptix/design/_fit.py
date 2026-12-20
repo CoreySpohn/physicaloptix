@@ -2,6 +2,7 @@
 
 import math
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils import PrecisionError
@@ -150,10 +151,22 @@ def mode_pupils(start, free_stage, plan, chunk_size):
         remainder=None,
     )
     require_float64("mode propagation", linear.G)
-    fields = np.asarray(linear.G)
-    if not np.isfinite(fields).all() or not np.any(fields):
+    if not _valid_response(linear.G):
         raise ValueError("zero or nonfinite field response")
     return linear.G, grid_axis(core.entrance.grid), math.sqrt(peak), weights / total
+
+
+@jax.jit
+def _valid_response(fields):
+    """Check all mode pupils before transferring any samples to the host."""
+    return jnp.all(jnp.isfinite(fields)) & jnp.any(fields != 0)
+
+
+@jax.jit
+def _paired_samples(fields, axis_diam, y_lod, x_lod):
+    """Return only the requested pairs from the Cartesian transform."""
+    values = camera_transform(fields, axis_diam, y_lod, x_lod)
+    return jnp.diagonal(values, axis1=1, axis2=2).T
 
 
 def point_sum(fields, axis_diam, nodes_lod, normalization):
@@ -194,9 +207,8 @@ def point_sum(fields, axis_diam, nodes_lod, normalization):
     for start in range(0, len(scattered), 32):
         indices = scattered[start : start + batch]
         padded = np.resize(indices, batch)
-        values = camera_transform(fields, axis_diam, y_lod[padded], x_lod[padded])
-        pairs = np.diagonal(np.asarray(values), axis1=1, axis2=2).T
-        result[indices] = pairs[: len(indices)]
+        pairs = _paired_samples(fields, axis_diam, y_lod[padded], x_lod[padded])
+        result[indices] = np.asarray(pairs)[: len(indices)]
     return result / normalization
 
 

@@ -597,38 +597,28 @@ def _check_linearize_args(
 
 def _analytic(path, field, basis, plan):
     """Columns as the propagated modes: ``(G, kind)`` with the mode axis leading."""
-    # OPD columns carry the phase factor; amplitude columns are the
-    # propagated fractional-amplitude modes themselves (achromatic).
-    # Chunked in lockstep with B: a closed-over full-size factor table
-    # would raise at chunked sizes.
-    propagate_stack = jax.vmap(
-        lambda data: path.propagate(_replace_data(field, data))[0].data
-    )
-
-    if plan.wavelengths_nm is None:
-
-        def columns(mode_chunk, factor_chunk):
-            return propagate_stack(
-                factor_chunk[:, None, None] * mode_chunk * field.data
-            )
+    size = plan.chunk_size
+    if size is not None and size < 1:
+        raise ValueError("chunk_size must be positive")
+    inputs = (basis.B, plan.factors)
+    if size is None or size >= basis.n_modes:
+        g = jax.vmap(_column, in_axes=(None, None, 0))(path, field, inputs)
     else:
-
-        def columns(mode_chunk, factor_chunk):
-            return propagate_stack(
-                factor_chunk[:, :, None, None] * mode_chunk[:, None] * field.data[None]
-            )
-
-    if plan.chunk_size is None or basis.n_modes == 0:
-        g = columns(basis.B, plan.factors)
-    else:
-        size = plan.chunk_size
-        g = jnp.concatenate(
-            [
-                columns(basis.B[s : s + size], plan.factors[s : s + size])
-                for s in range(0, basis.n_modes, size)
-            ]
-        )
+        g = _chunked_columns(path, field, inputs, size)
     return g, basis.kind
+
+
+def _column(path, field, pair):
+    """The factor is scalar for one wavelength and a vector for a spectrum."""
+    mode, factor = pair
+    data = factor[..., None, None] * mode * field.data
+    return path.propagate(_replace_data(field, data))[0].data
+
+
+@eqx.filter_jit
+def _chunked_columns(path, field, inputs, size):
+    """Keep the optics dynamic and compile the bounded map once per batch size."""
+    return jax.lax.map(lambda pair: _column(path, field, pair), inputs, batch_size=size)
 
 
 @eqx.filter_jit
@@ -641,10 +631,12 @@ def _jvp(path, field, basis, plan):
     run = _perturbed_run(path, field, basis, plan.wavelength_nm, plan.chromatic_factors)
     real = field.data.real.dtype
     zero = jnp.zeros(basis.n_modes, dtype=real)
-    g = jax.lax.map(
-        lambda tangent: jax.jvp(run, (zero,), (tangent,))[1],
-        jnp.eye(basis.n_modes, dtype=real),
-    )
+
+    def tangent(index):
+        unit = jax.nn.one_hot(index, basis.n_modes, dtype=real)
+        return jax.jvp(run, (zero,), (unit,))[1]
+
+    g = jax.lax.map(tangent, jnp.arange(basis.n_modes))
     return g, basis.kind
 
 

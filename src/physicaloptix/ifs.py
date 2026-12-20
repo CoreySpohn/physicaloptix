@@ -308,23 +308,21 @@ class LensletChain(eqx.Module):
             Complex field on the micro-pupil grid, (n_mp, n_mp), with the pinhole
             applied if there is one.
         """
-        windowed = self.local_field(wavelength_nm, pupil)
-        u_mp = self._axis(self.mp_grid)
-        field = cmft_fwd(windowed, self._axis(self.tile_grid), u_mp)
-        if self.pinhole_radius is not None:
-            rr2 = u_mp[:, None] ** 2 + u_mp[None, :] ** 2
-            field = field * (rr2 <= self.pinhole_radius**2)
-        return field
+        return self._to_micropupil(self.local_field(wavelength_nm, pupil))
 
-    def _relay_to_stop(self, tile_field, wavelength_nm, shift_diffraction=(0.0, 0.0)):
-        """Windowed tile field -> field just after the spectrograph stop."""
+    def _to_micropupil(self, tile_field):
+        """Transform a windowed lenslet tile and apply the optional pinhole."""
         u_mp = self._axis(self.mp_grid)
         field = cmft_fwd(tile_field, self._axis(self.tile_grid), u_mp)
         if self.pinhole_radius is not None:
             rr2 = u_mp[:, None] ** 2 + u_mp[None, :] ** 2
             field = field * (rr2 <= self.pinhole_radius**2)
+        return field
+
+    def _to_stop(self, micropupil, wavelength_nm, shift_diffraction):
+        """Relay the pinhole output through the spectrograph stop."""
         x_s = self._axis(self.stop_grid)
-        field = cmft_fwd(field, u_mp, x_s)
+        field = cmft_fwd(micropupil, self._axis(self.mp_grid), x_s)
         if self.stop_kind == "square":
             inside = (jnp.abs(x_s[:, None]) <= self.stop_halfwidth) & (
                 jnp.abs(x_s[None, :]) <= self.stop_halfwidth
@@ -334,7 +332,7 @@ class LensletChain(eqx.Module):
         field = field * inside
         if self.stop_opd_nm is not None:
             field = field * jnp.exp(
-                1j * (two_pi * (self.stop_opd_nm / like(wavelength_nm, tile_field)))
+                1j * (two_pi * (self.stop_opd_nm / like(wavelength_nm, micropupil)))
             )
         dx, dy = shift_diffraction
         if is_traced(dx) or is_traced(dy) or dx != 0.0 or dy != 0.0:
@@ -360,8 +358,8 @@ class LensletChain(eqx.Module):
         Returns:
             Complex field just after the stop, on the stop grid, (n_stop, n_stop).
         """
-        windowed = self.local_field(wavelength_nm, pupil)
-        return self._relay_to_stop(windowed, wavelength_nm, shift_diffraction)
+        mp = self.micropupil_field(wavelength_nm, pupil)
+        return self._to_stop(mp, wavelength_nm, shift_diffraction)
 
     def tile_fields(self, wavelength_nm, centers_pitch, pupil=None):
         """Windowed local fields at every lenslet, one two-axis MFT each.
@@ -424,7 +422,8 @@ class LensletChain(eqx.Module):
         Returns:
             Complex detector field of one lenslet, shape (len(off_y), len(off_x)).
         """
-        stop = self._relay_to_stop(tile_field, wavelength_nm, shift_diffraction)
+        mp = self._to_micropupil(tile_field)
+        stop = self._to_stop(mp, wavelength_nm, shift_diffraction)
         ppd = like(self.px_per_diffraction(wavelength_nm), stop)
         x_s = self._axis(self.stop_grid)
         return cmft_fwd(
@@ -493,13 +492,22 @@ class LensletChain(eqx.Module):
             Tuple (tile, micropupil, stop) of scalar plane energies, each on its own
             plane cell measure.
         """
-        windowed = self.local_field(wavelength_nm, pupil)
-        tile = jnp.sum(jnp.abs(windowed) ** 2) * self.tile_grid.pixel_area
-        mp = self.micropupil_field(wavelength_nm, pupil)
-        e_mp = jnp.sum(jnp.abs(mp) ** 2) * self.mp_grid.pixel_area
-        stop = self.stop_field(wavelength_nm, pupil)
-        e_stop = jnp.sum(jnp.abs(stop) ** 2) * self.stop_grid.pixel_area
-        return tile, e_mp, e_stop
+        return self._plane_energies(self._planes(wavelength_nm, pupil))
+
+    def _planes(self, wavelength_nm, pupil):
+        """Keep the intermediate fields for capture diagnostics."""
+        tile = self.local_field(wavelength_nm, pupil)
+        mp = self._to_micropupil(tile)
+        stop = self._to_stop(mp, wavelength_nm, (0.0, 0.0))
+        return tile, mp, stop
+
+    def _plane_energies(self, fields):
+        """Integrate each plane on its own grid."""
+        grids = self.tile_grid, self.mp_grid, self.stop_grid
+        return tuple(
+            jnp.sum(jnp.abs(field) ** 2) * grid.pixel_area
+            for field, grid in zip(fields, grids, strict=True)
+        )
 
 
 def pixel_integrate(intensity, n_quad, stride):
@@ -616,10 +624,15 @@ def psflet_template(chain, wavelength_nm, offsets, pupil=None, n_quad=8):
             pupil slice is missing, or a shifted render exceeds the stop grid's
             Nyquist half-band.
     """
+    stop = chain.stop_field(wavelength_nm, pupil)
+    return _template_from_stop(chain, stop, wavelength_nm, offsets, n_quad)
+
+
+def _template_from_stop(chain, stop, wavelength_nm, offsets, n_quad):
+    """Iterate the detector centroid at fixed stop illumination."""
     host_fine, stride = _fine_axis(np.asarray(offsets), n_quad)
     fine = like(host_fine, chain.pupil_field)
     offsets = like(offsets, chain.pupil_field)
-    stop = chain.stop_field(wavelength_nm, pupil)
     x_stop = chain._axis(chain.stop_grid)
     host_ppd = chain.px_per_diffraction(wavelength_nm)
     ppd = like(host_ppd, stop)
@@ -701,12 +714,13 @@ def psflet_pack(chain, wavelengths_nm, *, half_extent=6.0, step=0.125, n_quad=8)
     planes, cents, capture = [], [], []
     for i, lam in enumerate(lams):
         pupil = chain.pupil_field[i] if chain.pupil_field.ndim == 3 else None
-        template, (cx, cy) = psflet_template(
-            chain, lam, offsets, pupil=pupil, n_quad=n_quad
+        fields = chain._planes(lam, pupil)
+        template, (cx, cy) = _template_from_stop(
+            chain, fields[-1], lam, offsets, n_quad
         )
         planes.append(np.asarray(template))
         cents.append([float(cx), float(cy)])
-        e_tile, e_mp, e_stop = chain.energies(lam, pupil)
+        e_tile, e_mp, e_stop = chain._plane_energies(fields)
         capture.append(
             {
                 "wavelength_nm": float(lam),

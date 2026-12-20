@@ -8,7 +8,7 @@ from hwoutils.precision import require_float64
 from physicaloptix.design.camera import (
     CameraRecord,
     ImageStatistic,
-    evaluate_interpolant,
+    region_samples,
 )
 from physicaloptix.design.judgment import Interval
 from physicaloptix.design.problem import AnnulusRegion
@@ -40,7 +40,7 @@ def _integral_interval(interpolant, region, *, mean) -> Interval:
         raise ValueError("region extends outside the interpolation box")
 
     rule = region.mean_rule(interpolant.order - 1)
-    field = evaluate_interpolant(interpolant, rule.x_lod, rule.y_lod)
+    field = region_samples(interpolant, region, rule)
     integral = float(rule.weights_lod2 @ np.abs(field) ** 2)
     area_lod2 = region.area_lod2()
     norm = math.sqrt(integral / area_lod2 if mean else integral)

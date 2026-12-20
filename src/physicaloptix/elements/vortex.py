@@ -132,8 +132,7 @@ def build_multiscale_vortex(
     num_airys[0] = min(num_airys[0], cap_num_airy0)
 
     out = []  # (u_jnp, mask_jnp)
-    masks_np = []
-    grids = []  # (u_np, n, q)
+    pupils = []
 
     for i in range(levels):
         q_i = qs[i]
@@ -149,21 +148,16 @@ def build_multiscale_vortex(
             mask = mask * (0.5 * (1.0 + np.cos(np.pi * t)))
 
         u_i = jnp.asarray(u)
-        # Band subtraction: remove what coarser levels already represent. Each
-        # level j is band-limited to its OWN FFT-conjugate pupil grid (n_j pts
-        # spanning q_j diameters; dx_conj * du_j = 1/n_j), NOT the system
-        # pupil.
-        for j in range(i if band_subtract else 0):
-            uj, n_j, q_j = grids[j]
-            x_conj = jnp.asarray((np.arange(n_j) - n_j / 2 + 0.5) * (q_j / n_j))
-            mj = jnp.asarray(masks_np[j])
-            pup_j = cmft_bwd(mj, x_conj, jnp.asarray(uj))  # level j -> its pupil
-            mj_on_i = cmft_fwd(pup_j, x_conj, u_i)  # that pupil -> level i
-            mask = mask - np.asarray(mj_on_i)
+        for axis, pupil in pupils:
+            mask = mask - np.asarray(cmft_fwd(pupil, axis, u_i))
 
-        masks_np.append(mask)
-        grids.append((u, n_i, q_i))
-        out.append((u_i, jnp.asarray(mask)))
+        sampled = jnp.asarray(mask)
+        out.append((u_i, sampled))
+        if band_subtract and i + 1 < levels:
+            # Each corrected mask has its own FFT-conjugate pupil grid
+            # spanning q_i diameters. Reuse it on every finer level.
+            axis = jnp.asarray((np.arange(n_i) - n_i / 2 + 0.5) * (q_i / n_i))
+            pupils.append((axis, cmft_bwd(sampled, axis, u_i)))
 
     return x, out
 

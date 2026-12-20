@@ -32,8 +32,12 @@ for its performance and sky products. After editing the train, call
 ``recalibrated()`` to obtain an adapter with a refreshed snapshot.
 """
 
+import math
 from dataclasses import replace
 
+import equinox as eqx
+import jax
+import jax.numpy as jnp
 import numpy as np
 from optixstuff.grids import Frame, Image, Measure
 from yippy import write_yip
@@ -45,7 +49,7 @@ from physicaloptix._sky import (
     uniform_sky_image,
     unit_energy,
 )
-from physicaloptix.sources import _fixed_angle_camera
+from physicaloptix.sources import _fixed_angle_camera, point_source
 
 DEFAULT_STELLAR_DIAMETERS = np.concatenate([[0.0], np.logspace(-3, 0, 11)])
 
@@ -130,11 +134,30 @@ def _seeded_disk_rule(diameter_lod, n_pointings, seed):
 def _band_image(core_path, science, source):
     """Area-scaled point intensity on the fixed angular science grid.
 
-    The YIP encodes each pointing as a centre sample times cell area,
+    The YIP encodes each pointing as a center sample times cell area,
     before the incoherent average over a finite star's pointings.
     """
     lyot, _ = core_path.propagate(source)
-    return np.asarray(science.forward(lyot).intensity().integrated().data)
+    return science.forward(lyot).intensity().integrated().data
+
+
+@eqx.filter_jit
+def _disk_mean(core_path, science, base, spectrum, samples, count, weight_sum):
+    """Integrate the active (x, y, weight) rows in quadrature order."""
+
+    def add(index, total):
+        sample = samples[index]
+        source = point_source(
+            base,
+            spectrum=spectrum,
+            position_lod=sample[:2],
+            reference_wavelength_nm=science.reference_wavelength_nm,
+        )
+        band = _band_image(core_path, science, source)
+        return total + sample[2] * band
+
+    zero = jnp.zeros(science.grid_out.shape, dtype=samples.dtype)
+    return jax.lax.fori_loop(0, count, add, zero) / weight_sum
 
 
 def emit_yip(
@@ -243,7 +266,7 @@ def emit_yip(
     # -- off-axis PSFs ------------------------------------------------------
     offax = np.stack(
         [
-            _band_image(core_path, science, place((offset, 0.0)))
+            np.asarray(_band_image(core_path, science, place((offset, 0.0))))
             for offset in offsets_x_lod
         ]
     )
@@ -252,22 +275,36 @@ def emit_yip(
     stellar = []
     header_pointings = n_pointings
     if disk_rule == "product":
-        header_pointings = 1
+        header_pointings = max(
+            (math.prod(disk_product_counts(d)) for d in stellar_diameters_lod if d),
+            default=1,
+        )
     for diameter in stellar_diameters_lod:
         if diameter == 0.0:
-            stellar.append(_band_image(core_path, science, place((0.0, 0.0))))
+            stellar.append(
+                np.asarray(_band_image(core_path, science, place((0.0, 0.0))))
+            )
             continue
         if disk_rule == "product":
             positions, weights = disk_product_rule(diameter)
-            header_pointings = max(header_pointings, len(weights))
         else:
             positions, weights = _seeded_disk_rule(diameter, n_pointings, seed)
-        image = 0.0
-        for position, weight in zip(positions, weights, strict=True):
-            point = (float(position[0]), float(position[1]))
-            band = _band_image(core_path, science, place(point))
-            image = image + band.dtype.type(weight) * band
-        stellar.append(image / band.dtype.type(weights.sum()))
+        # One shape per package. A dynamic bound skips the padding without
+        # tracing a second propagation for the first pointing.
+        count = len(weights)
+        samples = np.zeros((header_pointings, 3), dtype=offax.dtype)
+        samples[:count, :2] = positions
+        samples[:count, 2] = weights
+        image = _disk_mean(
+            core_path,
+            science,
+            base,
+            spectrum,
+            samples,
+            np.asarray(count, dtype=np.int32),
+            np.asarray(weights.sum(), dtype=offax.dtype),
+        )
+        stellar.append(np.asarray(image))
     stellar = np.stack(stellar)
 
     # -- stochastic sky transmission ----------------------------------------

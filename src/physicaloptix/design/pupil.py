@@ -275,6 +275,22 @@ def final_pupil(prescription, plan, *, source_lod=(0.0, 0.0)) -> FinalPupil:
         ValueError: Malformed sampling or optics.
         MeasurementError: Unsupported path, active pupil or invalid normalization.
     """
+    return replay_pupil(prepare_pupil(prescription, plan), source_lod=source_lod)
+
+
+def prepare_pupil(prescription, plan):
+    """Draw and validate the source-independent optics for one plan.
+
+    Args:
+        prescription: Frozen optical drawings.
+        plan: Pupil and mask sampling.
+
+    Returns:
+        Drawn optics, entrance peak, entering energy and realized mask shapes.
+
+    Raises:
+        MeasurementError: Unsupported path, active pupil or invalid normalization.
+    """
     require_float64("final pupil")
     failure = unsupported_path_gate(prescription) or terminal_support_gate(prescription)
     if failure:
@@ -288,16 +304,30 @@ def final_pupil(prescription, plan, *, source_lod=(0.0, 0.0)) -> FinalPupil:
     if failure:
         raise MeasurementError(*failure)
 
-    pupil = _propagate(drawn, np.asarray(source_lod, dtype=np.float64))
-    field = np.asarray(pupil.data)
-    axis_diam = grid_axis(pupil.grid)
-    occupied = np.any(field, axis=0) | np.any(field, axis=1)
-    radius_diam = float(np.max(abs(axis_diam[occupied]), initial=0.0))
     mask_shapes = tuple(
         (name, drawn.path.stage(name).transmission.shape)
         for name, drawing in prescription.stages
         if type(drawing) is DiscOcculter and drawing.radius_lod > 0
     )
+    return drawn, peak, energy_diam2, mask_shapes
+
+
+def replay_pupil(prepared, *, source_lod) -> FinalPupil:
+    """Propagate one source and measure the support of its final field.
+
+    Args:
+        prepared: Sampled optics and entrance scales from prepare_pupil.
+        source_lod: Source position (x, y) in lambda/D.
+
+    Returns:
+        Final pupil with its source-dependent support radius.
+    """
+    drawn, peak, energy_diam2, mask_shapes = prepared
+    pupil = _propagate(drawn, np.asarray(source_lod, dtype=np.float64))
+    field = np.asarray(pupil.data)
+    axis_diam = grid_axis(pupil.grid)
+    occupied = np.any(field, axis=0) | np.any(field, axis=1)
+    radius_diam = float(np.max(abs(axis_diam[occupied]), initial=0.0))
     return FinalPupil(
         field, axis_diam, pupil.grid.step, radius_diam, peak, energy_diam2, mask_shapes
     )

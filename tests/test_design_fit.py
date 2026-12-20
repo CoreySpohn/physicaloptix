@@ -364,6 +364,13 @@ def test_degenerate_optics_are_identified_before_dispatch():
             modes[0, 0, 0] = -1.0
             with pytest.raises(ValueError, match="nonnegative"):
                 solve(_square(), problem, POLICY)
+        for value in (0j, complex(1.0, math.nan)):
+            response = SimpleNamespace(G=np.full((1, 16, 16), value))
+            with patch("physicaloptix.design._fit.linearize", return_value=response):
+                with pytest.raises(
+                    ValueError, match="zero or nonfinite field response"
+                ):
+                    solve(_square(), problem, POLICY)
         dispatch.assert_not_called()
 
 

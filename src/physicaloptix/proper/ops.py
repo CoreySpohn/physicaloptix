@@ -20,6 +20,7 @@ import math
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.precision import like
+from scipy.sparse import csr_array
 
 _ELLIPSE_EDGE_SLACK = 1e-10  # tol: algorithm, 1e-10 in PROPER's normalized r^2
 
@@ -171,8 +172,13 @@ def cubic_conv_weights(coords, n_in, a=-0.5):
     Returns:
         Weight matrix of shape (len(coords), n_in).
     """
-    w = np.zeros((len(coords), n_in))
-    for k, x in enumerate(np.asarray(coords, dtype=np.float64)):
+    return _cubic_rows(coords, n_in, a).toarray()
+
+
+def _cubic_rows(coords, n_in, a=-0.5):
+    """Store only the in-range taps of each PROPER convolution row."""
+    values, columns, offsets = [], [], [0]
+    for x in np.asarray(coords, dtype=np.float64):
         xr = _roundval(x)
         xp = int(min(max(xr, 2), n_in - 2))
         xc = xr - x
@@ -186,8 +192,10 @@ def cubic_conv_weights(coords, n_in, a=-0.5):
                 k0 = k1 = 0.0
             off = xp + j
             if 0 <= off < n_in:
-                w[k, off] += k0 + a * k1
-    return w
+                columns.append(off)
+                values.append(k0 + a * k1)
+        offsets.append(len(values))
+    return csr_array((values, columns, offsets), shape=(len(coords), n_in))
 
 
 def resample_map(
@@ -214,9 +222,12 @@ def resample_map(
     grid = np.arange(n, dtype=np.float64) - int(n / 2)
     x = grid * dx_m / pixscale_m + (xc - xshift_m / pixscale_m)
     y = grid * dx_m / pixscale_m + (yc - yshift_m / pixscale_m)
-    wy = cubic_conv_weights(y, dmap.shape[0])
-    wx = cubic_conv_weights(x, dmap.shape[1])
-    return wy @ dmap @ wx.T
+    wy = _cubic_rows(y, dmap.shape[0])
+    wx = _cubic_rows(x, dmap.shape[1])
+    if not np.isfinite(dmap).all():
+        # Preserve propagation of nonfinite samples through zero weights.
+        return wy.toarray() @ dmap @ wx.toarray().T
+    return (wx @ (wy @ dmap).T).T
 
 
 def szoom_weights(n_in, n_out, mag, k=13, dk=6):

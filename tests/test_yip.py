@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 from astropy.io import fits
 from hwoutils.numerics import eps
+from hwoutils.testing import ulps
 from optixstuff.grids import Frame, Measure, PixelGrid
 from optixstuff.spectral import Band, Quadrature
 from scipy.special import beta
@@ -414,10 +415,10 @@ class TestDiskRule:
     ):
         """Fails if the default stays seeded, or the seeded option drifts.
 
-        The reference is the previous per-diameter loop, written out here with
-        the same camera: draws of radius sqrt(U)/2 and azimuth from a fresh
-        generator, summed in order and divided by the count, compared bit for
-        bit with the emitted seeded image.
+        Compare each disk with eager, ordered integration, including two
+        product rules of different lengths. Compiled propagation and summation
+        differed by at most 1.92 roundings at the peak in either precision.
+        Allow four times that maximum across backends.
         """
         core, field = vortex_setup
         spectrum = Quadrature.build(
@@ -433,19 +434,27 @@ class TestDiskRule:
                 np.asarray(spectrum.nodes_nm[0])[np.asarray(spectrum.active[0])].min()
             ),
         )
+
+        def check_disk(actual, positions, weights):
+            image = 0.0
+            for point, weight in zip(positions, weights, strict=True):
+                lyot, _ = core.propagate(place(point))
+                band = np.asarray(science.forward(lyot).intensity().integrated().data)
+                image = image + band.dtype.type(weight) * band
+            expected = image / image.dtype.type(weights.sum())
+            np.testing.assert_allclose(
+                actual, expected, rtol=0, atol=ulps(8, expected.max())
+            )
+
         rng = np.random.default_rng(0)
         radius = np.sqrt(rng.uniform(0, 1, 8)) / 2
         theta = rng.uniform(0, 2 * np.pi, 8)
-        image = 0.0
-        for r, t in zip(radius, theta, strict=True):
-            point = (float(r * np.cos(t) * 0.1), float(r * np.sin(t) * 0.1))
-            lyot, _ = core.propagate(place(point))
-            image = image + np.asarray(
-                science.forward(lyot).intensity().integrated().data
-            )
+        positions = np.column_stack((radius * np.cos(theta), radius * np.sin(theta)))
         directory, seeded = emitted
-        np.testing.assert_array_equal(
-            fits.getdata(directory / "stellar_intens.fits")[1], image / 8
+        check_disk(
+            fits.getdata(directory / "stellar_intens.fits")[1],
+            positions * 0.1,
+            np.ones(8),
         )
 
         product = emit_yip(
@@ -456,11 +465,14 @@ class TestDiskRule:
             spectrum=spectrum,
             reference_wavelength_nm=REF_NM,
             offsets_x_lod=np.array([2.0]),
-            stellar_diameters_lod=np.array([0.1]),
+            stellar_diameters_lod=np.array([0.1, 0.8]),
             n_sky_screens=2,
             diameter_m=DIAMETER_M,
         )
-        assert fits.getval(tmp_path / "stellar_intens.fits", "N_STAR") == 14
+        assert fits.getval(tmp_path / "stellar_intens.fits", "N_STAR") == 33
+        disks = fits.getdata(tmp_path / "stellar_intens.fits")
+        for disk, diameter in zip(disks, (0.1, 0.8), strict=True):
+            check_disk(disk, *disk_product_rule(diameter))
         assert not np.array_equal(
             product["stellar_intensity"].data[0], seeded["stellar_intensity"].data[1]
         )

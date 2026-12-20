@@ -928,6 +928,11 @@ class SpeckleProcess(eqx.Module):
             slope = self.slope[0]
         return (1.0 + (f / knee) ** 2) ** (slope / 2.0)
 
+    def _lines(self):
+        """Keep a shared spectrum one-dimensional until modes need separate draws."""
+        f = self.frequencies_hz()
+        return f, self.psd(f) * trapezoid_weights(f)
+
     def line_weights(self) -> Array:
         """Per-line spectral power weights, shape ``(m, f)``.
 
@@ -943,13 +948,18 @@ class SpeckleProcess(eqx.Module):
         Returns:
             Unnormalized per-line spectral power weights, shape (m, f).
         """
-        f = self.frequencies_hz()
-        weights = self.psd(f) * trapezoid_weights(f)
-        if weights.ndim == 1:
-            weights = jnp.broadcast_to(
-                weights, (self.response.G.shape[-3], self.n_freq)
-            )
-        return weights
+        _, weights = self._lines()
+        return jnp.broadcast_to(weights, (self.response.G.shape[-3], self.n_freq))
+
+    def _line_average(self, times, kernel):
+        """Average over frequencies before broadcasting shared results to modes."""
+        f, weights = self._lines()
+        t = like(times, f)
+        values = kernel(f[..., None], t.reshape(-1))
+        total = jnp.sum(weights[..., None] * values, axis=-2)
+        average = total / jnp.sum(weights, axis=-1, keepdims=True)
+        result = average.reshape((*f.shape[:-1], *t.shape))
+        return jnp.broadcast_to(result, (self.response.G.shape[-3], *t.shape))
 
     def autocorrelation(self, lag_s) -> Array:
         """Realized modal autocorrelation ``rho(tau)`` of the synthesis.
@@ -974,17 +984,7 @@ class SpeckleProcess(eqx.Module):
         Returns:
             ``rho`` with shape ``(m,) + jnp.shape(lag_s)``.
         """
-        f = self.frequencies_hz()
-        tau = like(lag_s, f)
-        if f.ndim == 1:
-            f = jnp.broadcast_to(f, (self.response.G.shape[-3], self.n_freq))
-        w = self.line_weights()
-        flat = tau.reshape(-1)  # (t,)
-        phase = 2.0 * jnp.pi * f[:, :, None] * flat[None, None, :]  # (m, f, t)
-        rho = jnp.sum(w[:, :, None] * jnp.cos(phase), axis=1) / jnp.sum(
-            w, axis=1, keepdims=True
-        )
-        return rho.reshape((f.shape[0], *tau.shape))
+        return self._line_average(lag_s, lambda f, t: jnp.cos(2.0 * jnp.pi * f * t))
 
     def exposure_neff(self, exposure_s) -> Array:
         """Independent realizations a mode averages over in one exposure.
@@ -1027,19 +1027,8 @@ class SpeckleProcess(eqx.Module):
         Returns:
             ``N_eff`` with shape ``(m,) + jnp.shape(exposure_s)``.
         """
-        f = self.frequencies_hz()
-        t_exp = like(exposure_s, f)
-        if f.ndim == 1:
-            f = jnp.broadcast_to(f, (self.response.G.shape[-3], self.n_freq))
-        w = self.line_weights()
-        flat = t_exp.reshape(-1)  # (t,)
-        # jnp.sinc is the normalized sin(pi x) / (pi x), which is exactly the
-        # window transform here, and is 1 at x = 0 without a special case.
-        window = jnp.sinc(f[:, :, None] * flat[None, None, :]) ** 2  # (m, f, t)
-        reduction = jnp.sum(w[:, :, None] * window, axis=1) / jnp.sum(
-            w, axis=1, keepdims=True
-        )
-        return (1.0 / reduction).reshape((f.shape[0], *t_exp.shape))
+        reduction = self._line_average(exposure_s, lambda f, t: jnp.sinc(f * t) ** 2)
+        return 1.0 / reduction
 
     def draw(self, key, *, renormalize=True) -> AnalyticSpeckleField:
         """Sample one frozen realization of the process.
@@ -1070,12 +1059,10 @@ class SpeckleProcess(eqx.Module):
             wavelengths_nm is set.
         """
         m = self.response.G.shape[-3]
-        f = self.frequencies_hz()
-        # The line weight S(f_j) df_j, not the bare PSD ordinate, is what the
-        # synthesis coefficients carry; see line_weights.
-        power = self.line_weights()
-        rms = self.per_mode_rms[:, None]
+        f, weights = self._lines()
         shape = (m, self.n_freq)
+        power = jnp.broadcast_to(weights, shape)
+        rms = self.per_mode_rms[:, None]
         draw = self._draw_renormalized if renormalize else self._draw_gaussian
         amp, phases = draw(key, power, rms, shape)
         response = self.response
@@ -1153,7 +1140,7 @@ class SpeckleProcess(eqx.Module):
             Excess kurtosis per mode, shape ``(m,)`` (identical entries when
             every mode shares one frequency grid).
         """
-        weights = self.line_weights()
+        _, weights = self._lines()
 
         def kappa_of(s):
             s = s / jnp.max(s)
@@ -1167,7 +1154,7 @@ class SpeckleProcess(eqx.Module):
         m = self.response.G.shape[-3]
         if not self.per_mode_freq:
             # Every mode shares one grid, so one quadrature serves them all.
-            return jnp.broadcast_to(kappa_of(weights[0]), (m,))
+            return jnp.broadcast_to(kappa_of(weights), (m,))
         return jax.lax.map(kappa_of, weights)
 
     def photometry(self, *, telescope_peak=None, unity_tol=1e-6) -> "Photometry":
