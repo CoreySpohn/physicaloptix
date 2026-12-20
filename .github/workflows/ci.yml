@@ -229,9 +229,9 @@ jobs:
 
   slow:
     name: Slow tier
-    # The slow tier runs on a larger self-managed machine, never hosted nightly.
+    # The slow tier runs on request only, never nightly; it fits a hosted runner.
     if: github.event_name == 'workflow_dispatch' && inputs.tier != 'not slow'
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
