@@ -99,7 +99,12 @@ def test_synthesis_requires_one_row_per_mode(
     """
     grid = speckle_grid((1, 1))
     response = FocalResponse(
-        jnp.zeros((1, 1)), jnp.ones((2, 1, 1)), grid, 1, 500, wavelength_law="opd"
+        jnp.zeros((1, 1))[None],
+        jnp.ones((2, 1, 1))[None],
+        grid,
+        jnp.asarray([1]),
+        wavelengths_nm=jnp.asarray([500]),
+        wavelength_law="opd",
     )
     with pytest.raises(ValueError, match=message):
         AnalyticSpeckleField(
@@ -125,11 +130,11 @@ class TestSpeckleProcess:
             k4, (_M, _DIMS, _DIMS)
         )
         response = FocalResponse(
-            e_nom,
-            g,
+            e_nom[None],
+            g[None],
             speckle_grid((_DIMS, _DIMS), reference=1000.0),
-            _e_in(10.0),
-            1000.0,
+            jnp.asarray([_e_in(10.0)]),
+            wavelengths_nm=jnp.asarray([1000.0]),
             wavelength_law="opd",
         )
         defaults = dict(
@@ -226,7 +231,7 @@ class TestSpeckleProcess:
                 proc.response.G,
                 speckle_grid((proc.response.e_nom).shape[-2:], 0.25, 1000.0),
                 proc.response.input_energy,
-                1000.0,
+                wavelengths_nm=jnp.asarray([1000.0]),
                 wavelength_law="opd",
             ),
             decorr_hours=10.0,
@@ -288,11 +293,11 @@ def _small_process(m=_M, dims=_DIMS, **kwargs):
         k4, (m, dims, dims)
     )
     response = FocalResponse(
-        e_nom,
-        g,
+        e_nom[None],
+        g[None],
         speckle_grid((dims, dims), reference=1000.0),
-        _e_in(10.0),
-        1000.0,
+        jnp.asarray([_e_in(10.0)]),
+        wavelengths_nm=jnp.asarray([1000.0]),
         wavelength_law="opd",
     )
     defaults = dict(per_mode_rms=0.1, knee_hz=1e-4)
@@ -487,11 +492,11 @@ def _oracle_process(coherent, m=6, dims=8):
     rms = jnp.asarray(np.linspace(0.02, 0.08, m))
     return SpeckleProcess(
         FocalResponse(
-            e_nom,
-            g,
+            e_nom[None],
+            g[None],
             speckle_grid((e_nom).shape[-2:], 0.25, 1000.0),
-            _e_in(5.0),
-            1000.0,
+            jnp.asarray([_e_in(5.0)]),
+            wavelengths_nm=jnp.asarray([1000.0]),
             wavelength_law="opd",
         ),
         per_mode_rms=rms,
@@ -574,7 +579,7 @@ class TestMoments:
             jnp.einsum(
                 "k,kyx->yx",
                 kappa * rms2**2,
-                jnp.abs(proc.response.G) ** 4 * proc.response.grid.pixel_area**2,
+                jnp.abs(proc.response.G[0]) ** 4 * proc.response.grid.pixel_area**2,
             )
             / proc.response.input_energy**2
         )
@@ -612,11 +617,11 @@ class TestMoments:
         )
         flat = SpeckleProcess(
             FocalResponse(
-                e_nom,
-                g,
+                e_nom[None],
+                g[None],
                 speckle_grid((e_nom).shape[-2:], 0.25, 1000.0),
-                _e_in(1.0),
-                1000.0,
+                jnp.asarray([_e_in(1.0)]),
+                wavelengths_nm=jnp.asarray([1000.0]),
                 wavelength_law="opd",
             ),
             per_mode_rms=0.1,
@@ -881,7 +886,7 @@ class TestFluxFractionNormalization:
         """realize == raw intensity delta * du^2 / E_in, from primitives."""
         sp = _field()
         t = 10.0
-        g_eps = jnp.tensordot(sp.coefficients(elapsed_s=t), sp.response.G, axes=1)
+        g_eps = jnp.tensordot(sp.coefficients(elapsed_s=t), sp.response.G[0], axes=1)
         expected = jnp.abs(g_eps) ** 2 * sp.grid.pixel_area / sp.response.input_energy
         got = sp.realize(wavelength_nm=1000.0, elapsed_s=t).image.data
         np.testing.assert_allclose(
@@ -968,13 +973,12 @@ class TestChromaticProcess:
                 jnp.zeros((2, 1, 1)),
                 jnp.array([2.0, 4.0]).reshape(2, 1, 1, 1),
                 grid,
-                grid.pixel_area,
-                500.0,
+                jnp.full((2,), grid.pixel_area),
+                wavelengths_nm=jnp.array([500.0, 1500.0]),
                 wavelength_law=None,
             ),
             1.0,
             1e-3,
-            wavelengths_nm=jnp.array([500.0, 1500.0]),
             n_freq=2,
             epoch=EPOCH,
         )
@@ -998,13 +1002,12 @@ class TestChromaticProcess:
                 e_nom,
                 g,
                 speckle_grid((e_nom).shape[-2:], 0.25, 1000.0),
-                _UNIT_E_IN,
-                1000.0,
+                jnp.full((e_nom.shape[0],), _UNIT_E_IN),
+                wavelengths_nm=wavelengths,
                 wavelength_law=None,
             ),
             100.0,
             1e-4,
-            wavelengths_nm=wavelengths,
             epoch=EPOCH,
         )
         field = process.draw(jax.random.PRNGKey(1))
@@ -1014,11 +1017,15 @@ class TestChromaticProcess:
         np.testing.assert_allclose(
             field.realize(wavelength_nm=500.0).image.data, expected0, rtol=0, atol=1e-12
         )
+        # Test-only copy of the former weighted sum. The shared interpolator
+        # adds a difference to the nearer endpoint. Allow for cancellation
+        # before the mode sum and the final square at the working precision.
         expected510 = jnp.abs(jnp.tensordot(eps, 0.8 * g[0] + 0.2 * g[1], axes=1)) ** 2
+        actual510 = field.realize(wavelength_nm=510.0).image.data
         np.testing.assert_allclose(
-            field.realize(wavelength_nm=510.0).image.data,
+            actual510,
             expected510,
-            rtol=32 * np.finfo(float).eps,
+            rtol=32 * np.finfo(expected510.dtype).eps,
             atol=0,
         )
         assert not jnp.allclose(
@@ -1038,13 +1045,12 @@ class TestChromaticProcess:
                 e_nom,
                 g,
                 speckle_grid((e_nom).shape[-2:], 0.25, 1000.0),
-                _UNIT_E_IN,
-                1000.0,
+                jnp.full((e_nom.shape[0],), _UNIT_E_IN),
+                wavelengths_nm=wavelengths,
                 wavelength_law=None,
             ),
             100.0,
             1e-4,
-            wavelengths_nm=wavelengths,
             epoch=EPOCH,
         )
         vector = SpeckleProcess(
@@ -1053,12 +1059,11 @@ class TestChromaticProcess:
                 g,
                 speckle_grid((e_nom).shape[-2:], 0.25, 1000.0),
                 energies,
-                1000.0,
+                wavelengths_nm=wavelengths,
                 wavelength_law=None,
             ),
             100.0,
             1e-4,
-            wavelengths_nm=wavelengths,
             epoch=EPOCH,
         )
         f_s = scalar.draw(jax.random.PRNGKey(1))
@@ -1081,13 +1086,12 @@ class TestChromaticProcess:
                 e_nom,
                 g,
                 speckle_grid((e_nom).shape[-2:], 0.25, 1000.0),
-                _UNIT_E_IN,
-                1000.0,
+                jnp.full((e_nom.shape[0],), _UNIT_E_IN),
+                wavelengths_nm=jnp.array([500.0, 550.0, 600.0]),
                 wavelength_law=None,
             ),
             decorr_hours=10.0,
             total_rms=0.3,
-            wavelengths_nm=jnp.array([500.0, 550.0, 600.0]),
             epoch=EPOCH,
         )
         assert proc.per_mode_rms.shape == (m,)
@@ -1104,13 +1108,12 @@ class TestChromaticProcess:
                 e_nom,
                 g,
                 speckle_grid((e_nom).shape[-2:], 0.25, 1000.0),
-                _UNIT_E_IN,
-                1000.0,
+                jnp.full((e_nom.shape[0],), _UNIT_E_IN),
+                wavelengths_nm=jnp.array([500.0, 550.0, 600.0]),
                 wavelength_law=None,
             ),
             100.0,
             1e-4,
-            wavelengths_nm=jnp.array([500.0, 550.0, 600.0]),
             epoch=EPOCH,
         )
         with pytest.raises(NotImplementedError, match="monochromatic"):
@@ -1124,11 +1127,11 @@ class TestChromaticProcess:
         with pytest.raises(ValueError, match="chromatic ingredients"):
             SpeckleProcess(
                 FocalResponse(
-                    e_nom,
-                    g,
+                    e_nom[None],
+                    g[None],
                     speckle_grid((e_nom).shape[-2:], 0.25, 1000.0),
-                    _UNIT_E_IN,
-                    1000.0,
+                    jnp.asarray([_UNIT_E_IN]),
+                    wavelengths_nm=jnp.asarray([1000.0]),
                     wavelength_law="opd",
                 ),
                 100.0,
@@ -1144,11 +1147,11 @@ class TestChromaticProcess:
         g = jax.random.normal(key, (m, n, n, 2)) @ jnp.array([1.0, 1j])
         process = SpeckleProcess(
             FocalResponse(
-                e_nom,
-                g,
+                e_nom[None],
+                g[None],
                 speckle_grid((e_nom).shape[-2:], 0.25, 1000.0),
-                _UNIT_E_IN,
-                1000.0,
+                jnp.asarray([_UNIT_E_IN]),
+                wavelengths_nm=jnp.asarray([1000.0]),
                 wavelength_law="opd",
             ),
             100.0,
@@ -1201,13 +1204,15 @@ class TestSeamIdentity:
         )
         eps = 0.002 * jnp.ones(opd_basis.n_modes)
         field = analytic_from_density(
-            lin.e_nom,
-            lin.G,
+            lin.response.e_nom,
+            lin.response.G,
             amplitudes=eps[:, None],
             frequencies_hz=jnp.zeros(1),
             phases=jnp.zeros((opd_basis.n_modes, 1)),
-            input_energy=jnp.asarray(lin.input_energy),
-            grid=speckle_grid((lin.e_nom).shape[-2:], lin.grid.step, 1000.0),
+            input_energy=jnp.asarray(lin.response.input_energy),
+            grid=speckle_grid(
+                (lin.response.e_nom).shape[-2:], lin.response.grid.step, 1000.0
+            ),
             reference_wavelength_nm=1000.0,
             coherent=True,
             wavelengths_nm=wavelengths,
@@ -1225,9 +1230,9 @@ class TestSeamIdentity:
             )
         )
         nominal, _ = small_path.propagate(chromatic_field)
-        du2 = lin.grid.step**2
+        du2 = lin.response.grid.step**2
         e_in = np.asarray(
-            jnp.broadcast_to(jnp.asarray(lin.input_energy), wavelengths.shape)
+            jnp.broadcast_to(jnp.asarray(lin.response.input_energy), wavelengths.shape)
         )
         for w, wl in enumerate(wavelengths):
             delta = field.realize(wavelength_nm=float(wl), elapsed_s=0.0).image.data
@@ -1258,14 +1263,13 @@ def _chromatic_process(coherent, e_scale=0.5, seed=0):
             e,
             g,
             speckle_grid((e).shape[-2:], 0.25, 1000.0),
-            _e_in(1.0),
-            1000.0,
+            jnp.full((e.shape[0],), _e_in(1.0)),
+            wavelengths_nm=jnp.array(_CROSS_WLS),
             wavelength_law=None,
         ),
         1.0,
         1e-3,
         coherent=coherent,
-        wavelengths_nm=jnp.array(_CROSS_WLS),
         epoch=EPOCH,
     )
 
@@ -1275,7 +1279,7 @@ def _cross_band_covariance_scale(proc, equal_time):
     gamma = np.real(np.einsum("iiyx->iyx", np.asarray(equal_time.gamma_pixel_map)))
     bound = np.sqrt(gamma[:, None] * gamma[None, :])
     e, _ = proc.response.per_pixel()
-    norm = proc.response.input_energy
+    norm = proc.response.input_energy[0]
     return (2 * bound**2 + 4 * np.abs(e[:, None] * e[None, :]) * bound) / norm**2
 
 
@@ -1303,11 +1307,11 @@ class TestCrossBandMoments:
         for i in range(len(self._WLS)):
             mono = SpeckleProcess(
                 FocalResponse(
-                    proc.response.e_nom[i],
-                    proc.response.G[i],
+                    proc.response.e_nom[i : i + 1],
+                    proc.response.G[i : i + 1],
                     speckle_grid((proc.response.e_nom[i]).shape[-2:], 0.25, 1000.0),
-                    _e_in(1.0),
-                    1000.0,
+                    jnp.asarray([_e_in(1.0)]),
+                    wavelengths_nm=jnp.asarray([1000.0]),
                     wavelength_law="amplitude",
                 ),
                 proc.per_mode_rms,
@@ -1317,7 +1321,7 @@ class TestCrossBandMoments:
             ).moments(renormalized=renormalized)
             gamma = mono.gamma_pixel_map
             e_pixel, g_pixel = proc.response.per_pixel()
-            norm = proc.response.input_energy
+            norm = proc.response.input_energy[i]
             m = g_pixel.shape[1]
             var_scale = 2 * gamma**2
             if coherent:
@@ -1419,14 +1423,13 @@ class TestCrossBandMoments:
                 e_stack,
                 g_stack,
                 speckle_grid((e_stack).shape[-2:], 0.25, 1000.0),
-                _e_in(1.0),
-                1000.0,
+                jnp.full((e_stack.shape[0],), _e_in(1.0)),
+                wavelengths_nm=jnp.array(self._WLS),
                 wavelength_law=None,
             ),
             1.0,
             1e-3,
             coherent=False,
-            wavelengths_nm=jnp.array(self._WLS),
             epoch=EPOCH,
         )
         cov = proc.cross_band_moments().cov_map
@@ -1495,13 +1498,13 @@ class TestCrossBandMoments:
         g = jax.random.normal(key, (w, m, ny, nx, 2)) @ jnp.array([1.0, 1j])
         mono = SpeckleProcess(
             FocalResponse(
-                jnp.zeros((ny, nx), dtype=complex),
-                g[0],
+                jnp.zeros((ny, nx), dtype=complex)[None],
+                g[0][None],
                 speckle_grid(
                     (jnp.zeros((ny, nx), dtype=complex)).shape[-2:], 0.25, 1000.0
                 ),
-                _e_in(1.0),
-                1000.0,
+                jnp.asarray([_e_in(1.0)]),
+                wavelengths_nm=jnp.asarray([1000.0]),
                 wavelength_law="amplitude",
             ),
             1.0,
@@ -1545,14 +1548,13 @@ class TestCrossBandViews:
                 e_stack,
                 g_stack,
                 speckle_grid((e_stack).shape[-2:], 0.25, 1000.0),
-                _e_in(1.0),
-                1000.0,
+                jnp.full((e_stack.shape[0],), _e_in(1.0)),
+                wavelengths_nm=jnp.array(self._WLS),
                 wavelength_law=None,
             ),
             1.0,
             1e-3,
             coherent=False,
-            wavelengths_nm=jnp.array(self._WLS),
             epoch=EPOCH,
         )
         n_eff = np.asarray(proc.cross_band_moments().n_eff())
@@ -1683,11 +1685,11 @@ class TestCrossBandViews:
             proc.joint_covariance(jnp.ones((40, 40), dtype=bool))
         mono = SpeckleProcess(
             FocalResponse(
-                proc.response.e_nom[0],
-                proc.response.G[0],
+                proc.response.e_nom[:1],
+                proc.response.G[:1],
                 speckle_grid((proc.response.e_nom[0]).shape[-2:], 0.25, 1000.0),
-                _e_in(1.0),
-                1000.0,
+                jnp.asarray([_e_in(1.0)]),
+                wavelengths_nm=jnp.asarray([1000.0]),
                 wavelength_law="amplitude",
             ),
             proc.per_mode_rms,
@@ -1717,11 +1719,11 @@ class TestSingleBandImpropriety:
             e_nom = jnp.zeros((ny, nx), dtype=complex)
         return SpeckleProcess(
             FocalResponse(
-                e_nom,
-                g,
+                e_nom[None],
+                g[None],
                 speckle_grid((e_nom).shape[-2:], 0.25, 1000.0),
-                _e_in(1.0),
-                1000.0,
+                jnp.asarray([_e_in(1.0)]),
+                wavelengths_nm=jnp.asarray([1000.0]),
                 wavelength_law="opd",
             ),
             rms,
@@ -1811,11 +1813,11 @@ class TestPhotometryReport:
             input_energy = 1.0
         return SpeckleProcess(
             FocalResponse(
-                e_nom,
-                g,
+                e_nom[None],
+                g[None],
                 speckle_grid((e_nom).shape[-2:], du, 1000.0),
-                input_energy,
-                1000.0,
+                jnp.asarray([input_energy]),
+                wavelengths_nm=jnp.asarray([1000.0]),
                 wavelength_law="opd",
             ),
             1.0,
@@ -1835,7 +1837,8 @@ class TestPhotometryReport:
         rep = proc.photometry(telescope_peak=2.0)
         np.testing.assert_allclose(
             float(rep.contrast_scale),
-            float(proc.response.input_energy) / (proc.response.grid.pixel_area * 2.0),
+            float(proc.response.input_energy[0])
+            / (proc.response.grid.pixel_area * 2.0),
             rtol=1e-12,
         )
 
@@ -1875,12 +1878,11 @@ class TestPhotometryReport:
                 g_stack,
                 speckle_grid((e_stack).shape[-2:], 0.25, 1000.0),
                 jnp.array([1.0, 2.0]),
-                1000.0,
+                wavelengths_nm=wls,
                 wavelength_law=None,
             ),
             1.0,
             1e-3,
-            wavelengths_nm=wls,
             epoch=EPOCH,
         )
         rep = proc.photometry()
@@ -1943,7 +1945,7 @@ def test_shared_law_matches_density_parent_formula(record_property):
     assert image.image.grid == grid
     assert image.image.measure == Measure.integral()
     assert image.image.quantity == "stellar_flux_fraction"
-    np.testing.assert_array_equal(field.response.G, g)
+    np.testing.assert_array_equal(field.response.G[0], g)
     record_property("parent_pixel", float(parent[0, 0]))
     record_property("shared_pixel", float(image.image.data[0, 0]))
     record_property(
@@ -2131,10 +2133,11 @@ def _realization_roundoff_scale(field, node, times):
         )
         interpolate_ops = 6
     else:
-        norm = float(response.input_energy)
+        c, gains = c[0], gains[0]
+        norm = float(response.input_energy[0])
         interpolate_ops = 0
         if response.wavelength_law == "opd":
-            scale = response.reference_wavelength_nm / node
+            scale = response.wavelengths_nm[0] / node
 
     amplitudes = np.abs(np.asarray(field.amplitudes, dtype=np.float64))
     phase_scale = 2 * np.pi * np.abs(

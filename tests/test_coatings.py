@@ -236,7 +236,7 @@ class TestFeedsDispersiveScreen:
         jac = jax.jacfwd(run)(screen.command)  # (w, y, x, m)
         g_ad = jnp.moveaxis(jac, -1, 1)  # (w, m, y, x)
         np.testing.assert_allclose(
-            np.asarray(lin.G),
+            np.asarray(lin.response.G),
             np.asarray(g_ad),
             rtol=0,
             atol=float(ulps(2 * grid.shape[0], abs(g_ad).max())),

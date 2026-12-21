@@ -35,7 +35,7 @@ from optixstuff.coronagraph import (
     SourcePSFs,
     on_grid,
 )
-from optixstuff.grids import Image, PixelGrid, require_grid_for_shift
+from optixstuff.grids import Image, PixelGrid, _shift_xy, require_grid_for_shift
 from optixstuff.performance import SampledProfile, performance_curves
 from optixstuff.spectral import Band, Quadrature, same_wavelength
 
@@ -567,13 +567,14 @@ class _CachedSkyCoronagraph(AbstractImagingCoronagraph):
         self._check_wavelength(wavelength_nm)
         return ProductGrids(self.grid, self.grid, self.calibration.sky.grid)
 
-    def uniform_sky_map(self, wavelength_nm, *, grid, shift_pix=None):
+    def uniform_sky_map(self, wavelength_nm, *, grid, shift_xy_px=None, shift_pix=None):
         """Dimensionless extended-illumination transmission on the requested grid.
 
         Args:
             wavelength_nm: Serving wavelength in nanometers.
             grid: Target grid of the map.
-            shift_pix: Optional (columns, rows) displacement on ``grid`` in pixels.
+            shift_xy_px: Optional (columns, rows) displacement on ``grid`` in pixels.
+            shift_pix: Legacy spelling of shift_xy_px.
 
         Returns:
             Dimensionless uniform-sky transmission image on the target grid.
@@ -581,12 +582,13 @@ class _CachedSkyCoronagraph(AbstractImagingCoronagraph):
         Raises:
             ValueError: A single-wavelength model is served below low_nm.
         """
+        shift_xy_px = _shift_xy(shift_xy_px, shift_pix)
         self._check_wavelength(wavelength_nm)
         sky = self.calibration.sky
         # Grid equality is a host comparison; a traced grid is resampled.
-        if shift_pix is None and not _has_tracer(grid) and sky.grid == grid:
+        if shift_xy_px is None and not _has_tracer(grid) and sky.grid == grid:
             return sky
-        return on_grid(sky, grid, shift_pix=shift_pix)
+        return on_grid(sky, grid, shift_xy_px=shift_xy_px)
 
 
 class PathCoronagraph(_CachedSkyCoronagraph):
@@ -917,7 +919,7 @@ class PathCoronagraph(_CachedSkyCoronagraph):
             for wavelength_nm in np.ravel(np.asarray(wavelengths_nm)):
                 self._check_wavelength(wavelength_nm)
 
-    def _psf(self, science, source, energy, grid, shift_pix=None):
+    def _psf(self, science, source, energy, grid, shift_xy_px=None):
         """Read a live source on its native grid or over detector footprints.
 
         Args:
@@ -925,7 +927,7 @@ class PathCoronagraph(_CachedSkyCoronagraph):
             source: Tilted entrance field.
             energy: Incident band-averaged entrance power.
             grid: Detector grid, or None for the native point density.
-            shift_pix: Optional (columns, rows) displacement on ``grid`` in pixels.
+            shift_xy_px: Optional (columns, rows) displacement on ``grid`` in pixels.
 
         Returns:
             Fraction of the incident flux per native area or per detector cell.
@@ -933,11 +935,19 @@ class PathCoronagraph(_CachedSkyCoronagraph):
         native = _native_psf(
             self.core_path, science, source, energy, self.settings.low_nm
         )
-        require_grid_for_shift(grid, shift_pix)
-        return native if grid is None else on_grid(native, grid, shift_pix=shift_pix)
+        require_grid_for_shift(grid, shift_xy_px)
+        return (
+            native if grid is None else on_grid(native, grid, shift_xy_px=shift_xy_px)
+        )
 
     def stellar_map(
-        self, wavelength_nm, stellar_diameter_lod, *, grid=None, shift_pix=None
+        self,
+        wavelength_nm,
+        stellar_diameter_lod,
+        *,
+        grid=None,
+        shift_xy_px=None,
+        shift_pix=None,
     ):
         """Point-star flux fraction; reject concrete or mark traced finite stars NaN.
 
@@ -946,8 +956,9 @@ class PathCoronagraph(_CachedSkyCoronagraph):
             stellar_diameter_lod: Stellar angular diameter in lambda/D; only zero is
                 supported, and a traced nonzero value yields NaN.
             grid: Target grid; None keeps the native grid.
-            shift_pix: Optional (columns, rows) displacement of the image on
+            shift_xy_px: Optional (columns, rows) displacement of the image on
                 ``grid`` in pixels; may be traced. Needs ``grid``.
+            shift_pix: Legacy spelling of shift_xy_px.
 
         Returns:
             Stellar flux-fraction image of the on-axis star, native or resampled onto
@@ -957,6 +968,7 @@ class PathCoronagraph(_CachedSkyCoronagraph):
             ValueError: A single-wavelength model is served below low_nm, or the
                 concrete stellar diameter is nonzero.
         """
+        shift_xy_px = _shift_xy(shift_xy_px, shift_pix)
         _refuse_finite_star(stellar_diameter_lod)
         self._check_wavelength(wavelength_nm)
         science, place = self._camera()
@@ -965,7 +977,7 @@ class PathCoronagraph(_CachedSkyCoronagraph):
             place((0.0, 0.0)),
             entrance_energy(self.input_field),
             grid,
-            shift_pix,
+            shift_xy_px,
         )
         if is_concrete(stellar_diameter_lod):
             return image
@@ -990,7 +1002,16 @@ class PathCoronagraph(_CachedSkyCoronagraph):
         image = self.source_psfs(wavelength_nm, separation_lod, 0, grid=grid).image
         return replace(image, data=image.data[0], leading_axes=())
 
-    def source_psfs(self, wavelength_nm, x_lod, y_lod, *, grid=None, shift_pix=None):
+    def source_psfs(
+        self,
+        wavelength_nm,
+        x_lod,
+        y_lod,
+        *,
+        grid=None,
+        shift_xy_px=None,
+        shift_pix=None,
+    ):
         """Native point densities or target pixel fractions for each pupil tilt.
 
         A tilt at or beyond the pupil Nyquist frequency on either axis is
@@ -1002,8 +1023,9 @@ class PathCoronagraph(_CachedSkyCoronagraph):
             x_lod: Source offsets along x in lambda/D, broadcast with y_lod.
             y_lod: Source offsets along y in lambda/D, broadcast with x_lod.
             grid: Target grid; None keeps the native grid.
-            shift_pix: Optional (columns, rows) displacement of every image on
+            shift_xy_px: Optional (columns, rows) displacement of every image on
                 ``grid`` in pixels; may be traced.
+            shift_pix: Legacy spelling of shift_xy_px.
 
         Returns:
             Images of each source and a validity flag per source; invalid sources have
@@ -1012,12 +1034,13 @@ class PathCoronagraph(_CachedSkyCoronagraph):
         Raises:
             ValueError: A single-wavelength model is served below low_nm.
         """
+        shift_xy_px = _shift_xy(shift_xy_px, shift_pix)
         self._check_wavelength(wavelength_nm)
         science, place = self._camera()
         energy = entrance_energy(self.input_field)
 
         def one(x, y):
-            return self._psf(science, place((x, y)), energy, grid, shift_pix)
+            return self._psf(science, place((x, y)), energy, grid, shift_xy_px)
 
         nyquist_lod = (
             0.5
@@ -1183,7 +1206,13 @@ class RelayCoronagraph(_CachedSkyCoronagraph):
         )
 
     def stellar_map(
-        self, wavelength_nm, stellar_diameter_lod, *, grid=None, shift_pix=None
+        self,
+        wavelength_nm,
+        stellar_diameter_lod,
+        *,
+        grid=None,
+        shift_xy_px=None,
+        shift_pix=None,
     ):
         """Refuse: a live reader needs the telescope.
 
@@ -1191,14 +1220,24 @@ class RelayCoronagraph(_CachedSkyCoronagraph):
             wavelength_nm: Serving wavelength in nanometers.
             stellar_diameter_lod: Stellar angular diameter in lambda/D.
             grid: Target grid.
-            shift_pix: Optional (columns, rows) displacement in pixels.
+            shift_xy_px: Optional (columns, rows) displacement in pixels.
+            shift_pix: Legacy spelling of shift_xy_px.
 
         Raises:
             TypeError: Always; call ``for_telescope(telescope)`` first.
         """
         raise TypeError(_NEEDS_TELESCOPE)
 
-    def source_psfs(self, wavelength_nm, x_lod, y_lod, *, grid=None, shift_pix=None):
+    def source_psfs(
+        self,
+        wavelength_nm,
+        x_lod,
+        y_lod,
+        *,
+        grid=None,
+        shift_xy_px=None,
+        shift_pix=None,
+    ):
         """Refuse: a live reader needs the telescope.
 
         Args:
@@ -1206,7 +1245,8 @@ class RelayCoronagraph(_CachedSkyCoronagraph):
             x_lod: Source offsets along x in lambda/D.
             y_lod: Source offsets along y in lambda/D.
             grid: Target grid.
-            shift_pix: Optional (columns, rows) displacement in pixels.
+            shift_xy_px: Optional (columns, rows) displacement in pixels.
+            shift_pix: Legacy spelling of shift_xy_px.
 
         Raises:
             TypeError: Always; call ``for_telescope(telescope)`` first.

@@ -49,10 +49,10 @@ def test_realization_wavelength_status(
     process = model.to_speckle_process(
         per_mode_rms=0.01, knee_hz=1.0, n_freq=2, tolerance=0.01, epoch=EPOCH
     )
-    assert process.remainder is model.remainder
+    assert process.remainder is model.response.remainder
     frozen = process.draw(jax.random.key(13))
     np.testing.assert_array_equal(
-        frozen.response.remainder.center, model.remainder.center
+        frozen.response.remainder.center, model.response.remainder.center
     )
     wavelengths = jnp.array([nodes[0] - 1, nodes[0], nodes[-1], nodes[-1] + 1])
     image = eqx.filter_jit(lambda f, w: f.realize(wavelength_nm=w))(frozen, wavelengths)
@@ -60,7 +60,7 @@ def test_realization_wavelength_status(
         image.status, [OUT_OF_LINEAR_RANGE, 0, 0, OUT_OF_LINEAR_RANGE]
     )
     assert image.status.dtype == jnp.int32
-    assert image.image.data.shape == (*wavelengths.shape, *model.grid.shape)
+    assert image.image.data.shape == (*wavelengths.shape, *model.response.grid.shape)
     average = frozen.realize_average(wavelength_nm=wavelengths, exposure_s=1.0, n_sub=2)
     np.testing.assert_array_equal(average.status, image.status)
     _, peak_status = frozen.peak_contrast(
@@ -94,25 +94,32 @@ def test_speckle_bound_changes_with_photometric_reference(
         wavelengths_nm=chromatic_field.spectrum.nodes_nm[0],
     )
     record = replace(
-        model.remainder,
+        model.response.remainder,
         probe_radii=jnp.ones((2, 2)),
         probe_errors=jnp.ones((2, 2)),
         suggested_radius=0.1,
         exceedance_upper=0.2,
         probe_status=OUT_OF_LINEAR_RANGE,
     )
-    model = replace(model, remainder=record)
+    model = replace(model, response=replace(model.response, remainder=record))
     options = dict(per_mode_rms=0.1, knee_hz=0.1, epoch=EPOCH)
     assert (
         model.to_speckle_process(
-            input_energy=model.input_energy, grid=model.grid, **options
+            input_energy=model.response.input_energy,
+            grid=model.response.grid,
+            **options,
         ).remainder
         is record
     )
-    grid = PixelGrid.focal(model.grid.shape[0], model.grid.step * 2, model.grid.frame)
-    energy = jnp.asarray(model.input_energy)
+    grid = PixelGrid.focal(
+        model.response.grid.shape[0],
+        model.response.grid.step * 2,
+        model.response.grid.frame,
+    )
+    energy = jnp.asarray(model.response.input_energy)
     unchanged = model.to_speckle_process(grid=grid, input_energy=4 * energy, **options)
-    assert unchanged.remainder is record
+    assert unchanged.remainder.path_gain == record.path_gain
+    assert unchanged.remainder.probe_errors.size == 0
     process = model.to_speckle_process(
         input_energy=energy / jnp.array([1, 16, 4]),
         grid=grid,
@@ -134,10 +141,15 @@ def test_field_factor_preserves_physical_remainder(small_path, mono_field, opd_b
     model = linearize(small_path, mono_field, opd_basis, wavelength_nm=500)
     root = jnp.zeros((model.n_modes, 1)).at[1, 0].set(-2)
     factor = FieldFactor.from_linearization(model, root)
-    assert factor.remainder is model.remainder
-    assert factor.grid == model.grid
-    np.testing.assert_array_equal(factor.e_nom, model.e_nom.ravel())
-    np.testing.assert_array_equal(factor.factor[:, 0], -2 * model.G[1].ravel())
+    assert factor.remainder is model.response.remainder
+    assert factor.grid == model.response.grid
+    np.testing.assert_array_equal(
+        factor.e_nom, (model.response.e_nom * model.response.grid.step).ravel()
+    )
+    np.testing.assert_array_equal(
+        factor.factor[:, 0],
+        -2 * model.response.G[0, 1].ravel() * model.response.grid.step,
+    )
 
 
 @vv.case("linearization", "code-verification", basis="floating-point")
@@ -231,10 +243,10 @@ def test_frozen_piston_status(case):
     )
     if case == "interpolated":
         sampled = frozen.at_wavelength(600.0)
-        prediction = sampled.response.e_nom + amplitude * sampled.response.G[0]
+        prediction = sampled.response.e_nom[0] + amplitude * sampled.response.G[0, 0]
         error = abs(np.exp(2j * np.pi * amplitude / 600) - complex(prediction[0, 0]))
         assert 1.30e-6 < error < 1.32e-6
-        assert error > model.remainder.bound(jnp.array([amplitude]))
+        assert error > model.response.remainder.bound(jnp.array([amplitude]))
         assert sampled.response.wavelength_status(600.0) == OUT_OF_LINEAR_RANGE
         images = frozen.realize(
             wavelength_nm=jnp.array([400.0, 600.0, 800.0]),
@@ -400,8 +412,10 @@ def test_field_without_record_sets_no_linear_bound():
         wavelength_nm=jnp.array([500.0, 600.0]), elapsed_s=jnp.array([0.0, 1.0])
     ).status
     np.testing.assert_array_equal(words, [[NO_LINEAR_BOUND] * 2] * 2)
-    for command in (jnp.zeros(1), jnp.array([1e-3j]), jnp.array([1], jnp.int8)):
-        assert model.field(command, tolerance=1)[1] == NO_LINEAR_BOUND
+    assert model.response.field(jnp.zeros(1))[1][0] == NO_LINEAR_BOUND
+    for command in (jnp.array([1e-3j]), jnp.array([1], jnp.int8)):
+        with pytest.raises(TypeError, match="real floating"):
+            model.response.field(command)
     assert jnp.all(jnp.isnan(mono.peak_contrast(telescope_peak=1, wavelength_nm=500)))
 
     nodes = jnp.array([500.0, 600.0])
@@ -409,13 +423,11 @@ def test_field_without_record_sets_no_linear_bound():
         jnp.ones((2, *grid.shape), jnp.complex64),
         jnp.ones((2, 1, *grid.shape), jnp.complex64),
         grid,
-        1.0,
-        500.0,
+        jnp.ones_like(nodes),
+        wavelengths_nm=nodes,
         wavelength_law=None,
     )
-    chromatic = ChromaticAnalyticSpeckleField(
-        response=table, wavelengths_nm=nodes, epoch=EPOCH, **spectrum
-    )
+    chromatic = ChromaticAnalyticSpeckleField(response=table, epoch=EPOCH, **spectrum)
     np.testing.assert_array_equal(
         chromatic.realize(
             wavelength_nm=jnp.array([500.0, 550.0, 600.0]),

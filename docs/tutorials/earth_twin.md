@@ -57,7 +57,7 @@ from physicaloptix import (
     PlaneKind,
     Stage,
 )
-from physicaloptix.apertures import eac1_pupil, rasterize_pupil
+from physicaloptix.apertures import eac1_pupil
 from physicaloptix.elements import SampledOptic
 from physicaloptix.viz import field_columns
 
@@ -407,7 +407,7 @@ pupil_s = PixelGrid.pupil(NS)
 xs = np.asarray(pupil_s.coordinates().x[0])
 xsg, ysg = np.meshgrid(xs, xs)
 segmented = Field(
-    data=jnp.asarray(np.asarray(rasterize_pupil(eac1, NS)).astype(complex)),
+    data=eac1.sample(pupil_s, subpixels=16),
     grid=pupil_s,
     plane=PlaneKind.PUPIL,
 )

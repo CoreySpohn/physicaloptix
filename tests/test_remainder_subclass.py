@@ -9,7 +9,6 @@ from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 from optixstuff.testing import check_record_subclass
 
-from physicaloptix._remainder import _AffineCommandRemainder, _CommandRemainder
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.elements import ModeBasis
 from physicaloptix.linearize import linearize
@@ -30,13 +29,8 @@ def records():
     process = model.to_speckle_process(**options)
     chromatic = process.draw(jax.random.key(0))
     mono = chromatic.at_wavelength(nodes[0])
-    record = model.remainder
-    base = {
-        name: getattr(record, name) for name in LinearRemainder.__dataclass_fields__
-    }
+    assert type(model.response.remainder) is LinearRemainder
     return {
-        _CommandRemainder: _CommandRemainder(**base),
-        _AffineCommandRemainder: _AffineCommandRemainder(**base, linear_path=True),
         AnalyticSpeckleField: mono,
         ChromaticAnalyticSpeckleField: chromatic,
     }
@@ -45,8 +39,6 @@ def records():
 @pytest.mark.parametrize(
     ("cls", "base"),
     [
-        (_CommandRemainder, LinearRemainder),
-        (_AffineCommandRemainder, LinearRemainder),
         (AnalyticSpeckleField, LinearSpeckleField),
         (ChromaticAnalyticSpeckleField, LinearSpeckleField),
     ],

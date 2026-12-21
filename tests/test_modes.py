@@ -10,7 +10,7 @@ from conftest import TEST_FRAME
 from hwoutils.testing import ulps
 from optixstuff.grids import PixelGrid
 
-from physicaloptix.apertures import eac1_pupil, rasterize_pupil, rasterize_segments
+from physicaloptix.apertures import eac1_pupil
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements import ModeBasis
@@ -45,7 +45,9 @@ class TestSegmentPTT:
         center hexagon, so a segment-local error cannot leak."""
         npix = 48
         basis = segment_ptt_basis(primary, PixelGrid.pupil(npix))
-        centre_support = rasterize_segments(primary, npix)[0] > 0
+        centre_support = (
+            np.asarray(primary.sample(PixelGrid.pupil(npix), per_segment=True))[0] > 0
+        )
         for k in range(3):  # piston, tip, tilt of the center segment
             mode = np.asarray(basis.B[k])
             assert np.all(mode[~centre_support] == 0.0)
@@ -56,7 +58,9 @@ class TestSegmentPTT:
         npix = 48
         ptt_nm = 7.0
         basis = segment_ptt_basis(primary, PixelGrid.pupil(npix), ptt_nm=ptt_nm)
-        area = rasterize_segments(primary, npix)[0].sum()
+        area = np.asarray(primary.sample(PixelGrid.pupil(npix), per_segment=True))[
+            0
+        ].sum()
         piston = np.asarray(basis.B[0])
         rms = np.sqrt((piston**2).sum() / area)
         np.testing.assert_allclose(rms, ptt_nm, rtol=1e-12)
@@ -229,7 +233,7 @@ class TestLinearizeIntegration:
         )
         basis = zernike_basis(pupil, 6, rms_nm=1.0)
         lin = linearize(path, field, basis, wavelength_nm=500.0)
-        assert lin.G.shape == (6, 32, 32)
+        assert lin.response.G[0].shape == (6, 32, 32)
         direction = jnp.asarray(np.random.default_rng(0).standard_normal(6))
         r1 = linearity_residual(lin, path, field, basis, 0.25 * direction)
         r2 = linearity_residual(lin, path, field, basis, 0.5 * direction)
@@ -247,16 +251,16 @@ class TestLinearizeIntegration:
             primary: Segmented entrance pupil geometry.
         """
         pupil = PixelGrid.pupil(48)
-        pupil_arr = rasterize_pupil(primary, 48, supersample=4)
+        pupil_arr = primary.sample(PixelGrid.pupil(48), subpixels=4)
         path = _science_path(pupil)
         field = Field(
             data=jnp.asarray(pupil_arr, dtype=complex),
             grid=pupil,
             plane=PlaneKind.PUPIL,
         )
-        basis = segment_ptt_basis(primary, pupil, ptt_nm=1.0, supersample=4)
+        basis = segment_ptt_basis(primary, pupil, ptt_nm=1.0, subpixels=4)
         lin = linearize(path, field, basis, wavelength_nm=500.0)
-        assert lin.G.shape == (3 * primary.n_segments, 32, 32)
+        assert lin.response.G[0].shape == (3 * primary.n_segments, 32, 32)
         direction = jnp.asarray(
             np.random.default_rng(1).standard_normal(3 * primary.n_segments)
         )

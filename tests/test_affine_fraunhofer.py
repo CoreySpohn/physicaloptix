@@ -25,6 +25,7 @@ from conftest import TEST_FRAME
 from hwoutils.conversions import lambda_d_to_arcsec
 from hwoutils.testing import ulps
 from optixstuff.grids import Frame, PixelGrid
+from optixstuff.spectral import Band, SpectralRow
 
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
@@ -305,8 +306,7 @@ def _node_path(entrance_map, with_reflection, amplitude=1.0, scale=0.4, basis=No
     return PolychromaticPath(
         OpticalPath(tuple(stages)),
         entrance,
-        (1800.0, 2200.0),
-        (1.0, 1.0),
+        SpectralRow(Band(1800, 2200), (1800.0, 2200.0), (200.0, 200.0)),
         DIAMETER_M,
         entrance_from_detector=entrance_map,
     )
@@ -345,7 +345,7 @@ def test_node_fractions_place_a_companion_through_the_reflection(record_property
     product = model.node_fractions(sources)
     assert product.data.shape == (2, 2, *SHAPE)
     grid = product.grid
-    for k, wavelength_nm in enumerate(model.wavelengths_nm):
+    for k, wavelength_nm in enumerate(model.row.wavelengths_nm):
         for i, position in enumerate((star, companion)):
             expected = _oracle_fractions(position, wavelength_nm, grid)
             np.testing.assert_allclose(
@@ -358,8 +358,8 @@ def test_node_fractions_place_a_companion_through_the_reflection(record_property
     # position wrong
     forgot = PointSource(jnp.asarray(companion))
     wrong = _node_path(IDENTITY, True).node_fractions(forgot).data[0, 0]
-    expected = _oracle_fractions(companion, model.wavelengths_nm[0], grid)
-    mirrored = _oracle_fractions(companion * [1, -1], model.wavelengths_nm[0], grid)
+    expected = _oracle_fractions(companion, model.row.wavelengths_nm[0], grid)
+    mirrored = _oracle_fractions(companion * [1, -1], model.row.wavelengths_nm[0], grid)
     np.testing.assert_allclose(
         np.asarray(wrong),
         mirrored,
@@ -481,7 +481,7 @@ def test_sources_and_registration_share_one_clocked_frame(name, roll, record_pro
     product = model.node_fractions(sources, registration_arcsec=REGISTRATION)
     entrance = np.asarray(model.entrance.data)
     for i, position in enumerate(SOURCES_DET):
-        for k, wavelength_nm in enumerate(model.wavelengths_nm):
+        for k, wavelength_nm in enumerate(model.row.wavelengths_nm):
             truth = _clocked_oracle(
                 position, total, product.grid, wavelength_nm, entrance, "sky"
             )
@@ -534,8 +534,7 @@ def test_a_registration_needs_an_affine_evaluator():
     model = PolychromaticPath(
         OpticalPath((Stage("to_focal", Fraunhofer(pupil, focal)),)),
         entrance,
-        (2000.0,),
-        (1.0,),
+        SpectralRow(Band(2000, 2000), (2000.0,), (1.0,)),
         DIAMETER_M,
     )
     with pytest.raises(ValueError, match="AffineFraunhofer"):

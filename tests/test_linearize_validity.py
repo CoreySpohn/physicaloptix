@@ -1,6 +1,7 @@
 """Field remainder, automatic derivatives and held-out direction measurements."""
 
 from dataclasses import replace
+from io import BytesIO
 from math import sqrt
 from typing import ClassVar
 
@@ -16,12 +17,11 @@ from hwoutils.provenance import StampMismatchError
 from hwoutils.testing import ulps
 from optixstuff import NO_LINEAR_BOUND, NONFINITE, OUT_OF_LINEAR_RANGE
 from optixstuff.grids import PixelGrid
-from optixstuff.spectral import Band, Quadrature
+from optixstuff.spectral import Band, Quadrature, within_band
 from scipy.stats import beta
 
 from physicaloptix import (
     Field,
-    LinearizationRangeError,
     ModeBasis,
     OpticalPath,
     PhaseScreen,
@@ -73,14 +73,14 @@ def test_amplitude_law(optics):
     basis = ModeBasis(jnp.ones((1, 2, 2)), jnp.zeros(1), "amplitude")
     eps = jnp.ones(1)
     mono = linearize(path, field, basis, wavelength_nm=500)
-    assert mono.remainder.exact
-    assert mono.remainder.command_law == "affine"
+    assert mono.response.remainder.exact
+    assert mono.response.remainder.command_law == "affine"
     assert linearity_residual(mono, path, field, basis, eps) == 0
     rule = Quadrature.build((Band(495, 505),), order=2)
     chrom = broadcast_to_spectrum(field, rule)
     lin = linearize(path, chrom, basis, wavelengths_nm=rule.nodes_nm[0])
-    assert lin.remainder.command_law == "exponential"
-    assert not lin.remainder.pure_phase
+    assert lin.response.remainder.command_law == "exponential"
+    assert not lin.response.remainder.pure_phase
     error = linearity_residual(lin, path, chrom, basis, eps)
     np.testing.assert_allclose(error, np.expm1(1) - 1, atol=ulps(4, error), rtol=0)
 
@@ -107,14 +107,15 @@ def test_undeclared_stage_uses_derivative(optics, stage_kind):
     path = OpticalPath((Stage("optic", op),))
     lin = linearize(path, field, basis, wavelength_nm=2 * np.pi, method="analytic")
     assert lin.method in ("jvp", "jacfwd")
-    assert not lin.remainder.bounded
-    np.testing.assert_allclose(lin.G, expected, rtol=0, atol=ulps(4, jnp.asarray(2.0)))
+    assert not lin.response.remainder.bounded
+    np.testing.assert_allclose(
+        lin.response.G[0], expected, rtol=0, atol=ulps(4, jnp.asarray(2.0))
+    )
     for model in [lin, linearize(path, field, basis, wavelength_nm=10, remainder=None)]:
         assert model.field(jnp.zeros(1), tolerance=1)[1] == NO_LINEAR_BOUND
-        assert model.field(jnp.zeros(1), tolerance=1, unverified="allow")[1] == 0
     amplitude = ModeBasis(basis.B, basis.coeffs, "amplitude")
     affine = linearize(path, field, amplitude, wavelength_nm=500)
-    assert not (affine.remainder.exact or affine.remainder.bounded)
+    assert not (affine.response.remainder.exact or affine.response.remainder.bounded)
     assert affine.field(jnp.array([0.1]), tolerance=0)[1] == NO_LINEAR_BOUND
 
 
@@ -135,7 +136,7 @@ def test_dark_output_stage_order_and_intensity(optics, record_property):
         perturbation_stage="command",
         method="jvp",
     )
-    assert jnp.all(lin.e_nom == 0)
+    assert jnp.all(lin.response.e_nom[0] == 0)
     step = jnp.array([0.1])
     smaller, larger = (
         linearity_residual(lin, path, field, None, proposal)
@@ -151,14 +152,14 @@ def test_dark_output_stage_order_and_intensity(optics, record_property):
     assert model[0, 1] == 0
     delta = remainder_bound(lin, path, field, None, step)
     intensity = abs(exact[0, 1]) ** 2 / jnp.sum(abs(field.data) ** 2)
-    intensity_bound = lin.remainder.intensity_error_bound(0, delta)
+    intensity_bound = lin.response.remainder.intensity_error_bound(0, delta)
     record_property("dark_pixel_intensity", float(intensity))
     record_property("intensity_bound", float(intensity_bound))
     assert 0 < intensity <= intensity_bound
 
 
 @vv.case("linearization", "code-verification", basis="exact-algebra")
-def test_field_lanes_and_checked_error(optics):
+def test_field_lanes_and_numerical_status(optics):
     path, field, basis = optics
     lin = linearize(path, field, basis, wavelength_nm=2 * np.pi)
     proposals = jnp.array([[0.1], [2.0], [0.0], [jnp.inf], [jnp.nan]])
@@ -189,22 +190,22 @@ def test_field_lanes_and_checked_error(optics):
     np.testing.assert_array_equal(selected_grad(proposals), [[1.0], [0], [0], [0], [0]])
 
     def selected_pixel(g):
-        model = replace(lin, G=g)
+        model = replace(lin, response=replace(lin.response, G=g[None]))
         pixels, _ = jax.vmap(lambda step: model.field(step, tolerance=tolerance))(
             proposals[jnp.array([0, 4])]
         )
         return pixels[0, 0, 0].imag
 
-    expected_g = jnp.zeros_like(lin.G).at[0, 0, 0].set(-0.1j)
-    np.testing.assert_array_equal(jax.grad(selected_pixel)(lin.G), expected_g)
+    expected_g = jnp.zeros_like(lin.response.G[0]).at[0, 0, 0].set(-0.1j)
     np.testing.assert_array_equal(
-        lin.checked_field(proposals[0], tolerance=tolerance), predicted[0]
+        jax.grad(selected_pixel)(lin.response.G[0]), expected_g
     )
-    with pytest.raises(LinearizationRangeError, match=r"norm=.*bound=.*tolerance="):
-        lin.checked_field(proposals[1], tolerance=tolerance)
-    relabeled = replace(lin, wavelength_nm=500.0)
-    assert relabeled.field(proposals[0], tolerance=tolerance)[1] == OUT_OF_LINEAR_RANGE
-    assert lin.field(proposals[0], tolerance=jnp.nan)[1] == NONFINITE
+    relabeled = replace(
+        lin.response, wavelengths_nm=jnp.array([500.0]), tolerance=tolerance
+    )
+    assert relabeled.field(proposals[0])[1][0] == OUT_OF_LINEAR_RANGE
+    with pytest.raises(ValueError, match="tolerance"):
+        replace(lin.response, tolerance=jnp.nan)
 
 
 @vv.case("linearization", "code-verification", basis="exact-algebra")
@@ -283,14 +284,12 @@ def test_probe_validation(optics):
     with pytest.raises(ValueError, match="floor"):
         measure_remainder(lin, path, field, basis, radii=[1e-20])
     zero = eqx.tree_at(lambda f: f.data, field, jnp.zeros_like(field.data))
-    lin = linearize(path, zero, basis, wavelength_nm=2 * np.pi)
-    assert lin.field(jnp.ones(1), tolerance=1)[1] == NO_LINEAR_BOUND
-    with pytest.raises(ValueError, match=r"norm|reference"):
-        measure_remainder(lin, path, zero, basis)
+    with pytest.raises(ValueError, match="input_energy"):
+        linearize(path, zero, basis, wavelength_nm=2 * np.pi)
     probed = linearize(
         path, field, basis, wavelength_nm=2 * np.pi, remainder="bound+probe"
     )
-    assert probed.remainder.probe_errors.size > 0
+    assert probed.response.remainder.probe_errors.size > 0
     missing = linearize(path, field, basis, wavelength_nm=2 * np.pi, remainder=None)
     diagnostic = measure_remainder(missing, path, field, basis)
     assert not diagnostic.bounded
@@ -310,9 +309,10 @@ def test_stale_basis_in_mapped_proposal(optics):
     true_error = abs(np.expm1(1j * phase) - 1j * phase) / np.sqrt(2)
     assert dynamic >= true_error
     # An older record may carry unknown center words.
-    unknown = replace(
+    unknown = eqx.tree_at(
+        lambda m: m.response.remainder.center,
         lin,
-        remainder=replace(lin.remainder, center=jnp.zeros_like(lin.remainder.center)),
+        jnp.zeros_like(lin.response.remainder.center),
     )
     with pytest.warns(UserWarning, match="center"):
         assert jnp.isinf(remainder_bound(unknown, path, field, stale, step))
@@ -329,8 +329,8 @@ def test_affine_path_without_norm_bound(optics):
     path = OpticalPath((Stage("difference", Linear()),))
     basis = ModeBasis(mode.B, mode.coeffs, "amplitude")
     lin = linearize(path, field, basis, wavelength_nm=500)
-    assert not lin.remainder.bounded
-    assert lin.remainder.exact
+    assert not lin.response.remainder.bounded
+    assert lin.response.remainder.exact
     assert lin.field(jnp.ones(1), tolerance=0)[1] == 0
     assert remainder_bound(lin, path, field, basis, jnp.ones(1)) == 0
 
@@ -376,9 +376,9 @@ def test_path_override_needs_its_own_declaration(optics, override):
         expected = slope * 1j * basis.B
         exact, _ = path.with_commands({"phase": jnp.array([0.1])}).propagate(field)
         np.testing.assert_allclose(exact.data, np.exp(0.1j * slope), rtol=1e-6)
-    assert not lin.remainder.bounded
-    assert not lin.remainder.exact
-    np.testing.assert_allclose(lin.G, expected, rtol=1e-6, atol=0)
+    assert not lin.response.remainder.bounded
+    assert not lin.response.remainder.exact
+    np.testing.assert_allclose(lin.response.G[0], expected, rtol=1e-6, atol=0)
     assert lin.field(jnp.array([0.1]), tolerance=0.01)[1] == NO_LINEAR_BOUND
 
 
@@ -420,7 +420,7 @@ def test_spectrum_override_is_unbounded(optics, named):
             jnp.sqrt(exact.energy() / field.energy()), 4, rtol=1e-6
         )
     lin = linearize(path, field, wavelengths_nm=red.nodes_nm[0], **args)
-    assert not lin.remainder.bounded
+    assert not lin.response.remainder.bounded
     assert lin.field(jnp.ones(1), tolerance=1)[1] == NO_LINEAR_BOUND
 
 
@@ -434,7 +434,9 @@ def test_transformed_stop_transmission(optics, transform):
         )
         path = OpticalPath((Stage("stop", stop),))
         model = linearize(path, field, basis, wavelength_nm=2 * np.pi)
-        return model.G[0, 0, 0].imag, model.field(jnp.ones(1), tolerance=0)[1]
+        return model.response.G[0, 0, 0, 0].imag, model.field(jnp.ones(1), tolerance=0)[
+            1
+        ]
 
     # The unit piston at this pixel has tangent i times the transmission.
     if transform == "vmap":
@@ -457,10 +459,17 @@ def test_traced_incident_field_and_wavelength(optics):
     def slope(amplitude, wavelength):
         incident = Field(amplitude * field.data, field.grid, field.plane)
         model = linearize(path, incident, basis, wavelength_nm=wavelength)
-        return model.G[0, 0, 0].imag, model.remainder is None
+        return (
+            model.response.G[0, 0, 0, 0].imag,
+            model.response.remainder is None,
+            model.response.wavelengths_nm,
+            model.response.input_energy,
+        )
 
     # A unit OPD gives i * amplitude * 2*pi / wavelength at the first pixel.
-    tangent, unverified = jax.jit(slope)(0.5, two_pi)
+    tangent, unverified, waves, power = jax.jit(slope)(0.5, two_pi)
+    np.testing.assert_allclose(waves, [two_pi])
+    np.testing.assert_array_equal(power, [0.25])
     assert unverified and tangent == pytest.approx(0.5)
     derivative = jax.grad(lambda a, w: slope(a, w)[0], argnums=(0, 1))
     da, dw = jax.jit(derivative)(0.5, two_pi)
@@ -512,7 +521,7 @@ def test_traced_stage_grid_preserves_piston_tangent(shared):
             science = model["sci"]
             return science.g_shared[0, 0, 0], science.remainder is None
         model = linearize(path, field, basis, wavelength_nm=two_pi)
-        return model.G[0, 0, 0], model.remainder is None
+        return model.response.G[0, 0, 0, 0], model.response.remainder is None
 
     tangents, unverified = jax.vmap(slope)(jnp.array([500.0, 510.0]))
     np.testing.assert_array_equal(tangents, [1j, 1j])
@@ -524,9 +533,9 @@ def test_empty_command(optics, chunk_size):
     path, field, _ = optics
     basis = ModeBasis(jnp.empty((0, *field.grid.shape)), jnp.empty(0))
     model = linearize(path, field, basis, wavelength_nm=500, chunk_size=chunk_size)
-    assert model.G.shape == (0, *field.grid.shape)
-    assert model.remainder.row_gain == 0
-    np.testing.assert_array_equal(model.e_nom, field.data)
+    assert model.response.G[0].shape == (0, *field.grid.shape)
+    assert model.response.remainder.row_gain == 0
+    np.testing.assert_array_equal(model.response.e_nom[0], field.data)
 
 
 def test_infinite_bound_at_infinite_tolerance(optics):
@@ -537,8 +546,10 @@ def test_infinite_bound_at_infinite_tolerance(optics):
         [2 * np.sqrt(float(jnp.finfo(field.data.real.dtype).max))],
         dtype=field.data.real.dtype,
     )
-    assert jnp.isinf(model.remainder.bound(step))
-    assert model.field(step, tolerance=jnp.inf)[1] == OUT_OF_LINEAR_RANGE
+    assert jnp.isinf(model.response.remainder.bound(step))
+    with pytest.raises(ValueError, match="tolerance"):
+        replace(model.response, tolerance=jnp.inf)
+    assert model.response.command_status(step) == OUT_OF_LINEAR_RANGE
 
 
 @pytest.mark.parametrize("kind", ["amplitude", "opd"])
@@ -550,7 +561,7 @@ def test_entrance_ignores_integer_center(optics, kind):
     bound = remainder_bound(model, path, field, basis, eps)
     error = abs(np.expm1(0.125j) - 0.125j) if kind == "opd" else 0
     if kind == "amplitude":
-        assert model.remainder.exact and bound == 0
+        assert model.response.remainder.exact and bound == 0
     assert error <= bound <= 0.008
     assert model.field(eps, tolerance=0.008)[1] == 0
 
@@ -569,11 +580,15 @@ def test_nonfinite_record_displacements(optics, kind):
         owner_bounds = jax.vmap(
             lambda e: remainder_bound(model, path, field, basis, e)
         )(eps)
-        return model.remainder.status(eps, 0), model.remainder.bound(eps), owner_bounds
+        return (
+            model.response.remainder.status(eps, 0),
+            model.response.remainder.bound(eps),
+            owner_bounds,
+        )
 
     words, detached, owner = evaluate(steps)
     np.testing.assert_array_equal(words, [0, NONFINITE, NONFINITE])
-    assert model.remainder.status(steps[0], jnp.nan) == NONFINITE
+    assert model.response.remainder.status(steps[0], jnp.nan) == NONFINITE
     np.testing.assert_array_equal(detached, [0, np.inf, np.inf])
     np.testing.assert_array_equal(owner, [0, np.inf, np.inf])
 
@@ -588,7 +603,7 @@ def test_finite_record_bound_gradient_with_nonfinite_lane(optics, invalid):
     """
     path, field, _ = optics
     basis = ModeBasis(jnp.ones((1, *field.grid.shape)), jnp.zeros(1))
-    record = linearize(path, field, basis, wavelength_nm=two_pi).remainder
+    record = linearize(path, field, basis, wavelength_nm=two_pi).response.remainder
     steps = jnp.array([[0.1], [invalid]])
 
     def first_bound(gain, eps):
@@ -628,35 +643,40 @@ def test_integer_command_cannot_certify(optics, case):
         model = linearize(path, field, basis, wavelength_nm=500)
         step = jnp.array([16], jnp.int8)
         owner = basis
-        # The exact int8 mode map wraps 256 to zero at every pupil sample.
-        expected = 256.0
+        # The int8 map wraps 256 to zero. Reject the displacement before
+        # predicting a field, then check the unwrapped floating command.
+        with pytest.raises(TypeError, match="real floating"):
+            linearity_residual(model, path, field, owner, step)
+        with pytest.raises(TypeError, match="real floating"):
+            model.field(step, tolerance=1e-9)
+        step = step.astype(jnp.float32)
+        np.testing.assert_array_equal(model.response.increment(step), 256.0)
+        expected = 0.0
     residual = linearity_residual(model, path, field, owner, step)
     assert float(residual) == pytest.approx(
         expected, abs=float(ulps(4, jnp.float32(expected)))
     )
     assert model.field(step, tolerance=1e-9)[1] == NO_LINEAR_BOUND
-    assert not model.remainder.exact and not model.remainder.bounded
+    assert not model.response.remainder.exact and not model.response.remainder.bounded
     assert jnp.isinf(remainder_bound(model, path, field, owner, step))
-    assert model.remainder.status(step, 1) == NO_LINEAR_BOUND
-    assert jnp.isinf(model.remainder.bound(step))
+    assert model.response.remainder.status(step, 1) == NO_LINEAR_BOUND
+    assert jnp.isinf(model.response.remainder.bound(step))
 
 
 @pytest.mark.parametrize("kind", ["amplitude", "opd"])
-def test_integer_displacement_requires_exact_check(optics, kind):
+def test_integer_displacement_is_refused(optics, kind):
     path, field, mode = optics
     basis = ModeBasis(mode.B, mode.coeffs, kind)
     model = linearize(path, field, basis, wavelength_nm=500)
     step = jnp.array([16], jnp.int8)
-    pixels, status = model.field(step, tolerance=1)
-    factor = 1 if kind == "amplitude" else 2j * np.pi / 500
-    expected = 1 + (16 * factor) * basis.B[0]
-    np.testing.assert_allclose(
-        pixels, expected, rtol=0, atol=ulps(2, abs(expected).max())
-    )
-    assert status == OUT_OF_LINEAR_RANGE
-    assert model.remainder.status(step, 1) == OUT_OF_LINEAR_RANGE
-    assert jnp.isinf(model.remainder.bound(step))
-    assert jnp.isinf(remainder_bound(model, path, field, basis, step))
+    with pytest.raises(TypeError, match="real floating"):
+        model.response.field(step)
+    with pytest.raises(TypeError, match="real floating"):
+        model.response.remainder.status(step, 1)
+    with pytest.raises(TypeError, match="real floating"):
+        model.response.remainder.bound(step)
+    with pytest.raises(TypeError, match="real floating"):
+        remainder_bound(model, path, field, basis, step)
 
 
 def test_tiny_field_referenced_to_its_incident_energy():
@@ -686,7 +706,7 @@ def test_tiny_field_referenced_to_its_incident_energy():
     error = abs(np.expm1(1j * phase) - 1j * phase)
     assert process.remainder.bound(jnp.array([25.0])) >= error
     assert frozen.realize(wavelength_nm=500).status == OUT_OF_LINEAR_RANGE
-    assert model.input_energy == energy
+    assert model.response.input_energy[0] == energy
     assert process.remainder.path_gain == 1
 
 
@@ -696,11 +716,8 @@ def test_unrepresentable_reference_energy_cannot_extinguish_gain():
     basis = ModeBasis(
         jnp.ones((1, *grid.shape), jnp.float32), jnp.zeros(1, jnp.float32)
     )
-    model = linearize(OpticalPath(()), field, basis, wavelength_nm=500)
-    process = model.to_speckle_process(
-        input_energy=1, per_mode_rms=1, knee_hz=1, epoch=EPOCH
-    )
-    assert not process.remainder.bounded or process.remainder.path_gain >= 2.0**-99
+    with pytest.raises(ValueError, match="input_energy"):
+        linearize(OpticalPath(()), field, basis, wavelength_nm=500)
 
 
 @pytest.mark.float64_only(reason="The power ratio is below the float64 subnormal range")
@@ -712,7 +729,7 @@ def test_referenced_gain_survives_underflowing_power_ratio():
     process = model.to_speckle_process(
         input_energy=2.0**600, per_mode_rms=1, knee_hz=1, epoch=EPOCH
     )
-    assert model.input_energy == 2.0**-600
+    assert model.response.input_energy[0] == 2.0**-600
     assert process.remainder.path_gain == 2.0**-600
 
 
@@ -735,7 +752,9 @@ def test_identity_residual(optics, case):
             )
     elif case == "intercept":
         offset = 2 * np.finfo(np.float32).eps
-        model = replace(model, e_nom=model.e_nom + offset)
+        model = replace(
+            model, response=replace(model.response, e_nom=model.response.e_nom + offset)
+        )
 
         def at_center(owner):
             return linearity_residual(model, path, field, owner, 0 * step)
@@ -749,3 +768,48 @@ def test_identity_residual(optics, case):
         expected = abs(np.expm1(0.1j) - 0.1j)
         # The exact and tangent fields are subtracted in complex64.
         assert abs(float(error) - expected) < 2 * np.finfo(np.float32).eps
+
+
+@vv.seam("physicaloptix", "optixstuff")
+@vv.case("linearization", "code-verification", basis="exact-algebra")
+def test_edge_node_admitted_by_response(optics):
+    """Fails if response certification uses strict edges unlike band dispatch.
+
+    The former inclusive comparison rejected all three exterior neighbors.
+    The registered edge admits distances below four float32 spacings.
+    """
+    path, field, basis = optics
+    response = linearize(path, field, basis, wavelength_nm=500.0).response
+    offsets = np.array([0, 1, 3, 5]) * np.spacing(np.float32(500))
+    waves = jnp.asarray(500.0 + offsets)
+    admitted = within_band(np.asarray(waves), 450.0, 500.0)
+    np.testing.assert_array_equal(admitted, [True, True, True, False])
+    np.testing.assert_array_equal(
+        jax.jit(type(response).wavelength_status)(response, waves) == 0, admitted
+    )
+
+
+def test_old_linearization_requires_rebuild(optics):
+    """Fails if the old unlabelled leaf stream loads as a spectral response."""
+    path, field, basis = optics
+    model = linearize(path, field, basis, wavelength_nm=500.0, remainder=None)
+    stream = BytesIO()
+    # Test-only copy of the former mono leaf order. Wavelength and energy
+    # were static, so the stream held only nominal samples and derivatives.
+    response = model.response
+    # Old positional samples must not bind as response and method.
+    with pytest.raises(TypeError):
+        type(model)(
+            response.e_nom[0], response.G[0], 500.0, "analytic", "opd", field.grid, 1.0
+        )
+    with pytest.raises(TypeError, match="rebuild"):
+        type(model)(response.e_nom[0], method="analytic")
+    eqx.tree_serialise_leaves(stream, (response.e_nom[0], response.G[0], response.grid))
+    stream.seek(0)
+    with pytest.raises(RuntimeError, match=r"leaf|shape"):
+        eqx.tree_deserialise_leaves(stream, model)
+    current = BytesIO()
+    eqx.tree_serialise_leaves(current, model)
+    current.seek(0)
+    rebuilt = eqx.tree_deserialise_leaves(current, model)
+    assert eqx.tree_equal(model, rebuilt)

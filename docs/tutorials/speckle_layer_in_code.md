@@ -126,10 +126,10 @@ lin = linearize(corona, flat, basis, wavelength_nm=WL)
 
 print(f"basis kind      : {basis.kind}")
 print(f"modes (columns) : {lin.n_modes}")
-print(f"E_nom           : {lin.e_nom.shape} {lin.e_nom.dtype}")
-print(f"G               : {lin.G.shape} {lin.G.dtype}")
-print(f"pixel scale     : {lin.grid.step} lambda/D per pixel")
-print(f"input energy    : {lin.input_energy:.4g} (the photometric reference)")
+print(f"E_nom           : {lin.response.e_nom[0].shape} {lin.response.e_nom[0].dtype}")
+print(f"G               : {lin.response.G[0].shape} {lin.response.G[0].dtype}")
+print(f"pixel scale     : {lin.response.grid.step} lambda/D per pixel")
+print(f"input energy    : {lin.response.input_energy[0]:.4g} (the photometric reference)")
 ```
 
 `E_nom` is complex, it carries the leakage field's phase, not just its
@@ -142,7 +142,7 @@ speckle at radius $k\,\lambda/D$.
 # three modes at increasing control frequency, by their focal-plane radius
 r_mode = []
 for k in range(lin.n_modes):
-    gk = np.abs(np.asarray(lin.G[k])) ** 2
+    gk = np.abs(np.asarray(lin.response.G[0, k])) ** 2
     yy, xx = np.unravel_index(int(gk.argmax()), gk.shape)
     r_mode.append(np.hypot((xx - NFOC / 2) * PSCALE, (yy - NFOC / 2) * PSCALE))
 order = np.argsort(r_mode)
@@ -157,7 +157,7 @@ def focal_field(data):
 fig, axes = plt.subplots(1, 4, figsize=(9.6, 3.0), layout="constrained")
 # The leakage is an absolute contrast; the modal responses are each shown
 # against their own peak, so the two get separate rows and separate scales.
-leak = np.abs(np.asarray(lin.e_nom)) ** 2 / PEAK
+leak = np.abs(np.asarray(lin.response.e_nom[0])) ** 2 / PEAK
 im_leak = axes[0].imshow(
     leak, origin="lower", cmap=hwostyle.cmaps.intensity, norm=matplotlib.colors.LogNorm(**CONTRAST_WINDOW),
     extent=focal.extent(), interpolation="none",
@@ -165,7 +165,7 @@ im_leak = axes[0].imshow(
 axes[0].set_title(r"$|E_\mathrm{nom}|^2$ (leakage)")
 fig.colorbar(im_leak, ax=axes[0], location="left", shrink=0.8, label="contrast (I / peak)")
 po.viz.contrast_row(
-    [focal_field(lin.G[k] / jnp.abs(lin.G[k]).max()) for k in picks],
+    [focal_field(lin.response.G[0, k] / jnp.abs(lin.response.G[0, k]).max()) for k in picks],
     titles=[rf"$|G_k|^2$ at {r_mode[k]:.1f} $\lambda/D$" for k in picks],
     axes=axes[1:],
     vmin=1e-4,
@@ -193,8 +193,8 @@ which is where the interesting statistics are.
 TOTAL_RMS = 0.1  # nm of wavefront error, in quadrature over modes
 per_mode_rms = jnp.full((lin.n_modes,), TOTAL_RMS / np.sqrt(lin.n_modes))
 
-Ic = np.asarray(stats.coherent_intensity(lin.e_nom)) / PEAK
-Is = np.asarray(stats.incoherent_intensity(lin.G, per_mode_rms)) / PEAK
+Ic = np.asarray(stats.coherent_intensity(lin.response.e_nom[0])) / PEAK
+Is = np.asarray(stats.incoherent_intensity(lin.response.G[0], per_mode_rms)) / PEAK
 mean_I = Ic + Is
 
 mask = np.asarray(stats.dark_zone_mask(focal, inner_working_angle_lod=3.0, outer_working_angle_lod=9.0))

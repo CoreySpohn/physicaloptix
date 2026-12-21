@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 from conftest import TEST_FRAME
 from hwoutils.testing import ulps
+from hwoutils.transforms import shift_image
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from optixstuff.grids import PixelGrid
@@ -48,7 +49,6 @@ ROUNDOFF = 1e-12 if X64 else 1e-5
 ADJOINT_TOL = 1e-11 if X64 else 1e-5
 NPUP = 16
 OVERSAMPLE = 2
-SHIFT_BOUND = 3.0
 
 
 def _complex(rng, *shape):
@@ -97,8 +97,8 @@ def _design_rows_only(mask):
     return replace(mask, design=replace(mask.design, ops=ops))
 
 
-def _mft_path(rng, stop=False, shift=None):
-    """An optional shifted compact stop, a phase screen and an achromatic MFT."""
+def _mft_path(rng, stop=False):
+    """An optional compact stop, a phase screen and an achromatic MFT."""
     pupil = PixelGrid.pupil(32)
     focal = PixelGrid.regular((12, 12), 0.03, "arcsec").to_lod(
         TEST_FRAME.reference_wavelength_nm, TEST_FRAME
@@ -112,9 +112,7 @@ def _mft_path(rng, stop=False, shift=None):
         stages.append(
             Stage(
                 "stop",
-                SampledOptic(
-                    jnp.asarray(values), pupil, PlaneKind.PUPIL, shift_px=shift
-                ),
+                SampledOptic(jnp.asarray(values), pupil, PlaneKind.PUPIL),
             )
         )
         opd = jnp.asarray(rng.normal(size=(32, 32)) * 20.0)
@@ -131,9 +129,8 @@ def _case_cache_kernels(rng):
 
 
 def _case_window_mft(rng):
-    shift = jnp.asarray(rng.uniform(-2.5, 2.5, size=2))
-    path, pupil = _mft_path(rng, stop=True, shift=shift)
-    return path, pupil, PlanDomain(SHIFT_BOUND)
+    path, pupil = _mft_path(rng, stop=True)
+    return path, pupil, PlanDomain()
 
 
 CASES = {
@@ -143,7 +140,7 @@ CASES = {
         "amplitude-and-opd": partial(_case_prune_parametric_mask_rows, opd=True),
     },
     "cache_kernels": {"achromatic": _case_cache_kernels},
-    "window_mft": {"shifted-stop": _case_window_mft},
+    "window_mft": {"compact-stop": _case_window_mft},
 }
 REWRITE_CASES = [
     pytest.param(name, build_case, id=f"{name}-{variant}")
@@ -288,13 +285,12 @@ class TestStamps:
         return path, plan(path), grid
 
     def test_plan_sets_the_modes_it_declares(self):
-        """The mask carries a row plan, the MFT a window, the stop a box and bound."""
+        """The mask carries a row plan, the MFT a window, the stop a box."""
         assert self._mask_plan()[1].stage("mask").row_plan is not None
         path, _, domain = _case_window_mft(np.random.default_rng(0))
         planned = plan(path, domain)
         assert isinstance(planned.stage("mft"), WindowedFraunhofer)
         assert planned.stage("stop").box is not None
-        assert planned.stage("stop").shift_bound_px == SHIFT_BOUND
 
     def test_a_new_varying_row_is_refused(self):
         """A constant row of the mask that gains a variation makes the plan raise."""
@@ -356,37 +352,18 @@ class TestStamps:
         )
         _apply(scaled, grid)(data)
 
-    def test_a_shift_beyond_the_bound_is_refused(self):
-        """A concrete shift larger than the bound raises when planning; a shift set
-        beyond it afterwards raises when the path runs, also under ``jit`` and ``grad``.
-        """
-        path, grid = _mft_path(
-            np.random.default_rng(0), stop=True, shift=jnp.asarray([3.0, 0.0])
-        )
-        with pytest.raises(ValueError, match="shift_bound_px"):
-            plan(path, PlanDomain(2.0))
-        path, grid, domain = _case_window_mft(np.random.default_rng(0))
-        planned = plan(path, domain)
-        data = jnp.ones(grid.shape, complex)
-
-        def run(shift):
-            moved = eqx.tree_at(lambda p: p.stage("stop").shift_px, planned, shift)
-            return jnp.sum(jnp.abs(_apply(moved, grid)(data)))
-
-        far = jnp.asarray([SHIFT_BOUND + 0.5, 0.0])
-        for call in (run, eqx.filter_jit(run), jax.grad(run)):
-            with pytest.raises(RuntimeError, match="exceeds the bound"):
-                call(far)
-        run(jnp.asarray([SHIFT_BOUND - 0.5, 0.2]))
-
-    def test_the_stop_shift_differentiates_exactly_inside_the_bound(self):
+    def test_a_free_stop_differentiates_after_resampling(self):
         """The planned gradient in the stop shift equals the unplanned one."""
-        path, grid, domain = _case_window_mft(np.random.default_rng(1))
-        planned = plan(path, domain)
+        path, grid, _ = _case_window_mft(np.random.default_rng(1))
+        planned = plan(path, PlanDomain(free=("stop",)))
         data = _complex(np.random.default_rng(2), *grid.shape)
 
         def loss(model, shift):
-            moved = eqx.tree_at(lambda p: p.stage("stop").shift_px, model, shift)
+            moved = eqx.tree_at(
+                lambda p: p.stage("stop").transmission,
+                model,
+                replace_fn=lambda t: shift_image(t, shift[1], shift[0], order=1),
+            )
             return jnp.sum(jnp.abs(_apply(moved, grid)(data)) ** 2)
 
         shift = jnp.asarray([0.7, -1.1])
@@ -446,8 +423,8 @@ print("poisoned")
 
     def test_a_differentiated_stop_transmission_is_refused(self):
         """The transmission of a stop that fixed a window does not differentiate."""
-        path, grid, domain = _case_window_mft(np.random.default_rng(1))
-        planned = plan(path, domain)
+        path, grid, _ = _case_window_mft(np.random.default_rng(1))
+        planned = plan(path)
         data = jnp.ones(grid.shape, complex)
 
         def loss(t):
@@ -457,36 +434,35 @@ print("poisoned")
         with pytest.raises(ValueError, match="frozen by the plan"):
             jax.grad(loss)(planned.stage("stop").transmission)
 
-    def test_an_unbounded_shifted_stop_is_not_windowed(self):
-        """Without a bound the shifted stop stays out of the window (full sum)."""
-        path, _, _ = _case_window_mft(np.random.default_rng(0))
-        planned = plan(path)
-        assert planned.stage("mft").window == ((0, 32), (0, 32))
-
     def test_a_prepared_path_equals_the_unprepared_fold_in_value_and_shift_gradient(
         self,
     ):
-        """``propagate`` hoists the stop shift; the value and the shift gradient equal
-        the fold of the stages as written, which interpolates the stop where it stands.
-        """
+        """Preparation preserves externally sampled values and gradients."""
         path, grid, _ = _case_window_mft(np.random.default_rng(4))
         data = _complex(np.random.default_rng(5), *grid.shape)
 
         def fold(model, shift):
-            model = eqx.tree_at(lambda p: p.stage("stop").shift_px, model, shift)
+            model = eqx.tree_at(
+                lambda p: p.stage("stop").transmission,
+                model,
+                replace_fn=lambda t: shift_image(t, shift[1], shift[0], order=1),
+            )
             field = Field(data, grid, PlaneKind.PUPIL)
             for stage in model.stages:
                 field = apply(stage.op, field)
             return field.data
 
         def prepared(model, shift):
-            model = eqx.tree_at(lambda p: p.stage("stop").shift_px, model, shift)
+            model = eqx.tree_at(
+                lambda p: p.stage("stop").transmission,
+                model,
+                replace_fn=lambda t: shift_image(t, shift[1], shift[0], order=1),
+            )
             return model.propagate(Field(data, grid, PlaneKind.PUPIL))[0].data
 
         shift = jnp.asarray([0.7, -1.1])
         want, got = fold(path, shift), prepared(path, shift)
         assert float(jnp.abs(got - want).max()) <= ROUNDOFF * float(jnp.abs(want).max())
-        assert path.prepare().stage("stop").shift_px is None
 
         def loss(fn):
             return lambda s: jnp.sum(jnp.abs(fn(path, s)) ** 2)
@@ -524,16 +500,15 @@ class TestReplanning:
         assert float(jnp.abs(got - want).max()) <= ROUNDOFF * float(jnp.abs(want).max())
 
     def test_a_stop_newly_declared_free_loses_its_box_and_can_be_fitted(self):
-        """The second plan clears box and shift bound of the stop and widens the window,
+        """The second plan clears box of the stop and widens the window,
         and the stop transmission differentiates to the unplanned gradient.
         """
-        path, grid, domain = _case_window_mft(np.random.default_rng(1))
-        planned = plan(path, domain)
+        path, grid, _ = _case_window_mft(np.random.default_rng(1))
+        planned = plan(path)
         assert planned.stage("stop").box is not None
-        again = plan(planned, PlanDomain(SHIFT_BOUND, free=("stop",)))
+        again = plan(planned, PlanDomain(free=("stop",)))
         stop = again.stage("stop")
         assert stop.box is None
-        assert stop.shift_bound_px is None
         assert again.stage("mft").window == ((0, 32), (0, 32))
         data = _complex(np.random.default_rng(2), *grid.shape)
 
@@ -552,33 +527,20 @@ class TestReplanning:
             atol=(1e-9 if X64 else 1e-4) * float(jnp.abs(want).max()),
         )
 
-    def test_dropping_the_shift_bound_unfreezes_a_shifted_stop(self):
-        """A plan without a bound leaves a shifted stop out of the window, so replanning
-        a bounded plan without one clears the stop's modes and the window.
-        """
-        path, _, domain = _case_window_mft(np.random.default_rng(1))
-        again = plan(plan(path, domain))
-        assert again.stage("stop").box is None
-        assert again.stage("stop").shift_bound_px is None
-        assert again.stage("mft").window == ((0, 32), (0, 32))
-
     def test_replanning_equals_planning_from_the_definition(self):
         """``plan(plan(p, d1), d2)`` has the modes of ``plan(p, d2)``."""
         path, _, domain = _case_window_mft(np.random.default_rng(1))
-        twice = plan(plan(path, domain), PlanDomain(4.0))
-        once = plan(path, PlanDomain(4.0))
+        twice = plan(plan(path, domain), PlanDomain())
+        once = plan(path, PlanDomain())
         for name in ("stop", "mft"):
             assert getattr(twice.stage(name), "box", None) == getattr(
                 once.stage(name), "box", None
             )
         assert twice.stage("mft").window == once.stage("mft").window
-        assert twice.stage("stop").shift_bound_px == once.stage("stop").shift_bound_px
 
 
 class TestPreparedState:
-    """Fails if a path that was prepared keeps a verdict on leaves it has since lost, or
-    an unshifted frozen stop accepts a shift the window does not cover.
-    """
+    """Fails if a path that was prepared keeps a verdict on leaves it has since lost."""
 
     @pytest.mark.parametrize("order", ["plan_then_prepare", "prepare_then_plan"])
     def test_a_stop_widened_after_preparing_is_refused(self, order):
@@ -604,7 +566,7 @@ class TestPreparedState:
         _apply(planned, grid)(data)
 
     def test_preparing_twice_changes_nothing(self):
-        """Preparing a prepared path gives the same field: no second shift."""
+        """Preparing a prepared path gives the same field."""
         path, grid, domain = _case_window_mft(np.random.default_rng(4))
         once = plan(path, domain).prepare()
         twice = once.prepare()
@@ -612,23 +574,6 @@ class TestPreparedState:
         np.testing.assert_array_equal(
             np.asarray(_apply(twice, grid)(data)), np.asarray(_apply(once, grid)(data))
         )
-
-    def test_a_shift_added_to_an_unshifted_frozen_stop_is_refused(self):
-        """An unshifted stop whose window was fixed records a zero shift bound, so a
-        shift attached afterwards raises instead of truncating the field.
-        """
-        path, grid = _mft_path(np.random.default_rng(0), stop=True, shift=None)
-        planned = plan(path, PlanDomain(SHIFT_BOUND))
-        assert planned.stage("stop").box is not None
-        assert planned.stage("stop").shift_bound_px == 0.0
-        moved = eqx.tree_at(
-            lambda p: p.stage("stop").shift_px,
-            planned,
-            jnp.asarray([2.0, 0.0]),
-            is_leaf=lambda x: x is None,
-        )
-        with pytest.raises(RuntimeError, match="exceeds the bound"):
-            _apply(moved, grid)(jnp.ones(grid.shape, complex))
 
     def test_the_guard_messages_name_the_stage(self):
         """The errors of a stale stop, a stale mask and a differentiated frozen stop
@@ -662,16 +607,6 @@ class TestPreparedState:
 
 class TestPlanValidation:
     """Fails if a domain or a save name that cannot mean anything is accepted."""
-
-    @pytest.mark.parametrize("bound", [-1.0, float("nan")])
-    def test_a_negative_or_nan_shift_bound_is_refused(self, bound):
-        """The window grows by ``ceil(bound)``, so a negative bound would shrink it.
-
-        Args:
-            bound: An invalid shift bound.
-        """
-        with pytest.raises(ValueError, match="shift_bound_px"):
-            PlanDomain(shift_bound_px=bound)
 
     def test_free_is_a_tuple_and_a_bare_string_is_refused(self):
         """A list becomes a hashable tuple; a string would split into characters."""

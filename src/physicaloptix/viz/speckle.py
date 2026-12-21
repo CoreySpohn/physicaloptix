@@ -236,13 +236,13 @@ def _resolve_from_process(process, pixel):
         msg = "plot_speckle_ensemble: process= needs pixel=(iy, ix) to pick a pixel"
         raise ValueError(msg)
     moments = process.moments()
-    e_nom = process.response.per_pixel(pixels=pixel)[0] if process.coherent else 0j
+    e_nom = process.response.per_pixel(pixels=pixel)[0][0] if process.coherent else 0j
     return {
         "i_c": float(abs(e_nom) ** 2),
         "phi_c": float(np.angle(e_nom)),
         "gamma": float(np.asarray(moments.gamma_pixel_map)[tuple(pixel)]),
         "p": complex(np.asarray(moments.p_pixel_map)[tuple(pixel)]),
-        "normalization": float(np.asarray(process.response.input_energy)),
+        "normalization": float(process.response.input_energy[0]),
     }
 
 
@@ -531,7 +531,7 @@ def plot_field_ellipse(
 
     At the reference wavelength, build complex increments from the public
     coefficients as ``np.einsum("tm,myx->tyx", field.coefficients(elapsed_s=times_s),
-    field.response.per_pixel()[1])``. For a propagated chromatic field first use
+    field.response.per_pixel()[1][0])``. For a propagated chromatic field first use
     ``field.at_wavelength(w)`` and use its interpolated sensitivity as given.
 
     The false-alarm circle is origin-centered with radius

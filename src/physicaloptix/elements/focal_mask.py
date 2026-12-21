@@ -14,7 +14,8 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils import leaves
 from hwoutils.constants import arcsec2mas, mas2arcsec, two_pi
-from hwoutils.leaves import as_float_leaf
+from hwoutils.kernels import cardinal_cubic
+from hwoutils.leaves import as_float_leaf, optional
 from hwoutils.precision import float_dtype, like, precision_of
 from jax.custom_derivatives import SymbolicZero
 from jaxtyping import Array
@@ -30,7 +31,8 @@ from physicaloptix.core import (
     validate_field,
 )
 from physicaloptix.core.stage import is_field_linear, stage_norm_bound
-from physicaloptix.elements.base import any_by_rows, optional_float_leaf, stage_label
+from physicaloptix.elements.base import any_by_rows, stage_label
+from physicaloptix.phasors import opd_phasor
 from physicaloptix.transforms import Fraunhofer, FullBandFraunhofer
 from physicaloptix.transforms.fullband import ramps
 
@@ -877,12 +879,6 @@ def _sampled_rows(radial, tensor_y, tensor_x):
     return tuple(tuple(np.flatnonzero(row).tolist()) for row in support)
 
 
-def _unit_cubic(u):
-    """Centered cubic B-spline of unit knot spacing and unit maximum."""
-    u = np.minimum(np.abs(u), 2.0)
-    return np.where(u <= 1, 1 + 0.75 * u**2 * (u - 2), 0.25 * (2 - u) ** 3)
-
-
 def mask_basis(
     modes, axes_arcsec, wavelengths_nm, *, center_arcsec=(0.0, 0.0), dtype=None
 ) -> MaskBasis:
@@ -918,7 +914,9 @@ def mask_basis(
     centers = -h + (2 + np.arange(nt)) * step
 
     def factors(axis):
-        samples = _unit_cubic((axis[:, None, :] - centers[None, :, None]) / step)
+        samples = (3 / 2) * cardinal_cubic(
+            (axis[:, None, :] - centers[None, :, None]) / step, xp=np
+        )
         return np.where(np.abs(axis[:, None, :]) < h, samples, 0).astype(dtype)
 
     x = axes - center[0]
@@ -932,10 +930,10 @@ def mask_basis(
         for node in range(q):
             r = np.hypot(x[node], y[node, :, None])
             for j in range(nr):
-                values = _unit_cubic(r / s - j)
+                values = (3 / 2) * cardinal_cubic(r / s - j, xp=np)
                 # Only the first off-center spline has a reflected tail at r >= 0.
                 if j == 1:
-                    values += _unit_cubic(r / s + j)
+                    values += (3 / 2) * cardinal_cubic(r / s + j, xp=np)
                 radial[node, j] = np.where(r < extent, values, 0)
     rows = _sampled_rows(radial, by, bx)
     return MaskBasis(modes, center, wavelengths, radial, by, bx, rows)
@@ -957,7 +955,7 @@ class ParametricFocalMask(AbstractChromaticOp):
     design: ChromaticTable
     basis: MaskBasis
     amplitude: Array = eqx.field(converter=as_float_leaf)
-    opd_nm: Array | None = eqx.field(converter=optional_float_leaf)
+    opd_nm: Array | None = eqx.field(converter=optional(as_float_leaf))
 
     def __init__(self, design, basis, amplitude=None, opd_nm=_DEFAULT_OPD):
         """Build a stage with zero initial perturbation by default.
@@ -1029,8 +1027,7 @@ class ParametricFocalMask(AbstractChromaticOp):
         if self.opd_nm is None:
             return t
         w = self.basis.map(self.opd_nm, node)
-        phase = two_pi * (w / like(self.basis.wavelengths_nm[node], w))
-        return t * jnp.exp(1j * phase)
+        return t * opd_phasor(w, like(self.basis.wavelengths_nm[node], w))
 
     def at_wavelength(self, wavelength_nm):
         """Bind the mask to an exact design wavelength.

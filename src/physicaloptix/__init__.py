@@ -25,10 +25,6 @@ from physicaloptix import field_factor, stats, tails
 from physicaloptix._version import __version__
 from physicaloptix.apertures import (
     eac1_pupil,
-    load_pupil_yaml,
-    normalize_unit_energy,
-    rasterize_pupil,
-    rasterize_segments,
 )
 from physicaloptix.coatings import multilayer_response, sellmeier, thickness_kernel
 from physicaloptix.command import CommandResponse, command_response
@@ -88,7 +84,6 @@ from physicaloptix.interop import (
 )
 from physicaloptix.linearize import (
     Linearization,
-    LinearizationRangeError,
     LinearRemainder,
     check_linearization,
     linearity_residual,
@@ -104,6 +99,12 @@ from physicaloptix.multichannel import (
     ncpa_differential_opd,
 )
 from physicaloptix.path import OpticalPath, Stage, reference_node_fractions
+from physicaloptix.phasors import (
+    opd_phasor,
+    phase_slope_per_nm,
+    quadratic_phasor,
+    tilt_phasor,
+)
 from physicaloptix.plan import PlanDomain
 from physicaloptix.polychromatic import PolychromaticPath
 from physicaloptix.robustness import (
@@ -164,7 +165,6 @@ __all__ = [
     "LinearRemainder",
     "LinearStage",
     "Linearization",
-    "LinearizationRangeError",
     "MaskBasis",
     "MaskModes",
     "MirrorSpec",
@@ -213,7 +213,6 @@ __all__ = [
     "linearize",
     "linearize_shared",
     "linearize_stages",
-    "load_pupil_yaml",
     "load_train_yaml",
     "mask_basis",
     "measure_remainder",
@@ -222,16 +221,16 @@ __all__ = [
     "ncpa_differential_opd",
     "noll_to_nm",
     "noll_zernike",
-    "normalize_unit_energy",
+    "opd_phasor",
     "ou_exposure_neff",
     "pastis_matrix",
+    "phase_slope_per_nm",
     "point_source",
     "psflet_pack",
+    "quadratic_phasor",
     "quadrature_audit",
     "quadrature_audit_from_jacobians",
     "quadrature_partner",
-    "rasterize_pupil",
-    "rasterize_segments",
     "reference_node_fractions",
     "remainder_bound",
     "segment_ptt_basis",
@@ -243,6 +242,7 @@ __all__ = [
     "thickness_kernel",
     "tilt_free_basis",
     "tilt_free_colouring",
+    "tilt_phasor",
     "zernike_basis",
     "zernike_name",
 ]

@@ -2,8 +2,8 @@
 
 Each case stores the sensitivity stack, the nominal focal field, the recorded
 scalars and the resolved dispersion table of one call, and the strings that name
-the method that ran and the basis kind. Strings compare exactly and floating
-leaves against the stored values of the running precision lane.
+the method that ran and the analytic law (None for tables).
+Strings compare exactly. Floating leaves use the values stored for the lane.
 
 Cases: the analytic, ``jvp`` and ``jacfwd`` methods on a monochromatic OPD basis
 and a fractional-amplitude basis; the analytic method chunked by size and by
@@ -86,16 +86,22 @@ def _small():
 
 def _record(values, name, lin):
     """Add the arrays, scalars and strings of one linearization under ``name``."""
-    values[f"{name}/G"] = np.asarray(lin.G)
-    values[f"{name}/e_nom"] = np.asarray(lin.e_nom)
-    values[f"{name}/wavelength_nm"] = np.asarray(lin.wavelength_nm)
-    values[f"{name}/input_energy"] = np.asarray(lin.input_energy)
+    response = lin.response
+    mono = response.wavelength_law is not None
+    values[f"{name}/G"] = np.asarray(response.G[0] if mono else response.G)
+    values[f"{name}/e_nom"] = np.asarray(response.e_nom[0] if mono else response.e_nom)
+    values[f"{name}/wavelength_nm"] = np.asarray(
+        response.wavelengths_nm[0], dtype=float
+    )
+    values[f"{name}/input_energy"] = np.asarray(
+        response.input_energy[0] if mono else response.input_energy, dtype=float
+    )
     values[f"{name}/method"] = np.array(lin.method)
-    values[f"{name}/kind"] = np.array(str(lin.kind))
+    values[f"{name}/kind"] = np.array(str(response.wavelength_law))
+    if not mono:
+        values[f"{name}/wavelengths_nm"] = np.asarray(response.wavelengths_nm)
     if lin.dispersion is not None:
         values[f"{name}/dispersion"] = np.asarray(lin.dispersion)
-    if lin.wavelengths_nm is not None:
-        values[f"{name}/wavelengths_nm"] = np.asarray(lin.wavelengths_nm)
 
 
 def _amplitude(basis):
@@ -103,7 +109,7 @@ def _amplitude(basis):
 
 
 @pytest.mark.medium(reason="linearize three methods across mono, chromatic and stage")
-def test_linearize_matches_the_stored_values(precision):
+def test_parity_linearization_response(precision):
     """Fails if any method or route of ``linearize`` changes its output.
 
     Truth: the stored values of this lane, made from the function before it was

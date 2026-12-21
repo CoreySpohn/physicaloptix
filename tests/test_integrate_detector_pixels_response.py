@@ -298,7 +298,7 @@ def test_invalid_kernel(kernel):
 
 @pytest.mark.parametrize("shift", [(0.0,), (0, np.inf), (0, 1j)])
 def test_invalid_shift(shift):
-    with pytest.raises(ValueError, match="shift_px"):
+    with pytest.raises(ValueError, match="shift_xy_px"):
         integrate_detector_pixels(as_image(np.ones((4, 4))), 2, shift_px=shift)
 
 
@@ -307,7 +307,7 @@ def test_invalid_shift(shift):
 )
 def test_invalid_traced_shift(shift):
     source = as_image(np.ones((4, 4)))
-    with pytest.raises(ValueError, match="shift_px must be a pair"):
+    with pytest.raises(ValueError, match="shift_xy_px must"):
         jax.jit(lambda s: integrate_detector_pixels(source, 2, shift_px=s))(shift)
 
 

@@ -316,13 +316,13 @@ family; the scaling is the one derived above.
 
 | Raster | What a pixel holds |
 |---|---|
-| `rasterize_pupil`, `rasterize_segments` | An estimate of the pixel mean: the fraction of a 16 by 16 lattice of points inside the segments. It reproduces the design-survey pupils, which were made the same way |
+| `SegmentedPupil.sample(grid, subpixels=16)` | An estimate of the pixel mean: the fraction of a 16 by 16 lattice of points inside the segments. It reproduces the design-survey pupils, which were made the same way |
 | `outline_coverage`, `outline_moments` | The pixel mean itself: the exact area fraction of the pixel inside the outline, with straight edges and circular arcs integrated in closed form. `outline_moments` also returns the centroid of the covered part of each pixel |
 | `SampledOptic` | The array it was given. A delivered apodizer or stop is whatever its designer optimized |
 | `GeometricStop` | Not a pixel mean: a smooth edge three samples wide, built so that a fitted stop position has continuous derivatives |
 | Phase screens, mode bases, source tilts | The value of the function at the pixel center |
 
-Two properties of the rasters that count points (`rasterize_pupil` and `rasterize_segments`) are worth knowing:
+Two properties of the rasters that count points (the pupil union and the individual segment planes) are worth knowing:
 
 - **A count of k by k points places a straight edge to within 1/k of a pixel**,
   and the misplacement is the same all along a straight edge, so it does not

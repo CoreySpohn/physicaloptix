@@ -262,20 +262,21 @@ def analytic_from_density(
 
     from physicaloptix.speckle import SpeckleProcess
 
+    mono = wavelengths_nm is None
+    nodes = jnp.asarray([reference_wavelength_nm]) if mono else wavelengths_nm
     process = SpeckleProcess(
         FocalResponse(
-            e_nom,
-            G,
+            e_nom[None] if mono else e_nom,
+            G[None] if mono else G,
             grid,
-            input_energy,
-            reference_wavelength_nm,
-            wavelength_law=None if wavelengths_nm is not None else "opd",
+            jnp.broadcast_to(input_energy, nodes.shape),
+            wavelengths_nm=nodes,
+            wavelength_law="opd" if mono else None,
         ),
         1.0,
         1e-3,
         epoch_d=epoch_d,
         coherent=coherent,
-        wavelengths_nm=wavelengths_nm,
         n_freq=max(2, amplitudes.shape[-1]),
         epoch=EPOCH,
     )

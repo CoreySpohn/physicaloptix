@@ -9,6 +9,7 @@ import pytest
 from conftest import TEST_FRAME
 from hwoutils.numerics import eps
 from hwoutils.testing import ulps
+from hwoutils.transforms import shift_image
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from optixstuff.grids import PixelGrid
@@ -94,12 +95,17 @@ def _contract_ops():
     )
     assert 0 < pruned_mask.row_plan.shape[0] < 24
     optic = SampledOptic(
-        jnp.asarray(
-            rng.uniform(0.0, 1.0, (12, 12)) * np.exp(1j * rng.uniform(size=(12, 12)))
+        shift_image(
+            jnp.asarray(
+                rng.uniform(0.0, 1.0, (12, 12))
+                * np.exp(1j * rng.uniform(size=(12, 12)))
+            ),
+            -1.4,
+            0.6,
+            order=1,
         ),
         pupil,
         PlaneKind.PUPIL,
-        shift_px=jnp.asarray([0.6, -1.4]),
     )
     fresnel = Fresnel(
         grid=pupil,

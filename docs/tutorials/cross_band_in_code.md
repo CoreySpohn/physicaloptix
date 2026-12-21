@@ -91,7 +91,7 @@ $N_\mathrm{eff} \equiv 1$ everywhere, in any basis.
 
 ```{code-cell} ipython3
 lin = linearize(path, chromatic_field, basis, wavelengths_nm=WLS)
-print(f"e_nom {lin.e_nom.shape}, G {lin.G.shape}")
+print(f"e_nom {lin.response.e_nom.shape}, G {lin.response.G.shape}")
 
 proc = lin.to_speckle_process(
     decorr_hours=2.0, total_rms=5.0, coherent=False, epoch=Epoch()
@@ -218,7 +218,7 @@ print(f"ceiling m(m+3)/2 for m = {int(m)} modes: {int(m * (m + 3) // 2)}")
 print(f"impropriety median in the dark zone: {np.median(eta2[off][:, mask]):.4f}")
 
 core = np.unravel_index(
-    np.abs(np.asarray(lin2.e_nom[0])).argmax(), lin2.e_nom.shape[1:]
+    np.abs(np.asarray(lin2.response.e_nom[0])).argmax(), lin2.response.e_nom.shape[1:]
 )
 core = (int(core[0]), int(core[1]))
 print(f"impropriety at the exact PSF core {core}: {eta2[off][:, core[0], core[1]].mean():.4f}")
@@ -233,7 +233,7 @@ last channels.
 
 ```{code-cell} ipython3
 ext = 5.0
-n = lin2.e_nom.shape[-1]
+n = lin2.response.e_nom.shape[-1]
 half = n * PSCALE / 2
 maps = [
     ("correlation", rho2[0, -1], "viridis"),
@@ -297,17 +297,19 @@ lin0 = linearize(path, flat, basis, wavelength_nm=WL0)
 per_mode_rms = jnp.full((basis.n_modes,), 5.0 / jnp.sqrt(basis.n_modes))
 
 factors = WL0 / WLS
-g_stack = factors[:, None, None, None] * lin0.G[None]
-e_frozen = jnp.broadcast_to(lin0.e_nom, (WLS.size, *lin0.e_nom.shape))
-e_scaled = factors[:, None, None] * lin0.e_nom[None]
+g_stack = factors[:, None, None, None] * lin0.response.G
+e_frozen = jnp.broadcast_to(lin0.response.e_nom[0], (WLS.size, *lin0.response.e_nom[0].shape))
+e_scaled = factors[:, None, None] * lin0.response.e_nom
 
 frozen = FocalResponse(
-    e_frozen, g_stack, lin0.grid, lin0.input_energy, WL0, wavelength_law=None
+    e_frozen, g_stack, lin0.response.grid, jnp.broadcast_to(lin0.response.input_energy, WLS.shape),
+    wavelengths_nm=WLS, wavelength_law=None
 )
 scaled = FocalResponse(
-    e_scaled, g_stack, lin0.grid, lin0.input_energy, WL0, wavelength_law=None
+    e_scaled, g_stack, lin0.response.grid, jnp.broadcast_to(lin0.response.input_energy, WLS.shape),
+    wavelengths_nm=WLS, wavelength_law=None
 )
-kwargs = dict(coherent=True, wavelengths_nm=WLS, epoch=Epoch())
+kwargs = dict(coherent=True, epoch=Epoch())
 proc_frozen = SpeckleProcess(frozen, per_mode_rms, 1e-3, **kwargs)
 proc_scaled = SpeckleProcess(scaled, per_mode_rms, 1e-3, **kwargs)
 rho_f = np.asarray(proc_frozen.cross_band_moments().correlation())

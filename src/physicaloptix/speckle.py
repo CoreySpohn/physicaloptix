@@ -15,7 +15,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.epoch import Epoch
-from hwoutils.leaves import as_float_leaf, is_concrete, require_range
+from hwoutils.leaves import is_concrete
 from hwoutils.numerics import COARSEST
 from hwoutils.precision import float_dtype, like
 from jaxtyping import Array
@@ -27,6 +27,7 @@ from optixstuff import (
     SpeckleRealization,
 )
 from optixstuff.grids import PixelGrid
+from optixstuff.speckle import spectral_axis_names
 from optixstuff.spectral import trapezoid_weights
 
 from physicaloptix.transforms.fraunhofer import Fraunhofer
@@ -175,28 +176,6 @@ def telescope_peak(field, grid_out):
     return float(jnp.max(transform.forward(field).intensity().data))
 
 
-def _check_wavelength_layout(response, wavelengths_nm):
-    """Match the response's wavelength axis to the interpolation nodes."""
-    if wavelengths_nm is None:
-        if response.e_nom.ndim != 2:
-            raise ValueError(
-                "monochromatic ingredients require a monochromatic response"
-            )
-    elif wavelengths_nm.ndim != 1 or response.e_nom.shape[:-2] != wavelengths_nm.shape:
-        raise ValueError("chromatic ingredients must match the wavelength nodes")
-    elif (
-        response.remainder is not None
-        and response.wavelength_nodes_nm is not None
-        and wavelengths_nm is not response.wavelength_nodes_nm
-    ):
-        require_range(
-            "wavelengths_nm must match the linearization's nodes",
-            jnp.array_equal(wavelengths_nm, response.wavelength_nodes_nm),
-            1,
-            1,
-        )
-
-
 class AnalyticSpeckleField(LinearSpeckleField):
     """Frozen spectral synthesis using the shared per-pixel field law.
 
@@ -272,7 +251,7 @@ class AnalyticSpeckleField(LinearSpeckleField):
         realization = self.realize(wavelength_nm=wavelength_nm, elapsed_s=elapsed_s)
         contrast = (
             realization.image.data
-            * self.response.input_energy
+            * self.response.input_energy[0]
             / (telescope_peak * self.grid.pixel_area)
         )
         finite = jnp.all(jnp.isfinite(contrast), axis=(-2, -1))
@@ -286,18 +265,6 @@ class AnalyticSpeckleField(LinearSpeckleField):
         return jnp.where(valid, contrast, jnp.nan)
 
 
-def _interpolate_nodes(wavelength_nm, wavelengths_nm, values):
-    """Linear complex-amplitude interpolation, clamped to endpoint tables."""
-    if wavelengths_nm.size == 1:
-        return values[0]
-    index = jnp.clip(
-        jnp.searchsorted(wavelengths_nm, wavelength_nm), 1, wavelengths_nm.size - 1
-    )
-    lower, upper = wavelengths_nm[index - 1], wavelengths_nm[index]
-    weight = jnp.clip((wavelength_nm - lower) / (upper - lower), 0.0, 1.0)
-    return (1.0 - weight) * values[index - 1] + weight * values[index]
-
-
 class ChromaticAnalyticSpeckleField(AnalyticSpeckleField):
     """Propagated chromatic amplitudes with the shared intensity law.
 
@@ -309,29 +276,14 @@ class ChromaticAnalyticSpeckleField(AnalyticSpeckleField):
     Tables share one native lod grid/frame; angular dilation remains the
     consumer's responsibility. broadened and realize_average are inherited.
 
-    Attributes:
-        wavelengths_nm: Node wavelengths in nanometers, shape (w,), matching the leading
-            axis of the response tables. Keyword-only.
     """
 
-    wavelengths_nm: Array = eqx.field(kw_only=True)
     _response_ndim: ClassVar[int] = 3
 
-    def __check_init__(self):
-        """Validate the propagated node table."""
-        _check_wavelength_layout(self.response, self.wavelengths_nm)
-        if self.wavelengths_nm.size < 1:
-            raise ValueError("chromatic fields need at least one wavelength node")
-        if is_concrete(self.wavelengths_nm):
-            nodes = np.asarray(self.wavelengths_nm)
-            if not (
-                np.all(np.isfinite(nodes))
-                and np.all(nodes > 0)
-                and np.all(np.diff(nodes) > 0)
-            ):
-                raise ValueError(
-                    "wavelength nodes must be positive and strictly increasing"
-                )
+    @property
+    def wavelengths_nm(self):
+        """Use response.wavelengths_nm for the propagated nodes."""
+        return self.response.wavelengths_nm
 
     def spectral_breaks_nm(self) -> np.ndarray:
         """Nodes of the interpolated complex-amplitude and energy tables [nm].
@@ -355,36 +307,9 @@ class ChromaticAnalyticSpeckleField(AnalyticSpeckleField):
             Monochromatic AnalyticSpeckleField whose response is the interpolated node
             response at that wavelength.
         """
-        response = self.response
-        wavelength_nm = as_float_leaf(jnp.asarray(wavelength_nm))
-        e = _interpolate_nodes(wavelength_nm, self.wavelengths_nm, response.e_nom)
-        g = _interpolate_nodes(wavelength_nm, self.wavelengths_nm, response.G)
-        energies = jnp.broadcast_to(response.input_energy, self.wavelengths_nm.shape)
-        energy = _interpolate_nodes(wavelength_nm, self.wavelengths_nm, energies)
-        # Compare before converting back to table precision. A midpoint can
-        # round onto a node even though its interpolated field differs.
-        index = jnp.minimum(
-            jnp.searchsorted(self.wavelengths_nm, wavelength_nm),
-            self.wavelengths_nm.size - 1,
-        )
-        selected = self.wavelengths_nm[index]
-        at_node = wavelength_nm == selected
-        if response.wavelength_nodes_nm is not None:
-            at_node &= jnp.array_equal(
-                self.wavelengths_nm, response.wavelength_nodes_nm
-            )
-        e = jnp.where(at_node, response.e_nom[index], e.astype(response.e_nom.dtype))
-        g = jnp.where(at_node, response.G[index], g.astype(response.G.dtype))
-        energy = jnp.where(at_node, energies[index], energy.astype(energies.dtype))
+        node = self.response.at_wavelength(wavelength_nm)
         return AnalyticSpeckleField(
-            response=replace(
-                response,
-                e_nom=e,
-                G=g,
-                input_energy=energy,
-                wavelength_law="amplitude",
-                sampled_wavelength_nm=jnp.where(at_node, selected, jnp.nan),
-            ),
+            response=replace(node, wavelength_law="amplitude"),
             epoch=self.epoch,
             epoch_d=self.epoch_d,
             amplitudes=self.amplitudes,
@@ -392,6 +317,7 @@ class ChromaticAnalyticSpeckleField(AnalyticSpeckleField):
             phases=self.phases,
         )
 
+    @jax.jit
     def realize(self, *, wavelength_nm, elapsed_s=0.0):
         """Evaluate every requested node through LinearSpeckleField.realize.
 
@@ -414,13 +340,7 @@ class ChromaticAnalyticSpeckleField(AnalyticSpeckleField):
         if wavelengths.ndim == 0:
             return node(wavelengths)
         nodes = jax.vmap(node)(wavelengths.reshape(-1))
-        axes = (
-            ("band", "quadrature")
-            if wavelengths.ndim == 2
-            else ("wavelength",)
-            if wavelengths.ndim == 1
-            else tuple(f"wavelength_{i}" for i in range(wavelengths.ndim))
-        )
+        axes = spectral_axis_names(wavelengths.ndim)
         images = nodes.image
         image = replace(
             images,
@@ -684,15 +604,10 @@ class SpeckleProcess(eqx.Module):
     exact (the random amplitudes are renormalized mode-by-mode), so the WFE
     budget is honored draw by draw rather than only in expectation.
 
-    Monochromatic by default: ``e_nom`` / ``G`` carry no channel axis. With
-    ``wavelengths_nm`` set, ``e_nom`` / ``G`` carry a leading channel axis
-    (``(w, y, x)`` / ``(w, m, y, x)``, the layout :func:`linearize` records
-    for a chromatic field) and every :meth:`draw` carries the same
-    wavelengths through to a :class:`ChromaticAnalyticSpeckleField`, which
-    interpolates complex amplitudes at each requested node. The mode
-    trajectory is shared across channels. :meth:`moments` is monochromatic only
-    (the joint band statistics live in :meth:`cross_band_moments`) and raises
-    on a chromatic process -- select a channel's ``(e_nom, G)`` first.
+    All responses retain their leading wavelength axis. A response with
+    no analytic law supplies its own interpolation nodes. Its draws are
+    ``ChromaticAnalyticSpeckleField`` instances, with one shared trajectory
+    across channels. Use ``cross_band_moments`` for their joint statistics.
 
     The PSD is the SCoOB-style knee form ``(1 + (f / knee)^2)^(slope / 2)``,
     evaluated on a log-spaced frequency grid straddling the knee. ``knee_hz``
@@ -727,8 +642,6 @@ class SpeckleProcess(eqx.Module):
         slope: High-frequency PSD slope per mode, shape (m,).
         epoch: Day zero of the drawn fields' clock; static host metadata.
         epoch_d: Days from ``epoch`` at which elapsed time is zero.
-        wavelengths_nm: Channel wavelengths in nanometers, shape (w,), or None for a
-            monochromatic process.
         coherent: Whether drawn fields include the pinning cross term.
         n_freq: Number of spectral-synthesis frequencies.
         decades_below: Frequency-grid extent below the knee, in decades.
@@ -743,12 +656,20 @@ class SpeckleProcess(eqx.Module):
     slope: Array  # float (m,): per-mode high-frequency PSD slope
     epoch: Epoch = eqx.field(static=True)
     epoch_d: float = eqx.field(static=True)
-    wavelengths_nm: Array | None
     coherent: bool = eqx.field(static=True)
     n_freq: int = eqx.field(static=True)
     decades_below: float = eqx.field(static=True)
     decades_above: float = eqx.field(static=True)
     per_mode_freq: bool = eqx.field(static=True)
+
+    @property
+    def wavelengths_nm(self):
+        """Table nodes, or None for a single analytic response."""
+        return (
+            self.response.wavelengths_nm
+            if self.response.wavelength_law is None
+            else None
+        )
 
     @property
     def remainder(self) -> LinearRemainder | None:
@@ -793,10 +714,7 @@ class SpeckleProcess(eqx.Module):
                 knee so lags out to several decorrelation times do not ring
                 off the end of the grid.
             decades_above: Frequency-grid extent above the knee (decades).
-            wavelengths_nm: Channel wavelengths, shape ``(w,)``, enabling
-                the chromatic layout above and carried through :meth:`draw`
-                into the returned :class:`AnalyticSpeckleField`. ``None``
-                (default) for a monochromatic process.
+            wavelengths_nm: Optional check against the response's table nodes.
         """
         self.response = response
         m = response.G.shape[-3]
@@ -817,11 +735,10 @@ class SpeckleProcess(eqx.Module):
         self.epoch = epoch
         self.epoch_d = float(epoch_d)
         if wavelengths_nm is not None:
-            wavelengths_nm = jnp.asarray(wavelengths_nm)
-        _check_wavelength_layout(response, wavelengths_nm)
-        self.wavelengths_nm = (
-            None if wavelengths_nm is None else jnp.asarray(wavelengths_nm, dtype=dtype)
-        )
+            if response.wavelength_law is not None:
+                raise ValueError("chromatic ingredients require a table")
+            if not np.array_equal(wavelengths_nm, response.wavelengths_nm):
+                raise ValueError("wavelengths_nm must match the linearization's nodes")
         self.coherent = coherent
         self.n_freq = n_freq
         self.decades_below = decades_below
@@ -1056,7 +973,7 @@ class SpeckleProcess(eqx.Module):
 
         Returns:
             Frozen realization of the process; a ChromaticAnalyticSpeckleField when
-            wavelengths_nm is set.
+            the response is tabulated.
         """
         m = self.response.G.shape[-3]
         f, weights = self._lines()
@@ -1078,9 +995,7 @@ class SpeckleProcess(eqx.Module):
         )
         if self.wavelengths_nm is None:
             return AnalyticSpeckleField(**common)
-        return ChromaticAnalyticSpeckleField(
-            wavelengths_nm=self.wavelengths_nm, **common
-        )
+        return ChromaticAnalyticSpeckleField(**common)
 
     @staticmethod
     def _draw_renormalized(key, power, rms, shape):
@@ -1194,14 +1109,17 @@ class SpeckleProcess(eqx.Module):
             A :class:`Photometry` report; ``warnings`` is empty when both
             checks pass.
         """
+        energy = self.response.input_energy
+        nominal = self.response.e_nom
+        if self.wavelengths_nm is None:
+            energy, nominal = energy[0], nominal[0]
         du2 = self.response.grid.pixel_area
-        e_energy = jnp.sum(jnp.abs(self.response.e_nom) ** 2, axis=(-2, -1)) * du2
-        flux_fraction = e_energy / self.response.input_energy
+        e_energy = jnp.sum(jnp.abs(nominal) ** 2, axis=(-2, -1)) * du2
+        flux_fraction = e_energy / energy
         contrast_scale = (
             None
             if telescope_peak is None
-            else self.response.input_energy
-            / (self.response.grid.pixel_area * telescope_peak)
+            else energy / (self.response.grid.pixel_area * telescope_peak)
         )
 
         warnings: list[str] = []
@@ -1211,7 +1129,7 @@ class SpeckleProcess(eqx.Module):
                 f"the nominal field already carries {worst:.3g}x the stated "
                 "input_energy, which is not physically possible: input_energy "
                 "must be the TOTAL energy of the field entering the "
-                "coronagraph (Linearization.input_energy), not a peak intensity"
+                "coronagraph (FocalResponse.input_energy), not a peak intensity"
             )
         if contrast_scale is not None and bool(
             jnp.all(jnp.abs(contrast_scale - 1.0) <= unity_tol)
@@ -1226,7 +1144,7 @@ class SpeckleProcess(eqx.Module):
             )
 
         return Photometry(
-            input_energy=self.response.input_energy,
+            input_energy=energy,
             grid=self.response.grid,
             e_nom_flux_fraction=flux_fraction,
             contrast_scale=contrast_scale,
@@ -1273,13 +1191,14 @@ class SpeckleProcess(eqx.Module):
                 "statistics"
             )
         e_pixel, g_pixel = self.response.per_pixel()
+        e_pixel, g_pixel = e_pixel[0], g_pixel[0]
         rms2 = self.per_mode_rms**2
         gamma = jnp.einsum("k,kyx->yx", rms2, jnp.abs(g_pixel) ** 2)
         p = jnp.einsum("k,kyx->yx", rms2, g_pixel**2)
         i_c = jnp.abs(e_pixel) ** 2
         phi_c = jnp.angle(e_pixel)
         var_x = 0.5 * (gamma + jnp.real(p * jnp.exp(-2j * phi_c)))
-        norm = self.response.input_energy
+        norm = self.response.input_energy[0]
         mean_map = gamma / norm
         heterodyne = 4.0 * i_c * var_x if self.coherent else 0.0
         var_map = (heterodyne + gamma**2 + jnp.abs(p) ** 2) / norm**2

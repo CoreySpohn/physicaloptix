@@ -42,7 +42,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.constants import two_pi
 from hwoutils.leaves import as_float_leaf, is_traced
 from hwoutils.numerics import same
 from hwoutils.precision import like, precision_of
@@ -57,9 +56,12 @@ from optixstuff.grids import (
     integrate_footprints,
 )
 from optixstuff.psflet_pack import TEMPLATE_ORIGIN
+from optixstuff.spectral import Band, SpectralRow
 
+from physicaloptix.core.field import _field_power
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements.base import _amplitude_leaf
+from physicaloptix.phasors import opd_phasor, tilt_phasor
 from physicaloptix.transforms.cmft import cmft_fwd
 
 
@@ -331,13 +333,14 @@ class LensletChain(eqx.Module):
             inside = x_s[:, None] ** 2 + x_s[None, :] ** 2 <= self.stop_halfwidth**2
         field = field * inside
         if self.stop_opd_nm is not None:
-            field = field * jnp.exp(
-                1j * (two_pi * (self.stop_opd_nm / like(wavelength_nm, micropupil)))
+            field = field * opd_phasor(
+                self.stop_opd_nm, like(wavelength_nm, micropupil)
             )
         dx, dy = shift_diffraction
         if is_traced(dx) or is_traced(dy) or dx != 0.0 or dy != 0.0:
-            phase = x_s[None, :] * like(dx, x_s) + x_s[:, None] * like(dy, x_s)
-            field = field * jnp.exp(2j * jnp.pi * phase)
+            field = field * tilt_phasor(
+                (x_s[None, :], x_s[:, None]), (like(dx, x_s), like(dy, x_s))
+            )
         return field
 
     def stop_field(self, wavelength_nm, pupil=None, shift_diffraction=(0.0, 0.0)):
@@ -505,12 +508,26 @@ class LensletChain(eqx.Module):
         """Integrate each plane on its own grid."""
         grids = self.tile_grid, self.mp_grid, self.stop_grid
         return tuple(
-            jnp.sum(jnp.abs(field) ** 2) * grid.pixel_area
+            _field_power(field, like(grid.pixel_area, field))
             for field, grid in zip(fields, grids, strict=True)
         )
 
 
 def pixel_integrate(intensity, n_quad, stride):
+    """Use optixstuff.grids.integrate_footprints for detector windows.
+
+    Args:
+        intensity: Fine samples of an intensity density.
+        n_quad: Samples per detector pixel along each axis.
+        stride: Separation of window centers in fine samples.
+
+    Returns:
+        Mean intensity in each window.
+    """
+    return _lenslet_windows(intensity, n_quad, stride)
+
+
+def _lenslet_windows(intensity, n_quad, stride):
     """Box-average a fine intensity grid into pixel-integrated samples.
 
     ``intensity`` is sampled with ``n_quad`` points per detector pixel
@@ -640,7 +657,7 @@ def _template_from_stop(chain, stop, wavelength_nm, offsets, n_quad):
     for render in range(5):
         _check_stop_band(chain, wavelength_nm, host_fine, cx, cy, host_ppd)
         field = cmft_fwd(stop, x_stop, (fine + cy) / ppd, (fine + cx) / ppd)
-        template = pixel_integrate(field.real**2 + field.imag**2, n_quad, stride)
+        template = _lenslet_windows(field.real**2 + field.imag**2, n_quad, stride)
         # Measure on the stored pixel integrals in their local coordinates.
         moment = (
             jnp.stack((template.sum(axis=0) @ offsets, template.sum(axis=1) @ offsets))
@@ -763,7 +780,6 @@ def detector_scene(
     wavelengths_nm,
     *,
     det_shape,
-    weights=None,
     oversample=4,
     patch_half_px=6.0,
 ):
@@ -789,11 +805,10 @@ def detector_scene(
             lenslet pitches on sky.
         xc_px: ``(n_lenslets, n_lam)`` detector centroid columns [px].
         yc_px: ``(n_lenslets, n_lam)`` detector centroid rows [px].
-        wavelengths_nm: 1D wavelength samples [nm]. A chromatic
+        wavelengths_nm: A SpectralRow or uniformly weighted samples in nm. A chromatic
             ``chain.pupil_field`` must carry one slice per sample.
         det_shape: Detector ``(ny, nx)`` [px]; pixel centers at integer
             coordinates.
-        weights: Per-wavelength incoherent weights (default uniform mean).
         oversample: Fine samples per pixel per axis (the midpoint rule).
         patch_half_px: Half-width of each lenslet's accumulation window
             [px]; the window must stay inside the detector.
@@ -801,7 +816,15 @@ def detector_scene(
     Returns:
         The ``(ny, nx)`` pixel-integrated detector intensity.
     """
-    lams = np.atleast_1d(np.asarray(wavelengths_nm, dtype=float))
+    if isinstance(wavelengths_nm, SpectralRow):
+        row = wavelengths_nm
+    else:
+        nodes = tuple(np.atleast_1d(wavelengths_nm))
+        band = Band(min(nodes), max(nodes))
+        row = SpectralRow(
+            band, nodes, ((band.width_nm or 1.0) / len(nodes),) * len(nodes)
+        )
+    lams = row.wavelengths_nm
     xc = np.asarray(xc_px, dtype=float)
     yc = np.asarray(yc_px, dtype=float)
     n_lenslets = np.asarray(centers_pitch).shape[0]
@@ -813,11 +836,7 @@ def detector_scene(
     ny, nx = det_shape
     ovs = int(oversample)
     n_win = 2 * round(patch_half_px * ovs)
-    w = (
-        np.full(len(lams), 1.0 / len(lams))
-        if weights is None
-        else np.asarray(weights, dtype=float)
-    )
+    w = row.relative_weights
 
     # fine index f covers pixel i = f // ovs at coordinate (f + 0.5)/ovs - 0.5;
     # a patch starts at the fine index putting its window center on the centroid.
@@ -868,6 +887,6 @@ def detector_scene(
         )
         # The norm loses the second derivative at exact field nulls.
         fine = canvas.real**2 + canvas.imag**2
-        pixels = pixel_integrate(fine, ovs, ovs)
+        pixels = _lenslet_windows(fine, ovs, ovs)
         total = total + like(w[i], pixels) * pixels
     return total

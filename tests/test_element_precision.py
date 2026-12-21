@@ -8,6 +8,7 @@ from conftest import TEST_FRAME
 from hwoutils.leaves import canonical
 from hwoutils.precision import float_dtype
 from hwoutils.testing import assert_precision_closed, precision_pair, ulps
+from hwoutils.transforms import shift_image
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 
@@ -54,8 +55,10 @@ def test_sampled_optic(pupil, order):
     Two coordinate subtractions, cubic polynomials on each axis, a product
     of the weights and a multiply-add per tap bound the interpolation error.
     """
-    shift = {} if order is None else dict(shift_px=(0.35, -0.2), shift_order=order)
-    optic = SampledOptic(pupil.data, pupil.grid, pupil.plane, **shift)
+    samples = pupil.data
+    if order is not None:
+        samples = shift_image(samples, -0.2, 0.35, order=order)
+    optic = SampledOptic(samples, pupil.grid, pupil.plane)
     taps = {None: 0, 0: 1, 1: 4, 3: 16}[order]
     _check(lambda op, field: op(field).data, (optic, pupil), 4 + 4 * taps)
 

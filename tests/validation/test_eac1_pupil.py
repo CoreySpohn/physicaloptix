@@ -16,11 +16,7 @@ import pytest
 from conftest import TEST_FRAME
 from optixstuff.grids import PixelGrid
 
-from physicaloptix.apertures import (
-    eac1_pupil,
-    normalize_unit_energy,
-    rasterize_pupil,
-)
+from physicaloptix.apertures import eac1_pupil
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements import MultiScaleVortex, SampledOptic
@@ -49,7 +45,7 @@ def cds_pupil_fits():
 
 @pytest.fixture(scope="session")
 def synthesized_pupil():
-    return rasterize_pupil(eac1_pupil(), 2048, supersample=16)
+    return np.asarray(eac1_pupil().sample(PixelGrid.pupil(2048), subpixels=16))
 
 
 class TestPupilReproduction:
@@ -68,7 +64,9 @@ class TestPupilReproduction:
         assert bool(np.all(edge[differing]))
 
     def test_normalized_matches_gate_cache(self, synthesized_pupil, eac1_cache):
-        normalized = normalize_unit_energy(synthesized_pupil, 7.2 / 2048)
+        grid = PixelGrid.regular(synthesized_pupil.shape, 7.2 / 2048, "meter")
+        field = Field(synthesized_pupil, grid, PlaneKind.PUPIL)
+        normalized = np.asarray(field.normalized(field.energy()).data.real)
         cached = eac1_cache["pupil"].astype(float)
         # Bounded by one supersample count at the cache scale (edge ties);
         # fully-open pixels agree to the energy-rescale level those tie
@@ -107,9 +105,9 @@ def chain(synthesized_pupil, eac1_cache):
             Stage("science", Fraunhofer(grid_in=pupil_grid, grid_out=science_grid)),
         )
     )
-    pupil = jnp.asarray(normalize_unit_energy(synthesized_pupil, 7.2 / npup)).astype(
-        complex
-    )
+    grid = PixelGrid.regular(synthesized_pupil.shape, 7.2 / npup, "meter")
+    aperture = Field(synthesized_pupil, grid, PlaneKind.PUPIL)
+    pupil = aperture.normalized(aperture.energy()).data
     field = Field(data=pupil, grid=pupil_grid, plane=PlaneKind.PUPIL)
     return path, field, pupil_grid, science_grid
 

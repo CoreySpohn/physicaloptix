@@ -48,6 +48,8 @@ def entrance_energy(field):
         spectral weighting of the field, in field-power units times grid-unit area (a
         scalar).
     """
+    if field.spectrum is None:
+        return field.energy()
     intensity = field.intensity()
     area = intensity.grid.cell_area(intensity.measure.area)
     return jnp.sum(intensity.data, axis=(-2, -1)) * area
@@ -63,8 +65,7 @@ def unit_energy(field):
         Field with the same grid, plane and spectrum whose data are divided by the
         square root of its entrance power, so that its entrance power is one.
     """
-    energy = entrance_energy(field)
-    return Field(field.data / jnp.sqrt(energy), field.grid, field.plane, field.spectrum)
+    return field.normalized(entrance_energy(field))
 
 
 @eqx.filter_jit

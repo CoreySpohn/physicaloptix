@@ -44,12 +44,12 @@ def test_none_and_zero_shift_are_the_unshifted_read(square, grid):
     zero array reorders one addition, 8 ulp of the peak.
     """
     base = _psf(square, grid, {})
-    np.testing.assert_array_equal(_psf(square, grid, {"shift_pix": None}), base)
-    zero = _psf(square, grid, {"shift_pix": jnp.zeros(2)})
+    np.testing.assert_array_equal(_psf(square, grid, {"shift_xy_px": None}), base)
+    zero = _psf(square, grid, {"shift_xy_px": jnp.zeros(2)})
     atol = 8 * np.finfo(base.dtype).eps * float(base.max())
     np.testing.assert_allclose(zero, base, rtol=0, atol=atol)
     star = square.stellar_map(REFERENCE_NM, 0.0, grid=grid)
-    again = square.stellar_map(REFERENCE_NM, 0.0, grid=grid, shift_pix=None)
+    again = square.stellar_map(REFERENCE_NM, 0.0, grid=grid, shift_xy_px=None)
     np.testing.assert_array_equal(again.data, star.data)
 
 
@@ -64,10 +64,10 @@ def test_shift_gradient_matches_central_difference(square, grid):
     weights = jnp.asarray(np.random.default_rng(5).normal(size=(N, N)))
 
     def source(shift):
-        return jnp.sum(weights * _psf(square, grid, {"shift_pix": shift}))
+        return jnp.sum(weights * _psf(square, grid, {"shift_xy_px": shift}))
 
     def star(shift):
-        image = square.stellar_map(REFERENCE_NM, 0.0, grid=grid, shift_pix=shift)
+        image = square.stellar_map(REFERENCE_NM, 0.0, grid=grid, shift_xy_px=shift)
         return jnp.sum(weights * image.data)
 
     shift = jnp.array([0.4, -0.3])
@@ -91,12 +91,12 @@ def test_one_compile_and_vmap_equals_loop(square, grid):
     @eqx.filter_jit
     def render(model, shift):
         traces.append(1)
-        return _psf(model, grid, {"shift_pix": shift})
+        return _psf(model, grid, {"shift_xy_px": shift})
 
     shifts = jnp.array([[0.0, 0.0], [0.3, -0.2], [-1.5, 2.2]])
     loop = jnp.stack([render(square, s) for s in shifts])
     assert len(traces) == 1
-    batched = jax.vmap(lambda s: _psf(square, grid, {"shift_pix": s}))(shifts)
+    batched = jax.vmap(lambda s: _psf(square, grid, {"shift_xy_px": s}))(shifts)
     atol = 64 * np.finfo(loop.dtype).eps * float(loop.max())
     np.testing.assert_allclose(batched, loop, rtol=0, atol=atol)
 
@@ -112,7 +112,7 @@ def test_whole_pixel_shift_rolls_the_offset_source_toward_plus_x(square, grid):
     Sign anchor: the peak column rises by two.
     """
     base = np.asarray(_psf(square, grid, {}))
-    shifted = np.asarray(_psf(square, grid, {"shift_pix": jnp.array([2.0, -1.0])}))
+    shifted = np.asarray(_psf(square, grid, {"shift_xy_px": jnp.array([2.0, -1.0])}))
     tol = (1e-9 if base.dtype == np.float64 else 1e-4) * base.max()
     rolled = np.roll(base, (-1, 2), axis=(0, 1))
     inner = (slice(0, -1), slice(2, None))
@@ -130,7 +130,7 @@ def test_sky_map_moves_with_the_star_and_a_shift_needs_a_grid(square, grid):
     """
     plain = np.asarray(square.uniform_sky_map(REFERENCE_NM, grid=grid).data)
     moved = square.uniform_sky_map(
-        REFERENCE_NM, grid=grid, shift_pix=jnp.array([2.0, 0.0])
+        REFERENCE_NM, grid=grid, shift_xy_px=jnp.array([2.0, 0.0])
     )
     tol = (1e-9 if plain.dtype == np.float64 else 1e-4) * plain.max()
     inner = (slice(None), slice(2, None))
@@ -141,6 +141,6 @@ def test_sky_map_moves_with_the_star_and_a_shift_needs_a_grid(square, grid):
         atol=tol,
     )
     with pytest.raises(ValueError, match="needs a grid"):
-        square.stellar_map(REFERENCE_NM, 0.0, shift_pix=jnp.zeros(2))
+        square.stellar_map(REFERENCE_NM, 0.0, shift_xy_px=jnp.zeros(2))
     with pytest.raises(ValueError, match="shape"):
-        square.stellar_map(REFERENCE_NM, 0.0, grid=grid, shift_pix=jnp.zeros(3))
+        square.stellar_map(REFERENCE_NM, 0.0, grid=grid, shift_xy_px=jnp.zeros(3))

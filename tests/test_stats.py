@@ -109,11 +109,11 @@ class TestMonteCarloConsistency:
         rms = 0.4
         process = SpeckleProcess(
             FocalResponse(
-                e_nom,
-                g,
+                e_nom[None],
+                g[None],
                 speckle_grid((e_nom).shape[-2:], 0.25, 1000.0),
-                0.25**2,
-                1000.0,
+                jnp.asarray([0.25**2]),
+                wavelengths_nm=jnp.asarray([1000.0]),
                 wavelength_law="opd",
             ),
             per_mode_rms=rms,

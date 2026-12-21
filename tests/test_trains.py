@@ -263,7 +263,7 @@ class TestSpeckleProcessWiring:
         lin, slices = linearize_stages(
             path, field, ("a_drift", "b_drift"), wavelengths_nm=wavelengths
         )
-        assert np.asarray(lin.G).shape == (3, 6, 64, 64)
+        assert np.asarray(lin.response.G).shape == (3, 6, 64, 64)
         assert slices == {"a_drift": slice(0, 3), "b_drift": slice(3, 6)}
         process = lin.to_speckle_process(
             per_mode_rms=0.05 * jnp.ones(6), knee_hz=1e-3, slope=-2.0, epoch=EPOCH
@@ -272,7 +272,9 @@ class TestSpeckleProcessWiring:
         # the chromatic draw carries every channel through
         assert realization.grid == focal
         assert np.asarray(realization.response.e_nom).shape[0] == 3
-        np.testing.assert_allclose(realization.response.G, lin.G, rtol=1e-14, atol=0)
+        np.testing.assert_allclose(
+            realization.response.G, lin.response.G, rtol=1e-14, atol=0
+        )
 
 
 class TestLoadTrainYaml:

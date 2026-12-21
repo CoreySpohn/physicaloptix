@@ -173,15 +173,8 @@ class OpticalPath(eqx.Module):
     def prepare(self):
         """The path ready for repeated calls: each stage's ``prepare`` applied.
 
-        A shifted stop is interpolated once instead of at every node and source, and the
-        guards of a plan (``eqx.error_if``: shift bound, support box, mask row plan)
-        run.
-        The output is unchanged and the shifted transmission stays differentiable in
-        ``shift_px``. ``propagate`` prepares the path it is called on, so the guards
-        always check the current leaves, also after an edit through ``stage`` or
-        ``eqx.tree_at``; preparing a prepared path again changes no value and checks the
-        leaves it now holds. Only a caller that propagates many times needs to call
-        this, to interpolate the stops once.
+        Propagation checks support boxes and mask row plans against the current
+        leaves, including after changes through ``eqx.tree_at``.
 
         Returns:
             An ``OpticalPath`` with the same stage names and prepared stages.
@@ -200,7 +193,7 @@ class OpticalPath(eqx.Module):
         See :func:`physicaloptix.plan.plan`.
 
         Args:
-            domain: A ``PlanDomain``; ``None`` is the default domain (no shift bound).
+            domain: A ``PlanDomain``; ``None`` is the default domain.
 
         Returns:
             An ``OpticalPath`` with the same stage names.

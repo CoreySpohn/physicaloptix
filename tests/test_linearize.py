@@ -10,7 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from conftest import EPOCH, TEST_FRAME
-from hwoutils.provenance import StampMismatchError, UnverifiedWarning
+from hwoutils.provenance import StampMismatchError, UnverifiedWarning, stamp_value
 from hwoutils.testbudget.compiles import compile_count, install
 from hwoutils.testing import ulps
 from jax.test_util import check_grads
@@ -120,7 +120,10 @@ class TestMethodsAgree:
         lin_a = path.linearize(field, basis, wavelength_nm=WL_NM, method="analytic")
         lin_j = path.linearize(field, basis, wavelength_nm=WL_NM, method="jvp")
         np.testing.assert_allclose(
-            np.asarray(lin_a.G), np.asarray(lin_j.G), rtol=0, atol=1e-12
+            np.asarray(lin_a.response.G[0]),
+            np.asarray(lin_j.response.G[0]),
+            rtol=0,
+            atol=1e-12,
         )
 
     def test_jacfwd_matches_jvp(self, setup):
@@ -128,7 +131,10 @@ class TestMethodsAgree:
         lin_f = path.linearize(field, basis, wavelength_nm=WL_NM, method="jacfwd")
         lin_j = path.linearize(field, basis, wavelength_nm=WL_NM, method="jvp")
         np.testing.assert_allclose(
-            np.asarray(lin_f.G), np.asarray(lin_j.G), rtol=0, atol=1e-12
+            np.asarray(lin_f.response.G[0]),
+            np.asarray(lin_j.response.G[0]),
+            rtol=0,
+            atol=1e-12,
         )
 
     def test_chunked_streaming_matches_batched(self, setup):
@@ -137,7 +143,9 @@ class TestMethodsAgree:
         chunked = path.linearize(
             field, basis, wavelength_nm=WL_NM, method="analytic", chunk_size=1
         )
-        np.testing.assert_array_equal(np.asarray(full.G), np.asarray(chunked.G))
+        np.testing.assert_array_equal(
+            np.asarray(full.response.G[0]), np.asarray(chunked.response.G[0])
+        )
 
 
 class TestLinearizationProduct:
@@ -146,17 +154,17 @@ class TestLinearizationProduct:
         lin = path.linearize(field, basis, wavelength_nm=WL_NM)
         out, _ = path.propagate(field)
         np.testing.assert_allclose(
-            np.asarray(lin.e_nom), np.asarray(out.data), rtol=0, atol=1e-15
+            np.asarray(lin.response.e_nom[0]), np.asarray(out.data), rtol=0, atol=1e-15
         )
 
     def test_shapes_and_meta(self, setup):
         path, field, basis = setup
         lin = path.linearize(field, basis, wavelength_nm=WL_NM)
-        assert lin.G.shape == (4, 32, 32)
-        assert lin.e_nom.shape == (32, 32)
+        assert lin.response.G.shape == (1, 4, 32, 32)
+        assert lin.response.e_nom.shape == (1, 32, 32)
         assert lin.n_modes == 4
-        assert lin.kind == "opd"
-        assert lin.wavelength_nm == WL_NM
+        assert lin.response.wavelength_law == "opd"
+        assert lin.response.wavelengths_nm[0] == WL_NM
         assert lin.method in ("analytic", "jvp", "jacfwd")
 
     def test_stamps_primitives_and_carries_them_to_speckle(self, setup):
@@ -166,13 +174,13 @@ class TestLinearizationProduct:
         can be checked downstream."""
         path, field, basis = setup
         lin = path.linearize(field, basis, wavelength_nm=WL_NM)
-        assert lin.grid.step == 0.5  # the focal grid's dx
-        assert lin.input_energy == pytest.approx(float(field.energy()))
+        assert lin.response.grid.step == 0.5  # the focal grid's dx
+        assert lin.response.input_energy[0] == pytest.approx(float(field.energy()))
         proc = lin.to_speckle_process(per_mode_rms=1.0, knee_hz=1e-3, epoch=EPOCH)
         assert proc.response.grid.step == 0.5
-        assert proc.response.grid == lin.grid
+        assert proc.response.grid == lin.response.grid
         np.testing.assert_allclose(
-            proc.draw(jax.random.PRNGKey(0)).response.G, lin.G, rtol=0, atol=0
+            proc.draw(jax.random.PRNGKey(0)).response.G, lin.response.G, rtol=0, atol=0
         )
 
     def test_auto_resolves_by_memory_budget(self, setup):
@@ -180,7 +188,9 @@ class TestLinearizationProduct:
         lin = path.linearize(field, basis, wavelength_nm=WL_NM, memory_budget_bytes=1)
         # A one-byte budget forces the streaming path; result is unchanged.
         full = path.linearize(field, basis, wavelength_nm=WL_NM)
-        np.testing.assert_array_equal(np.asarray(lin.G), np.asarray(full.G))
+        np.testing.assert_array_equal(
+            np.asarray(lin.response.G[0]), np.asarray(full.response.G[0])
+        )
 
     def test_rejects_unknown_basis_kind(self, setup):
         _, _, basis = setup
@@ -219,10 +229,10 @@ class TestLinearityPairing:
         path, field, basis = setup
         return path.linearize(field, basis, wavelength_nm=WL_NM)
 
-    def test_records_one_basis_digest(self, built):
-        """Fails if built_at holds anything but the basis digest, or none."""
-        assert [label for label, _ in built.built_at] == ["basis"]
-        assert built.built_at[0][1].startswith("array:")
+    def test_records_one_basis_digest(self, built, setup):
+        """Fails if the stamp omits the basis kind or the mode samples."""
+        _, _, basis = setup
+        assert built.built_at == (("basis", stamp_value((basis.kind, basis.B))),)
 
     def test_old_argument_order_raises(self, setup, built):
         """Fails if the old positional order of linearity_residual is accepted."""
@@ -336,10 +346,12 @@ class TestSpeckleBridge:
         lin = path.linearize(field, basis, wavelength_nm=WL_NM)
         process = lin.to_speckle_process(decorr_hours=1.0, total_rms=0.01, epoch=EPOCH)
         assert isinstance(process, SpeckleProcess)
-        np.testing.assert_array_equal(np.asarray(process.response.G), np.asarray(lin.G))
+        np.testing.assert_array_equal(
+            np.asarray(process.response.G), np.asarray(lin.response.G)
+        )
         speckle_field = process.draw(jax.random.PRNGKey(0))
         delta = speckle_field.realize(wavelength_nm=WL_NM, elapsed_s=0.0).image.data
-        assert delta.shape == lin.e_nom.shape
+        assert delta.shape == lin.response.e_nom[0].shape
 
 
 class TestAmplitudeKind:
@@ -349,9 +361,12 @@ class TestAmplitudeKind:
         lin_a = path.linearize(field, amp, wavelength_nm=WL_NM, method="analytic")
         lin_j = path.linearize(field, amp, wavelength_nm=WL_NM, method="jvp")
         np.testing.assert_allclose(
-            np.asarray(lin_a.G), np.asarray(lin_j.G), rtol=0, atol=1e-12
+            np.asarray(lin_a.response.G[0]),
+            np.asarray(lin_j.response.G[0]),
+            rtol=0,
+            atol=1e-12,
         )
-        assert lin_a.kind == "amplitude"
+        assert lin_a.response.wavelength_law == "amplitude"
 
     def test_amplitude_columns_are_achromatic(self, setup):
         """Amplitude modes carry no phase factor: G is wavelength-free."""
@@ -359,7 +374,9 @@ class TestAmplitudeKind:
         amp = ModeBasis(B=basis.B, coeffs=basis.coeffs, kind="amplitude")
         lin_500 = path.linearize(field, amp, wavelength_nm=500.0)
         lin_1000 = path.linearize(field, amp, wavelength_nm=1000.0)
-        np.testing.assert_array_equal(np.asarray(lin_500.G), np.asarray(lin_1000.G))
+        np.testing.assert_array_equal(
+            np.asarray(lin_500.response.G[0]), np.asarray(lin_1000.response.G[0])
+        )
 
     def test_amplitude_linear_model_is_exact(self, setup):
         """E(eps) = E (1 + B.eps) is affine: the linear model is exact.
@@ -392,7 +409,7 @@ def test_realize_is_flux_fraction_end_to_end(setup):
     drawn = process.draw(jax.random.PRNGKey(0))
     t = 30.0
     got = drawn.realize(wavelength_nm=WL_NM, elapsed_s=t).image.data
-    g_eps = jnp.tensordot(drawn.coefficients(elapsed_s=t), lin.G, axes=1)
+    g_eps = jnp.tensordot(drawn.coefficients(elapsed_s=t), lin.response.G[0], axes=1)
     du2 = 0.5**2  # the focal grid's cell area, from the fixture
     e_in = float(field.energy())
     expected = jnp.abs(g_eps) ** 2 * du2 / e_in
@@ -467,17 +484,17 @@ def test_mono_response_matches_perturbed_pupil_at_1000_nm(setup, kind, record_pr
     assert error / scale < bound
 
 
-def test_mono_process_requires_known_basis_kind(setup):
+def test_unknown_basis_kind_stays_a_node_table(setup):
     """Basis metadata defines the mono law (mutation, exact exception).
 
     Fails if a stage with unknown kind silently acquires an amplitude law.
     """
     path, field, basis = setup
     lin = path.linearize(field, basis, wavelength_nm=500.0)
-    with pytest.raises(ValueError, match="wavelengths_nm"):
-        replace(lin, kind=None).to_speckle_process(
-            per_mode_rms=1.0, knee_hz=1e-3, epoch=EPOCH
-        )
+    table = replace(lin, response=replace(lin.response, wavelength_law=None))
+    process = table.to_speckle_process(per_mode_rms=1.0, knee_hz=1e-3, epoch=EPOCH)
+    assert process.response.wavelength_law is None
+    assert process.response.wavelength_status(1000) != 0
 
 
 def test_rejects_chromatic_field(setup):
@@ -539,13 +556,13 @@ class TestChromaticLinearize:
         lin = linearize(
             small_path, chromatic_field, opd_basis, wavelengths_nm=wavelengths
         )
-        assert lin.G.shape[0] == wavelengths.shape[0]
+        assert lin.response.G.shape[0] == wavelengths.shape[0]
         assert lin.n_modes == opd_basis.n_modes  # shape[-3], not shape[0]
         # input_energy is the cross-task contract the next task consumes:
         # one entry per wavelength band, matching field.energy() exactly.
-        assert len(lin.input_energy) == wavelengths.shape[0]
+        assert len(lin.response.input_energy) == wavelengths.shape[0]
         np.testing.assert_allclose(
-            np.asarray(lin.input_energy),
+            np.asarray(lin.response.input_energy),
             np.asarray(chromatic_field.energy()),
             rtol=0,
             atol=1e-12,
@@ -558,13 +575,20 @@ class TestChromaticLinearize:
             )
             mono = linearize(small_path, mono_field, opd_basis, wavelength_nm=float(wl))
             np.testing.assert_allclose(
-                np.asarray(lin.G[w]),
-                np.asarray(mono.G),
+                np.asarray(lin.response.G[w]),
+                np.asarray(mono.response.G[0]),
                 rtol=0,
-                atol=float(ulps(2 * chromatic_field.grid.shape[0], abs(mono.G).max())),
+                atol=float(
+                    ulps(
+                        2 * chromatic_field.grid.shape[0], abs(mono.response.G[0]).max()
+                    )
+                ),
             )
             np.testing.assert_allclose(
-                np.asarray(lin.e_nom[w]), np.asarray(mono.e_nom), rtol=0, atol=1e-12
+                np.asarray(lin.response.e_nom[w]),
+                np.asarray(mono.response.e_nom[0]),
+                rtol=0,
+                atol=1e-12,
             )
 
     def test_in_path_dispersive_matches_per_band_mono(
@@ -602,10 +626,14 @@ class TestChromaticLinearize:
             )
             mono = linearize(mono_path, mono_field, opd_basis, wavelength_nm=float(wl))
             np.testing.assert_allclose(
-                np.asarray(lin.G[w]),
-                np.asarray(mono.G),
+                np.asarray(lin.response.G[w]),
+                np.asarray(mono.response.G[0]),
                 rtol=0,
-                atol=float(ulps(2 * chromatic_field.grid.shape[0], abs(mono.G).max())),
+                atol=float(
+                    ulps(
+                        2 * chromatic_field.grid.shape[0], abs(mono.response.G[0]).max()
+                    )
+                ),
             )
 
         # Propagated chromaticity is retained, rather than a reference/lambda model.
@@ -614,18 +642,21 @@ class TestChromaticLinearize:
         ).draw(jax.random.PRNGKey(0))
         eps = field.coefficients(elapsed_s=0.0)
         exact_node = field.realize(wavelength_nm=wavelengths[-1]).image.data
-        increment = jnp.einsum("m,myx->yx", eps, lin.G[-1])
+        increment = jnp.einsum("m,myx->yx", eps, lin.response.G[-1])
         parent = (
-            2 * jnp.real(jnp.conj(lin.e_nom[-1]) * increment) + jnp.abs(increment) ** 2
+            2 * jnp.real(jnp.conj(lin.response.e_nom[-1]) * increment)
+            + jnp.abs(increment) ** 2
         )
-        parent = parent * lin.grid.pixel_area / lin.input_energy[-1]
+        parent = parent * lin.response.grid.pixel_area / lin.response.input_energy[-1]
         np.testing.assert_allclose(
             exact_node,
             parent,
             rtol=0,
             atol=float(ulps(64, abs(parent).max())),
         )
-        reference = field.at_wavelength(field.response.reference_wavelength_nm)
+        reference = field.at_wavelength(
+            field.response.grid.frame.reference_wavelength_nm
+        )
         reference = replace(
             reference, response=replace(reference.response, wavelength_law="opd")
         )
@@ -671,7 +702,7 @@ class TestChromaticLinearize:
         jac = jax.jacfwd(run)(screen.command)  # (w, y, x, m)
         g_ad = jnp.moveaxis(jac, -1, 1)  # (w, m, y, x)
         np.testing.assert_allclose(
-            np.asarray(lin.G), np.asarray(g_ad), rtol=0, atol=1e-12
+            np.asarray(lin.response.G), np.asarray(g_ad), rtol=0, atol=1e-12
         )
 
     def test_dispersive_stage_has_no_monochromatic_law(
@@ -695,9 +726,10 @@ class TestChromaticLinearize:
             method="jacfwd",
             perturbation_stage="coating",
         )
-        assert mono.kind is None
-        with pytest.raises(ValueError, match="wavelengths_nm"):
-            mono.to_speckle_process(per_mode_rms=1.0, knee_hz=1e-3, epoch=EPOCH)
+        assert mono.response.wavelength_law is None
+        single = mono.to_speckle_process(per_mode_rms=1.0, knee_hz=1e-3, epoch=EPOCH)
+        assert single.response.wavelength_law is None
+        np.testing.assert_array_equal(single.response.wavelengths_nm, [500.0])
 
         screen = PhaseScreen(opd_basis, path.stages[0].op.grid, wavelength_nm=500.0)
         mixed = OpticalPath(
@@ -706,7 +738,7 @@ class TestChromaticLinearize:
         merged, _ = linearize_stages(
             mixed, chromatic_field, ("coating", "drift"), wavelengths_nm=wavelengths
         )
-        assert merged.kind is None
+        assert merged.response.wavelength_law is None
         process = merged.to_speckle_process(per_mode_rms=1.0, knee_hz=1e-3, epoch=EPOCH)
         assert process.response.wavelength_law is None
 
@@ -725,9 +757,14 @@ class TestChromaticLinearize:
         lin_ad = linearize(
             small_path, chromatic_field, opd_basis, method="jacfwd", **kwargs
         )
-        assert lin_ad.G.shape == lin.G.shape  # (w, m, y, x) after normalization
+        assert (
+            lin_ad.response.G.shape == lin.response.G.shape
+        )  # (w, m, y, x) after normalization
         np.testing.assert_allclose(
-            np.asarray(lin.G), np.asarray(lin_ad.G), rtol=0, atol=1e-12
+            np.asarray(lin.response.G),
+            np.asarray(lin_ad.response.G),
+            rtol=0,
+            atol=1e-12,
         )
         # The stored dispersion is linearity_residual's only route back to
         # the exact nonlinear map; pin it against the supplied table so a
@@ -752,9 +789,12 @@ class TestChromaticLinearize:
             wavelengths_nm=wavelengths,
             method="jvp",
         )
-        assert lin_j.G.shape == lin_a.G.shape
+        assert lin_j.response.G.shape == lin_a.response.G.shape
         np.testing.assert_allclose(
-            np.asarray(lin_a.G), np.asarray(lin_j.G), rtol=0, atol=1e-12
+            np.asarray(lin_a.response.G),
+            np.asarray(lin_j.response.G),
+            rtol=0,
+            atol=1e-12,
         )
 
     def test_chromatic_chunked_matches_batched(
@@ -772,7 +812,9 @@ class TestChromaticLinearize:
             wavelengths_nm=wavelengths,
             chunk_size=1,
         )
-        np.testing.assert_array_equal(np.asarray(full.G), np.asarray(chunked.G))
+        np.testing.assert_array_equal(
+            np.asarray(full.response.G), np.asarray(chunked.response.G)
+        )
 
     def test_opd_reduces_to_lambda_scaling_on_achromatic_path(
         self, small_path, chromatic_field, opd_basis
@@ -796,11 +838,14 @@ class TestChromaticLinearize:
         for w in range(1, len(wavelengths)):
             scale = wavelengths[0] / wavelengths[w]
             np.testing.assert_allclose(
-                np.asarray(lin.G[w]),
-                np.asarray(lin.G[0] * scale),
+                np.asarray(lin.response.G[w]),
+                np.asarray(lin.response.G[0] * scale),
                 rtol=0,
                 atol=float(
-                    ulps(2 * chromatic_field.grid.shape[0] + 1, abs(lin.G[w]).max())
+                    ulps(
+                        2 * chromatic_field.grid.shape[0] + 1,
+                        abs(lin.response.G[w]).max(),
+                    )
                 ),
             )
 
@@ -815,7 +860,9 @@ class TestChromaticLinearize:
         )
         lin = linearize(path, chromatic_field, opd_basis, wavelengths_nm=wavelengths)
         scale = wavelengths[0] / wavelengths[-1]
-        assert not jnp.allclose(lin.G[-1], lin.G[0] * scale, rtol=1e-3)
+        assert not jnp.allclose(
+            lin.response.G[-1], lin.response.G[0] * scale, rtol=1e-3
+        )
 
     def test_chromatic_amplitude_columns_achromatic(
         self, small_path, chromatic_field, opd_basis
@@ -828,7 +875,10 @@ class TestChromaticLinearize:
         )
         for w in range(1, len(wavelengths)):
             np.testing.assert_allclose(
-                np.asarray(lin.G[w]), np.asarray(lin.G[0]), rtol=0, atol=1e-12
+                np.asarray(lin.response.G[w]),
+                np.asarray(lin.response.G[0]),
+                rtol=0,
+                atol=1e-12,
             )
 
     def test_chromatic_residual_is_small_and_quadratic(
@@ -859,10 +909,10 @@ class TestChromaticLinearize:
         np.testing.assert_allclose(r2 / r1, 4.0, rtol=0.05)
 
     def test_mono_call_unchanged(self, small_path, mono_field, opd_basis):
-        """Backcompat: no wavelengths_nm -> the old behavior and layout."""
+        """An off-reference propagation has a singleton node axis."""
         lin = linearize(small_path, mono_field, opd_basis, wavelength_nm=550.0)
-        assert lin.wavelengths_nm is None
-        assert lin.G.ndim == 3
+        assert lin.response.wavelengths_nm[0] == 550.0
+        assert lin.response.G.ndim == 4
 
     @pytest.mark.parametrize("method", ["auto", "jvp", "jacfwd"])
     def test_rejects_dispersion_without_wavelengths(
@@ -982,13 +1032,13 @@ class TestPerturbationStage:
             perturbation_stage="p_drift",
         )
         np.testing.assert_allclose(
-            np.asarray(lin_stage.G),
-            np.asarray(lin_input.G),
+            np.asarray(lin_stage.response.G[0]),
+            np.asarray(lin_input.response.G[0]),
             rtol=0,
             atol=float(
                 ulps(
                     4 * int(np.ceil(np.log2(field.grid.shape[0]))) + 4,
-                    abs(lin_input.G).max(),
+                    abs(lin_input.response.G[0]).max(),
                 )
             ),
         )
@@ -1015,7 +1065,7 @@ class TestPerturbationStage:
         e_plus, _ = bumped.propagate(field)
         e_zero, _ = path.propagate(field)
         fd = (np.asarray(e_plus.data) - np.asarray(e_zero.data)) / eps
-        np.testing.assert_allclose(np.asarray(lin.G[0]), fd, atol=1e-6)
+        np.testing.assert_allclose(np.asarray(lin.response.G[0, 0]), fd, atol=1e-6)
 
     def test_downstream_stage_differs_from_input_plane_injection(self):
         path, field = _train_and_field()
@@ -1033,8 +1083,11 @@ class TestPerturbationStage:
             perturbation_stage="q_drift",
         )
         rel = (
-            np.abs(np.asarray(lin_wrong.G) - np.asarray(lin_right.G)).max()
-            / np.abs(np.asarray(lin_right.G)).max()
+            np.abs(
+                np.asarray(lin_wrong.response.G[0])
+                - np.asarray(lin_right.response.G[0])
+            ).max()
+            / np.abs(np.asarray(lin_right.response.G[0])).max()
         )
         # Input-plane injection does not commute with the Fresnel hop, so the
         # two routes must differ measurably for a downstream stage.
@@ -1055,7 +1108,7 @@ class TestPerturbationStage:
             perturbation_stage="q_drift",
             wavelengths_nm=wavelengths,
         )
-        assert np.asarray(lin_fwd.G).shape == (3, 2, 96, 96)
+        assert np.asarray(lin_fwd.response.G).shape == (3, 2, 96, 96)
         lin_jvp = linearize(
             path,
             field,
@@ -1067,17 +1120,19 @@ class TestPerturbationStage:
         # the pupil-stage comparison, scaled to the peak reference amplitude.
         roundoff = ulps(
             4 * int(np.ceil(np.log2(field.grid.shape[0]))) + 4,
-            abs(lin_jvp.G).max(),
+            abs(lin_jvp.response.G).max(),
         )
         np.testing.assert_allclose(
-            np.asarray(lin_fwd.G),
-            np.asarray(lin_jvp.G),
+            np.asarray(lin_fwd.response.G),
+            np.asarray(lin_jvp.response.G),
             rtol=0,
             atol=max(1e-11, float(roundoff)),
         )
         # and the bands genuinely differ (the chromatic physics is present)
         assert not np.allclose(
-            np.asarray(lin_fwd.G[0]), np.asarray(lin_fwd.G[-1]), atol=1e-6
+            np.asarray(lin_fwd.response.G[0]),
+            np.asarray(lin_fwd.response.G[-1]),
+            atol=1e-6,
         )
 
     def test_linearity_residual_uses_stage_command(self):
@@ -1093,7 +1148,7 @@ class TestPerturbationStage:
         eps = jnp.array([0.5, -0.2])
         expected = path.with_commands({"q_drift": path.stage("q_drift").command + eps})
         delta = expected.propagate(field)[0].data - (
-            lin.e_nom + jnp.einsum("m,myx->yx", eps, lin.G)
+            lin.response.e_nom[0] + jnp.einsum("m,myx->yx", eps, lin.response.G[0])
         )
         assert linearity_residual(lin, path, field, None, eps) == pytest.approx(
             float(jnp.linalg.norm(delta) / jnp.linalg.norm(field.data))
@@ -1113,21 +1168,21 @@ class TestLinearizeStages:
             merged, _ = linearize_stages(
                 path, traced_field, stage_names, wavelength_nm=500.0
             )
-            return merged.G, jnp.asarray(merged.remainder is None)
+            return merged.response.G[0], jnp.asarray(merged.response.remainder is None)
 
         g, no_remainder = merge(field.data)
         assert no_remainder
         # JIT can fuse propagation operations, so allow accumulated roundoff
         # at the peak column scale, including where a sample is near zero.
-        atol = 32 * np.finfo(g.real.dtype).eps * np.max(np.abs(concrete.G))
-        np.testing.assert_allclose(g, concrete.G, rtol=0, atol=atol)
+        atol = 32 * np.finfo(g.real.dtype).eps * np.max(np.abs(concrete.response.G[0]))
+        np.testing.assert_allclose(g, concrete.response.G[0], rtol=0, atol=atol)
 
     def test_concatenation_and_slices(self):
         path, field = _train_and_field()
         lin, slices = linearize_stages(
             path, field, ("p_drift", "q_drift"), wavelength_nm=500.0
         )
-        assert np.asarray(lin.G).shape[0] == 4
+        assert np.asarray(lin.response.G[0]).shape[0] == 4
         assert slices == {"p_drift": slice(0, 2), "q_drift": slice(2, 4)}
         single = linearize(
             path,
@@ -1137,7 +1192,9 @@ class TestLinearizeStages:
             perturbation_stage="q_drift",
         )
         np.testing.assert_allclose(
-            np.asarray(lin.G[slices["q_drift"]]), np.asarray(single.G), atol=1e-12
+            np.asarray(lin.response.G[0, slices["q_drift"]]),
+            np.asarray(single.response.G[0]),
+            atol=1e-12,
         )
 
     def test_merged_linearization_is_marked_as_stage_route(self):
@@ -1160,7 +1217,9 @@ class TestLinearizeStages:
         eps = jnp.array([1.0, -0.25, 0.5, 0.3])
         commands = {"p_drift": eps[:2], "q_drift": eps[2:]}
         exact = path.with_commands(commands).propagate(field)[0].data
-        delta = exact - (lin.e_nom + jnp.einsum("m,myx->yx", eps, lin.G))
+        delta = exact - (
+            lin.response.e_nom[0] + jnp.einsum("m,myx->yx", eps, lin.response.G[0])
+        )
         assert linearity_residual(lin, path, field, None, eps) == pytest.approx(
             float(jnp.linalg.norm(delta) / jnp.linalg.norm(field.data))
         )
@@ -1218,7 +1277,9 @@ def test_jvp_second_call_compiles_nothing(setup):
             B=jnp.asarray(rng.standard_normal((4, *field.data.shape))),
             coeffs=jnp.zeros(4),
         )
-        return linearize(path, field, basis, wavelength_nm=WL_NM, method="jvp").G
+        return linearize(
+            path, field, basis, wavelength_nm=WL_NM, method="jvp"
+        ).response.G
 
     jax.block_until_ready(call(0))
     before = compile_count()

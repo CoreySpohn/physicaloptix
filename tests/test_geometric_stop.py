@@ -13,12 +13,12 @@ The synthetic stop is a 64-sample disk plate with a central obscuration, a tilte
 and a rounded-square pad, graded by 8x8 supersampling (no instrument file).
 """
 
-import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from conftest import TEST_FRAME
+from hwoutils.transforms import shift_image
 from optixstuff.grids import PixelGrid
 
 import physicaloptix.elements.geometric_stop as geometric_stop
@@ -85,8 +85,9 @@ def _loss(op):
     def loss(shift):
         if isinstance(op, GeometricStop):
             return jnp.sum(weights * op.rendered(shift))
-        moved = eqx.tree_at(lambda m: m.shift_px, op, shift)
-        return jnp.sum(weights * moved.shifted_transmission())
+        return jnp.sum(
+            weights * shift_image(op.transmission, shift[1], shift[0], order=1)
+        )
 
     return jax.jit(loss), jax.jit(jax.grad(loss))
 
@@ -245,7 +246,6 @@ class TestGradients:
             jnp.asarray(sampled),
             PixelGrid.pupil(NPIX),
             PlaneKind.PUPIL,
-            shift_px=jnp.zeros(2),
         )
         _, grad = _loss(bilinear)
         control = jump(grad, 0.05) / jump(grad, 0.005)
@@ -294,7 +294,6 @@ class TestStage:
     def test_prepare_renders_once_into_an_unshifted_sampled_optic(self, stop):
         prepared = stop.prepare("lyot")
         assert isinstance(prepared, SampledOptic)
-        assert prepared.shift_px is None
         np.testing.assert_array_equal(
             np.asarray(prepared.transmission), np.asarray(stop.rendered(jnp.zeros(2)))
         )

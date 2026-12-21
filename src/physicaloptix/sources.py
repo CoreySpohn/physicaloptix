@@ -11,19 +11,18 @@ wavelength projects every slice onto one fixed angular grid.
 import dataclasses
 
 import equinox as eqx
-import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils import correlate_separable
 from hwoutils.conversions import arcsec_to_lambda_d
-from hwoutils.leaves import as_float_leaf, is_concrete
+from hwoutils.leaves import as_float_leaf, is_concrete, optional
 from hwoutils.precision import like
 from jaxtyping import Array
 from optixstuff.grids import Image, Measure, footprint_overlap, integrate_footprints
 
 from physicaloptix.core import Field
 from physicaloptix.core.grid import grid_axis
-from physicaloptix.elements.base import optional_float_leaf
+from physicaloptix.phasors import opd_phasor, tilt_phasor
 from physicaloptix.transforms import Fraunhofer
 
 
@@ -102,16 +101,16 @@ def point_source(
         reference_wavelength_nm = like(reference_wavelength_nm, field.data)
     if opd_nm is not None:
         opd_nm = like(opd_nm, field.data)
-    phase = px * coords[None, :] + py * coords[:, None]
+    pupil_xy = (coords[None, :], coords[:, None])
     if spectrum is None:
-        data = field.data * jnp.exp(2j * jnp.pi * phase)
+        data = field.data * tilt_phasor(pupil_xy, (px, py))
         if opd_nm is not None:
             if reference_wavelength_nm is None:
                 raise ValueError(
                     "a mono source with an OPD map needs "
                     "reference_wavelength_nm to bind the phasor"
                 )
-            data = data * jnp.exp(2j * jnp.pi * opd_nm / reference_wavelength_nm)
+            data = data * opd_phasor(opd_nm, reference_wavelength_nm)
     else:
         wavelengths = spectrum.nodes_nm[0, :, None, None]
         scale = (
@@ -119,9 +118,9 @@ def point_source(
             if reference_wavelength_nm is None
             else reference_wavelength_nm / wavelengths
         )
-        data = field.data * jnp.exp(2j * jnp.pi * scale * phase)
+        data = field.data * tilt_phasor(pupil_xy, (scale * px, scale * py))
         if opd_nm is not None:
-            data = data * jnp.exp(2j * jnp.pi * opd_nm / wavelengths)
+            data = data * opd_phasor(opd_nm, wavelengths)
     return Field(data=data, grid=field.grid, plane=field.plane, spectrum=spectrum)
 
 
@@ -182,7 +181,7 @@ class PointSource(eqx.Module):
     position_arcsec: Array = eqx.field(converter=as_float_leaf)
     flux: Array = eqx.field(default=1.0, converter=as_float_leaf)
     spectral_weights: Array | None = eqx.field(
-        default=None, converter=optional_float_leaf
+        default=None, converter=optional(as_float_leaf)
     )
 
     def __check_init__(self):
@@ -226,13 +225,9 @@ class PointSource(eqx.Module):
             like(pupil_diameter_m, entrance.data),
         )
         px, py = like(parity, entrance.data) * lod
-        # The tilt is separable, so two length-n phasors replace an n x n exponential.
-        phase_x = (2.0 * jnp.pi) * px * x
-        phase_y = (2.0 * jnp.pi) * py * x
-        phasor_x = jax.lax.complex(jnp.cos(phase_x), jnp.sin(phase_x))
-        phasor_y = jax.lax.complex(jnp.cos(phase_y), jnp.sin(phase_y))
+        phasor = tilt_phasor((x[None, :], x[:, None]), (px, py))
         return Field(
-            data=entrance.data * phasor_y[:, jnp.newaxis] * phasor_x[jnp.newaxis, :],
+            data=entrance.data * phasor,
             grid=entrance.grid,
             plane=entrance.plane,
             spectrum=entrance.spectrum,
@@ -275,52 +270,16 @@ def _kernel_taps(weights, dtype):
 def integrate_detector_pixels(
     image, oversample, *, kernel=None, shift_px=None
 ) -> Image:
-    """Integrate an oversampled energy image over detector pixels, once.
-
-    By default each detector pixel is the sum of its ``oversample x oversample``
-    samples: with samples at the sub-pixel centers and values that are
-    fractions of energy per sample, this is the composite midpoint rule for
-    the pixel integral (error falling as ``oversample**-2``) and the
-    usual detector-sampling rule. The result is the integrated detector image; applying
-    another pixel kernel afterwards would integrate twice.
-
-    This is a block SUM of energies, not a mean. It differs from
-    ``physicaloptix.ifs.pixel_integrate(intensity, n_quad, stride)``, which
-    returns the window MEAN of an intensity (the pixel-averaged value): for a
-    square image, ``integrate_detector_pixels(image, q)`` equals
-    ``q**2 * ifs.pixel_integrate(image.data, q, q)`` in its data.
+    """Use optixstuff.grids.integrate_footprints with footprint_overlap.
 
     Args:
-        image: Square cell-integrated Image, ``(n, n)`` with ``n`` a multiple of
-            ``oversample``, as returned by a band-image builder or an
-            explicitly constructed energy Image.
-        oversample: Samples per detector pixel along each axis.
-        kernel: Optional pair of odd-length, unit-sum floating-point vectors
-            ``(ky, kx)`` on the oversampled grid. They are cross-correlated
-            with the zero-padded image before integration. Concrete weights
-            must sum to one after rounding to the image precision, so float32
-            weights on a float64 image are refused; traced weights are not
-            checked.
-        shift_px: Optional concrete or traced ``(dy, dx)`` content displacement
-            in detector pixels. A concrete shift must be finite.
-            Positive values move content down and right, as in ``shift_image``.
-            The collecting footprints sample the opposite displacement, with
-            zero flux beyond the image. The detector grid is the source grid
-            scaled by ``oversample``, so a traced shift always builds an
-            axis-aligned map. At pixel-edge alignment,
-            autodiff uses the midpoint subgradient. Avoid placing a fit exactly
-            at one of these kinks.
+        image: Square cell-integrated energy image.
+        oversample: Fine samples per side of a detector pixel.
+        kernel: Optional pair of unit-sum correlation vectors (y, x).
+        shift_px: Legacy detector displacement (dy, dx) in pixels.
 
     Returns:
-        The cell-integrated Image on the nominal detector grid, retaining the
-        quantity and frame. Registration leaves the reported center nominal.
-        Coarsening a band-limited source declares linear reconstruction;
-        oversample=1 retains its declaration, as do other reconstructions.
-
-    Raises:
-        ValueError: The input is not a square cell-integrated Image that tiles
-            into pixels, the kernel is invalid, the shift is not a pair of
-            real numbers, or a concrete shift is nonfinite.
+        Summed energy on the nominal coarser grid.
     """
     source = image
     if not isinstance(source, Image) or source.measure != Measure.integral():
@@ -353,26 +312,10 @@ def integrate_detector_pixels(
                 data, _kernel_taps(ky, data.dtype), _kernel_taps(kx, data.dtype)
             ),
         )
-    if shift_px is None:
-        overlap = footprint_overlap(source.grid, grid)
-    else:
-        concrete = is_concrete(shift_px)
-        shift = np.asarray(shift_px) if concrete else jnp.asarray(shift_px)
-        integer = jnp.issubdtype(shift.dtype, jnp.integer)
-        if (
-            shift.shape != (2,)
-            or not (integer or jnp.issubdtype(shift.dtype, jnp.floating))
-            or (concrete and not np.all(np.isfinite(shift)))
-        ):
-            kind = "finite real" if concrete else "real"
-            raise ValueError(f"shift_px must be a pair of {kind} numbers (dy, dx)")
-        if concrete:
-            dy, dx = map(float, shift)
-        else:
-            if integer:
-                shift = shift.astype(jnp.result_type(image.real, 1.0))
-            dy, dx = shift
-        overlap = footprint_overlap(source.grid, grid, center_shift=(dy, dx))
+    if getattr(shift_px, "dtype", None) == jnp.bfloat16:
+        shift_px = shift_px.astype(jnp.float32)
+    shift_xy_px = None if shift_px is None else shift_px[::-1]
+    overlap = footprint_overlap(source.grid, grid, shift_xy_px=shift_xy_px)
     collected = integrate_footprints(source, overlap)
     reconstruction, cutoff = source.reconstruction, source.cutoff_cycles_per_sample
     if oversample > 1 and reconstruction == "band_limited":

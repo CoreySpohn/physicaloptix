@@ -3,16 +3,12 @@
 import numpy as np
 import pytest
 from hwoutils.leaves import canonical
+from hwoutils.testing import ulps
 from optixstuff import SegmentedPupil
 from optixstuff.grids import PixelGrid
 
-from physicaloptix.apertures import (
-    eac1_pupil,
-    load_pupil_yaml,
-    normalize_unit_energy,
-    rasterize_pupil,
-    rasterize_segments,
-)
+from physicaloptix.apertures import eac1_pupil
+from physicaloptix.core import Field, PlaneKind
 
 
 class TestYamlLoader:
@@ -42,43 +38,11 @@ class TestYamlLoader:
             area, 19 * hex_area, rtol=max(1e-12, 4 * float(np.finfo(area.dtype).eps))
         )
 
-    def test_loader_reads_an_explicit_path(self, tmp_path):
-        text = (
-            "name: tiny\n"
-            "segmentation:\n"
-            "  type: hexagonal\n"
-            "  n_rings: 1\n"
-            "  segment_point_to_point_m: 1.0\n"
-            "  gap_m: 0.01\n"
-        )
-        path = tmp_path / "tiny.yaml"
-        path.write_text(text)
-        primary = load_pupil_yaml(path)
-        assert primary.n_segments == 7
-        got = primary.diameter("inscribed")
-        np.testing.assert_allclose(
-            got,
-            np.sqrt(3) * (np.sqrt(3) / 2 + 0.01) + 0.5,
-            rtol=8 * float(np.finfo(np.float64).eps),
-        )
-
-    def test_loader_rejects_unknown_segmentation(self, tmp_path):
-        path = tmp_path / "bad.yaml"
-        path.write_text(
-            "segmentation:\n"
-            "  type: keystone\n"
-            "  n_rings: 1\n"
-            "  segment_point_to_point_m: 1.0\n"
-            "  gap_m: 0.01\n"
-        )
-        with pytest.raises(ValueError, match="hexagonal"):
-            load_pupil_yaml(path)
-
 
 @pytest.fixture(scope="module")
 def raster():
     primary = eac1_pupil()
-    return primary, rasterize_pupil(primary, 192, supersample=4)
+    return primary, np.asarray(primary.sample(PixelGrid.pupil(192), subpixels=4))
 
 
 class TestRasterizer:
@@ -123,8 +87,10 @@ class TestSegmentRasterizer:
     def test_stack_sums_to_the_full_pupil(self):
         primary = eac1_pupil()
         npix = 96
-        stack = rasterize_segments(primary, npix, supersample=4)
-        full = rasterize_pupil(primary, npix, supersample=4)
+        stack = np.asarray(
+            primary.sample(PixelGrid.pupil(npix), subpixels=4, per_segment=True)
+        )
+        full = np.asarray(primary.sample(PixelGrid.pupil(npix), subpixels=4))
         assert stack.shape == (primary.n_segments, npix, npix)
         np.testing.assert_allclose(stack.sum(axis=0), full, rtol=1e-12)
 
@@ -132,7 +98,9 @@ class TestSegmentRasterizer:
         """The masks partition the pupil at the subpixel level (the hexagons
         are gap-separated), so summed coverage never exceeds a full pixel."""
         primary = eac1_pupil()
-        stack = rasterize_segments(primary, 96, supersample=4)
+        stack = np.asarray(
+            primary.sample(PixelGrid.pupil(96), subpixels=4, per_segment=True)
+        )
         assert stack.sum(axis=0).max() <= 1.0 + 1e-12
 
     def test_centre_segment_is_localized(self):
@@ -140,7 +108,9 @@ class TestSegmentRasterizer:
         mode built on it cannot leak into the rest of the pupil."""
         primary = eac1_pupil()
         npix = 96
-        stack = rasterize_segments(primary, npix, supersample=4)
+        stack = np.asarray(
+            primary.sample(PixelGrid.pupil(npix), subpixels=4, per_segment=True)
+        )
         delta = primary.diameter("circumscribed") / npix
         coords = (np.arange(npix) - npix / 2 + 0.5) * delta
         xx, yy = np.meshgrid(coords, coords)
@@ -150,7 +120,9 @@ class TestSegmentRasterizer:
 
     def test_each_segment_is_a_gray_mask(self):
         primary = eac1_pupil()
-        stack = rasterize_segments(primary, 96, supersample=4)
+        stack = np.asarray(
+            primary.sample(PixelGrid.pupil(96), subpixels=4, per_segment=True)
+        )
         assert stack.min() >= 0.0
         assert stack.max() <= 1.0
         # Every segment covers some pixels.
@@ -176,8 +148,12 @@ class TestSegmentRasterizer:
         primary = eac1_pupil()
         narrowed = canonical(primary, precision="float32")
         np.testing.assert_array_equal(
-            rasterize_segments(narrowed, 176, supersample=4),
-            rasterize_segments(primary, 176, supersample=4),
+            np.asarray(
+                narrowed.sample(PixelGrid.pupil(176), subpixels=4, per_segment=True)
+            ),
+            np.asarray(
+                primary.sample(PixelGrid.pupil(176), subpixels=4, per_segment=True)
+            ),
         )
 
 
@@ -272,11 +248,11 @@ def _exact_pupil(primary, npix):
     return fraction, crossings, inside, margin
 
 
-def test_relay_and_all_in_one_pupils_match_the_exact_hexagons():
+def test_parity_binary_pupil():
     """Fails if either pupil sampling departs from the stated segment geometry.
 
     The relay entrance field samples ``SegmentedPupil.amplitude`` at pixel
-    centres; the all-in-one builds use ``rasterize_pupil``. Truth: the flat-top
+    centres; the all-in-one builds use ``SegmentedPupil.sample``. Truth: the flat-top
     hexagons built from their vertices (independently of either rasterizer's
     half-plane normals) from the stored segment values read in float64, as
     both samplers read them, with each pixel square clipped exactly against
@@ -301,8 +277,10 @@ def test_relay_and_all_in_one_pupils_match_the_exact_hexagons():
     assert margin > 1e-6
     binary = np.asarray(primary.amplitude(PixelGrid.pupil(npix)), dtype=float)
     np.testing.assert_array_equal(binary, inside.astype(float))
-    np.testing.assert_array_equal(rasterize_pupil(primary, npix, supersample=1), binary)
-    gray = rasterize_pupil(primary, npix, supersample=16)
+    np.testing.assert_array_equal(
+        np.asarray(primary.sample(PixelGrid.pupil(npix), subpixels=1)), binary
+    )
+    gray = np.asarray(primary.sample(PixelGrid.pupil(npix), subpixels=16))
     crossed = crossings > 0
     np.testing.assert_array_equal(gray[~crossed], fraction[~crossed])
     assert set(np.unique(fraction[~crossed])) == {0.0, 1.0}
@@ -314,8 +292,12 @@ def test_relay_and_all_in_one_pupils_match_the_exact_hexagons():
 class TestNormalization:
     def test_unit_energy(self):
         primary = eac1_pupil()
-        pupil = rasterize_pupil(primary, 96, supersample=2)
+        pupil = np.asarray(primary.sample(PixelGrid.pupil(96), subpixels=2))
         delta = 7.2 / 96
-        normalized = normalize_unit_energy(pupil, delta)
-        energy = (normalized**2).sum() * delta**2
-        np.testing.assert_allclose(energy, 1.0, rtol=1e-12)
+        grid = PixelGrid.regular(pupil.shape, delta, "meter")
+        field = Field(pupil, grid, PlaneKind.PUPIL)
+        normalized = field.normalized(field.energy())
+        energy = (np.asarray(normalized.data.real, dtype=float) ** 2).sum() * delta**2
+        np.testing.assert_allclose(energy, 1.0, rtol=0, atol=ulps(4, field.energy()))
+        with pytest.raises(ValueError, match="reference_energy"):
+            field.normalized(0)

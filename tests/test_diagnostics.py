@@ -188,13 +188,13 @@ class TestQuadratureAudit:
         rms = 0.3
         proc = SpeckleProcess(
             FocalResponse(
-                jnp.zeros(g.shape[-2:], dtype=complex),
-                g,
+                jnp.zeros(g.shape[-2:], dtype=complex)[None],
+                g[None],
                 speckle_grid(
                     (jnp.zeros(g.shape[-2:], dtype=complex)).shape[-2:], 0.25, 500.0
                 ),
-                1.0,
-                500.0,
+                jnp.asarray([1.0]),
+                wavelengths_nm=jnp.asarray([500.0]),
                 wavelength_law="opd",
             ),
             rms,

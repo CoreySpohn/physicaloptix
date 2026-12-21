@@ -17,7 +17,6 @@ import jax.numpy as jnp
 import numpy as np
 from scipy.special import eval_jacobi
 
-from physicaloptix.apertures import rasterize_segments
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements.basis import ModeBasis
 
@@ -155,7 +154,7 @@ def noll_zernike(j, rho, theta):
     return scale * _zernike(n, m, rho, theta)
 
 
-def segment_ptt_basis(pupil, grid, *, ptt_nm=1.0, supersample=16):
+def segment_ptt_basis(pupil, grid, *, ptt_nm=1.0, subpixels=1):
     """Per-segment piston, tip, and tilt modes as an OPD ``ModeBasis``.
 
     Three modes per segment (piston, then the x- and y-tilts), ordered by
@@ -169,19 +168,20 @@ def segment_ptt_basis(pupil, grid, *, ptt_nm=1.0, supersample=16):
         grid: The pupil ``PixelGrid`` the field is sampled on (sets ``npix`` and the
             dimensionless tilt coordinates).
         ptt_nm: Per-mode RMS amplitude in nanometers for a unit coefficient.
-        supersample: Subpixel samples per axis for the segment masks.
+        subpixels: Midpoints per axis, matching the entrance pupil sampling.
 
     Returns:
         A ``ModeBasis`` with ``B`` of shape ``(3 * n_segments, npix, npix)`` in
         nanometers, zero coefficients, and ``kind="opd"``.
     """
-    npix = grid.shape[0]
-    masks = rasterize_segments(pupil, npix, supersample=supersample)
+    masks = np.asarray(
+        pupil.sample(grid, subpixels=subpixels, per_segment=True), dtype=float
+    )
     coords = np.asarray(grid_axis(grid))
     x_grid, y_grid = np.meshgrid(coords, coords)
-    centers = np.asarray(pupil.segment_centers_m, dtype=float) / float(
-        pupil.diameter("circumscribed")
-    )
+    centers = np.asarray(pupil.segment_centers_m, dtype=float)
+    if grid.unit == "pupil_diameter":
+        centers = centers / float(pupil.diameter("circumscribed"))
 
     modes = []
     for mask, (cx, cy) in zip(masks, centers, strict=True):

@@ -88,7 +88,7 @@ PATHS = [
 def _node_paths(name):
     if name in ("synthetic-band", "public-nircam-band"):
         model = _masked(planned=False) if name == "synthetic-band" else _public_band()
-        for wavelength_nm in model.wavelengths_nm:
+        for wavelength_nm in model.row.wavelengths_nm:
             yield model.path.at_wavelength(wavelength_nm), model.entrance, wavelength_nm
         return
 
@@ -130,25 +130,27 @@ def _proposals_nm(basis, wavelength_nm, count):
 def _check_phase_remainder(path, field, wavelength_nm, count, batch):
     basis = _modes(field.grid)
     lin = path.linearize(field, basis, wavelength_nm=wavelength_nm)
-    assert lin.remainder.bounded and lin.remainder.pure_phase
+    assert lin.response.remainder.bounded and lin.response.remainder.pure_phase
     proposals = _proposals_nm(basis, wavelength_nm, count)
-    factor = jnp.sqrt(lin.grid.pixel_area / field.energy())
+    factor = jnp.sqrt(lin.response.grid.pixel_area / field.energy())
     precision = eps(field.data)
-    output_norm = factor * jnp.linalg.norm(lin.e_nom)
+    output_norm = factor * jnp.linalg.norm(lin.response.e_nom[0])
 
     def compare(command_nm):
         phase = (2 * np.pi / wavelength_nm) * jnp.tensordot(command_nm, basis.B, 1)
         moved = Field(field.data * jnp.exp(1j * phase), field.grid, field.plane)
         exact, _ = path.propagate(moved)
-        tangent = jnp.tensordot(command_nm, lin.G, 1)
-        residual = factor * jnp.linalg.norm(exact.data - lin.e_nom - tangent)
+        tangent = jnp.tensordot(command_nm, lin.response.G[0], 1)
+        residual = factor * jnp.linalg.norm(
+            exact.data - lin.response.e_nom[0] - tangent
+        )
         floor = (
             (basis.n_modes + 2)
             * precision
             * (output_norm + factor * jnp.linalg.norm(tangent))
         )
         bound = remainder_bound(lin, path, field, basis, command_nm)
-        return residual, floor, bound, lin.remainder.bound(command_nm)
+        return residual, floor, bound, lin.response.remainder.bound(command_nm)
 
     residual, floor, bound, worst = jax.lax.map(compare, proposals, batch_size=batch)
     assert np.all(np.isfinite(worst))
@@ -215,8 +217,8 @@ def _power_gain(forward, shape):
 
 def _check_path_gain(path, field, wavelength_nm):
     lin = path.linearize(field, _modes(field.grid), wavelength_nm=wavelength_nm)
-    assert lin.remainder.bounded
-    area_ratio = jnp.sqrt(lin.grid.pixel_area / field.grid.pixel_area)
+    assert lin.response.remainder.bounded
+    area_ratio = jnp.sqrt(lin.response.grid.pixel_area / field.grid.pixel_area)
 
     def forward(data):
         moved = Field(data, field.grid, field.plane)
@@ -229,7 +231,7 @@ def _check_path_gain(path, field, wavelength_nm):
         roundoff += field.data.size * np.finfo(np.float64).eps
     else:
         estimate = _power_gain(forward, shape)
-    gain = float(lin.remainder.path_gain)
+    gain = float(lin.response.remainder.path_gain)
     assert 0 < estimate <= gain * (1 + roundoff), (
         f"estimated norm {estimate:.7g}, declared gain {gain:.7g}"
     )
@@ -447,7 +449,7 @@ def test_twenty_mode_drift(vv_record, record_property):
     field = Field(jnp.ones(grid.shape, dtype=complex), grid, PlaneKind.PUPIL)
     lin = OpticalPath(()).linearize(field, basis, wavelength_nm=500.0)
     drift_nm = jnp.full(20, 0.01 / np.sqrt(20))
-    bound = float(lin.remainder.bound(drift_nm))
+    bound = float(lin.response.remainder.bound(drift_nm))
     assert np.isfinite(bound) and bound > 0
     vv_record(bound, wavelength_nm=500.0, total_opd_rms_nm=0.01, n_modes=20)
     record_property("twenty_mode_bound", bound)
@@ -486,11 +488,11 @@ def test_piston_through_extreme_gains(exponents, named):
     step = jnp.array([0.1], jnp.float32)
     gain = 2.0 ** sum(exponents)
     if gain == 1:
-        assert model.remainder.bounded
-        assert float(model.remainder.path_gain) <= np.nextafter(
+        assert model.response.remainder.bounded
+        assert float(model.response.remainder.path_gain) <= np.nextafter(
             np.float32(1), np.float32(2)
         )
-    assert float(model.remainder.path_gain) >= gain
+    assert float(model.response.remainder.path_gain) >= gain
     assert model.field(step, tolerance=0)[1] != 0
     bound = remainder_bound(model, path, field, None if named else basis, step)
     assert float(bound) >= gain * abs(np.expm1(0.1j) - 0.1j)
@@ -512,11 +514,11 @@ def test_two_stop_gain(case):
     with localcontext() as context:
         context.traps[Inexact] = case == "inexact-trap"
         model = path.linearize(field, basis, wavelength_nm=500.0)
-    assert model.remainder.bounded
+    assert model.response.remainder.bounded
     if case == "maximum":
-        assert float(model.remainder.path_gain) == maximum
+        assert float(model.response.remainder.path_gain) == maximum
     else:
-        assert 1 <= float(model.remainder.path_gain) <= 1 + eps(field.data)
+        assert 1 <= float(model.response.remainder.path_gain) <= 1 + eps(field.data)
 
 
 def test_reordered_wavelength_planes_are_unbounded():
@@ -541,4 +543,4 @@ def test_reordered_wavelength_planes_are_unbounded():
     exact = 100 * np.exp(2j * np.pi / 800)
     assert abs(exact - complex(prediction[0, 0, 0])) > 0.0002
     assert word == NO_LINEAR_BOUND
-    assert not model.remainder.bounded
+    assert not model.response.remainder.bounded

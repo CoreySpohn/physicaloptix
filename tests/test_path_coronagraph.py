@@ -1624,11 +1624,11 @@ def _with_convention(model):
     return replace(model, grid=replace(model.grid, frame=frame))
 
 
-def _with_shift_order(model):
+def _with_support_box(model):
     return eqx.tree_at(
         lambda c: c.core_path.stages[-1].op,
         model,
-        replace_fn=lambda op: replace(op, shift_order=3),
+        replace_fn=lambda op: replace(op, box=tuple((0, n) for n in op.grid.shape)),
     )
 
 
@@ -1653,7 +1653,7 @@ def _with_shift_order(model):
             ("grid", "path_structure"),
         ),
         ("square", _with_convention, ("path_structure",)),
-        ("square", _with_shift_order, ("path_structure",)),
+        ("square", _with_support_box, ("path_structure",)),
         (
             "square",
             lambda c: _with_settings(c, rules=(c.settings.rules[0], HalfMaximum(0.4))),
@@ -1679,7 +1679,7 @@ def _with_shift_order(model):
         "bands",
         "grid",
         "convention",
-        "shift_order",
+        "support_box",
         "rule",
         "n_sky_screens",
         "seed",

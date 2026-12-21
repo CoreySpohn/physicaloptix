@@ -131,11 +131,11 @@ class DriftingSpeckles:
         self.phase_rad = rng.uniform(0.0, 2.0 * np.pi, n_ripples)
         # Preparation only needs the nominal field and the clear-aperture flux.
         self.response = FocalResponse(
-            self._field(self.static_rad),
-            np.empty((0, *self.grid.shape), dtype=complex),
+            self._field(self.static_rad)[None],
+            np.empty((1, 0, *self.grid.shape), dtype=complex),
             self.grid,
-            N_PIX**2 / pupil.sum(),
-            self.grid.frame.reference_wavelength_nm,
+            np.array([N_PIX**2 / pupil.sum()]),
+            wavelengths_nm=np.array([self.grid.frame.reference_wavelength_nm]),
             wavelength_law="opd",
         )
         self.calls = 0
@@ -154,8 +154,8 @@ class DriftingSpeckles:
         phase = self.static_rad + np.tensordot(drift, self.ripples, axes=1)
         total = np.abs(self._field(phase)) ** 2
         from optixstuff.grids import Image, Measure
-        nominal = np.abs(np.asarray(self.response.e_nom)) ** 2
-        delta = (total - nominal) / self.response.input_energy
+        nominal = np.abs(np.asarray(self.response.e_nom[0])) ** 2
+        delta = (total - nominal) / self.response.input_energy[0]
         image = Image(
             delta, self.grid, (), Measure.density("grid"), "stellar_flux_fraction"
         ).integrated()

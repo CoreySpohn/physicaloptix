@@ -16,6 +16,7 @@ from conftest import TEST_FRAME
 from hwoutils.testing import ulps
 from optixstuff.grids import PixelGrid
 
+from physicaloptix import opd_phasor, phase_slope_per_nm, quadratic_phasor, tilt_phasor
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.sources import PointSource, integrate_detector_pixels, point_source
@@ -183,3 +184,32 @@ def test_integrate_detector_pixels_is_the_block_sum():
 def test_integrate_detector_pixels_rejects_grids_that_do_not_tile(shape, oversample):
     with pytest.raises(ValueError):
         integrate_detector_pixels(_energy_image(np.ones(shape)), oversample)
+
+
+@vv.case("fresnel-free-space", "code-verification", basis="floating-point")
+def test_signed_phasors():
+    """Fails for conjugation, a factor of two, a swapped tilt or an SI mismatch.
+
+    Test-only copies of the previous exponentials. Eight roundings at unit
+    magnitude cover a conversion, products, quotient and sin/cos evaluation.
+    """
+    wavelength = jnp.asarray(500.0)
+    axis = jnp.asarray([-0.25, 0.25])
+    x, y = axis[None, :], axis[:, None]
+    expected = np.exp(2j * np.pi * (0.25 * np.asarray(x) - 0.5 * np.asarray(y)))
+    tol = ulps(8, axis.dtype.type(1))
+    np.testing.assert_allclose(
+        tilt_phasor((x, y), (0.25, -0.5)), expected, rtol=0, atol=tol
+    )
+    np.testing.assert_allclose(opd_phasor(125.0, wavelength), 1j, rtol=0, atol=tol)
+    np.testing.assert_allclose(
+        phase_slope_per_nm(wavelength) * 125, 0.5j * np.pi, rtol=0, atol=tol
+    )
+    r2 = jnp.asarray([0.0, 0.5e-6])
+    expected = np.exp(1j * np.pi / (500 * NM_TO_M * 2) * np.asarray(r2))
+    np.testing.assert_allclose(
+        quadratic_phasor(r2, 0.5, wavelength), expected, rtol=0, atol=tol
+    )
+    np.testing.assert_allclose(
+        quadratic_phasor(r2, -0.5, wavelength), expected.conj(), rtol=0, atol=tol
+    )

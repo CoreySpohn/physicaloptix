@@ -108,7 +108,7 @@ plt.show()
 
 An amplitude raster built from geometry holds **pixel means**: the fraction of each
 pixel's area that the aperture or stop leaves open (`outline_coverage` computes it
-exactly from the outline; `rasterize_pupil` estimates it by counting a lattice of
+exactly from the outline; `SegmentedPupil.sample` estimates it by counting a lattice of
 points in each pixel).
 Phases, mode bases and source tilts hold the value of the function at the **pixel
 center**. A `SampledOptic` holds the array it was given, and a delivered design is
@@ -396,6 +396,13 @@ chunked Jacobian materialization.
 
 ## The speckle process
 
+A `Linearization` holds its `FocalResponse` under `response`. Nominal
+amplitudes have shape `(L, Y, X)` and derivatives have shape `(L, M, Y, X)`.
+A single wavelength keeps its length-one axis. Both `wavelengths_nm` and
+`input_energy` have length L. Rebuild serialized linearizations made before
+this layout change. Use `response.increment(eps)` for a density increment or
+`response.field(eps)` for the predicted field with a status per plane.
+
 A speckle realization is a **flux-fraction delta**: the wavefront-error
 excess over the deterministic floor $|E_{\mathrm{nom}}|^2$, expressed as
 per-pixel flux fractions ($\Delta I\,\mathrm{d}u^2/E_{\mathrm{in}}$); the
@@ -413,19 +420,20 @@ peak-pixel energy using the field's grid.
 `realize` returns an `optixstuff.SpeckleRealization`: the image and an int32
 status word per wavelength and time. The response's `remainder` record and
 `tolerance` set the word; a response with no record, built by hand or by a
-linearization asked for none, is unbounded and reports `OUT_OF_LINEAR_RANGE`
+linearization asked for none, is unbounded and reports `NO_LINEAR_BOUND`
 everywhere, and a nonfinite input or pixel reports `NONFINITE`. A consumer
 merges the word into the status of the rates it builds; `peak_contrast`
 returns NaN wherever the word is nonzero unless asked for the word.
 
-Mono fields inherit their basis kind's wavelength law. OPD sensitivities
+A known monochromatic law applies at the grid reference. An unknown
+generator or an off-reference propagation produces a one-node table. OPD sensitivities
 scale by reference wavelength divided by wavelength, and fractional-amplitude
 sensitivities are achromatic. Propagated chromatic
 processes draw `ChromaticAnalyticSpeckleField`, retaining every stored
 complex `e_nom` and `G` node and input energy. Queries interpolate amplitudes
 linearly with clamped endpoints, then delegate to the shared law. At stored
 nodes the propagated values are exact; between nodes this is an
-interpolation approximation. `broadened(quadrature=..., elapsed_s=...)` returns
+linear prediction without node certification. `broadened(quadrature=..., elapsed_s=...)` returns
 the realization of the normalized node sum at fixed native lambda/D coordinates.
 For detector photometry, resample each node at its wavelength before
 spectral weighting. `coefficients(elapsed_s=...)` returns the coefficients; complex increments can be formed by contracting these with the Jacobian from
@@ -470,6 +478,14 @@ cell.
 
 ## Shared image boundaries
 
+`Field.energy()` integrates power per plane. Pass that result to
+`field.normalized(reference_energy)` for a response whose source supplies
+the spectrum. Pass the band-mean entrance power to keep the field's color.
+`PolychromaticPath` takes a `SpectralRow` from `quadrature.row(band_index)`.
+It uses the relative weights and applies source color once. A lenslet scene
+also averages with relative weights. Supply its row in place of the wavelength
+sequence for nonuniform sampling.
+
 `Field.intensity()` returns an `Image` with `measure=Measure.density("grid")` and
 `quantity="field_power"`; use `.data` for array arithmetic. Its numerical
 values and density convention are unchanged. `Field` subclasses `GridArray`.
@@ -482,14 +498,11 @@ returns its propagated point densities per grid unit squared. The stellar and of
 `emit_yip` return point densities per grid unit squared. Their FITS values
 are centre samples multiplied by the cell area. Sky transmission maps
 use `measure=Measure.intensive()`, `quantity="transmission"`, and no area factor.
-`integrate_detector_pixels` takes and returns a cell-integrated `Image`,
-preserving its quantity. Its optional `kernel=(ky, kx)` cross-correlates the
-oversampled charge with unit-sum axis kernels before pixel integration.
-`shift_px=(dy, dx)` registers the content in detector pixels. Positive values
-move content down and right by collecting from footprints displaced up and
-left. The returned grid reports the nominal detector center. Footprint
-geometry requires concrete shifts. Both operations use zero flux outside the
-frame, so charge is conserved when the spread and shifted support stays inside.
+Use `detector.collect(image, grid)` for pixel integration. For displaced
+footprints, `footprint_overlap(source, grid, shift_xy_px=(dx, dy))` moves
+content toward increasing columns and rows for positive displacements.
+Pass the overlap to `integrate_footprints`. The compatibility function
+`integrate_detector_pixels` accepts shifts in the older row-first order.
 `plot_field` accepts these Images directly.
 
 Construct `PathCoronagraph.from_path` with `pupil`,
@@ -520,7 +533,7 @@ own clock, and visualization `times_s` are passed to them unchanged.
 
 ## Planning a path for a fit
 
-`model.plan(PlanDomain(shift_bound_px=..., free=(...)))` rewrites a path for the values it holds
+`model.plan(PlanDomain(free=(...)))` rewrites a path for the values it holds
 at planning time: it prunes the rows of a focal-plane mask that never vary along x, and
 bounds the box of a sampled stop. The rewrites are valid only while the planned arrays stay
 inside that support, so each planned stage carries a run-time guard that returns NaN (or
@@ -533,10 +546,10 @@ a frozen stage raises with the name to declare. Unknown names raise `ValueError`
 `propagate` runs the guards on the leaves it is given, so an edit through `stage(name)` or
 `eqx.tree_at` is checked also on a path that was prepared before.
 
-Planning an already planned path derives every mode again from the current leaves: a
-stage declared free loses its row plan, box and shift bound, and the windows rest on the
-stops the new plan finds. A stop planned without a shift records a shift bound of zero, so a
-shift attached afterwards raises instead of truncating the field.
+Replanning derives support from the current leaves. A newly free stage
+loses its row plan and support box. To move a sampled stop, apply
+`hwoutils.transforms.shift_image` before constructing the optic. To fit a
+smooth edge use `GeometricStop.rendered`.
 
 Planning inside `jit` sees no concrete values for a mask or stop, so it sets no row plan,
 box or window (the path runs the unplanned sums), while the fixed kernels of an achromatic

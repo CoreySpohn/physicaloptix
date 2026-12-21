@@ -1,18 +1,11 @@
-"""``SampledOptic.shift_px``: a differentiable rigid shift of a sampled stop.
-
-Truth sources: bilinear interpolation reproduces a linear ramp exactly, so a
-ramp transmission shifted by ``(sx, sy)`` samples is the ramp evaluated at the
-shifted index (exact up to floating point); an integer shift is an exact
-sample copy; a zero shift is the unshifted stop bit for bit; gradients against
-``jax.test_util.check_grads`` at a non-integer shift, because order-1
-interpolation has a gradient kink at integer shifts.
-"""
+"""Sampled transmission displacements applied before constructing a stop."""
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils.testing import ulps
+from hwoutils.transforms import shift_image
 from jax.test_util import check_grads
 from optixstuff.grids import PixelGrid
 
@@ -30,8 +23,10 @@ def _field():
     )
 
 
-def _optic(transmission, **kwargs):
-    return SampledOptic(transmission, PixelGrid.pupil(NPIX), PlaneKind.PUPIL, **kwargs)
+def _optic(transmission, shift_px=None):
+    if shift_px is not None:
+        transmission = shift_image(transmission, shift_px[1], shift_px[0], order=1)
+    return SampledOptic(transmission, PixelGrid.pupil(NPIX), PlaneKind.PUPIL)
 
 
 def _ramp():
@@ -44,34 +39,14 @@ def _bump():
     return jnp.asarray(np.exp(-((cols - 7.0) ** 2 + (rows - 8.0) ** 2) / 18.0))
 
 
-def test_default_has_no_shift_and_positional_construction_still_works():
-    optic = SampledOptic(jnp.ones((NPIX, NPIX)), PixelGrid.pupil(NPIX), PlaneKind.PUPIL)
-    assert optic.shift_px is None
-    assert optic.shift_order == 1
-
-
-def test_positional_arguments_keep_their_meaning_after_the_plan_fields():
-    """The fields a plan adds (``guard``, ``box``, ``shift_bound_px``) are keyword-only,
-    so the fifth positional argument is the shift order and no value is added to the
-    field."""
-    optic = SampledOptic(
-        jnp.ones((NPIX, NPIX)),
-        PixelGrid.pupil(NPIX),
-        PlaneKind.PUPIL,
-        jnp.asarray([0.5, 0.5]),
-        3,
-    )
-    assert optic.shift_order == 3
-    assert optic.guard is None
+def test_sampled_optic_refuses_implicit_shifts():
+    """Fails if an obsolete positional or keyword shift is silently accepted."""
+    args = (jnp.ones((NPIX, NPIX)), PixelGrid.pupil(NPIX), PlaneKind.PUPIL)
+    assert SampledOptic(*args).guard is None
     with pytest.raises(TypeError):
-        SampledOptic(
-            jnp.ones((NPIX, NPIX)),
-            PixelGrid.pupil(NPIX),
-            PlaneKind.PUPIL,
-            None,
-            1,
-            jnp.zeros(()),
-        )
+        SampledOptic(*args, jnp.zeros(2))
+    with pytest.raises(TypeError):
+        SampledOptic(*args, shift_px=jnp.zeros(2))
 
 
 def test_zero_shift_is_bitwise_the_unshifted_stop():
@@ -127,8 +102,3 @@ def test_shift_gradient_matches_finite_differences_at_a_non_integer_shift():
         return jnp.sum(weights * _optic(stop, shift_px=shift)(_field()).data.real)
 
     check_grads(loss, (jnp.asarray([0.3, -0.4]),), order=1, modes=["rev"], rtol=1e-5)
-
-
-def test_bad_shift_shape_raises():
-    with pytest.raises(ValueError, match="shift_px"):
-        _optic(jnp.ones((NPIX, NPIX)), shift_px=jnp.zeros(3))

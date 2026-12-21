@@ -1,7 +1,7 @@
 """``PolychromaticPath`` on a 32 px, 2-node toy path.
 
 The path holds every shared seam once: an OPD offset (``SampledPhaseScreen``),
-a stop with a shift (``SampledOptic.shift_px``) and a per-node science grid
+a stop with a shift applied before sampling and a per-node science grid
 (``ChromaticTable``). Truth sources and tolerance bases:
 
 - Per-node independent paths built the direct way (each node its own plain
@@ -29,10 +29,11 @@ import numpy as np
 import pytest
 from hwoutils.numerics import eps
 from hwoutils.testing import ulps
+from hwoutils.transforms import shift_image
 from jax.test_util import check_grads
 from optixstuff.grids import Frame, PixelGrid
+from optixstuff.spectral import Band, SpectralRow
 
-import physicaloptix.elements.base as base_module
 from physicaloptix.core import ChromaticTable, Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements import (
@@ -119,7 +120,7 @@ def _fold(
         Stage("ote_offset", SampledPhaseScreen(jnp.zeros((NPUP, NPUP)), pupil)),
         Stage(
             "lyot_stop",
-            SampledOptic(_stop(), pupil, PlaneKind.PUPIL, shift_px=jnp.zeros(2)),
+            SampledOptic(_stop(), pupil, PlaneKind.PUPIL),
         ),
         Stage(
             "science_focal",
@@ -135,8 +136,9 @@ def _fold(
     return PolychromaticPath(
         OpticalPath(stages),
         _entrance(),
-        nodes,
-        weights,
+        SpectralRow(
+            Band(min(nodes), max(nodes)), nodes, weights if len(nodes) > 1 else (1.0,)
+        ),
         DIAMETER_M,
         checkpoint=checkpoint,
         save_names=save_names,
@@ -158,14 +160,20 @@ def _with_seams(model, offset=None, shift=None):
     if offset is not None:
         model = eqx.tree_at(lambda m: m.path.stage("ote_offset").opd_nm, model, offset)
     if shift is not None:
-        model = eqx.tree_at(lambda m: m.path.stage("lyot_stop").shift_px, model, shift)
+        model = eqx.tree_at(
+            lambda m: m.path.stage("lyot_stop").transmission,
+            model,
+            shift_image(_stop(), shift[1], shift[0], order=1),
+        )
     return model
 
 
 def _direct_node_image(wavelength_nm, source, offset, shift, nodes=NODES):
     """One node the direct way: plain per-node stages, no late binding."""
     pupil, focal = _grids(nodes=nodes)
-    stop = SampledOptic(_stop(), pupil, PlaneKind.PUPIL, shift_px=shift)
+    stop = SampledOptic(
+        shift_image(_stop(), shift[1], shift[0], order=1), pupil, PlaneKind.PUPIL
+    )
     stages = (
         Stage(
             "entrance_pupil", SampledOptic(_pupil_amplitude(), pupil, PlaneKind.PUPIL)
@@ -196,7 +204,7 @@ def _direct_node_image(wavelength_nm, source, offset, shift, nodes=NODES):
     ],
     ids=["two-nodes", "three-nodes", "one-node"],
 )
-def test_image_equals_independent_per_node_paths_summed(nodes, raw_weights, spectral):
+def test_parity_polychromatic_weights(nodes, raw_weights, spectral):
     """Two length-N pupil dots, squaring, and the weighted sources/nodes contribute
     at the peak image scale.
 
@@ -213,6 +221,7 @@ def test_image_equals_independent_per_node_paths_summed(nodes, raw_weights, spec
     assert product.reconstruction == "band_limited"
     assert product.cutoff_cycles_per_sample is not None  # also without an evaluator
     image = product.data
+    # Test-only copy of the old relative-weight calculation.
     weights = np.asarray(raw_weights) / np.sum(raw_weights)
     expected = 0.0
     for k, wl in enumerate(nodes):
@@ -297,7 +306,10 @@ def test_image_requires_common_sky_grid_in_either_node_order():
     model = _fold(pitches_arcsec=(0.010, 0.010))
     image = model.image(source)
     reversed_image = replace(
-        model, wavelengths_nm=NODES[::-1], weights=RAW_WEIGHTS[::-1]
+        model,
+        row=replace(
+            model.row, wavelengths_nm=NODES[::-1], weights_nm=RAW_WEIGHTS[::-1]
+        ),
     ).image(source)
     assert image.grid == reversed_image.grid
     np.testing.assert_allclose(
@@ -453,9 +465,9 @@ def test_check_grads_per_seam(seam):
 def test_validation():
     path = _fold().path
     entrance = _entrance()
-    with pytest.raises(ValueError, match="one weight per node"):
+    with pytest.raises(ValueError, match="equally many"):
         PolychromaticPath(path, entrance, NODES, (1.0,), DIAMETER_M)
-    with pytest.raises(ValueError, match="non-negative"):
+    with pytest.raises(ValueError, match="nonnegative"):
         PolychromaticPath(path, entrance, NODES, (1.0, -1.0), DIAMETER_M)
     with pytest.raises(KeyError, match="not a table node"):
         PolychromaticPath(path, entrance, (1800.0, 2399.0), (1.0, 1.0), DIAMETER_M)
@@ -523,41 +535,14 @@ def test_saved_fields_differentiate_on_a_single_node():
     )
 
 
-def _shift_calls(monkeypatch):
-    calls = []
-    real = base_module.shift_image
-
-    def counting(*args, **kwargs):
-        calls.append(1)
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(base_module, "shift_image", counting)
-    return calls
-
-
-def test_lyot_shift_is_interpolated_once_per_image(monkeypatch):
-    """The shifted stop is interpolated once per image, planned or not, not per node
-    and source. The plan is made outside the trace, where it holds concrete values and
-    windows the transform, so the count is that of the planned path."""
-    calls = _shift_calls(monkeypatch)
-    model = _with_seams(_fold(), shift=jnp.asarray([0.3, -0.4]))
-    planned = model.plan(PlanDomain(shift_bound_px=2.0))
-    assert planned.path.stage("lyot_stop").box is not None
-    jax.make_jaxpr(lambda m: m.image(_sources()).data)(planned)
-    assert len(calls) == 1
-    calls.clear()
-    jax.make_jaxpr(lambda m: m.image(_sources()).data)(model)
-    assert len(calls) == 1
-
-
 @pytest.mark.float64_only(reason="gradient equality to a few ulp")
 def test_planned_image_matches_the_plain_path_in_value_and_shift_gradient():
-    """The plan, made outside the trace with a shift bound and a focal mask with
+    """The plan, made outside the trace with a free stop and a focal mask with
     varying rows, gives the same image and shift gradient as the plain path."""
     probe = jnp.asarray(np.random.default_rng(2).standard_normal((NFOCAL, NFOCAL)))
     shift = jnp.asarray([0.3, -0.4])
-    planned_model, plain_model = _masked(True), _masked(False)
-    assert planned_model.path.stage("lyot_stop").box is not None
+    planned_model, plain_model = _masked(True, free=("lyot_stop",)), _masked(False)
+    assert planned_model.path.stage("lyot_stop").box is None
     assert all(
         op.row_plan is not None for op in planned_model.path.stage("focal_mask").ops
     )
@@ -586,7 +571,7 @@ def _masked(planned, checkpoint=True, save_names=(), free=(), nodes=NODES):
     """The toy path with a per-node full-band focal mask in front of the shifted stop.
 
     Most mask rows are constant along x and a few central ones vary, so the plan prunes
-    rows; ``planned`` applies ``plan`` with a shift bound of 2 samples and the stages
+    rows; ``planned`` applies ``plan`` with the stages
     named in ``free``.
     """
     pupil, _ = _grids(nodes=nodes)
@@ -611,7 +596,7 @@ def _masked(planned, checkpoint=True, save_names=(), free=(), nodes=NODES):
         model, path=OpticalPath(tuple(stages)), save_names=tuple(save_names)
     )
     if planned:
-        model = model.plan(PlanDomain(shift_bound_px=2.0, free=free))
+        model = model.plan(PlanDomain(free=free))
     return model
 
 
@@ -697,7 +682,7 @@ def test_planned_masked_path_derivative_products_equal_the_unplanned_definition(
     """
     offset, shift = _POINT[0], _POINT[1]
     got = _products(
-        lambda: _masked(True, True, save_names),
+        lambda: _masked(True, True, save_names, free=("lyot_stop",)),
         offset,
         shift,
         _masked_product_tangents,
@@ -830,7 +815,7 @@ def test_planning_under_a_trace_falls_back_to_the_unplanned_path():
     """
     model = _masked(False)
     sources = _sources()
-    domain = PlanDomain(shift_bound_px=2.0)
+    domain = PlanDomain()
 
     def run(m):
         planned = m.plan(domain)

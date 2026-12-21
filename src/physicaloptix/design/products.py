@@ -117,8 +117,10 @@ def field_products(prescription, plan, perturbations, *, image_grid):
             perturbation.basis,
             wavelength_nm=prescription.wavelength_nm,
         )
-        nominal = lin.e_nom
-        derivatives[perturbation.name] = image_samples(lin.G, grid, image_grid, frame)
+        nominal = lin.response.e_nom[0]
+        derivatives[perturbation.name] = image_samples(
+            lin.response.G[0], grid, image_grid, frame
+        )
         units[perturbation.name] = (
             "per nm of optical path difference"
             if perturbation.basis.kind == "opd"

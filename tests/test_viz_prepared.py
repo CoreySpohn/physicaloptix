@@ -470,9 +470,9 @@ def test_analytic_field_reconstructs_its_own_floor(analytic_speckle_field):
     field = analytic_speckle_field(coherent=True)
     times = _times(3)
     expected = (
-        np.abs(np.asarray(field.response.e_nom)) ** 2
+        np.abs(np.asarray(field.response.e_nom[0])) ** 2
         * field.grid.pixel_area
-        / float(field.response.input_energy)
+        / float(field.response.input_energy[0])
     )
     bare = prepare_speckles(
         field, times_s=times, wavelength_nm=500.0, include_floor=False
@@ -537,7 +537,7 @@ def test_telescope_peak_rescales_by_normalization_over_peak(analytic_speckle_fie
     ratio = contrast.frame(0).data / flux.frame(0).data
     assert np.allclose(
         ratio,
-        float(field.response.input_energy) / (field.grid.pixel_area * peak),
+        float(field.response.input_energy[0]) / (field.grid.pixel_area * peak),
         rtol=1e-6,
     )
     assert contrast.frame(0).quantity == "contrast delta"

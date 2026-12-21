@@ -143,6 +143,8 @@ def _scalar(value, name):
         ValueError: ``value`` is not scalar.
     """
     array = np.asarray(value, dtype=float)
+    if array.shape == (1,):
+        return float(array[0])
     if array.ndim != 0:
         msg = (
             f"boiling: {name} has shape {array.shape}, not a scalar -- this "
@@ -179,6 +181,8 @@ def _floor_map(field, floor):
         raise ValueError(msg)
 
     e = np.asarray(response.e_nom)
+    if e.ndim == 3 and len(e) == 1:
+        e = e[0]
     if e.ndim != 2:
         msg = (
             f"boiling: e_nom has shape {e.shape}, not (y, x) -- this looks "

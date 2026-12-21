@@ -5,8 +5,22 @@ from enum import Enum
 
 import jax
 import jax.numpy as jnp
+from hwoutils.leaves import require_range
+from hwoutils.precision import like
 from optixstuff.grids import GridArray, Image, Measure
 from optixstuff.spectral import Quadrature
+
+
+@jax.jit
+def _field_power(data, pixel_area):
+    """Integrate complex power over the last two axes at the field precision."""
+    return jnp.sum(data.real**2 + data.imag**2, axis=(-2, -1)) * pixel_area
+
+
+@jax.jit
+def _normalized_data(data, energy):
+    """Apply a common or per-plane amplitude scale without changing image axes."""
+    return data / jnp.sqrt(energy)[..., None, None]
 
 
 class PlaneKind(Enum):
@@ -129,7 +143,7 @@ class Field(GridArray):
         abs2 = self.data.real**2 + self.data.imag**2
         if self.spectrum is not None:
             rule = self.spectrum
-            if rule.bands[0].width_nm == 0:
+            if rule.is_monochromatic:
                 abs2 = rule.integrate(abs2[None])[0]
             else:
                 abs2 = rule.mean(abs2[None])[0]
@@ -152,8 +166,27 @@ class Field(GridArray):
             area: a scalar for a mono field and one value per wavelength node for a
             chromatic field.
         """
-        abs2 = self.data.real**2 + self.data.imag**2
-        return jnp.sum(abs2, axis=(-2, -1)) * self.grid.pixel_area
+        return _field_power(self.data, like(self.grid.pixel_area, self.data))
+
+    def normalized(self, reference_energy):
+        """Scale amplitudes to a specified incident energy.
+
+        Args:
+            reference_energy: Positive scalar for a common normalization that
+                preserves color, or one positive power per wavelength when
+                the source supplies its own spectrum.
+
+        Returns:
+            A field divided by the square root of the reference power.
+        """
+        energy = like(reference_energy, self.data)
+        if jnp.issubdtype(energy.dtype, jnp.complexfloating):
+            raise TypeError("reference_energy must be real")
+        if energy.shape not in ((), self.data.shape[:-2]):
+            raise ValueError("reference_energy must be scalar or one value per plane")
+        require_range("reference_energy", energy, 0, open_low=True)
+        data = _normalized_data(self.data, energy)
+        return Field(data, self.grid, self.plane, self.spectrum)
 
 
 def validate_field(field, *, plane, grid, context):

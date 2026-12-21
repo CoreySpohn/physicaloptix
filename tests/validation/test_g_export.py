@@ -170,7 +170,7 @@ class TestGExportReproduction:
             ref = dense_export["G"][col]
             scale = float(np.abs(ref).max())
             np.testing.assert_allclose(
-                np.asarray(lin.G[row]),
+                np.asarray(lin.response.G[0, row]),
                 ref,
                 rtol=0,
                 atol=1e-10 * scale,

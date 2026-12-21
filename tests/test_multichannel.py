@@ -132,7 +132,7 @@ def _channel_jacobian(system, field, name, screen_stage):
     stage = flat.stages[index_map[screen_stage]].name
     return flat.linearize(
         field, wavelength_nm=WL, method="jacfwd", perturbation_stage=stage
-    ).G
+    ).response.G[0]
 
 
 def _piston_system(trunk_gain, port_gain, branch_gain, amplitude):

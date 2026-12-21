@@ -13,6 +13,7 @@ from hwoutils.testing import assert_precision_closed, precision_pair, ulps
 from jax.scipy.special import erf
 from optixstuff import PsfletPack, load_psflet_pack, save_psflet_pack
 from optixstuff.grids import PixelGrid
+from optixstuff.spectral import Band, SpectralRow
 
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.ifs import (
@@ -565,6 +566,20 @@ class TestArrayScene:
                 patch_half_px=1,
             )[0, 0]
 
+        # Identical fields in unequal bands have identical relative intensity.
+        for width in (2.0, 7.0):
+            row = SpectralRow(Band(LAM_REF, LAM_REF + width), (LAM_REF,), (width,))
+            image = detector_scene(
+                IdentityChain(jnp.asarray([[2 + 1j]])),
+                [[0, 0]],
+                [[1]],
+                [[1]],
+                row,
+                det_shape=(2, 2),
+                oversample=1,
+                patch_half_px=1,
+            )
+            np.testing.assert_array_equal(image, 5)
         origin = jnp.zeros(2)
         direction = jnp.array([1.0, -2.0])
         gradient, hvp = jax.jvp(jax.grad(intensity), (origin,), (direction,))

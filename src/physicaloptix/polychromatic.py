@@ -21,7 +21,8 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import like
-from optixstuff.grids import Image, Measure
+from optixstuff.grids import Image, Measure, require_band_limit
+from optixstuff.spectral import Band, SpectralRow
 
 from physicaloptix._sky import optical_cutoff_cycles_per_sample
 from physicaloptix.core import Field
@@ -29,34 +30,11 @@ from physicaloptix.path import OpticalPath, illuminated_energy
 from physicaloptix.sources import PointSource
 from physicaloptix.transforms.affine import AffineFraunhofer
 
-_ANGULAR_GRID_RTOL = 1e-9  # tol: algorithm, 1 ppb relative registration of node grids
-
-
 _ORTHONORMAL_ATOL = 1e-12  # tol: algorithm, host float64 orthonormality test
-_NYQUIST = 0.5  # cycles per sample
-
-
-def _floats(values):
-    return tuple(float(v) for v in values)
 
 
 def _matrix2(values):
     return tuple(tuple(float(v) for v in row) for row in values)
-
-
-def _same_angular_grid(grid, first_grid):
-    """Whether two node grids agree in shape, orientation, basis and center."""
-    return (
-        grid.shape == first_grid.shape
-        and grid.orientation == first_grid.orientation
-        and np.allclose(grid.basis, first_grid.basis, rtol=_ANGULAR_GRID_RTOL, atol=0)
-        and np.allclose(
-            (grid.center_x, grid.center_y),
-            (first_grid.center_x, first_grid.center_y),
-            rtol=_ANGULAR_GRID_RTOL,
-            atol=0,
-        )
-    )
 
 
 def _node_image(
@@ -91,10 +69,8 @@ class PolychromaticPath(eqx.Module):
         path: The ``OpticalPath``; its late-bound stages are bound per node.
         entrance: The untilted, normalized entrance ``Field`` (mono), the
             argument ``PointSource.entrance_field`` tilts.
-        wavelengths_nm: Node wavelengths in nanometers. Any
-            ``ChromaticTable`` in the path must hold these exact values.
-        weights: Non-negative relative node weights; ``image`` normalizes
-            them to unit sum on the host.
+        row: Integration nodes and weights. The path averages with the row's
+            relative weights before applying source color.
         pupil_diameter_m: Pupil diameter in meters, the lambda/D scale of the
             source positions.
         entrance_from_detector: Static orthonormal 2 by 2 map from detector-frame
@@ -121,8 +97,7 @@ class PolychromaticPath(eqx.Module):
 
     path: OpticalPath
     entrance: Field
-    wavelengths_nm: tuple[float, ...] = eqx.field(static=True, converter=_floats)
-    weights: tuple[float, ...] = eqx.field(static=True, converter=_floats)
+    row: SpectralRow = eqx.field(static=True)
     pupil_diameter_m: float = eqx.field(static=True)
     entrance_from_detector: tuple = eqx.field(
         static=True, default=((1.0, 0.0), (0.0, 1.0)), converter=_matrix2
@@ -130,25 +105,58 @@ class PolychromaticPath(eqx.Module):
     checkpoint: bool = eqx.field(static=True, default=True)
     save_names: tuple[str, ...] = eqx.field(static=True, default=(), converter=tuple)
 
+    def __init__(
+        self,
+        path,
+        entrance,
+        row,
+        pupil_diameter_m,
+        *legacy_diameter,
+        entrance_from_detector=((1.0, 0.0), (0.0, 1.0)),
+        checkpoint=True,
+        save_names=(),
+    ):
+        """Build a fold over a SpectralRow.
+
+        Args:
+            path: Optics to bind at every row node.
+            entrance: Monochromatic field before the source tilt.
+            row: SpectralRow supplying the node wavelengths and quadrature.
+            pupil_diameter_m: Pupil diameter for the angular scale in meters.
+            *legacy_diameter: Final positional diameter when passing the old
+                node and weight tuples in place of a row.
+            entrance_from_detector: Orthonormal map into the pupil frame.
+            checkpoint: Rematerialize node intermediates during the backward pass.
+            save_names: Stage outputs to retain while checkpointing.
+        """
+        if legacy_diameter:
+            # The former positional pair of node and weight tuples has no band edges.
+            nodes, weights = tuple(row), tuple(pupil_diameter_m)
+            (pupil_diameter_m,) = legacy_diameter
+            if (
+                len(nodes) == len(weights) == 1
+                and np.isfinite(weights[0])
+                and weights[0] > 0
+            ):
+                weights = (1.0,)
+            row = SpectralRow(Band(min(nodes), max(nodes)), nodes, weights)
+        if not isinstance(row, SpectralRow):
+            raise TypeError("row must be a SpectralRow")
+        self.path = path
+        self.entrance = entrance
+        self.row = row
+        self.pupil_diameter_m = pupil_diameter_m
+        self.entrance_from_detector = entrance_from_detector
+        self.checkpoint = checkpoint
+        self.save_names = save_names
+
+    @property
+    def wavelengths_nm(self):
+        """Use row.wavelengths_nm for exact dispatch nodes."""
+        return self.row.wavelengths_nm
+
     def __check_init__(self):
-        """Validate the nodes and weights, and that the path binds at every node."""
-        n_nodes = len(self.wavelengths_nm)
-        if n_nodes < 1:
-            raise ValueError("need at least one wavelength node")
-        if len(self.weights) != n_nodes:
-            raise ValueError(
-                f"need one weight per node: {n_nodes} nodes, "
-                f"{len(self.weights)} weights"
-            )
-        if not all(w > 0 for w in self.wavelengths_nm):
-            raise ValueError(
-                f"node wavelengths must be positive, got {self.wavelengths_nm}"
-            )
-        if any(w < 0 for w in self.weights) or not sum(self.weights) > 0:
-            raise ValueError(
-                "node weights must be non-negative with a positive sum, "
-                f"got {self.weights}"
-            )
+        """Validate the relay mapping and bind the path at every node."""
         matrix = np.asarray(self.entrance_from_detector, dtype=np.float64)
         if matrix.shape != (2, 2) or (
             np.max(np.abs(matrix @ matrix.T - np.eye(2))) > _ORTHONORMAL_ATOL
@@ -171,7 +179,7 @@ class PolychromaticPath(eqx.Module):
                 raise ValueError(
                     f"unknown save_names {unknown}; stages are {stage_names}"
                 )
-        for wavelength_nm in self.wavelengths_nm:
+        for wavelength_nm in self.row.wavelengths_nm:
             self.path.at_wavelength(wavelength_nm)
 
     def plan(self, domain=None):
@@ -282,7 +290,7 @@ class PolychromaticPath(eqx.Module):
         batch = chunk if n_sources > chunk else None
         first_grid = None
         nodes = []
-        for wavelength_nm in self.wavelengths_nm:
+        for wavelength_nm in self.row.wavelengths_nm:
 
             def one(position, wavelength_nm=wavelength_nm):
                 return _node_image(
@@ -299,9 +307,11 @@ class PolychromaticPath(eqx.Module):
                 grid = grid.to_arcsec(grid.frame.reference_wavelength_nm)
             if first_grid is None:
                 first_grid = grid
-            elif not _same_angular_grid(grid, first_grid):
+            elif not replace(grid, frame=first_grid.frame).same_registration(
+                first_grid
+            ):
                 raise ValueError(
-                    f"Angular grids differ between {self.wavelengths_nm[0]} nm "
+                    f"Angular grids differ between {self.row.wavelengths_nm[0]} nm "
                     f"and {wavelength_nm} nm; the node images cannot be stacked"
                 )
             nodes.append(
@@ -309,7 +319,7 @@ class PolychromaticPath(eqx.Module):
                     lambda position: one(position).data, positions, batch_size=batch
                 )
             )
-        return Image(
+        image = Image(
             jnp.stack(nodes, axis=1),
             first_grid,
             ("source", "node"),
@@ -318,6 +328,9 @@ class PolychromaticPath(eqx.Module):
             reconstruction="band_limited",
             cutoff_cycles_per_sample=self._band_limit(first_grid),
         )
+        if self._evaluator() is not None:
+            require_band_limit(image)
+        return image
 
     def _band_limit(self, grid):
         """Per-axis maximum optical cutoff over the nodes.
@@ -330,16 +343,10 @@ class PolychromaticPath(eqx.Module):
                 optical_cutoff_cycles_per_sample(
                     grid, wavelength_nm, self.pupil_diameter_m
                 )
-                for wavelength_nm in self.wavelengths_nm
+                for wavelength_nm in self.row.wavelengths_nm
             ],
             axis=0,
         )
-        if self._evaluator() is not None and not np.all(cutoff < _NYQUIST):
-            raise ValueError(
-                f"the optical cutoff {tuple(float(c) for c in cutoff)} cycles per "
-                f"sample reaches Nyquist ({_NYQUIST}) at the shortest node: the node "
-                "images are under-sampled on the output grid"
-            )
         return tuple(float(c) for c in cutoff)
 
     def image(self, sources):
@@ -368,7 +375,7 @@ class PolychromaticPath(eqx.Module):
             sources = (sources,)
         if len(sources) == 0:
             raise ValueError("need at least one source")
-        n_nodes = len(self.wavelengths_nm)
+        n_nodes = len(self.row.wavelengths_nm)
         for source in sources:
             if (
                 source.spectral_weights is not None
@@ -384,16 +391,13 @@ class PolychromaticPath(eqx.Module):
             )
             for source in sources
         )
-        # Shifted stops are interpolated once and the plan's guards run once, outside
-        # the node and source fold.
+        # Check the plan once outside the node and source fold.
         path = self.path.prepare()
-        total_weight = sum(self.weights)
-        shortest_nm = min(self.wavelengths_nm)
+        weights = self.row.relative_weights
+        shortest_nm = min(self.row.wavelengths_nm)
 
         def scale_of(k, source):
-            scale = (self.weights[k] / total_weight) * like(
-                source.flux, self.entrance.data
-            )
+            scale = weights[k] * like(source.flux, self.entrance.data)
             if source.spectral_weights is not None:
                 scale = scale * like(source.spectral_weights[k], self.entrance.data)
             return scale
@@ -405,7 +409,7 @@ class PolychromaticPath(eqx.Module):
                     entrance,
                     source,
                     scale_of(k, source),
-                    self.wavelengths_nm[k],
+                    self.row.wavelengths_nm[k],
                     self.pupil_diameter_m,
                     self.save_names,
                 )
@@ -416,7 +420,7 @@ class PolychromaticPath(eqx.Module):
         # the host and the data loop below can be a scan.
         first_grid = None
         total_shape = None
-        for k, wavelength_nm in enumerate(self.wavelengths_nm):
+        for k, wavelength_nm in enumerate(self.row.wavelengths_nm):
             for image in eqx.filter_eval_shape(
                 node_units, k, path, self.entrance, tuple(sources)
             ):
@@ -426,9 +430,11 @@ class PolychromaticPath(eqx.Module):
                 if first_grid is None:
                     first_grid = grid
                     total_shape = image.data
-                elif not _same_angular_grid(grid, first_grid):
+                elif not replace(grid, frame=first_grid.frame).same_registration(
+                    first_grid
+                ):
                     raise ValueError(
-                        f"Angular grids differ between {self.wavelengths_nm[0]} nm "
+                        f"Angular grids differ between {self.row.wavelengths_nm[0]} nm "
                         f"and {wavelength_nm} nm; the node images cannot be summed"
                     )
                 if wavelength_nm == shortest_nm:
@@ -472,7 +478,7 @@ class PolychromaticPath(eqx.Module):
             jnp.zeros(total_shape.shape, total_shape.dtype),
             jnp.arange(n_nodes),
         )
-        return Image(
+        image = Image(
             total,
             common_grid,
             (),
@@ -481,3 +487,6 @@ class PolychromaticPath(eqx.Module):
             reconstruction="band_limited",
             cutoff_cycles_per_sample=self._band_limit(common_grid),
         )
+        if self._evaluator() is not None:
+            require_band_limit(image)
+        return image

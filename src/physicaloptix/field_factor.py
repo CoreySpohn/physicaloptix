@@ -17,7 +17,8 @@ class FieldFactor(eqx.Module):
     """Field E = e_nom + factor @ a for independent standard normal modes a.
 
     The nominal field (P,) and factor (P, r) use the field normalization of
-    the linearization, in units of sqrt(energy / area). In this normalization
+    the samples, in units of sqrt(energy / area) for densities or sqrt(energy)
+    for per-pixel amplitudes from a linearization (unit area). In this normalization
     the full-plane reference intensity integrates to input_energy. pixel_area
     gives the area per sample, either uniform or in flattened grid order.
 
@@ -54,15 +55,15 @@ class FieldFactor(eqx.Module):
         Raises:
             ValueError: If the root shape or the band selection is invalid.
         """
-        e_nom, g = linearization.e_nom, linearization.G
-        energy = linearization.input_energy
-        if linearization.wavelengths_nm is None:
+        response = linearization.response
+        if response.wavelength_law is not None:
             if band is not None:
                 raise ValueError("band applies only to a chromatic linearization")
-        else:
-            if band is None or not 0 <= band < e_nom.shape[0]:
-                raise ValueError("select a wavelength band of the linearization")
-            e_nom, g, energy = e_nom[band], g[band], energy[band]
+            band = 0
+        elif band is None or not 0 <= band < response.e_nom.shape[0]:
+            raise ValueError("select a wavelength band of the linearization")
+        nominal, derivatives = response.per_pixel()
+        e_nom, g = nominal[band], derivatives[band]
         root = as_float_leaf(root)
         if root.ndim != 2 or root.shape[0] != linearization.n_modes:
             raise ValueError("expected root shape (physical modes, latent modes)")
@@ -70,10 +71,10 @@ class FieldFactor(eqx.Module):
         return cls(
             e_nom.ravel(),
             columns @ root,
-            grid=linearization.grid,
-            input_energy=energy,
-            pixel_area=linearization.grid.pixel_area,
-            remainder=linearization.remainder,
+            grid=response.grid,
+            input_energy=response.input_energy[band],
+            pixel_area=1.0,
+            remainder=response.remainder,
         )
 
     def __check_init__(self):

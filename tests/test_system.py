@@ -553,8 +553,8 @@ def _leaf_cases(cast):
     flat = cast(np.ones((NPIX, NPIX)))
     return {
         "sampled_optic": (
-            SampledOptic(flat, grid, PlaneKind.PUPIL, shift_px=cast(np.zeros(2))),
-            ["transmission", "shift_px"],
+            SampledOptic(flat, grid, PlaneKind.PUPIL),
+            ["transmission"],
             "float",
         ),
         "sampled_optic_phasor": (

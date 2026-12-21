@@ -274,7 +274,7 @@ class TestLinearizeAnchors:
 
         f0 = np.asarray(path.propagate(field)[0].data)
         factor = 1j * (2 * np.pi / WL) * (amp_nm / 2.0)
-        g = np.asarray(lin.G[0])
+        g = np.asarray(lin.response.G[0, 0])
         valid = slice(shift_px, nfoc - shift_px)
         expected = factor * (f0[:, : nfoc - 2 * shift_px] + f0[:, 2 * shift_px :])
         np.testing.assert_allclose(
@@ -301,11 +301,11 @@ class TestLinearizeAnchors:
         vortex = path.stages[1].op
         mft_terms = 4 * NPUP + 2 * max(u.size for u, _ in vortex.levels)
         n_ops = 2 * (2 * mft_terms + len(vortex.levels) + 8)
-        scale = jnp.abs(lin_analytic.G).max()
+        scale = jnp.abs(lin_analytic.response.G[0]).max()
         atol = roundoff(scale, n_ops=n_ops)  # tol: algorithm, MFT roundoff
         np.testing.assert_allclose(
-            np.asarray(lin_jvp.G),
-            np.asarray(lin_analytic.G),
+            np.asarray(lin_jvp.response.G[0]),
+            np.asarray(lin_analytic.response.G[0]),
             rtol=0,
             atol=float(atol),
         )

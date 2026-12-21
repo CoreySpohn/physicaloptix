@@ -1,52 +1,20 @@
-"""Pupil geometry: the YAML loader and the segmented-aperture rasterizer.
-
-``load_pupil_yaml`` reads a hexagonal ring, segment, and gap geometry
-YAML into an optixstuff
-``SegmentedPupil``, deriving the collecting area from the segment geometry.
-The EAC-1 parameters ship with the package (``eac1_pupil``), sourced from
-the design-survey baseline pupil FITS headers.
-
-``rasterize_pupil`` renders the segmented aperture to a gray-pixel pupil
-array using the same conventions as the design-survey baseline pupils: a
-half-pixel-offset pixel grid spanning the circumscribed diameter, flat-top
-hexagonal segments tested with inclusive apothem half-planes, and mean
-supersampling on a half-offset subpixel lattice. Built once in numpy at
-construction time; convert to a jax array (and normalize) at use.
-"""
+"""Bundled segmented pupil geometry for EAC-1."""
 
 from pathlib import Path
 
-import numpy as np
 import yaml
-from hwoutils.radial import get_center
 from optixstuff import SegmentedPupil
 
 _EAC1_YAML = Path(__file__).parent / "data" / "eac1_pupil.yaml"
 
 
-def load_pupil_yaml(path):
-    """Load a pupil-geometry YAML into a ``SegmentedPupil``.
-
-    The schema::
-
-        name: EAC-1
-        segmentation:
-          type: hexagonal
-          n_rings: 2
-          segment_point_to_point_m: 1.65
-          gap_m: 0.004
-
-    The collecting area is derived from the segment geometry
-    (``n_segments * (3 sqrt(3) / 8) * point_to_point**2``), so every number
-    in the pupil traces to the YAML.
-
-    Args:
-        path: Path to the YAML file.
+def eac1_pupil():
+    """Load the EAC-1 aperture geometry.
 
     Returns:
-        The ``SegmentedPupil``.
+        A segmented pupil with the package's design dimensions in meters.
     """
-    with open(path, encoding="utf-8") as handle:
+    with open(_EAC1_YAML, encoding="utf-8") as handle:
         config = yaml.safe_load(handle)
 
     segmentation = config["segmentation"]
@@ -61,139 +29,3 @@ def load_pupil_yaml(path):
         segment_gap_m=float(segmentation["gap_m"]),
         segment_point_to_point_m=float(segmentation["segment_point_to_point_m"]),
     )
-
-
-def eac1_pupil():
-    """The EAC-1 segmented pupil from the bundled geometry YAML.
-
-    Returns:
-        The EAC-1 segmented pupil geometry loaded from the bundled YAML file.
-    """
-    return load_pupil_yaml(_EAC1_YAML)
-
-
-def _segment_setup(pupil, npix, extent_m, supersample):
-    """Shared grid, subpixel offsets, and hexagon geometry for rasterizing."""
-    if pupil.segment_point_to_point_m is None:
-        raise ValueError(
-            "rasterizing segments needs an exact segment size: set "
-            "segment_point_to_point_m on the pupil"
-        )
-    extent = (
-        float(extent_m)
-        if extent_m is not None
-        else float(pupil.diameter("circumscribed"))
-    )
-    delta = extent / npix
-    _, center_x = get_center((npix, npix))
-    coords = (np.arange(npix) - center_x) * delta
-    offsets = ((np.arange(supersample) + 0.5) / supersample - 0.5) * delta
-    circum = float(pupil.segment_point_to_point_m)
-    apothem = np.cos(np.pi / 6) * circum / 2
-    thetas = np.pi / 2 + np.arange(3) * np.pi / 3
-    centers = np.asarray(pupil.segment_centers_m, dtype=float)
-    half_box = circum / 2 + delta
-    return coords, offsets, apothem, thetas, centers, half_box
-
-
-def _segment_block(cx, cy, coords, offsets, apothem, thetas, half_box):
-    """The gray coverage of one flat-top hexagon over its bounding window.
-
-    Returns ``(iy, ix, block)`` (the window row/col indices and the mean
-    subpixel coverage on that window), or ``None`` if the segment falls off
-    the grid.
-    """
-    ix = np.flatnonzero(np.abs(coords - cx) <= half_box)
-    iy = np.flatnonzero(np.abs(coords - cy) <= half_box)
-    if not ix.size or not iy.size:
-        return None
-    block = np.zeros((iy.size, ix.size))
-    for dy in offsets:
-        y = coords[iy] + dy - cy
-        for dx in offsets:
-            x = coords[ix] + dx - cx
-            inside = np.ones((iy.size, ix.size), dtype=bool)
-            for theta in thetas:
-                projection = (np.cos(theta) * x)[np.newaxis, :] + (np.sin(theta) * y)[
-                    :, np.newaxis
-                ]
-                inside &= projection**2 <= apothem**2
-            block += inside
-    return iy, ix, block / offsets.size**2
-
-
-def rasterize_pupil(pupil, npix, *, extent_m=None, supersample=16):
-    """Render a segmented pupil to a gray-pixel array.
-
-    Args:
-        pupil: A ``SegmentedPupil`` with an exact segment size
-            (``segment_point_to_point_m``).
-        npix: Output array side length in pixels.
-        extent_m: Spatial extent of the array in meters; defaults to the
-            circumscribed diameter, matching the design-survey pupils.
-        supersample: Subpixel samples per axis (16 matches the survey).
-
-    Returns:
-        The pupil as an ``(npix, npix)`` float array in [0, 1].
-    """
-    coords, offsets, apothem, thetas, centers, half_box = _segment_setup(
-        pupil, npix, extent_m, supersample
-    )
-    raster = np.zeros((npix, npix))
-    for cx, cy in centers:
-        rendered = _segment_block(cx, cy, coords, offsets, apothem, thetas, half_box)
-        if rendered is None:
-            continue
-        iy, ix, block = rendered
-        raster[np.ix_(iy, ix)] += block
-    return raster
-
-
-def rasterize_segments(pupil, npix, *, extent_m=None, supersample=16):
-    """Render each segment to its own gray-pixel mask.
-
-    Like ``rasterize_pupil`` but returns the per-segment stack rather than
-    the summed pupil, so a segment-local basis (piston, tip, tilt) can key
-    each mode to a single segment's pixels. The stack sums exactly to
-    ``rasterize_pupil``, and for a nonzero gap the masks are disjoint.
-
-    Args:
-        pupil: A ``SegmentedPupil`` with an exact segment size.
-        npix: Output side length in pixels.
-        extent_m: Spatial extent in meters; defaults to the circumscribed
-            diameter.
-        supersample: Subpixel samples per axis.
-
-    Returns:
-        An ``(n_segments, npix, npix)`` float array in [0, 1], ordered as
-        ``pupil.segment_centers_m`` (center segment first).
-    """
-    coords, offsets, apothem, thetas, centers, half_box = _segment_setup(
-        pupil, npix, extent_m, supersample
-    )
-    masks = np.zeros((len(centers), npix, npix))
-    for seg, (cx, cy) in enumerate(centers):
-        rendered = _segment_block(cx, cy, coords, offsets, apothem, thetas, half_box)
-        if rendered is None:
-            continue
-        iy, ix, block = rendered
-        masks[seg][np.ix_(iy, ix)] = block
-    return masks
-
-
-def normalize_unit_energy(pupil, dx_m):
-    """Scale a pupil so its field carries unit energy (one photon).
-
-    The design-survey convention: divide by
-    ``sqrt(sum(|pupil|**2) * dx**2)`` so that
-    ``sum(|E|**2 dx**2) == 1``.
-
-    Args:
-        pupil: The pupil amplitude array.
-        dx_m: Pixel pitch in meters.
-
-    Returns:
-        The normalized pupil array.
-    """
-    energy = np.sum(np.abs(pupil) ** 2) * dx_m**2
-    return pupil / np.sqrt(energy)

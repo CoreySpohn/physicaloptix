@@ -1,12 +1,10 @@
 """Analytic error certificates for single-plane optical commands."""
 
 from decimal import MAX_EMAX, MIN_EMIN, ROUND_CEILING, Context, Decimal, localcontext
-from math import frexp, inf, isfinite, nan, prod
+from math import frexp, inf, isfinite, prod
 
-import equinox as eqx
 import jax
 import jax.numpy as jnp
-from hwoutils.constants import two_pi
 from hwoutils.leaves import as_float_leaf, is_concrete
 from hwoutils.provenance import (
     UNKNOWN,
@@ -17,14 +15,12 @@ from hwoutils.provenance import (
     stamp_words,
 )
 from optixstuff import (
-    NO_LINEAR_BOUND,
-    NONFINITE,
-    OUT_OF_LINEAR_RANGE,
     LinearRemainder,
     l2_norm,
 )
 from optixstuff.grids import PixelGrid
 
+from physicaloptix.core.field import _field_power
 from physicaloptix.core.stage import (
     is_field_linear,
     preserves_spectrum,
@@ -32,91 +28,31 @@ from physicaloptix.core.stage import (
 )
 from physicaloptix.elements import DispersiveScreen, ModeBasis, PhaseScreen
 from physicaloptix.path import OpticalPath
-
-
-class _CommandRemainder(LinearRemainder):
-    """Field-error certificate for finite real floating-point commands."""
-
-    def bound(self, eps):
-        """Bound the relative error of each command.
-
-        Args:
-            eps: Physical displacements of shape (..., m).
-
-        Returns:
-            Relative error bounds, infinite for inadmissible displacements.
-        """
-        eps = jnp.asarray(eps)
-        if not jnp.issubdtype(eps.dtype, jnp.floating):
-            return jnp.full(eps.shape[:-1], jnp.inf, dtype=self.scale.dtype)
-        finite = jnp.all(jnp.isfinite(eps), axis=-1)
-        safe_eps = jnp.where(finite[..., None], eps, 0)
-        return jnp.where(finite, super().bound(safe_eps), jnp.inf)
-
-    def status(self, eps, tolerance):
-        """Check the error bound for each command.
-
-        Args:
-            eps: Physical displacements of shape (..., m).
-            tolerance: Maximum allowed relative field error.
-
-        Returns:
-            Int32 status words for each displacement: NONFINITE where a
-            coefficient is not finite, the tolerance is NaN, or a bounded law
-            has a NaN path gain; else NO_LINEAR_BOUND for a record that is
-            neither exact nor bounded, and OUT_OF_LINEAR_RANGE where a bound
-            is infinite or exceeds the tolerance.
-        """
-        eps = jnp.asarray(eps)
-        bound = self.bound(eps)
-        accepted = jnp.isfinite(bound) & (self.exact | (bound <= tolerance))
-        exit_bit = (
-            OUT_OF_LINEAR_RANGE if self.exact or self.bounded else NO_LINEAR_BOUND
-        )
-        word = jnp.where(accepted, jnp.int32(0), jnp.int32(exit_bit))
-        finite = jnp.all(jnp.isfinite(eps), axis=-1) & ~jnp.isnan(tolerance)
-        if self.bounded and not self.exact:
-            finite &= ~jnp.isnan(self.path_gain)
-        return jnp.where(finite, word, jnp.int32(NONFINITE))
-
-
-class _AffineCommandRemainder(_CommandRemainder):
-    """Exact affine propagation can be established without an operator norm.
-
-    Attributes:
-        linear_path: All downstream stages declare linearity in the field.
-    """
-
-    linear_path: bool = eqx.field(static=True, kw_only=True)
-
-    @property
-    def exact(self):
-        """Whether the entire propagated command law is affine."""
-        return self.linear_path
+from physicaloptix.phasors import phase_slope_per_nm
 
 
 def _stored_energy(field):
-    """Return per-plane incident power for the photometric reference."""
+    """Keep representable plane powers even if individual squares overflow."""
     pixel_area = field.grid.pixel_area
-    if not is_concrete(field.data, pixel_area):
-        # Static photometric metadata is unavailable during this trace.
-        return nan if field.spectrum is None else (nan,) * field.data.shape[0]
-    # A representable plane energy can have unrepresentable sample squares.
-    with jax.ensure_compile_time_eval():
-        real, imag = field.data.real, field.data.imag
-        peak = jnp.max(jnp.maximum(abs(real), abs(imag)), axis=(-2, -1), keepdims=True)
-        _, exponent = jnp.frexp(peak)
-        power = jnp.ldexp(real, -exponent) ** 2 + jnp.ldexp(imag, -exponent) ** 2
-        area, area_exponent = frexp(pixel_area)
-        energy = jnp.ldexp(
-            jnp.sum(power, axis=(-2, -1)) * area,
-            2 * exponent[..., 0, 0] + area_exponent,
-        )
-    return tuple(map(float, energy)) if energy.ndim else float(energy)
+    area, exponent = (
+        frexp(pixel_area) if is_concrete(pixel_area) else jnp.frexp(pixel_area)
+    )
+    return _scaled_energy(
+        field.data, jnp.asarray(area, field.data.real.dtype), jnp.int32(exponent)
+    )
 
 
-def _phase_factor(wavelength_nm):
-    return 1j * two_pi / wavelength_nm
+@jax.jit
+def _scaled_energy(data, area, area_exponent):
+    """Remove a common power of two per plane before squaring samples."""
+    real, imag = data.real, data.imag
+    peak = jnp.max(jnp.maximum(abs(real), abs(imag)), axis=(-2, -1), keepdims=True)
+    _, exponent = jnp.frexp(peak)
+    scaled = jax.lax.complex(jnp.ldexp(real, -exponent), jnp.ldexp(imag, -exponent))
+    return jnp.ldexp(
+        _field_power(scaled, area),
+        2 * exponent[..., 0, 0] + area_exponent,
+    )
 
 
 def _factors(basis, wavelength_nm, wavelengths_nm, dispersion, field_data):
@@ -124,7 +60,7 @@ def _factors(basis, wavelength_nm, wavelengths_nm, dispersion, field_data):
     if wavelengths_nm is None:
         if dispersion is not None:
             raise ValueError("dispersion requires wavelengths_nm")
-        scalar = _phase_factor(wavelength_nm) if basis.kind == "opd" else 1.0
+        scalar = phase_slope_per_nm(wavelength_nm) if basis.kind == "opd" else 1.0
         return jnp.full((basis.n_modes,), scalar, dtype=field_data.dtype)
     wavelengths = jnp.asarray(wavelengths_nm, dtype=field_data.real.dtype)
     if dispersion is not None:
@@ -137,7 +73,7 @@ def _factors(basis, wavelength_nm, wavelengths_nm, dispersion, field_data):
         return d
     if basis.kind == "opd":
         return jnp.broadcast_to(
-            _phase_factor(wavelengths), (basis.n_modes, wavelengths.shape[0])
+            phase_slope_per_nm(wavelengths), (basis.n_modes, wavelengths.shape[0])
         )
     return jnp.ones((basis.n_modes, wavelengths.shape[0]), dtype=field_data.dtype)
 
@@ -283,8 +219,7 @@ def _record(
     dtype = jnp.result_type(scale.dtype, domain.dtype, jnp.asarray(row).dtype)
     empty = jnp.empty((0, 0), dtype)
     exact_affine = law == "affine" and linear_path and valid_reference
-    record_type = _AffineCommandRemainder if exact_affine else _CommandRemainder
-    return record_type(
+    return LinearRemainder(
         command_law=law,
         bounded=bounded and valid_reference,
         pure_phase=bool(pure_phase),
@@ -297,7 +232,7 @@ def _record(
         probe_errors=empty,
         suggested_radius=jnp.zeros((), dtype),
         exceedance_upper=jnp.ones((), dtype),
-        **({"linear_path": True} if exact_affine else {}),
+        is_exact=exact_affine,
     )
 
 
@@ -427,8 +362,8 @@ def _command_basis(linearization, path, field, basis):
     if linearization.perturbation_stage is None:
         factors = _factors(
             basis,
-            linearization.wavelength_nm,
-            linearization.wavelengths_nm,
+            linearization.response.wavelengths_nm[0],
+            None if field.spectrum is None else linearization.response.wavelengths_nm,
             linearization.dispersion,
             field.data,
         )
@@ -440,7 +375,7 @@ def _command_basis(linearization, path, field, basis):
 def _unverified_record(linearization, path, field, basis):
     """Start a measurement for a model whose columns have no certificate."""
     stage = linearization.perturbation_stage
-    waves = linearization.wavelengths_nm
+    waves = None if field.spectrum is None else linearization.response.wavelengths_nm
     law = "exponential"
     modes = factors = None
     if stage is None:
@@ -456,7 +391,9 @@ def _unverified_record(linearization, path, field, basis):
         False,
         inf,
         field,
-        jnp.asarray(linearization.wavelength_nm) if waves is None else waves,
+        jnp.asarray(linearization.response.wavelengths_nm[0])
+        if waves is None
+        else waves,
         _center(path, field, command),
         jnp.ones(linearization.n_modes, field.data.real.dtype),
         modes,
@@ -465,7 +402,7 @@ def _unverified_record(linearization, path, field, basis):
 
 
 def _check_center(linearization, path, field, basis):
-    record = linearization.remainder
+    record = linearization.response.remainder
     if record is None:
         return ()
     stage = linearization.perturbation_stage

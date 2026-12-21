@@ -4,10 +4,7 @@ import dataclasses
 from typing import Self
 
 import equinox as eqx
-import jax
-import jax.numpy as jnp
 import numpy as np
-from hwoutils.constants import two_pi
 from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import like
 from jaxtyping import Array
@@ -22,6 +19,7 @@ from physicaloptix.core import (
 )
 from physicaloptix.elements.base import AbstractCommandableElement, Element
 from physicaloptix.elements.basis import ModeBasis
+from physicaloptix.phasors import opd_phasor
 
 
 class PhaseScreen(
@@ -137,8 +135,7 @@ class PhaseScreen(
             wavelengths = self.wavelength_nm
         else:
             wavelengths = field.spectrum.nodes_nm[0, :, None, None]
-        phase = (opd / like(wavelengths, field.data)) * two_pi
-        phasor = jax.lax.complex(jnp.cos(phase), jnp.sin(phase))
+        phasor = opd_phasor(opd, like(wavelengths, field.data))
         return Field(
             data=field.data * phasor,
             grid=field.grid,
@@ -249,8 +246,7 @@ class SampledPhaseScreen(Element, AbstractChromaticOp):
             wavelengths = self.wavelength_nm
         else:
             wavelengths = field.spectrum.nodes_nm[0, :, None, None]
-        phase = (self.opd_nm / like(wavelengths, self.opd_nm)) * two_pi
-        phasor = jax.lax.complex(jnp.cos(phase), jnp.sin(phase))
+        phasor = opd_phasor(self.opd_nm, like(wavelengths, self.opd_nm))
         return Field(
             data=field.data * phasor,
             grid=field.grid,

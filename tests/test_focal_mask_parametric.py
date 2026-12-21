@@ -12,6 +12,7 @@ from hwoutils.leaves import canonical, is_param
 from hwoutils.testing import ulps
 from jax.test_util import check_grads
 from optixstuff.grids import Frame, PixelGrid
+from optixstuff.spectral import Band, SpectralRow
 from scipy.interpolate import BSpline
 from scipy.ndimage import map_coordinates
 
@@ -68,7 +69,12 @@ def band():
             Stage("science", ChromaticTable(tuple(science), NODES)),
         )
     )
-    model = PolychromaticPath(path, entrance, NODES, (1, 2, 1), DIAMETER)
+    model = PolychromaticPath(
+        path,
+        entrance,
+        SpectralRow(Band(min(NODES), max(NODES)), NODES, (1, 2, 1)),
+        DIAMETER,
+    )
     return model, axes
 
 
@@ -338,6 +344,45 @@ def test_angular_consistency(band, index):
     blue, red = (np.asarray(basis.map(one, q)) for q in (0, 2))
     assert error(blue, red) <= bound
     assert error(blue / blue.max(), red / red.max()) > 10 * bound
+
+
+def test_focal_mask_basis_unchanged(band):
+    """Fails if either tensor axis or the mirrored radial basis loses unit peak.
+
+    Four roundings at peak cover the rearranged host polynomial and cast.
+    """
+    basis = _stage(band).basis
+    _, axes = band
+    modes = basis.modes
+
+    def old(u):
+        # Test-only copy of the former unit-maximum cubic.
+        u = np.minimum(np.abs(u), 2.0)
+        return np.where(u <= 1, 1 + 0.75 * u**2 * (u - 2), 0.25 * (2 - u) ** 3)
+
+    h = modes.half_width_arcsec
+    step = 2 * h / (modes.tensor_per_axis + 3)
+    centers = -h + (2 + np.arange(modes.tensor_per_axis)) * step
+    radial_step = modes.radial_extent_arcsec / (modes.radial + 1)
+    tol = ulps(4, basis.radial.dtype.type(1))
+    for k, axis in enumerate(axes):
+        x, y = axis - CENTER[0], axis - CENTER[1]
+        for values, samples in ((basis.tensor_x[k], x), (basis.tensor_y[k], y)):
+            expected = old((samples[None] - centers[:, None]) / step)
+            np.testing.assert_allclose(
+                values, np.where(abs(samples) < h, expected, 0), rtol=0, atol=tol
+            )
+        r = np.hypot(x, y[:, None])
+        for j, values in enumerate(basis.radial[k]):
+            expected = old(r / radial_step - j)
+            if j:
+                expected += old(r / radial_step + j)
+            np.testing.assert_allclose(
+                values,
+                np.where(r < modes.radial_extent_arcsec, expected, 0),
+                rtol=0,
+                atol=tol,
+            )
 
 
 def test_basis_edges_and_peaks():
@@ -686,5 +731,5 @@ def test_masked_path_has_a_finite_bound(band):
     )
     for node in NODES:
         lin = path.at_wavelength(node).linearize(entrance, basis, wavelength_nm=node)
-        assert lin.remainder.bounded
-        assert np.isfinite(float(lin.remainder.path_gain))
+        assert lin.response.remainder.bounded
+        assert np.isfinite(float(lin.response.remainder.path_gain))

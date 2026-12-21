@@ -17,14 +17,14 @@ from dataclasses import replace
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from hwoutils.leaves import is_concrete
+from hwoutils.leaves import as_float_leaf, is_concrete
+from hwoutils.precision import like
 from hwoutils.provenance import stamp_tree, stamp_words
 from jaxtyping import Array
 from optixstuff import LinearRemainder
 from optixstuff.grids import PixelGrid
 
 from physicaloptix._remainder import (
-    _AffineCommandRemainder,
     _concrete_owners,
     _field_linear,
     _path_gain,
@@ -73,17 +73,16 @@ class MultiChannelLinearization(eqx.Module):
 
     Attributes:
         channels: One ``ChannelLinearization`` per branch.
-        wavelength_nm: Design wavelength of the phase factor, or NaN when traced.
+        wavelength_nm: Design wavelength of the phase factor.
         kind: The shared basis kind (``"opd"`` or ``"amplitude"``).
         input_energy: Total incident power shared by the channels. Each channel
             uses its output pixel area to convert density to per-pixel power.
-            Traced input samples or pixel areas give NaN in this static metadata.
     """
 
     channels: tuple
-    wavelength_nm: float = eqx.field(static=True)
+    wavelength_nm: Array = eqx.field(converter=as_float_leaf)
     kind: str | None = eqx.field(static=True)
-    input_energy: float = eqx.field(static=True)
+    input_energy: Array = eqx.field(converter=as_float_leaf)
 
     @property
     def names(self):
@@ -134,20 +133,19 @@ def _channel_record(trunk_record, system, branch, grid, dtype):
             extra_gains=(trunk_record.path_gain, stage_norm_bound(port)),
         )
     center = stamp_tree((trunk_record.center, port, branch))
-    affine_facts = {}
-    if isinstance(trunk_record, _AffineCommandRemainder):
-        affine_facts["linear_path"] = (
-            builtin_system
-            and trunk_record.exact
-            and is_field_linear(port)
-            and _field_linear(branch.path)
-            and _preserves_spectrum(branch.path)
-        )
+    exact = (
+        trunk_record.exact
+        and builtin_system
+        and is_field_linear(port)
+        and preserves_spectrum(port)
+        and _field_linear(branch.path)
+        and _preserves_spectrum(branch.path)
+    )
     return replace(
         trunk_record,
         bounded=bounded,
         path_gain=jnp.asarray(gain, trunk_record.path_gain.dtype),
-        **affine_facts,
+        is_exact=exact,
         center=stamp_words((("center", center),))[0],
     )
 
@@ -222,9 +220,9 @@ def linearize_shared(
             else system
         )
         outputs, _ = downstream.propagate(trunk_out)
-        kind = trunk.kind
-        trunk_record = trunk.remainder
-        input_energy = trunk.input_energy
+        kind = basis.kind
+        trunk_record = trunk.response.remainder
+        input_energy = trunk.response.input_energy[0]
 
         def through_channels(data):
             fields, _ = downstream.propagate(_replace_data(trunk_out, data))
@@ -239,9 +237,9 @@ def linearize_shared(
         ):
             _, push = jax.linearize(through_channels, trunk_out.data)
         if chunk_size is None:
-            blocks = jax.vmap(push)(trunk.G)
+            blocks = jax.vmap(push)(trunk.response.G[0])
         else:
-            blocks = jax.lax.map(push, trunk.G, batch_size=chunk_size)
+            blocks = jax.lax.map(push, trunk.response.G[0], batch_size=chunk_size)
 
     channels = []
     for branch in system.branches:
@@ -261,9 +259,7 @@ def linearize_shared(
         )
     return MultiChannelLinearization(
         channels=tuple(channels),
-        wavelength_nm=float(wavelength_nm)
-        if is_concrete(wavelength_nm)
-        else float("nan"),
+        wavelength_nm=like(wavelength_nm, field.data),
         kind=kind,
         input_energy=input_energy,
     )

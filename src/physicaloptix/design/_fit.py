@@ -150,10 +150,15 @@ def mode_pupils(start, free_stage, plan, chunk_size):
         chunk_size=chunk_size,
         remainder=None,
     )
-    require_float64("mode propagation", linear.G)
-    if not _valid_response(linear.G):
+    require_float64("mode propagation", linear.response.G[0])
+    if not _valid_response(linear.response.G[0]):
         raise ValueError("zero or nonfinite field response")
-    return linear.G, grid_axis(core.entrance.grid), math.sqrt(peak), weights / total
+    return (
+        linear.response.G[0],
+        grid_axis(core.entrance.grid),
+        math.sqrt(peak),
+        weights / total,
+    )
 
 
 @jax.jit

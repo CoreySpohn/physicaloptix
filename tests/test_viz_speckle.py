@@ -61,11 +61,11 @@ def _process(npix=8, m=3, knee_hz=1e-4, slope=-2.0, **kwargs):
     )
     return SpeckleProcess(
         FocalResponse(
-            e_nom,
-            g,
+            e_nom[None],
+            g[None],
             speckle_grid((e_nom).shape[-2:], 0.25, 500.0),
-            1.0,
-            500.0,
+            jnp.asarray([1.0]),
+            wavelengths_nm=jnp.asarray([500.0]),
             wavelength_law="opd",
         ),
         per_mode_rms=1.0,
@@ -270,7 +270,7 @@ def _capturing_law():
 
 def _hand_moments(process, *, gamma, p):
     """A SpeckleMoments whose kernels differ unmistakably from the process's."""
-    shape = np.asarray(process.response.e_nom).shape
+    shape = np.asarray(process.response.e_nom[0]).shape
     ones = jnp.ones(shape)
     return SpeckleMoments(
         grid=process.response.grid,
@@ -544,7 +544,7 @@ def test_field_ellipse_consumes_delta_e_from_a_real_field():
         [
             np.asarray(
                 jnp.einsum(
-                    "m,myx->yx", field.coefficients(elapsed_s=t), field.response.G
+                    "m,myx->yx", field.coefficients(elapsed_s=t), field.response.G[0]
                 )
             )
             for t in times
@@ -552,7 +552,7 @@ def test_field_ellipse_consumes_delta_e_from_a_real_field():
     )
     _, ax = plt.subplots()
     result = plot_field_ellipse(
-        (2, 3), draws=draws, e_nom=np.asarray(process.response.e_nom), ax=ax
+        (2, 3), draws=draws, e_nom=np.asarray(process.response.e_nom[0]), ax=ax
     )
     assert result.artists["cloud"].get_offsets().shape == (len(times), 2)
     assert result.artists["ellipse"].get_width() > 0.0

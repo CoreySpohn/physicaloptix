@@ -7,6 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import yaml
+from hwoutils.constants import nm2m
 
 from physicaloptix.core import PlaneKind
 from physicaloptix.elements import ModeBasis, PhaseScreen
@@ -95,7 +96,7 @@ def build_mirror_train(
 
     Mirrors are ordered by ascending ``alpha``; an ``alpha == 0`` mirror acts
     at the pupil before any hop. Hop distances are alpha deltas converted by
-    ``z = alpha * beam_diameter_m**2 / (wavelength_nm * 1e-9)``, and a closing
+    ``z = alpha * beam_diameter_m**2 / (wavelength_nm * nm2m)``, and a closing
     ``-alpha_max`` hop returns the chain to the pupil plane.
 
     Args:
@@ -114,7 +115,7 @@ def build_mirror_train(
     ordered = sorted(specs, key=lambda s: s.alpha)
     if any(s.alpha < 0 for s in ordered):
         raise ValueError("mirror alpha must be non-negative")
-    z_unit = beam_diameter_m**2 / (wavelength_nm * 1e-9)
+    z_unit = beam_diameter_m**2 / (wavelength_nm * nm2m)
 
     def hop(name, d_alpha, plane_in, plane_out):
         return Stage(

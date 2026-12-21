@@ -27,7 +27,10 @@ from typing import NamedTuple
 
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.constants import m2nm
+from hwoutils.precision import like
 
+from physicaloptix.phasors import quadratic_phasor
 from physicaloptix.proper.ops import (
     fft_backward,
     fft_forward,
@@ -280,14 +283,15 @@ def _ptp_array(a, lam, dz, dx, n):
 def _qphase_array(a, lam, c, dx, n):
     xsqr = ((jnp.arange(n, dtype=a.real.dtype) - n / 2.0) * dx) ** 2
     rsqr = shift_center(xsqr[None, :] + xsqr[:, None])
-    return a * jnp.exp(1j * jnp.pi / (lam * c) * rsqr)
+    return a * quadratic_phasor(rsqr, like(1 / c, a), like(lam * m2nm, a))
 
 
 def _lens_array(a, lam, lens_phase, dx, n):
     x2 = (jnp.arange(n, dtype=a.real.dtype) - n // 2) ** 2
     rho = jnp.sqrt(x2[None, :] + x2[:, None]) * dx
-    phase = -(rho**2) * (lens_phase / 2.0)
-    return a * jnp.exp(2 * jnp.pi * 1j / lam * shift_center(phase))
+    return a * quadratic_phasor(
+        shift_center(rho**2), like(-lens_phase, a), like(lam * m2nm, a)
+    )
 
 
 def apply_op(a, op, lam_m):
