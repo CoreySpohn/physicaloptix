@@ -49,7 +49,7 @@ from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.plan import PlanDomain
 from physicaloptix.polychromatic import PolychromaticPath
 from physicaloptix.sources import PointSource
-from physicaloptix.transforms import Fraunhofer
+from physicaloptix.transforms import Fraunhofer, Fresnel
 
 NPUP = 32
 NODES = (1800.0, 2400.0)
@@ -460,6 +460,19 @@ def test_check_grads_per_seam(seam):
     check_grads(
         one, (_POINT[seam],), order=1, modes=["rev"], eps=1e-6, atol=1e-6, rtol=1e-6
     )
+
+
+@pytest.mark.parametrize("kind", ["Fraunhofer", "Fresnel"])
+def test_fixed_propagator_requires_per_node_binding(kind):
+    """Fails if both wavelengths silently use the first node's propagator."""
+    pupil, focal = _grids()
+    if kind == "Fraunhofer":
+        op = Fraunhofer(pupil, focal[NODES[0]], reference_wavelength_nm=NODES[0])
+    else:
+        op = Fresnel(pupil, distance_m=1.0, beam_diameter_m=1.0, wavelength_nm=NODES[0])
+    path = OpticalPath((Stage("fixed", op),))
+    with pytest.raises(ValueError, match=r"fixed.*ChromaticTable"):
+        PolychromaticPath(path, _entrance(), _fold().row, DIAMETER_M)
 
 
 def test_validation():

@@ -28,6 +28,7 @@ from physicaloptix._sky import optical_cutoff_cycles_per_sample
 from physicaloptix.core import Field
 from physicaloptix.path import OpticalPath, illuminated_energy
 from physicaloptix.sources import PointSource
+from physicaloptix.transforms import Fraunhofer, Fresnel
 from physicaloptix.transforms.affine import AffineFraunhofer
 
 _ORTHONORMAL_ATOL = 1e-12  # tol: algorithm, host float64 orthonormality test
@@ -178,6 +179,20 @@ class PolychromaticPath(eqx.Module):
             if unknown:
                 raise ValueError(
                     f"unknown save_names {unknown}; stages are {stage_names}"
+                )
+        for stage in self.path.stages:
+            op = stage.op
+            if isinstance(op, Fresnel):
+                fixed = op.wavelength_nm
+            elif isinstance(op, Fraunhofer):
+                fixed = op.reference_wavelength_nm
+            else:
+                continue
+            nodes = self.row.wavelengths_nm
+            if len(nodes) > 1 or (fixed is not None and nodes[0] != fixed):
+                raise ValueError(
+                    f"stage {stage.name!r} uses a fixed {type(op).__name__}; "
+                    "use a ChromaticTable with one transform per wavelength"
                 )
         for wavelength_nm in self.row.wavelengths_nm:
             self.path.at_wavelength(wavelength_nm)
