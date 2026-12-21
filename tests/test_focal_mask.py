@@ -183,6 +183,20 @@ class TestFullBandMaskStage:
         assert isinstance(select_mask_transform(pupil, full, 2), FullBandFraunhofer)
         assert isinstance(select_mask_transform(pupil, small, 2), Fraunhofer)
 
+    def test_padded_pupil_uses_its_physical_band(self):
+        """Fails if 16 samples spanning two diameters imply a 16 lod band."""
+        pupil = PixelGrid.regular((16, 16), 1 / 8, "pupil_diameter")
+        full = mask_window(pupil, 4, frame=TEST_FRAME)
+        assert full == PixelGrid.focal(32, 0.25, TEST_FRAME)
+        fft = select_mask_transform(pupil, full, 4)
+        assert isinstance(fft, FullBandFraunhofer)
+        assert fft.grid_out == full
+        narrow = mask_window(pupil, 8, frame=TEST_FRAME, extent_lod=4)
+        assert narrow.shape == full.shape
+        assert isinstance(select_mask_transform(pupil, narrow, 8), Fraunhofer)
+        with pytest.raises(ValueError, match="full-band"):
+            select_mask_transform(pupil, narrow, 8, "fft")
+
     def test_fft_is_refused_where_it_does_not_apply(self):
         pupil = PixelGrid.pupil(16)
         small = mask_window(pupil, 2, extent_lod=8.0, frame=TEST_FRAME)

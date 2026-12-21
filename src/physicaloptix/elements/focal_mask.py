@@ -64,7 +64,7 @@ def mask_window(pupil_grid, oversample, *, frame, extent_lod=None):
         oversample: Window samples per lambda/D (a pitch of ``1 / oversample``).
         frame: Primary frame defining the mask-plane lambda/D unit.
         extent_lod: Full window width in lambda/D; ``None`` is the pupil
-            raster's full Nyquist band, ``pupil_grid.shape[0]`` lambda/D.
+            raster's full Nyquist band, ``1 / pupil_grid.step`` lambda/D.
 
     Returns:
         The focal ``PixelGrid`` of the window.
@@ -72,7 +72,7 @@ def mask_window(pupil_grid, oversample, *, frame, extent_lod=None):
     Raises:
         ValueError: The window holds no sample.
     """
-    extent = pupil_grid.shape[0] if extent_lod is None else extent_lod
+    extent = 1.0 / pupil_grid.step if extent_lod is None else extent_lod
     n_mask = round(extent * oversample)
     if n_mask < 1:
         raise ValueError(
@@ -97,23 +97,22 @@ def select_mask_transform(pupil_grid, window, oversample, mask_transform="auto")
 
     Raises:
         ValueError: ``mask_transform`` is unknown, or ``"fft"`` is requested
-            for a window that is not the full band or an oversample that is
-            not an integer.
+            for a window that does not match an integer-padded full band.
     """
     if mask_transform not in ("auto", "fft", "mft"):
         raise ValueError(
             f"mask_transform must be auto, fft or mft, got {mask_transform!r}"
         )
-    full_band = window.shape[0] == pupil_grid.shape[0] * oversample
-    integer = float(oversample).is_integer()
-    if mask_transform == "fft" and not (full_band and integer):
+    padding, remainder = divmod(window.shape[0], pupil_grid.shape[0])
+    if mask_transform != "mft" and padding and not remainder:
+        fft = FullBandFraunhofer(pupil_grid, window.frame, padding)
+        if fft.grid_out == window:
+            return fft
+    if mask_transform == "fft":
         raise ValueError(
-            "mask_transform='fft' needs the full-band window (extent "
-            f"{pupil_grid.shape[0]} lambda/D) and an integer oversample, got a "
-            f"window of {window.shape[0]} samples at oversample {oversample}"
+            "mask_transform='fft' needs the full-band window with integer "
+            f"pupil padding; use 'mft' for this window at oversample {oversample}"
         )
-    if mask_transform == "fft" or (mask_transform == "auto" and full_band and integer):
-        return FullBandFraunhofer(pupil_grid, window.frame, int(oversample))
     return Fraunhofer(pupil_grid, window, on_undersampled="raise")
 
 
