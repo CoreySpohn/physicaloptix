@@ -320,7 +320,7 @@ mono = lin0.to_speckle_process(
 )
 mm = mono.moments()
 e_pixel, _ = mono.response.per_pixel()
-K1 = 4.0 * np.abs(np.asarray(e_pixel)) ** 2 * np.asarray(mm.var_x_pixel_map)
+K1 = 4.0 * np.abs(np.asarray(e_pixel)[0]) ** 2 * np.asarray(mm.var_x_pixel_map)
 K2 = np.asarray(mm.gamma_pixel_map) ** 2 + np.abs(np.asarray(mm.p_pixel_map)) ** 2
 c = WL0 / np.asarray(WLS)
 pred = (c[0] * c[-1] * K2[py, px] + K1[py, px]) / np.sqrt(

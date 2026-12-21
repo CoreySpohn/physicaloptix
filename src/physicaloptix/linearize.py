@@ -960,7 +960,13 @@ def remainder_bound(linearization, path, field, basis, eps):
         return record.bound(eps)
     modes, factors = _command_basis(linearization, path, field, basis)
     # Form z first so the chromatic case never materializes (m,w,y,x).
-    z = jnp.einsum("m,m...,myx->...yx", eps, factors, modes)
+    common = jnp.result_type(eps, factors, modes)
+    z = jnp.einsum(
+        "m,m...,myx->...yx",
+        eps.astype(common),
+        jnp.asarray(factors).astype(common),
+        jnp.asarray(modes).astype(common),
+    )
     amplitude = field.data
     if linearization.command_amplitude is not None:
         amplitude = linearization.command_amplitude
