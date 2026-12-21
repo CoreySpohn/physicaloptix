@@ -55,9 +55,8 @@ CACHED_READERS = (
     "performance_record",
     "curves",
     "uniform_sky_response",
-    "uniform_sky_map",
 )
-LIVE_READERS = ("stellar_map", "off_axis_psf", "source_psfs")
+LIVE_READERS = ("uniform_sky_map", "stellar_map", "off_axis_psf", "source_psfs")
 
 _FROZEN_FIELDS = ("core_path", "input_field")
 SURFACE_STAGE = "telescope_surface"
@@ -115,6 +114,26 @@ class CalibrationSettings(eqx.Module):
     leakage_rule: str = eqx.field(static=True)
     n_sky_screens: int = eqx.field(static=True)
     seed: int = eqx.field(static=True)
+
+
+def _path_sky(core_path, science, input_field, energy, settings):
+    """Replay the calibration screens through the current optics."""
+    # A uniform radiance illuminates solid angle. The angular area per
+    # native lambda/D cell scales as wavelength squared at each node.
+    sky_data = input_field.data / jnp.sqrt(energy)
+    if input_field.spectrum is not None:
+        wavelengths = input_field.spectrum.nodes_nm[0, :, None, None]
+        sky_data = sky_data * (wavelengths / science.reference_wavelength_nm)
+    sky_field = Field(
+        sky_data, input_field.grid, input_field.plane, input_field.spectrum
+    )
+    return uniform_sky_image(
+        core_path,
+        science,
+        sky_field,
+        n_screens=settings.n_sky_screens,
+        seed=settings.seed,
+    )
 
 
 class PathCalibration(eqx.Module):
@@ -175,22 +194,7 @@ class PathCalibration(eqx.Module):
             s: _native_psf(core_path, science, place((s, 0.0)), energy, settings.low_nm)
             for s in seps
         }
-        # A uniform radiance illuminates solid angle. The angular area per
-        # native lambda/D cell scales as wavelength squared at each node.
-        sky_data = input_field.data / jnp.sqrt(energy)
-        if input_field.spectrum is not None:
-            wavelengths = input_field.spectrum.nodes_nm[0, :, None, None]
-            sky_data = sky_data * (wavelengths / grid.frame.reference_wavelength_nm)
-        sky_field = Field(
-            sky_data, input_field.grid, input_field.plane, input_field.spectrum
-        )
-        sky = uniform_sky_image(
-            core_path,
-            science,
-            sky_field,
-            n_screens=settings.n_sky_screens,
-            seed=settings.seed,
-        )
+        sky = _path_sky(core_path, science, input_field, energy, settings)
         # Rules and records are stated in build-centre lambda/D; the native
         # measurement is converted on the host before each record is fitted.
         frame = None
@@ -443,11 +447,6 @@ def _inside_nyquist(offset, limit, field):
 class _CachedSkyCoronagraph(AbstractImagingCoronagraph):
     """Read-only surface shared by the paths that carry a calibration snapshot.
 
-    The band, frame, serving-wavelength check, product grids and the cached
-    uniform-sky map are one definition for ``PathCoronagraph`` and
-    ``RelayCoronagraph``. The sky map is the one measured at calibration, so
-    it does not follow later changes of the optics it was measured on.
-
     Attributes:
         grid: Native science grid in reference-wavelength lambda/D.
         settings: Host options the calibration was measured with.
@@ -566,29 +565,6 @@ class _CachedSkyCoronagraph(AbstractImagingCoronagraph):
         """
         self._check_wavelength(wavelength_nm)
         return ProductGrids(self.grid, self.grid, self.calibration.sky.grid)
-
-    def uniform_sky_map(self, wavelength_nm, *, grid, shift_xy_px=None, shift_pix=None):
-        """Dimensionless extended-illumination transmission on the requested grid.
-
-        Args:
-            wavelength_nm: Serving wavelength in nanometers.
-            grid: Target grid of the map.
-            shift_xy_px: Optional (columns, rows) displacement on ``grid`` in pixels.
-            shift_pix: Legacy spelling of shift_xy_px.
-
-        Returns:
-            Dimensionless uniform-sky transmission image on the target grid.
-
-        Raises:
-            ValueError: A single-wavelength model is served below low_nm.
-        """
-        shift_xy_px = _shift_xy(shift_xy_px, shift_pix)
-        self._check_wavelength(wavelength_nm)
-        sky = self.calibration.sky
-        # Grid equality is a host comparison; a traced grid is resampled.
-        if shift_xy_px is None and not _has_tracer(grid) and sky.grid == grid:
-            return sky
-        return on_grid(sky, grid, shift_xy_px=shift_xy_px)
 
 
 class PathCoronagraph(_CachedSkyCoronagraph):
@@ -797,6 +773,36 @@ class PathCoronagraph(_CachedSkyCoronagraph):
         """
         comparison = compare_stamps(self.calibration_stamps(), self._current_stamps())
         return tuple(label for label, _, _ in comparison.mismatched)
+
+    def uniform_sky_map(self, wavelength_nm, *, grid, shift_xy_px=None, shift_pix=None):
+        """Uniform-sky transmission through the current path on the requested grid.
+
+        Args:
+            wavelength_nm: Serving wavelength in nanometers.
+            grid: Target grid of the map.
+            shift_xy_px: Optional (columns, rows) displacement on ``grid`` in pixels.
+            shift_pix: Legacy spelling of shift_xy_px.
+
+        Returns:
+            Dimensionless uniform-sky transmission image on the target grid.
+
+        Raises:
+            ValueError: A single-wavelength model is served below low_nm.
+        """
+        shift_xy_px = _shift_xy(shift_xy_px, shift_pix)
+        self._check_wavelength(wavelength_nm)
+        science, _ = self._camera()
+        sky = _path_sky(
+            self.core_path,
+            science,
+            self.input_field,
+            entrance_energy(self.input_field),
+            self.settings,
+        )
+        # Grid equality is a host comparison; a traced grid is resampled.
+        if shift_xy_px is None and not _has_tracer(grid) and sky.grid == grid:
+            return sky
+        return on_grid(sky, grid, shift_xy_px=shift_xy_px)
 
     def require_fresh_calibration(self, *, reader: str) -> None:
         """Refuse a cached read of a calibration that no longer matches the path.
@@ -1093,14 +1099,8 @@ class RelayCoronagraph(_CachedSkyCoronagraph):
     The calibration is measured once, on the telescope the relay was built
     with. It reads the relay path and the telescope pupil, and the stamps
     refuse a cached read once either differs. It does not read or stamp
-    ``telescope.surface``: the cached uniform-sky map (``uniform_sky_map``) is
-    measured at the surface the relay was built with and does not follow a
-    later change of the surface. For a toy surface a shift of +1 changes that
-    map by about 1.65 percent at most (see the test that pins it), so a fit of
-    the surface should read the live map. A live sky map built through
-    ``for_telescope`` is a later, additive option and is not built here. The
-    live readers (``stellar_map``, ``source_psfs``) belong to the bound model
-    that ``for_telescope`` returns and are refused here.
+    ``telescope.surface``. Live images, including the uniform sky, require the
+    bound model returned by ``for_telescope``.
 
     Setting a surface on a telescope that holds None changes the telescope's
     pytree structure, so a surface cannot be freed from None by
@@ -1204,6 +1204,17 @@ class RelayCoronagraph(_CachedSkyCoronagraph):
             calibrated_pupil_id=self.calibrated_pupil_id,
             calibration=self.calibration,
         )
+
+    def uniform_sky_map(self, wavelength_nm, *, grid, shift_xy_px=None, shift_pix=None):
+        """Bind the entrance pupil and surface before reading the live sky.
+
+        Args:
+            wavelength_nm: Serving wavelength in nanometers.
+            grid: Target grid of the map.
+            shift_xy_px: Displacement on the target grid in pixels.
+            shift_pix: Legacy spelling of shift_xy_px.
+        """
+        raise TypeError("call for_telescope(telescope) before uniform_sky_map")
 
     def stellar_map(
         self,

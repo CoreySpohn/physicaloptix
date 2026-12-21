@@ -107,9 +107,9 @@ plt.show()
 
 ## Compare a live product and a measured one
 
-The star image (`stellar_map`), a single off-axis source (`off_axis_psf`) and a set of sources (`source_psfs`)
+The star image (`stellar_map`), a single off-axis source (`off_axis_psf`) a set of sources (`source_psfs`) and the sky map (`uniform_sky_map`)
 follow the path every time they are called. The aperture records (`curves`, `performance_record`) and the
-uniform-sky products (`uniform_sky_response`, `uniform_sky_map`, `uniform_sky_profile`) are measured once.
+radial sky products (`uniform_sky_response`, `uniform_sky_profile`) are measured once.
 
 ```{code-cell} python
 star_before = float(jnp.sum(coro.stellar_map(WL, 0.0, grid=target).data))

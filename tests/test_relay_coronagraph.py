@@ -147,14 +147,10 @@ def test_a_different_surface_changes_the_image_but_not_the_cached_calibration(
 def test_the_cached_sky_map_is_measured_at_the_build_surface(telescope, relay):
     """Fails if the sensitivity of the cached sky map to the surface changes size.
 
-    Truth: a second relay calibrated from scratch on the surface shifted by +1 nm
-    in every coefficient (an independent measurement of the map the cached one
-    would have to follow). The change is max |sky_a - sky_b| / max |sky_a|,
-    measured at 1.4 percent in float64 here (5.5 percent pointwise relative;
-    the review's 1.65 percent used another normalization and is not
-    reproduced). The test pins the band 0.5 to 3 percent: nonzero, so a live map
-    is worth building when a fit moves the surface, and small enough that a
-    cached map is a usable approximation for the toy surface.
+    Recalibrating a relay with each surface coefficient shifted by +1 nm
+    gives the live map to propagation roundoff (16 eps at peak). The maximum
+    change relative to the original peak was measured at 1.4 percent. Keep
+    the 0.5 to 3 percent band so the comparison is sensitive to the surface.
     """
     shifted = eqx.tree_at(
         lambda t: t.surface.basis.coeffs,
@@ -170,6 +166,8 @@ def test_the_cached_sky_map_is_measured_at_the_build_surface(telescope, relay):
     )
     a = relay.calibration.sky.data
     b = other.calibration.sky.data
+    live = relay.for_telescope(shifted).uniform_sky_map(600.0, grid=relay.grid)
+    np.testing.assert_allclose(live.data, b, rtol=0, atol=16 * eps(b.dtype) * b.max())
     change = float(jnp.max(jnp.abs(a - b)) / jnp.max(jnp.abs(a)))
     assert 0.005 < change < 0.03
     assert relay.calibration.built_at == other.calibration.built_at
@@ -184,7 +182,10 @@ def test_the_relay_reads_its_path_and_the_telescope_and_refuses_live_readers(
     whose sky map is the build one), and the live readers of the unbound relay
     raise.
     """
-    assert relay.frozen_reads("uniform_sky_map") == (
+    assert relay.frozen_reads("uniform_sky_map") == ()
+    with pytest.raises(TypeError, match="for_telescope"):
+        relay.uniform_sky_map(600.0, grid=relay.grid)
+    assert relay.frozen_reads("curves") == (
         "coronagraph.relay_path",
         "telescope.pupil",
     )
@@ -235,7 +236,7 @@ def test_both_coronagraphs_refuse_a_wavelength_below_the_build_minimum(
         path, Telescope(PUPIL), pupil_grid=grid, **OPTIONS
     )
     whole = PathCoronagraph.from_path(path, field, pupil=PUPIL, **OPTIONS)
-    for model in (mono, whole):
+    for model in (mono.for_telescope(Telescope(PUPIL)), whole):
         assert not model.band_averaged
         low = model.settings.low_nm
         model.at_wavelength(low)
@@ -328,17 +329,16 @@ def test_relay_reads_honour_shift_xy_px(telescope, relay):
     Truth: np.roll of the unshifted read by two columns and minus one row,
     compared away from the wrapped edge; a whole-pixel shift permutes the
     resampling weights exactly, so the tolerance is round-off, 1e-9 of the
-    peak in float64 and 1e-4 in float32. The relay reads the cached sky map;
-    the bound model reads the live star and source images.
+    peak in float64 and 1e-4 in float32. The bound relay reads live images.
     """
     shift = jnp.array([2.0, -1.0])
     inner = (slice(0, -1), slice(2, None))
-    sky_grid = relay.calibration.sky.grid
-    plain = np.asarray(relay.uniform_sky_map(600.0, grid=sky_grid).data)
-    moved = np.asarray(
-        relay.uniform_sky_map(600.0, grid=sky_grid, shift_xy_px=shift).data
-    )
     bound = relay.for_telescope(telescope)
+    sky_grid = relay.calibration.sky.grid
+    plain = np.asarray(bound.uniform_sky_map(600.0, grid=sky_grid).data)
+    moved = np.asarray(
+        bound.uniform_sky_map(600.0, grid=sky_grid, shift_xy_px=shift).data
+    )
     star = np.asarray(bound.stellar_map(600.0, 0.0, grid=relay.grid).data)
     star_moved = np.asarray(
         bound.stellar_map(600.0, 0.0, grid=relay.grid, shift_xy_px=shift).data

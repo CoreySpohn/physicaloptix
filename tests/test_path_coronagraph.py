@@ -1478,7 +1478,7 @@ def test_for_telescope_serves_the_calibrated_pupil(square_telescope):
 
 @vv.case("live-path-gradient", "code-verification", basis="floating-point")
 def test_live_readers_follow_a_free_lyot_leaf(square_telescope):
-    """The star and point sources are quadratic in the stop amplitude.
+    """Star, sky and point sources are quadratic in the stop amplitude.
 
     Truth: for a scalar multiplier a on the stop amplitude the intensity is
     a**2 times its value at a = 1, so the map is a**2 I(1) and its derivative
@@ -1515,6 +1515,22 @@ def test_live_readers_follow_a_free_lyot_leaf(square_telescope):
         rtol=0,
         atol=float(ulps(16, 2 * a * peak)),
     )
+
+    def sky(factor):
+        return _scaled_stop(c, factor).uniform_sky_map(600.0, grid=c.grid).data
+
+    reference = c.calibration.sky.data
+    assert reference.max() > 0
+    for image in (sky(0.5), eqx.filter_jit(sky)(jnp.asarray(0.5))):
+        np.testing.assert_allclose(
+            image, reference / 4, rtol=0, atol=float(ulps(16, reference.max()))
+        )
+    np.testing.assert_allclose(
+        jax.jacfwd(sky)(jnp.asarray(0.5)),
+        reference,
+        rtol=0,
+        atol=float(ulps(16, reference.max())),
+    )
     assert c.frozen_reads("stellar_map") == ()
     assert c.frozen_reads("source_psfs") == ()
 
@@ -1524,8 +1540,8 @@ def test_cached_readers_stay_frozen_and_refuse_when_stale(
 ):
     """Fails if a cached reader remeasures, or a live one is refused.
 
-    Truth: the released snapshot behavior. After the stop changes, the sky
-    map, response and curves return the previous arrays bit for bit, the
+    Truth: the released snapshot behavior. After the stop changes, the radial sky
+    response and curves return the previous arrays bit for bit, the
     stale label is the path numbers, and only the cached readers refuse. A
     model built with stamps from another path is stale with no edit at all and
     still renders through the live reader.
@@ -1536,7 +1552,6 @@ def test_cached_readers_stay_frozen_and_refuse_when_stale(
     for reader, read in (
         ("curves", lambda m: jax.tree.leaves(m.curves())),
         ("uniform_sky_response", lambda m: [m.uniform_sky_response(separations)]),
-        ("uniform_sky_map", lambda m: [m.uniform_sky_map(600.0, grid=c.grid).data]),
     ):
         for old, new in zip(read(c), read(edited), strict=True):
             np.testing.assert_array_equal(old, new)
@@ -1575,10 +1590,9 @@ def test_frozen_reads_are_selective(square_telescope):
         "performance_record",
         "curves",
         "uniform_sky_response",
-        "uniform_sky_map",
     ):
         assert c.frozen_reads(reader) == expected
-    for reader in ("stellar_map", "off_axis_psf", "source_psfs"):
+    for reader in ("stellar_map", "off_axis_psf", "source_psfs", "uniform_sky_map"):
         assert c.frozen_reads(reader) == ()
     with pytest.raises(ValueError, match=r"cached readers.*live readers"):
         c.frozen_reads("nonsense")
