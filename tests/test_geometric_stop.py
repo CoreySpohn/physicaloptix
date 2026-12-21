@@ -373,3 +373,21 @@ class TestErrors:
         )
         with pytest.raises(ValueError):
             stop(focal)
+
+
+def test_edge_offset_is_nested_and_differentiable(stop):
+    shift = jnp.array([0.37, -0.21])
+    render = jax.jit(lambda edge: stop.rendered(shift, edge_px=edge))
+    nominal, slope = jax.jvp(render, (0.0,), (1.0,))
+    np.testing.assert_allclose(nominal, stop.rendered(shift), atol=ROUNDOFF)
+    assert np.all(render(-0.5) <= nominal)
+    assert np.all(render(0.5) >= nominal)
+    assert np.all(slope >= 0) and slope.sum() > 0
+    central = (render(GRAD_STEP) - render(-GRAD_STEP)) / (2 * GRAD_STEP)
+    np.testing.assert_allclose(slope, central, atol=GRAD_RTOL)
+
+
+@pytest.mark.parametrize("edge", [-1.0, 1.0, np.nan, np.inf])
+def test_edge_offset_respects_distance_band(stop, edge):
+    with pytest.raises(ValueError, match="distance band"):
+        stop.rendered(jnp.zeros(2), edge_px=edge)

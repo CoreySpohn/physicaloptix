@@ -394,13 +394,18 @@ class GeometricStop(Element):
         """
         return np.empty(0)
 
-    def rendered(self, shift_px):
+    def rendered(self, shift_px, *, edge_px=None):
         """The rendered transmission at a shift in samples.
 
         Args:
             shift_px: ``(x, y)`` shift in samples, shape ``(2,)``, traced or concrete;
                 ``+x`` moves the stop to larger column index and ``+y`` to larger row
                 index, as for ``SampledOptic``.
+            edge_px: Optional scalar offset in grid samples. Positive values
+                expand the openings. The offset acts on the shifted distance
+                before the width-three profile, without moving vertices.
+                Its magnitude must not exceed ``band_px - MIN_BAND_PX`` so
+                all interpolation taps in the transition remain unclamped.
 
         Returns:
             Real array ``(ny, nx)`` in ``[0, 1]``, in the dtype of the distance field.
@@ -410,6 +415,18 @@ class GeometricStop(Element):
         shift = jnp.asarray(shift_px).astype(distance.dtype)
         distance = _shift_axis(distance, shift[1], 0, fill)
         distance = _shift_axis(distance, shift[0], 1, fill)
+        if edge_px is not None:
+            edge = jnp.asarray(edge_px, dtype=distance.dtype)
+            if edge.ndim:
+                raise ValueError("edge_px must be scalar")
+            outside = ~(jnp.abs(edge) <= self.band_px - MIN_BAND_PX)
+            message = "edge_px exceeds the available distance band"
+            if is_concrete(outside):
+                if bool(outside):
+                    raise ValueError(message)
+            else:
+                edge = eqx.error_if(edge, outside, message)
+            distance = distance + edge
         return _edge_profile(distance)
 
     def prepare(self, name=None):
