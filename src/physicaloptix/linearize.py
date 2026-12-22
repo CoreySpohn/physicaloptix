@@ -62,7 +62,7 @@ from optixstuff import (
     LinearRemainder,
     l2_norm,
 )
-from optixstuff.linear_remainder import _command
+from optixstuff.linear_remainder import _command, peak_row_norm
 
 from physicaloptix._remainder import (
     _center,
@@ -74,7 +74,6 @@ from physicaloptix._remainder import (
     _factors,
     _field_linear,
     _input_record,
-    _row_gain,
     _stage_record,
     _stored_energy,
     _unverified_record,
@@ -126,7 +125,7 @@ class Linearization(eqx.Module):
         dispersion: Complex mode factors (M, L) for a spectral input basis.
         perturbation_stage: Command plane label, or None for entrance modes.
         built_at: Input mode stamps for checking a live basis.
-        command_amplitude: Incident modulus at a bounded command plane.
+        command_amplitude: Incident modulus at a command plane with a finite row gain.
         command_stages: Ordered stages of a joint displacement.
     """
 
@@ -629,7 +628,7 @@ def linearize(
         record = _stage_record(
             path, field, response, plan.wavelength_nm, plan.wavelengths_nm
         )
-        if record.bounded:
+        if np.isfinite(record.row_gain):
             result = replace(result, command_amplitude=jnp.abs(response.field.data))
     result = replace(result, response=replace(result.response, remainder=record))
     if remainder == "bound+probe":
@@ -1038,11 +1037,10 @@ def measure_remainder(
         row = record.row_gain
         if np.isfinite(row):
             modes, factors = _command_basis(linearization, path, field, basis)
-            light = field.data
-            if linearization.perturbation_stage is not None:
-                light = linearization.command_amplitude
-            # Without a record of the light at the stage every cell counts.
-            row, _ = _row_gain(modes, factors, scale, 1 if light is None else light)
+            light = linearization.command_amplitude
+            if linearization.perturbation_stage is None:
+                light = field.data
+            row = peak_row_norm(modes, factors, scale, light)
         record = replace(record, scale=scale, row_gain=row)
     if radii is None:
         gain = float(record.row_gain)
