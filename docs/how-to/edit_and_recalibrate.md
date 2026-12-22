@@ -107,7 +107,7 @@ plt.show()
 
 ## Compare a live product and a measured one
 
-The star image (`stellar_map`), a single off-axis source (`off_axis_psf`) a set of sources (`source_psfs`) and the sky map (`uniform_sky_map`)
+The star image (`stellar_map`), a single off-axis source (`off_axis_psf`), a set of sources (`source_psfs`) and the sky map (`uniform_sky_map`)
 follow the path every time they are called. The aperture records (`curves`, `performance_record`) and the
 radial sky products (`uniform_sky_response`, `uniform_sky_profile`) are measured once.
 
