@@ -508,9 +508,13 @@ def _winding(x, y, loops):
 
     Counterclockwise loops count +1 and clockwise loops -1, so an outline with
     a hole winds zero inside the hole. Edges that cross the row of a point to its
-    right are counted with their sign (Sunday 2001). A point exactly on an edge
-    belongs to one of the two sides.
+    right are counted with their sign (Sunday 2001), in 64 bits where the process has
+    them, because edges can be far longer than the distance of a point to them.
+    A loop holds the points on its left and lower edges and not those on its right
+    and upper ones, so loops that share an edge neither overlap nor leave a gap.
     """
+    wide = float_dtype()
+    x, y = x.astype(wide), y.astype(wide)
 
     def step(total, edge):
         (x0, y0), (x1, y1) = edge
@@ -521,7 +525,7 @@ def _winding(x, y, loops):
 
     total = jnp.zeros(x.shape, jnp.int32)
     for loop in loops:
-        loop = loop.astype(x.dtype)
+        loop = loop.astype(wide)
         total, _ = jax.lax.scan(step, total, (loop, jnp.roll(loop, -1, axis=0)))
     return total
 
@@ -532,7 +536,8 @@ class MaskRegion(eqx.Module):
     The region covers the transmitting side of the outline, so a counterclockwise
     outer loop with clockwise inner loops is a region with holes. Edges are hard:
     the traced profile is piecewise constant across them, with no derivative
-    in the coordinates there.
+    in the coordinates there. A loop holds its left and lower edges and not its right
+    and upper ones, so a sample on one edge of a box can differ from its mirror image.
 
     Attributes:
         outline: Boundary loops in mas, relative to the mask centre.
@@ -666,7 +671,9 @@ class BandLimitedRoundMask(eqx.Module):
         t = jnp.where(small, series, bessel)
         for region in self.regions:
             loops = region.outline.boundary()
-            inside = _winding(xr * arcsec2mas, yr * arcsec2mas, loops) > 0
+            # Only the side of an edge is decided in 64 bits. The amplitude keeps dtype.
+            mas = [axis.astype(float_dtype()) * arcsec2mas for axis in (xr, yr)]
+            inside = _winding(*mas, loops) > 0
             t = jnp.where(inside, region.amplitude.astype(dtype), t)
         return t
 

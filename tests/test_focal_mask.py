@@ -377,6 +377,34 @@ class TestBandLimitedRoundMask:
         np.testing.assert_allclose(got[[1, 2]], 0.25, atol=1e-6)
         assert len(jax.tree_util.tree_leaves(mask)) == 1
 
+    @pytest.mark.float64_only(reason="a long edge needs 64 bits")
+    def test_which_side_a_sample_on_an_edge_belongs_to(self):
+        """Fails if the edges of a region stop being half open, or if a long edge is
+        decided in the 32 bits of the mask. Truth source: construction.
+
+        Two boxes share the edge at 125 mas. The slanted edge runs from (-1e6, 0) to
+        (1e6, 1000) mas, and the sample lies 0.03 mas to its left, where 32 bits
+        resolve 0.06 mas."""
+        boxes = (
+            MaskRegion.box(-125.0, 125.0, -125.0, 125.0, 0.25),
+            MaskRegion.box(125.0, 375.0, -125.0, 125.0, 0.5),
+        )
+        x = jnp.array([-0.125, 0.125, 0.375, 0.0, 0.0])
+        y = jnp.array([0.0, 0.0, 0.0, -0.125, 0.125])
+        for order in (boxes, boxes[::-1]):
+            mask = BandLimitedRoundMask(sigma_per_arcsec=20.0, regions=order)
+            got = np.asarray(mask.transmission(x, y))
+            np.testing.assert_array_equal(got[[0, 1, 3]], [0.25, 0.5, 0.25])
+            assert np.all(got[[2, 4]] > 0.6)
+
+        corners = [(-1e6, 0.0), (1e6, 1000.0), (-1e6, 1000.0)]
+        loop = [Segment(corners[i], corners[(i + 1) % 3]) for i in range(3)]
+        outline = Outline.from_loops([loop], unit="mas", frame="focal_mask")
+        single = jnp.asarray(0.25, dtype=jnp.float32)
+        mask = BandLimitedRoundMask(2.5, regions=(MaskRegion(outline, single),))
+        at = jnp.array([-3e-5, 3e-5], dtype=jnp.float32), jnp.full(2, 0.5, jnp.float32)
+        np.testing.assert_array_equal(mask.transmission(*at) == 0.25, [True, False])
+
     def test_outline_with_a_hole_and_the_window_extent(self):
         """A clockwise inner loop opens a hole in a region; the window extent
         covers the outline support about the mask center. Truth source:
