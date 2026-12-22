@@ -313,10 +313,14 @@ def test_vortex_taper():
 def test_joint_derivatives():
     """Fails if a mask, stop, mode, covariance column or disk tangent is lost.
 
-    The central differences use a step of 1e-4 in scaled parameters. Compare
-    each independently, so a large mode cannot hide a missing weak one.
+    One wavefront names modes in front of the mask and behind it, in another order than
+    the optic, and each column of its spread reaches both. The central differences use
+    a step of 1e-4 in scaled parameters. Compare each independently, so a large mode
+    cannot hide a missing weak one.
     """
     optic = _optic("lyot")
+    x, y = optic.entrance.grid.coordinates()
+    optic = _with_rear(optic, 8 * (x * y + x)[None], ("rear",))
     mask = optic.path.stage("mask").profile
     region = MaskRegion.box(5, 55, -45, -4, 0.35)
     optic = eqx.tree_at(
@@ -335,23 +339,23 @@ def test_joint_derivatives():
             (region.amplitude + z[0], stop * (1 + z[1])),
         )
         wave = Wavefront(
-            optic.modes.names,
-            jnp.array([5.0, -7.0]) + 10 * z[2:4],
-            jnp.array([[2.0, 0.5], [-1.0, 2.0]]) + z[4:8].reshape(2, 2),
+            ("tip", "rear", "focus"),
+            jnp.array([5.0, 9.0, -7.0]) + 10 * z[2:5],
+            jnp.array([[2.0, 0.5], [1.5, -2.5], [-1.0, 2.0]]) + z[5:11].reshape(3, 2),
         )
         return trial.columns(
             jnp.array([0.8, -0.45]) * LOD,
-            (0.15 + z[8]) * LOD,
+            (0.15 + z[11]) * LOD,
             jnp.array([500.0, 560.0]),
             grid,
             wave,
         ).data
 
     evaluate = eqx.filter_jit(image)
-    z = jnp.zeros(9)
+    z = jnp.zeros(12)
     h = 1e-4
     differences = jnp.stack(
-        [(evaluate(d) - evaluate(-d)) / (2 * h) for d in h * jnp.eye(9)]
+        [(evaluate(d) - evaluate(-d)) / (2 * h) for d in h * jnp.eye(12)]
     )
     slopes = eqx.filter_jit(jax.jacfwd(image))(z)
     for actual, target in zip(jnp.moveaxis(slopes, -1, 0), differences, strict=True):
