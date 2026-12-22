@@ -79,10 +79,12 @@ class LiveOptics(AbstractOptics):
     for a point and 7(1 + 2R) for a disk, per node. The product retains
     mixed star and spread terms that matter near a deep null.
 
-    Unpolarized light is the average of two images. polarizations gives each
-    of them its own pupil stages (transmissions, OPD screens, dispersive
-    screens) in front of the common path. Both see the same entrance, modes
-    and wavefront, and cost twice as much.
+    Unpolarized light is half the sum of the images of the elements of the Jones
+    pupil. polarizations gives each element as pupil stages (transmissions, OPD
+    screens, dispersive screens) in front of the common path: the two diagonal
+    elements, or all four with the cross terms. Each costs as much as the one image
+    of an optic without them. Left out are polarized sources, and masks, stops and
+    detectors that act on polarization.
 
     The single option narrows the bound path, entrance and propagation.
     Parameters, geometry checks, spectral binding, incoherent averages and
@@ -107,7 +109,7 @@ class LiveOptics(AbstractOptics):
     clock_rad: float = eqx.field(static=True, default=0.0)
     single: bool = eqx.field(static=True, default=False)
     batch_size: int = eqx.field(static=True, default=1)
-    polarizations: tuple[OpticalPath, OpticalPath] | None = None
+    polarizations: tuple[OpticalPath, ...] | None = None
 
     def __check_init__(self):
         """Reject incompatible pupils, OPD bases and fixed-node stages."""
@@ -124,8 +126,8 @@ class LiveOptics(AbstractOptics):
             self.modes.grid_shape != pupil.shape or self.modes.kind != "opd"
         ):
             raise ValueError("expected OPD modes on the entrance pupil")
-        if self.polarizations is not None and len(self.polarizations) != 2:
-            raise ValueError("expected the stages of two polarizations")
+        if self.polarizations is not None and len(self.polarizations) not in (2, 4):
+            raise ValueError("expected two or four elements of the Jones pupil")
         for stage in (stage for path in self._paths for stage in path.stages):
             op = stage.op
             _check_focal_stage(stage.name, op, self.diameter_m)
@@ -149,16 +151,21 @@ class LiveOptics(AbstractOptics):
                 raise ValueError(f"stage {stage.name!r} must declare field_linear")
         for path in self.polarizations or ():
             if not all(is_pointwise(stage.op) for stage in bound_stages(path)):
-                raise ValueError("a polarization may only multiply the pupil")
+                raise ValueError("a Jones element may only multiply the pupil")
 
     @property
     def _paths(self) -> tuple[OpticalPath, ...]:
-        """The whole path of each polarization, or the one path of both."""
+        """The whole path of each element of the Jones pupil, or the one path of all."""
         if self.polarizations is None:
             return (self.path,)
         return tuple(
             OpticalPath(own.stages + self.path.stages) for own in self.polarizations
         )
+
+    @property
+    def _share(self) -> float:
+        """The weight of the image of each path, one half for a Jones element."""
+        return 1.0 if self.polarizations is None else 0.5
 
     def _covers(self, knots):
         return (knots[0] <= self.band.low_nm) & (knots[-1] >= self.band.high_nm)
@@ -202,10 +209,10 @@ class LiveOptics(AbstractOptics):
         at = 0.9 * self.reach_arcsec * jnp.array([c, s])
         nm = jnp.asarray(self.band.low_nm)
         entrance = unit_energy(self.entrance)
-        data = sum(
+        data = self._share * sum(
             self._point(path, entrance, at, nm, grid, self.modes, None)
             for path in self._paths
-        ) / len(self._paths)
+        )
         x, y = grid.coordinates()
         far = jnp.hypot(x - at[0], y - at[1]) > self._radius_arcsec
         return Support(
@@ -450,7 +457,7 @@ class LiveOptics(AbstractOptics):
                     for path in self._paths
                 ]
             )
-            return jnp.mean(images, axis=0), jnp.any(images < 0, axis=0)
+            return self._share * jnp.sum(images, axis=0), jnp.any(images < 0, axis=0)
 
         if len(nodes) == 1:
             # The sky sum already streams one node at a time.

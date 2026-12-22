@@ -178,7 +178,7 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, cells, invaria
         data, unknown = total
         for path in optic._paths:
             part, bad = at_node(path, *item)
-            data = data + part / len(optic._paths)
+            data = data + optic._share * part
             unknown = unknown | bad
         return (data, unknown), None
 

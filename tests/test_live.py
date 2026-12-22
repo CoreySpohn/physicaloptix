@@ -725,7 +725,48 @@ def test_polarizations():
         np.testing.assert_allclose(
             result.data, expected, rtol=0, atol=ulps(512, expected.max())
         )
-    with pytest.raises(ValueError, match="two polarizations"):
-        replace(optic, polarizations=paths[:1])
+    for count in (0, 1, 3):
+        with pytest.raises(ValueError, match="two or four"):
+            replace(optic, polarizations=(paths * 2)[:count])
     with pytest.raises(ValueError, match="multiply"):
         replace(optic, polarizations=(OpticalPath((flip,)), OpticalPath(())))
+
+
+@vv.case("airy-fraunhofer", "code-verification", basis="exact-algebra")
+def test_rotated_polarization():
+    """Fails if a cross term is lost, or weighted by the number of elements.
+
+    A pupil that rotates the polarization by an angle that varies over it scatters
+    light and loses none. The even sky keeps the light of the open pupil, and so does a
+    star summed over one angular period of the pupil, to 512 ULPs. The two diagonal
+    elements alone keep the mean of the squared cosine.
+    """
+    optic = _optic("open", n=16)
+    pupil = optic.entrance.grid
+    x, y = pupil.coordinates()
+    angle = 0.3 + 2 * x - 3 * x * y
+    cosine, sine = jnp.cos(angle), jnp.sin(angle)
+
+    def element(values):
+        glass = SampledOptic(values, pupil, PlaneKind.PUPIL)
+        return OpticalPath((Stage("glass", glass),))
+
+    jones = tuple(map(element, (cosine, cosine, -sine, sine)))
+    full = replace(optic, polarizations=jones)
+    period = PixelGrid.regular((40, 40), 0.4 * LOD, "arcsec")
+    small = PixelGrid.regular((2, 2), 0.4 * LOD, "arcsec")
+    node = jnp.array([BAND.low_nm])
+
+    def light(optic):
+        star = optic.columns(AT / 4, None, node, period).data
+        return jnp.sum(star) * period.pixel_area, optic.uniform([1.0], node, small).data
+
+    star, sky = light(full)
+    open_star, open_sky = light(optic)
+    np.testing.assert_allclose(open_star, 1, rtol=0, atol=float(ulps(512, 1.0)))
+    np.testing.assert_allclose(star, 1, rtol=0, atol=float(ulps(512, 1.0)))
+    np.testing.assert_allclose(sky, open_sky, rtol=0, atol=ulps(512, open_sky.max()))
+    kept = jnp.sum(abs(optic.entrance.data * cosine) ** 2) * pupil.pixel_area
+    kept = kept / optic.entrance.energy()
+    star, _ = light(replace(optic, polarizations=jones[:2]))
+    np.testing.assert_allclose(star, kept, rtol=0, atol=float(ulps(512, 1.0)))
