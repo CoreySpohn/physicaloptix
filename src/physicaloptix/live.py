@@ -1,6 +1,7 @@
 """Incoherent focal densities from a live pupil relay."""
 
 import math
+from functools import partial
 
 import equinox as eqx
 import jax
@@ -8,7 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.conversions import lambda_d_to_arcsec
 from hwoutils.leaves import as_float_leaf, is_concrete
-from hwoutils.precision import float_dtype, like, require_float64
+from hwoutils.precision import like, require_float64
 from jaxtyping import Array, ArrayLike
 from optixstuff.grids import PixelGrid
 from optixstuff.light import PIXEL_UNKNOWN, Image, Pose, Wavefront
@@ -17,9 +18,11 @@ from optixstuff.spectral import Band
 
 from physicaloptix._extended import (
     bound_stages,
-    extended_data,
+    extended_image,
     is_pointwise,
     is_shift_invariant,
+    power,
+    weighted_sum,
 )
 from physicaloptix._sampling import _check_focal_stage
 from physicaloptix._sky import unit_energy
@@ -31,7 +34,7 @@ from physicaloptix.elements import (
     MultiScaleVortex,
     ParametricFocalMask,
 )
-from physicaloptix.path import OpticalPath, _planes
+from physicaloptix.path import OpticalPath, _check_entrance, _planes
 from physicaloptix.transforms import AffineFraunhofer
 
 # Marking needs only the radius. Let JAX discard the edge propagation
@@ -113,14 +116,8 @@ class LiveOptics(AbstractOptics):
             raise ValueError("batch_size must be a positive integer")
         if not 0 < self.diameter_m < math.inf or not math.isfinite(self.clock_rad):
             raise ValueError("expected a finite positive diameter and a finite clock")
+        _check_entrance(self.entrance)
         pupil = self.entrance.grid
-        if (
-            self.entrance.spectrum is not None
-            or self.entrance.plane != PlaneKind.PUPIL
-            or pupil.shape[0] < 2
-            or pupil != PixelGrid.pupil(pupil.shape[0])
-        ):
-            raise ValueError("expected a mono entrance on PixelGrid.pupil(n), n >= 2")
         if self.modes is not None and self.modes.names is None:
             raise ValueError("the entrance modes require names on the basis")
         if self.modes is not None and (
@@ -274,12 +271,18 @@ class LiveOptics(AbstractOptics):
             path, entrance, offset, nm, grid, modes, shift
         )
         data = science.evaluate(field, like(nm, field.data)).data
-        return (data.real**2 + data.imag**2).astype(float_dtype())
+        return power(data)
 
-    def _modes(self, wavefront):
-        """Add a wavefront to the optic's own modes, and return its spread over them."""
+    def _drift(self, wavefront):
+        """Add a wavefront to the optic's own modes.
+
+        Returns:
+            The modes at the mean, and the steps (S, M) in nm away from it and their
+            weights (S,), which average an image over the spread.
+        """
+        weights = np.ones(1)
         if wavefront is None or not wavefront.names:
-            return self.modes, None
+            return self.modes, None, weights
         names = () if self.modes is None else self.modes.names
         unknown = [name for name in wavefront.names if name not in names]
         if unknown:
@@ -288,20 +291,28 @@ class LiveOptics(AbstractOptics):
         coeffs = self.modes.coeffs.at[at].add(wavefront.mean_nm)
         modes = eqx.tree_at(lambda m: m.coeffs, self.modes, coeffs)
         spread = wavefront.spread_nm
-        if spread is not None:
-            spread = jnp.zeros((len(names), spread.shape[1])).at[at].set(spread)
-        return modes, spread
+        if spread is None or not spread.shape[1]:
+            return modes, None, weights
+        rank = spread.shape[1]
+        root = math.sqrt(3) * spread.T
+        steps = jnp.concatenate((jnp.zeros((1, len(at))), root, -root))
+        steps = jnp.zeros((1 + 2 * rank, len(names))).at[:, at].set(steps)
+        return modes, steps, np.array([1 - rank / 3] + [1 / 6] * (2 * rank))
 
-    def _outside(self, grid, shift, nodes):
-        if not math.isfinite(self._vortex_limit_lod):
-            return jnp.zeros((nodes.size, *grid.shape), bool)
+    def _unknown(self, grid, shift, nodes, source, half_width) -> Array:
+        """Mark samples too far from the axis or from a square of light, per node.
+
+        The source is the center of the square on the clocked axes. A sample farther
+        than half the angular band of the pupil from a point of light holds a copy of
+        its image from the other side.
+        """
         science = AffineFraunhofer(self.entrance.grid, grid, self.diameter_m)
         xy = jnp.stack(grid.coordinates(), axis=-1)
-        if shift is not None:
-            xy = xy - shift
-        distance = jnp.max(jnp.abs(science.to_clocked(xy)), axis=-1)
-        limit = lambda_d_to_arcsec(self._vortex_limit_lod, nodes, self.diameter_m)
-        return distance > limit[:, None, None]
+        seen = science.to_clocked(xy if shift is None else xy - shift)
+        lod = lambda_d_to_arcsec(1.0, nodes, self.diameter_m)[:, None, None]
+        apart = jnp.max(jnp.abs(seen - source), axis=-1) + half_width
+        copied = apart > 0.5 / self.entrance.grid.step * lod
+        return copied | (jnp.max(jnp.abs(seen), axis=-1) > self._vortex_limit_lod * lod)
 
     def apply(
         self,
@@ -331,9 +342,12 @@ class LiveOptics(AbstractOptics):
         cells = self.cells(grid)
         forward = draws * math.prod(cells.shape)
         backward = (1 + _READ * draws) * math.prod(grid.shape)
-        if forward <= backward and not is_shift_invariant(self.path):
+        invariant = is_shift_invariant(self.path)
+        if forward <= backward and not invariant:
             return super().apply(light, nodes_nm, grid, wavefront, pose)
-        return self._extended(light, nodes_nm, grid, wavefront, pose, cells)
+        return extended_image(
+            self, light, nodes_nm, grid, wavefront, pose, cells, invariant
+        )
 
     def uniform(
         self,
@@ -351,24 +365,10 @@ class LiveOptics(AbstractOptics):
         node costs one propagation if the path only multiplies and reflects the
         pupil, and otherwise one per sample of the grid.
         """
-        return self._extended(light, nodes_nm, grid, wavefront, pose, None)
-
-    def _extended(self, light, nodes_nm, grid, wavefront, pose, cells) -> Image:
-        light, nodes = as_float_leaf(light), as_float_leaf(nodes_nm)
-        require_float64("extended light", self, light, nodes, wavefront, pose)
-        shape = nodes.shape if cells is None else (*nodes.shape, *cells.shape)
-        if nodes.ndim != 1 or not nodes.size or light.shape != shape:
-            raise ValueError(f"light must have shape {shape}, got {light.shape}")
-        shift = None if pose is None else pose.shift_arcsec
-        modes, spread = self._modes(wavefront)
-        if cells is None:
-            modes, spread = None, None
-        data, unknown = extended_data(
-            self, light, nodes, grid, modes, spread, shift, cells
+        invariant = is_shift_invariant(self.path)
+        return extended_image(
+            self, light, nodes_nm, grid, wavefront, pose, None, invariant
         )
-        unknown = unknown | self._outside(grid, shift, nodes).any(axis=0)
-        status = jnp.where(unknown, PIXEL_UNKNOWN, 0)
-        return Image(data, status, grid, (), "density", self._cutoff)
 
     def columns(
         self,
@@ -412,13 +412,15 @@ class LiveOptics(AbstractOptics):
                 ~(diameter >= 0) | ~jnp.isfinite(diameter),
                 "expected a finite nonnegative stellar diameter",
             )
-        placed = jnp.hypot(*offset) + diameter / 2 <= self.reach_arcsec
+        # The place decides and marks, and has no slope: hypot has none at the axis.
+        place, width = jax.lax.stop_gradient((offset, diameter))
+        placed = jnp.hypot(*place) + width / 2 <= self.reach_arcsec
         at = jnp.where(placed, offset, 0.0)
         shift = None if pose is None else pose.shift_arcsec
         entrance = unit_energy(self.entrance)
-        modes, spread = self._modes(wavefront)
+        modes, steps, weights = self._drift(wavefront)
 
-        positions, weights = at[None], jnp.ones(1)
+        positions = at[None]
         if diameter_arcsec is not None:
             # Six equal ring weights and a central weight match the first
             # two moments of squared radius on a uniform disk.
@@ -426,69 +428,42 @@ class LiveOptics(AbstractOptics):
             ring = np.stack((np.cos(angle), np.sin(angle)), axis=1)
             radius = jnp.where(placed, diameter, 0.0) / math.sqrt(6)
             positions = jnp.concatenate((positions, at + radius * ring))
-            weights = jnp.array([2.0] + [1.0] * 6) / 8
-        means = None
-        rank = 0 if spread is None else spread.shape[1]
-        if rank:
-            delta = math.sqrt(3) * spread.T
-            pairs = jnp.stack((modes.coeffs + delta, modes.coeffs - delta), axis=1)
-            means = jnp.concatenate((modes.coeffs[None], pairs.reshape(2 * rank, -1)))
-        draws = 1 + 2 * rank
-        count = draws * len(weights)
-        batch = min(count, self.batch_size)
+            weights = np.outer(np.array([2.0] + [1.0] * 6) / 8, weights).ravel()
+        batch = min(len(weights), self.batch_size)
         node_batch = min(len(nodes), self.batch_size // batch)
 
-        def total(path, nm):
-            def point(i):
-                k, draw = divmod(i, draws)
-                basis = modes
-                if means is not None:
-                    basis = eqx.tree_at(lambda m: m.coeffs, modes, means[draw])
-                return self._point(path, entrance, positions[k], nm, grid, basis, shift)
-
-            if count == 1:
-                return point(0)
-
-            # Fold in fixed order even when a batch splits a +/- pair.
-            def add(carry, sample):
-                data, center, previous = carry
-                i, value = sample
-                k, draw = divmod(i, draws)
-                center = jnp.where(draw == 0, value, center)
-                change = (previous + value - 2 * center) / 6
-                term = jnp.where(draw == 0, center, change)
-                data = data + jnp.where(draw % 2 == 0, weights[k] * term, 0.0)
-                return (data, center, value), None
-
-            def block(carry, indices):
-                values = jax.vmap(jax.checkpoint(point))(indices)
-                return jax.lax.scan(add, carry, (indices, values))
-
-            full = count - count % batch
-            indices = jnp.arange(full).reshape(-1, batch)
-            dark = jnp.zeros(grid.shape)
-            carry, _ = jax.lax.scan(block, (dark, dark, dark), indices)
-            if full < count:
-                carry, _ = block(carry, jnp.arange(full, count))
-            return carry[0]
-
         def at_node(nm):
-            return sum(total(path, nm) for path in self._paths) / len(self._paths)
+            def point(path, index):
+                star, draw = jnp.divmod(index, len(weights) // len(positions))
+                basis = modes
+                if steps is not None:
+                    coeffs = modes.coeffs + steps[draw]
+                    basis = eqx.tree_at(lambda m: m.coeffs, modes, coeffs)
+                return self._point(
+                    path, entrance, positions[star], nm, grid, basis, shift
+                )
+
+            points = jnp.arange(len(weights))
+            images = jnp.stack(
+                [
+                    weighted_sum(partial(point, path), points, weights, batch)
+                    for path in self._paths
+                ]
+            )
+            return jnp.mean(images, axis=0), jnp.any(images < 0, axis=0)
 
         if len(nodes) == 1:
             # The sky sum already streams one node at a time.
-            data = at_node(nodes[0])[None]
+            data, negative = (leaf[None] for leaf in at_node(nodes[0]))
         else:
-            data = jax.lax.map(
+            data, negative = jax.lax.map(
                 jax.checkpoint(at_node),
                 nodes,
                 batch_size=node_batch if node_batch > 1 else None,
             )
         data = jnp.where(placed, data, 0.0)
-        status = _mark_source(self, placed, offset, diameter_arcsec, grid, pose)
-        if rank:
-            status = status | jnp.where(data < 0, PIXEL_UNKNOWN, 0)
-        status = status | jnp.where(
-            placed & self._outside(grid, shift, nodes), PIXEL_UNKNOWN, 0
-        )
+        source = AffineFraunhofer(entrance.grid, grid, self.diameter_m).to_clocked(at)
+        unknown = negative | self._unknown(grid, shift, nodes, source, 0.0)
+        status = _mark_source(self, placed, place, diameter_arcsec, grid, pose)
+        status = status | jnp.where(placed & unknown, PIXEL_UNKNOWN, 0)
         return Image(data, status, grid, ("node",), "density", self._cutoff)

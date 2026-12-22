@@ -16,6 +16,7 @@ from optixstuff.optics import AbstractOptics
 from optixstuff.spectral import Band
 from optixstuff.testing_optics import check_optics
 
+from physicaloptix import live
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.elements import (
     AngularMask,
@@ -102,6 +103,8 @@ def test_live_optics(kind, clock, single):
     shift = 4 * LOD / BAND.low_nm * np.array([np.cos(clock), np.sin(clock)])
     rtol = 1e-5 if single else 1e-9
     pose = Pose(np.array([0.5, -0.3]) * LOD)
+    # On a clocked diagonal the grid stays within half the angular band.
+    edge = clock + 3 * np.pi / 4
     # Beyond the reach on the side of the corner that the cells miss.
     corner = jnp.array(grid.pixel_to_unit(0, 24)) - pose.shift_arcsec
     check_optics(
@@ -109,7 +112,7 @@ def test_live_optics(kind, clock, single):
         grid,
         rule,
         offset_arcsec=AT,
-        edge_arcsec=[-reach, 0.0],
+        edge_arcsec=reach * np.array([np.cos(edge), np.sin(edge)]),
         beyond_arcsec=corner * (1.01 * reach / jnp.linalg.norm(corner)),
         refused_nm=561.0,
         throughput=power,
@@ -293,7 +296,7 @@ def test_joint_derivatives():
 
 @vv.case("linearization", "code-verification", basis="spike")
 def test_precision_and_support():
-    """Fails if the path casts the model, a derivative or a stored leak goes stale.
+    """Fails if the path casts the model or squares in 32 bits, or a leak goes stale.
 
     Compare the density and a directional slope to double precision, allowing
     2e-5 of peak for roundoff in this shallow null.
@@ -313,6 +316,20 @@ def test_precision_and_support():
         np.testing.assert_allclose(
             actual, expected, atol=2e-5 * abs(expected).max(), rtol=0
         )
+    # The square of a field of 1e-24 is below the range of 32 bits.
+    dim = SampledOptic(jnp.full((24, 24), 1e-24), optic.entrance.grid, PlaneKind.PUPIL)
+    faint = replace(single, path=OpticalPath((Stage("dim", dim),)))
+
+    @eqx.filter_jit
+    def both(o):
+        nodes = jnp.array([530.0])
+        star = o.columns(jnp.zeros(2), None, nodes, grid).data[0]
+        return star, o.uniform(jnp.ones(1), nodes, grid).data
+
+    pairs = zip(both(faint), both(replace(faint, single=False)), strict=True)
+    for actual, expected in pairs:
+        assert expected.max() > 0
+        np.testing.assert_allclose(actual, expected, atol=2e-5 * expected.max(), rtol=0)
     change = eqx.tree_at(
         lambda o: o.path.stage("mask").profile, optic, BandLimitedRoundMask(9.0)
     )
@@ -410,28 +427,28 @@ def test_fourth_order_leak():
     np.testing.assert_array_equal(padded.status, image.status)
 
 
+@pytest.mark.medium(reason="columns, disks and polarized pairs of one small pupil")
 @vv.case("airy-fraunhofer", "code-verification", basis="floating-point")
-def test_negative_spread_pixel():
-    """Fails if a negative quadrature result is clipped or readable.
+def test_negative_spread_pixels():
+    """Fails if a negative density is clipped or readable, or a good one is marked.
 
-    Four equal columns each move the on-axis peak to the first null of
-    a square pupil. Only the negative center weight contributes, to
-    within 64 peak ULPs of Fourier roundoff.
+    Four equal columns each move the on-axis peak to the first null of a square
+    pupil. Only the center contributes, with weight -1/3, to 64 ULPs of the peak. With
+    three columns no weight is negative, so no sample is marked, dark ones included.
     """
     pupil = PixelGrid.pupil(8)
     x, _ = pupil.coordinates()
     modes = ModeBasis(x[None], jnp.zeros(1), names=("tip",))
-    optic = LiveOptics(
-        Field(jnp.ones(pupil.shape), pupil, PlaneKind.PUPIL),
-        OpticalPath(()),
-        BAND,
-        D,
-        modes,
-    )
+    entrance = Field(jnp.ones(pupil.shape), pupil, PlaneKind.PUPIL)
+    optic = LiveOptics(entrance, OpticalPath(()), BAND, D, modes)
+    node = [BAND.low_nm]
+
+    def drift(columns, mean=0.0, step=1.0):
+        root = jnp.full((1, columns), step * BAND.low_nm / np.sqrt(3))
+        return Wavefront(modes.names, [mean], root)
+
     grid = PixelGrid.regular((1, 1), 0.4 * LOD, "arcsec")
-    root = jnp.full((1, 4), BAND.low_nm / np.sqrt(3))
-    wave = Wavefront(modes.names, [0.0], root)
-    image = optic.columns(jnp.zeros(2), None, [BAND.low_nm], grid, wave)
+    image = optic.columns(jnp.zeros(2), None, node, grid, drift(4))
     peak = 1 / LOD**2
     np.testing.assert_allclose(
         image.data, -peak / 3, rtol=0, atol=float(ulps(64, peak))
@@ -439,9 +456,77 @@ def test_negative_spread_pixel():
     np.testing.assert_array_equal(image.status, PIXEL_UNKNOWN)
     # A dark cell still contributes its status to the whole map.
     light = jnp.zeros((1, *optic.cells(grid).shape))
-    disk = optic.apply(light, [BAND.low_nm], grid, wave)
+    disk = optic.apply(light, node, grid, drift(4))
     np.testing.assert_array_equal(disk.status, PIXEL_UNKNOWN)
     np.testing.assert_array_equal(disk.data, 0)
+
+    # The other polarization is one lambda/D aside, and the average is positive.
+    wedge = SampledPhaseScreen(BAND.low_nm * x, pupil)
+    paths = OpticalPath(()), OpticalPath((Stage("wedge", wedge),))
+    pair = replace(optic, polarizations=paths)
+    image = pair.columns(jnp.zeros(2), None, node, grid, drift(4))
+    assert image.data.item() > 0
+    np.testing.assert_array_equal(image.status, PIXEL_UNKNOWN)
+
+    wide = PixelGrid.regular((15, 15), 0.48 * LOD, "arcsec")
+    image = optic.columns(jnp.zeros(2), None, node, wide, drift(3))
+    np.testing.assert_array_equal(image.status, 0)
+
+    # A point that is positive at every half lambda/D from zero, and not at a quarter.
+    fine = PixelGrid.regular((1, 9), 0.25 * LOD, "arcsec")
+    middle = optic.cells(fine).shape[0] // 2
+    light = jnp.zeros((1, *optic.cells(fine).shape)).at[0, middle, middle].set(1)
+    disk = optic.apply(light, node, fine, drift(4, mean=125.0, step=0.65))
+    assert disk.data.min() < -0.05 * peak
+    np.testing.assert_array_equal(disk.status, np.where(disk.data < 0, 512, 0))
+
+
+@pytest.mark.parametrize("kind", ("open", "lyot"))
+@vv.case("airy-fraunhofer", "code-verification", basis="exact-algebra")
+def test_copied_light(kind):
+    """Fails if light from the other side of the angular band is readable.
+
+    Half the band is 12 lambda/D for 24 samples, so 12 at the blue edge and 13.44 blue
+    lambda/D at the red one. The outermost cells lie at 6.3. A disk has the marks of
+    the sum over its cells, whichever way it is summed.
+    """
+    optic = _optic(kind)
+    grid = PixelGrid((1, 9), -7, 0, ((0.4 * LOD, 0.0), (0.0, 0.4 * LOD)), "arcsec")
+    x = 0.4 * np.arange(7, 16)
+    offset = jnp.array([-7.7 * LOD, 0.0])
+    image = optic.columns(offset, None, [500.0, 560.0], grid)
+    expected = [x + 7.7 > 12, x + 7.7 > 13.44]
+    np.testing.assert_array_equal(image.status[:, 0] != 0, expected)
+    light = jnp.ones((1, *optic.cells(grid).shape))
+    disk = optic.apply(light, [500.0], grid)
+    np.testing.assert_array_equal(disk.status[0] != 0, x + 6.3 > 12)
+    cells = AbstractOptics.apply(optic, light, [500.0], grid)
+    np.testing.assert_array_equal(disk.status, cells.status)
+
+
+@vv.case("linearization", "code-verification", basis="mutation")
+def test_slopes_at_zero():
+    """Fails if a point on the axis forms a NaN on the way to a finite slope."""
+    optic = _optic("open")
+    grid = PixelGrid.regular((3, 3), 0.4 * LOD, "arcsec")
+    wave = Wavefront(optic.modes.names, [1.0, 2.0], [[1.0], [2.0]])
+
+    def image(offset, diameter, shift):
+        rest = [530.0], grid, wave, Pose(shift)
+        return optic.columns(offset, diameter, *rest).data
+
+    with jax.debug_nans(True):
+        still = jnp.zeros(2), jnp.array(0.0), jnp.zeros(2)
+        along = jnp.ones(2), jnp.array(1.0), jnp.ones(2)
+        data, slope = jax.jvp(image, still, along)
+        _, pull = jax.vjp(image, *still)
+        back = pull(jnp.ones_like(data))
+    np.testing.assert_allclose(
+        sum(jnp.sum(part) for part in back),
+        jnp.sum(slope),
+        rtol=0,
+        atol=float(ulps(512, jnp.sum(abs(slope)))),
+    )
 
 
 @pytest.mark.medium(reason="each relay against independent sums over cells and sky")
@@ -534,13 +619,13 @@ def test_cheapest_sum(monkeypatch):
     """
     optic = _optic("lyot")
     backward = []
-    extended = LiveOptics._extended
+    extended = live.extended_image
 
-    def spy(self, *args):
+    def spy(*args):
         backward.append(True)
-        return extended(self, *args)
+        return extended(*args)
 
-    monkeypatch.setattr(LiveOptics, "_extended", spy)
+    monkeypatch.setattr(live, "extended_image", spy)
 
     def runs_backward(optic, size, wavefront=None):
         backward.clear()

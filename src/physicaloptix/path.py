@@ -102,6 +102,18 @@ def _planes(op):
     return op.plane, op.plane
 
 
+def _check_entrance(entrance):
+    """Refuse an entrance that is not one wavelength on the centered square pupil."""
+    n = entrance.grid.shape[0]
+    if (
+        entrance.spectrum is not None
+        or entrance.plane != PlaneKind.PUPIL
+        or n < 2
+        or entrance.grid != PixelGrid.pupil(n)
+    ):
+        raise ValueError("expected a mono entrance on PixelGrid.pupil(n), n >= 2")
+
+
 class OpticalPath(eqx.Module):
     """A linear chain of named stages with construction-time plane checking.
 
@@ -417,10 +429,8 @@ class OpticalPath(eqx.Module):
             The exit field, the evaluator of the science grid and the checked
             wavelength, which stays in double precision.
         """
+        _check_entrance(entrance)
         pupil = entrance.grid
-        n = pupil.shape[0]
-        if entrance.spectrum is not None or n < 2 or pupil != PixelGrid.pupil(n):
-            raise ValueError("expected a mono entrance on PixelGrid.pupil(n), n >= 2")
         validate_field(entrance, plane=PlaneKind.PUPIL, grid=pupil, context="entrance")
         if jnp.shape(offset_arcsec) != (2,) or jnp.shape(wavelength_nm) != ():
             raise ValueError("expected one (x, y) offset and a scalar wavelength")
@@ -462,11 +472,9 @@ class OpticalPath(eqx.Module):
             ~jnp.all(jnp.abs(position) < reach),
             "source offset outside the pupil Nyquist band",
         )
-        parity = {"x": 1, "y": 1}
         for stage in self.stages:
             _check_focal_stage(stage.name, stage.op, diameter_m)
-            if isinstance(stage.op, CoordinateInversion):
-                parity[stage.op.axis] *= -1
+        parity = self._parity
         bound = self.at_wavelength(nm)
         node = nm
         if single:
@@ -474,16 +482,23 @@ class OpticalPath(eqx.Module):
                 (entrance, bound, wavefront, nm), precision="float32"
             )
         field = PointSource(position).entrance_field(
-            entrance, node, diameter_m, parity=(parity["x"], parity["y"])
+            entrance, node, diameter_m, parity=parity
         )
         if wavefront is not None:
             if wavefront.kind != "opd" or wavefront.grid_shape != pupil.shape:
                 raise ValueError("expected OPD modes sampled on the entrance pupil")
             # Reflect the sum once, with the same parity as the source tilt.
-            opd = wavefront.opd()[:: parity["y"], :: parity["x"]]
+            opd = wavefront.opd()[:: parity[1], :: parity[0]]
             field = SampledPhaseScreen(opd, pupil).at_wavelength(node)(field)
         exit_field, _ = bound.propagate(field)
         return exit_field, science, nm
+
+    @property
+    def _parity(self):
+        """The signs (x, y) that the inversions of the path give the coordinates."""
+        ops = [stage.op for stage in self.stages]
+        flips = [op.axis for op in ops if isinstance(op, CoordinateInversion)]
+        return tuple((-1) ** flips.count(axis) for axis in ("x", "y"))
 
     def linearize(self, field, basis=None, **kwargs):
         """Build the (E_nom, G) linearization of this path around ``field``.
