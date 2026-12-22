@@ -1,6 +1,7 @@
 """Tests for PathCoronagraph: the OpticalPath-backed AbstractCoronagraph."""
 
 import hashlib
+import inspect
 from dataclasses import replace
 
 import equinox as eqx
@@ -1531,6 +1532,20 @@ def test_live_readers_follow_a_free_lyot_leaf(square_telescope):
         rtol=0,
         atol=float(ulps(16, reference.max())),
     )
+
+    # At the default screen count a compiled read and its gradient hold a few
+    # fields at a time, not one or more for each screen.
+    screens = inspect.signature(PathCoronagraph.from_path).parameters["n_sky_screens"]
+    full = _with_settings(c, n_sky_screens=screens.default)
+
+    def total(factor):
+        sky = _scaled_stop(full, factor).uniform_sky_map(600.0, grid=c.grid)
+        return sky.data.sum()
+
+    for read in (total, jax.grad(total)):
+        memory = jax.jit(read).lower(jnp.asarray(1.0)).compile().memory_analysis()
+        held = memory.temp_size_in_bytes / c.input_field.data.nbytes
+        assert held < screens.default / 10
     assert c.frozen_reads("stellar_map") == ()
     assert c.frozen_reads("source_psfs") == ()
 
