@@ -13,7 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils import leaves
-from hwoutils.constants import arcsec2mas, mas2arcsec, two_pi
+from hwoutils.constants import arcsec2mas, mas2arcsec
 from hwoutils.kernels import cardinal_cubic
 from hwoutils.leaves import as_float_leaf, optional
 from hwoutils.precision import float_dtype, like, precision_of
@@ -507,23 +507,23 @@ def _winding(x, y, loops):
     """Winding number of closed polygonal loops about each point (traced).
 
     Counterclockwise loops count +1 and clockwise loops -1, so an outline with
-    a hole winds zero inside the hole. Points exactly on an edge give one half.
+    a hole winds zero inside the hole. Edges that cross the row of a point to its
+    right are counted with their sign (Sunday 2001). A point exactly on an edge
+    belongs to one of the two sides.
     """
-    total = jnp.zeros_like(x)
+
+    def step(total, edge):
+        (x0, y0), (x1, y1) = edge
+        left = (x1 - x0) * (y - y0) - (x - x0) * (y1 - y0)
+        up = (y0 <= y) & (y < y1) & (left > 0)
+        down = (y1 <= y) & (y < y0) & (left < 0)
+        return total + up.astype(jnp.int32) - down.astype(jnp.int32), None
+
+    total = jnp.zeros(x.shape, jnp.int32)
     for loop in loops:
-        nxt = jnp.roll(loop, -1, axis=0)
-
-        def step(acc, edge):
-            (x0, y0), (x1, y1) = edge
-            ax, ay = x0 - x, y0 - y
-            bx, by = x1 - x, y1 - y
-            return acc + jnp.arctan2(ax * by - ay * bx, ax * bx + ay * by), None
-
-        angle, _ = jax.lax.scan(
-            step, jnp.zeros_like(x), (loop.astype(x.dtype), nxt.astype(x.dtype))
-        )
-        total = total + angle
-    return total / two_pi
+        loop = loop.astype(x.dtype)
+        total, _ = jax.lax.scan(step, total, (loop, jnp.roll(loop, -1, axis=0)))
+    return total
 
 
 class MaskRegion(eqx.Module):
@@ -666,7 +666,7 @@ class BandLimitedRoundMask(eqx.Module):
         t = jnp.where(small, series, bessel)
         for region in self.regions:
             loops = region.outline.boundary()
-            inside = _winding(xr * arcsec2mas, yr * arcsec2mas, loops) > 0.5
+            inside = _winding(xr * arcsec2mas, yr * arcsec2mas, loops) > 0
             t = jnp.where(inside, region.amplitude.astype(dtype), t)
         return t
 
