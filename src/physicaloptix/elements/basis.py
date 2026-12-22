@@ -31,12 +31,15 @@ class ModeBasis(eqx.Module):
             ``linearize``) check this tag.
         weight_digest: Digest of the pupil weight the modes were made
             tilt-free under, or ``None`` for a basis with no such pairing.
+        names: Optional distinct names in the row order of ``B``. When
+            permuting the maps, permute the coefficients and names together.
     """
 
     B: Array
     coeffs: Array
     kind: str = eqx.field(static=True, default="opd")
     weight_digest: str | None = eqx.field(static=True, default=None)
+    names: tuple[str, ...] | None = eqx.field(static=True, default=None)
 
     def __check_init__(self):
         """Validate the mode stack, coefficient shapes, and kind tag."""
@@ -51,6 +54,13 @@ class ModeBasis(eqx.Module):
             )
         if self.kind not in ("opd", "amplitude"):
             raise ValueError(f"kind must be 'opd' or 'amplitude', got {self.kind!r}")
+        if self.names is not None and (
+            not isinstance(self.names, tuple)
+            or len(self.names) != self.n_modes
+            or not all(isinstance(name, str) and name for name in self.names)
+            or len(set(self.names)) != self.n_modes
+        ):
+            raise ValueError("expected a tuple of distinct names, one per mode")
 
     def check_weight(self, weight):
         """Refuse a pupil weight other than the one the modes were built on.

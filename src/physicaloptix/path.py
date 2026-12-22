@@ -363,7 +363,9 @@ class OpticalPath(eqx.Module):
             clock_rad: Static rotation of the axes on which the pupil, stops,
                 wavefront and mask profile are sampled, in radians. Must match
                 the grid rotation given by ``AffineFraunhofer.clock_rad``.
-            wavefront: Optional entrance OPD modes in nanometers.
+            wavefront: Optional entrance OPD modes in nanometers, sampled
+                with detector handedness on the clocked axes. A positive
+                ramp moves the image like a positive source displacement.
             shift_arcsec: Optional detector-frame (x, y) image displacement
                 applied only at the final Fourier evaluation.
 
@@ -468,7 +470,9 @@ class OpticalPath(eqx.Module):
         if wavefront is not None:
             if wavefront.kind != "opd" or wavefront.grid_shape != pupil.shape:
                 raise ValueError("expected OPD modes sampled on the entrance pupil")
-            field = SampledPhaseScreen(wavefront.opd(), pupil).at_wavelength(nm)(field)
+            # Reflect the sum once, with the same parity as the source tilt.
+            opd = wavefront.opd()[:: parity["y"], :: parity["x"]]
+            field = SampledPhaseScreen(opd, pupil).at_wavelength(nm)(field)
         exit_field, _ = bound.propagate(field)
         return science.evaluate(exit_field, nm)
 

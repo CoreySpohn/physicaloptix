@@ -42,9 +42,11 @@ class LiveOptics(AbstractOptics):
     The exit pupil must lie inside that circle, including after a relay.
 
     The modes give entrance OPD maps with coefficients in nm. A supplied
-    wavefront replaces those coefficients by name. Fixed aberrations can
-    also be stages. Positive OPD adds phase in entrance coordinates before
-    any coordinate inversions.
+    wavefront replaces those coefficients by the names on the basis.
+    Sample the modes with detector handedness on the clocked axes. The
+    path reflects them back to the entrance so that OPD growing toward
+    +x or +y moves the image like a source displaced in that direction.
+    Fixed aberrations in a stage use the local coordinates of that stage.
 
     The single option narrows the bound path, entrance and propagation.
     Parameters, geometry checks, spectral binding, incoherent averages and
@@ -58,7 +60,6 @@ class LiveOptics(AbstractOptics):
     band: Band = eqx.field(static=True)
     diameter_m: float = eqx.field(static=True)
     modes: ModeBasis | None = None
-    names: tuple[str, ...] = eqx.field(static=True, default=(), converter=tuple)
     clock_rad: float = eqx.field(static=True, default=0.0)
     single: bool = eqx.field(static=True, default=False)
 
@@ -75,9 +76,8 @@ class LiveOptics(AbstractOptics):
             or pupil != PixelGrid.pupil(pupil.shape[0])
         ):
             raise ValueError("expected a mono entrance on PixelGrid.pupil(n), n >= 2")
-        count = 0 if self.modes is None else self.modes.n_modes
-        if len(self.names) != count or len(set(self.names)) != count:
-            raise ValueError("give one distinct name per mode")
+        if self.modes is not None and self.modes.names is None:
+            raise ValueError("the entrance modes require names on the basis")
         if self.modes is not None and (
             self.modes.grid_shape != pupil.shape or self.modes.kind != "opd"
         ):
@@ -239,7 +239,7 @@ class LiveOptics(AbstractOptics):
         if wavefront is not None:
             if modes is None:
                 raise ValueError("this optic has no wavefront modes")
-            wavefront = wavefront.match(self.names)
+            wavefront = wavefront.match(modes.names)
             modes = eqx.tree_at(lambda m: m.coeffs, modes, wavefront.mean_nm)
             spread = wavefront.spread_nm
 

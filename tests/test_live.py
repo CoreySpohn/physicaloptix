@@ -19,6 +19,7 @@ from physicaloptix.core import Field, PlaneKind
 from physicaloptix.elements import (
     AngularMask,
     BandLimitedRoundMask,
+    CoordinateInversion,
     DispersiveScreen,
     MaskRegion,
     ModeBasis,
@@ -44,7 +45,9 @@ def _optic(kind, clock=0.0):
     entrance = Field(
         jax.nn.sigmoid(96 * (0.47 - r)) * (r < 0.5), pupil, PlaneKind.PUPIL
     )
-    modes = ModeBasis(jnp.stack([4 * x, 8 * r**2 - 1]), jnp.zeros(2))
+    modes = ModeBasis(
+        jnp.stack([4 * x, 8 * r**2 - 1]), jnp.zeros(2), names=("tip", "focus")
+    )
     stages = ()
     if kind != "open":
         stop = SampledOptic(
@@ -58,9 +61,7 @@ def _optic(kind, clock=0.0):
         else:
             mask = MultiScaleVortex.build(6, 24, q=8, window_size=4)
         stages = (Stage("mask", mask), Stage("stop", stop))
-    return LiveOptics(
-        entrance, OpticalPath(stages), BAND, D, modes, ("tip", "focus"), clock
-    )
+    return LiveOptics(entrance, OpticalPath(stages), BAND, D, modes, clock)
 
 
 @pytest.mark.slow(
@@ -134,6 +135,44 @@ def test_node_images(kind):
     )
 
 
+@vv.case("airy-fraunhofer", "code-verification", basis="floating-point")
+@pytest.mark.parametrize("axes", ("y", "x", "yx", "xx"))
+def test_reflected_tilts(axes):
+    """Fails if a reflection or reordered basis reverses or swaps a tilt.
+
+    Each one-wave ramp must land at +1 lambda/D, with the same intensity
+    as a displaced source to 256 peak ULPs of Fourier roundoff.
+    """
+    optic = _optic("open")
+    pupil = optic.entrance.grid
+    x, y = pupil.coordinates()
+    modes = ModeBasis(jnp.stack([y, x]), jnp.zeros(2), names=("y", "x"))
+    grid = PixelGrid.regular((11, 11), LOD / 4, "arcsec")
+    stages = tuple(
+        Stage(f"flip{i}", CoordinateInversion(pupil, axis))
+        for i, axis in enumerate(axes)
+    )
+    relay = replace(optic, path=OpticalPath(stages), modes=modes)
+
+    def tilt(direction):
+        wave = Wavefront(("x", "y"), direction * BAND.low_nm)
+        return relay.columns(jnp.zeros(2), None, [BAND.low_nm], grid, wave).data
+
+    def move(direction):
+        return relay.columns(direction * LOD, None, [BAND.low_nm], grid).data
+
+    expected = jax.vmap(move)(jnp.eye(2))
+    np.testing.assert_array_equal(
+        expected.reshape(2, -1).argmax(axis=1), [5 * 11 + 9, 9 * 11 + 5]
+    )
+    np.testing.assert_allclose(
+        jax.vmap(tilt)(jnp.eye(2)),
+        expected,
+        rtol=0,
+        atol=float(ulps(256, expected.max())),
+    )
+
+
 @pytest.mark.medium(reason="forward and reverse products of the joint quadrature")
 @vv.case("linearization", "code-verification", basis="spike")
 def test_joint_derivatives():
@@ -161,7 +200,7 @@ def test_joint_derivatives():
             (region.amplitude + z[0], stop * (1 + z[1])),
         )
         wave = Wavefront(
-            optic.names,
+            optic.modes.names,
             jnp.array([5.0, -7.0]) + 10 * z[2:4],
             jnp.array([[2.0, 0.5], [-1.0, 2.0]]) + z[4:8].reshape(2, 2),
         )
@@ -220,8 +259,13 @@ def test_precision_and_support():
 
 
 def test_incompatible_stages():
-    """Fails if diameter mismatch or endpoint clamping silently changes the image."""
+    """Fails if an unnamed basis, wrong diameter or clamped table is accepted."""
     optic = _optic("lyot")
+    with pytest.raises(ValueError, match="names"):
+        replace(optic, modes=replace(optic.modes, names=None))
+    for names in [("tip",), ("tip", "tip")]:
+        with pytest.raises(ValueError, match="names"):
+            replace(optic.modes, names=names)
     with pytest.raises(ValueError, match="diameter"):
         replace(optic, diameter_m=2 * D)
     surface = DispersiveScreen(
