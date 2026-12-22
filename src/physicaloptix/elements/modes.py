@@ -290,7 +290,8 @@ def zernike_basis(grid, n_modes, *, rms_nm=1.0, diameter=1.0):
 
     The polynomial goes on beyond the rim, where a high mode grows as a power of the
     radius: mode 37 reaches 50,000 nm in the corners of a grid 1.5 disks wide. No light
-    and no slope comes from there, because the pupil is zero.
+    and no slope comes from there, because the pupil is zero. For modes of the amplitude
+    set the far cells to zero first, because their exponential can overflow.
 
     Args:
         grid: The pupil ``PixelGrid`` the field is sampled on.
