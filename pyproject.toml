@@ -67,7 +67,7 @@ test = [
 # hwostyle is a DIRECT import of viz/train.py and viz/modes.py (cmaps.opd,
 # palette, roles), so it is declared here rather than relied on transitively
 # through eyepiece -- whose own pin (hwostyle>=1.3.0) would legally resolve a
-# version with no cmaps.opd, turning plot_mode_gallery into a call-time
+# version with no cmaps.opd, turning plot_zernike_pyramid into a call-time
 # AttributeError with no install-time error.
 # eyepiece 0.7.0 is the first release with phasor (per-arrow starts=),
 # which viz/fresnel.py calls; eyepiece.prepared (viz/_prepare.py,
@@ -111,7 +111,7 @@ dev = [
 [tool.pytest.ini_options]
 addopts = "-p hwoutils.testing.precision"
 strict = true
-default_precision = "float32"
+default_precision = "float64"
 precision_guard_enforce = true
 
 # record_property (tests/test_speckle.py, tests/test_linearize.py) warns under the default xunit2 family.

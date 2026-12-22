@@ -25,7 +25,7 @@ import dataclasses
 from hwoutils.precision import precision_of
 
 from physicaloptix.core import ChromaticTable
-from physicaloptix.elements import FocalPlaneMask, ParametricFocalMask, SampledOptic
+from physicaloptix.elements import FocalPlaneMask, SampledOptic
 from physicaloptix.path import Stage
 from physicaloptix.transforms import Fraunhofer, WindowedFraunhofer
 
@@ -137,22 +137,10 @@ def prune_mask_rows(stages, domain):
             return op
         return with_rows(op, None)
 
-    def rewrite(op, free):
-        if not isinstance(op, ParametricFocalMask):
-            return _each(op, clear if free else prune)
-        rows = None if free else op.varying_rows()
-        if rows is None:
-            design = _each(op.design, clear)
-            return op if design is op.design else dataclasses.replace(op, design=design)
-        masks = tuple(
-            with_rows(mask, indices)
-            for mask, indices in zip(op.design.ops, rows, strict=True)
-        )
-        design = ChromaticTable(masks, op.design.wavelengths_nm)
-        return dataclasses.replace(op, design=design)
-
     return [
-        Stage(stage.name, rewrite(stage.op, stage.name in domain.free))
+        Stage(
+            stage.name, _each(stage.op, clear if stage.name in domain.free else prune)
+        )
         for stage in stages
     ]
 

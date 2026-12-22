@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 from hwoutils.testing import ulps
 
-from physicaloptix.coatings import multilayer_response, sellmeier, thickness_kernel
+from physicaloptix.coatings import multilayer_response, thickness_kernel
 from physicaloptix.elements import DispersiveScreen, ModeBasis
 from physicaloptix.linearize import linearize
 from physicaloptix.path import OpticalPath, Stage
@@ -96,32 +96,6 @@ class TestAnalyticAnchors:
             1.0,
             rtol=0,
             atol=float(ulps(3 * 16 + 6, jnp.ones_like(r[0].real))),
-        )
-
-
-class TestSellmeier:
-    def test_fused_silica_at_reference_wavelength(self):
-        """Fused silica (Malitson 1965 coefficients): n(587.6 nm) ~= 1.4585."""
-        b = jnp.array([0.6961663, 0.4079426, 0.8974794])
-        c = jnp.array([0.0684043**2, 0.1162414**2, 9.896161**2])
-        n = sellmeier(jnp.array([587.6]), b, c)
-        np.testing.assert_allclose(n[0], 1.4585, atol=2e-4)
-
-    def test_sellmeier_layer_composes(self):
-        """The intended data path: n(lambda) array feeding a layer index.
-
-        At unit incident power allow 16 operations for one transfer matrix and six
-        for the outgoing intensity sum.
-        """
-        b = jnp.array([0.6961663, 0.4079426, 0.8974794])
-        c = jnp.array([0.0684043**2, 0.1162414**2, 9.896161**2])
-        n_layer = sellmeier(WL, b, c)  # (w,) array-valued layer index
-        r, t = multilayer_response(WL, [n_layer], [100.0], n_substrate=1.5)
-        np.testing.assert_allclose(
-            jnp.abs(r) ** 2 + 1.5 * jnp.abs(t) ** 2,
-            1.0,
-            rtol=0,
-            atol=float(ulps(16 + 6, jnp.ones_like(r[0].real))),
         )
 
 

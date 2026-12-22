@@ -23,8 +23,7 @@ class ModeBasis(eqx.Module):
 
     Attributes:
         B: Constant mode stack, shape ``(m, y, x)``, in the caller's length
-            unit (an OPD basis) or fractional-amplitude unit. Not
-            differentiated (see ``physicaloptix.diff_spec``).
+            unit (an OPD basis) or fractional-amplitude unit.
         coeffs: The differentiable coefficient vector, shape ``(m,)``.
         kind: What the modes physically are: ``"opd"`` (default) or
             ``"amplitude"``. Consumers that assume a phase response (e.g.

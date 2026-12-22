@@ -30,7 +30,6 @@ from physicaloptix.core.field import Field
 
 __all__ = [
     "LinearStage",
-    "adjoint_defect",
     "apply",
     "inner",
     "is_field_linear",
@@ -212,21 +211,3 @@ def inner(u, v):
         The complex scalar ``<u, v>``.
     """
     return u.grid.pixel_area * jnp.sum(jnp.conj(u.data) * v.data)
-
-
-def adjoint_defect(op, u, v):
-    """Normalized failure of ``<v, T u> = <T* v, u>`` for a stage ``T``.
-
-    Args:
-        op: A ``LinearStage``.
-        u: A field in the input plane of ``op``.
-        v: A field in the output plane of ``op``.
-
-    Returns:
-        ``|<v, T u> - <T* v, u>| / (|T u| |v|)`` with the weighted norms.
-    """
-    t_u = apply(op, u)
-    t_star_v = op.adjoint(v, template=u)
-    gap = jnp.abs(inner(v, t_u) - inner(t_star_v, u))
-    norm = jnp.sqrt(jnp.real(inner(t_u, t_u))) * jnp.sqrt(jnp.real(inner(v, v)))
-    return gap / norm

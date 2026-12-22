@@ -1,6 +1,6 @@
 """Optical elements: plane-validated Field -> Field operators."""
 
-from physicaloptix.elements.angular_mask import AngularMask
+from physicaloptix.elements.angular_mask import AngularMask, WindowMask
 from physicaloptix.elements.base import (
     AbstractCommandableElement,
     Element,
@@ -20,11 +20,7 @@ from physicaloptix.elements.dispersive import DispersiveScreen, TabulatedPhaseSc
 from physicaloptix.elements.focal_mask import (
     BandLimitedRoundMask,
     FocalPlaneMask,
-    MaskBasis,
-    MaskModes,
     MaskRegion,
-    ParametricFocalMask,
-    mask_basis,
     mask_window,
     select_mask_transform,
 )
@@ -48,7 +44,6 @@ from physicaloptix.elements.stop_renderer import (
     PlacedStop,
 )
 from physicaloptix.elements.vortex import MultiScaleVortex
-from physicaloptix.elements.zernike_wfs import ZernikeWavefrontSensor
 
 __all__ = [
     "AbstractCommandableElement",
@@ -61,12 +56,9 @@ __all__ = [
     "FocalPlaneMask",
     "GeometricStop",
     "GeometricStopRenderer",
-    "MaskBasis",
-    "MaskModes",
     "MaskRegion",
     "ModeBasis",
     "MultiScaleVortex",
-    "ParametricFocalMask",
     "PhaseScreen",
     "PlacedStop",
     "SampledOptic",
@@ -74,11 +66,10 @@ __all__ = [
     "TabulatedPhaseScreen",
     "TiltFreeBasis",
     "TiltFreeColouring",
-    "ZernikeWavefrontSensor",
+    "WindowMask",
     "array_leaf",
     "contour_loops",
     "fourier_dm_basis",
-    "mask_basis",
     "mask_window",
     "noll_to_nm",
     "noll_zernike",

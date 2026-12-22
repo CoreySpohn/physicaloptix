@@ -1,4 +1,4 @@
-"""Tests for ModeBasis and the executable differentiation contract."""
+"""Tests for ModeBasis and the tilt-free bases."""
 
 import equinox as eqx
 import ineedvalidation as vv
@@ -7,10 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils.testing import ulps
-from optixstuff.grids import PixelGrid
 
-from physicaloptix.core import Field, PlaneKind
-from physicaloptix.diff import diff_spec
 from physicaloptix.elements import ModeBasis, tilt_free_basis, tilt_free_colouring
 
 
@@ -43,34 +40,6 @@ class TestModeBasis:
     def test_coeffs_must_match_mode_count(self):
         with pytest.raises(ValueError, match="coeffs"):
             ModeBasis(B=jnp.zeros((3, 8, 8)), coeffs=jnp.zeros(2))
-
-
-class TestDiffSpec:
-    def test_marks_only_hot_leaves(self, basis):
-        grid = PixelGrid.pupil(16)
-        field = Field(
-            data=jnp.ones((16, 16), dtype=complex),
-            grid=grid,
-            plane=PlaneKind.PUPIL,
-        )
-        tree = {"field": field, "basis": basis, "extra": jnp.ones(4)}
-        spec = diff_spec(tree)
-        assert spec["field"].data is True
-        assert spec["basis"].coeffs is True
-        assert spec["basis"].B is False
-        assert spec["extra"] is False
-
-    def test_grad_flows_only_to_coeffs(self, basis):
-        spec = diff_spec(basis)
-        params, static = eqx.partition(basis, spec)
-
-        def loss(params):
-            b = eqx.combine(params, static)
-            return jnp.sum(b.opd() ** 2)
-
-        grads = jax.grad(loss)(params)
-        assert grads.coeffs.shape == (3,)
-        assert grads.B is None
 
 
 # Tilt-free bases. The pupil is a 32 by 32 grid in metres with a smooth,

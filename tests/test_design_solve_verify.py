@@ -32,7 +32,6 @@ from physicaloptix.design import (
     circular_outline,
     evaluate,
     field_margin,
-    half_far_crossing,
     solve,
     square_outline,
     verify,
@@ -154,19 +153,17 @@ def test_stripe_solve_between_nodes(
 
 
 @vv.case("design-stripe-bound", "code-verification", basis="exact-algebra")
-def test_strip_oracle_contains_direct_quadrature_and_crossing_is_linear():
+def test_strip_oracle_contains_direct_quadrature():
     """The closed-form bracket contains the peak found by direct quadrature.
 
-    Fails if the slit integral, its curvature bound or the linear crossing
-    rule is wrong. The reference is a midpoint quadrature of
+    Fails if the slit integral or its curvature bound is wrong. The
+    reference is a midpoint quadrature of
     integral T(x) cos(2 pi u x) dx on 8000 pupil points (relative error
     (2 pi u h)^2 / 24 < 3e-6 for u <= 10), evaluated on a mesh twice as fine
     as the oracle's. Its peak must lie inside the bounds, which must stay
-    tight to the interpolation term. The crossing of a straight throughput
-    line through (2, 0.1) and (4, 0.3) with far mean 0.4 is at 3. Allow four
-    ulps for averaging and interpolation.
-    A 1e-5 intensity margin covers twice the field error, with a one
-    percent ceiling on the relative curvature correction.
+    tight to the interpolation term. A 1e-5 intensity margin covers twice
+    the field error, with a one percent ceiling on the relative curvature
+    correction.
     """
     coeffs = np.linspace(1.0, 0.1, 16) ** 2
     lower, upper = cut_intensity_bounds(coeffs, 4.0, 10.0, 0.002)
@@ -182,10 +179,6 @@ def test_strip_oracle_contains_direct_quadrature_and_crossing_is_linear():
     assert upper / lower < 1.01
     with pytest.raises(ValueError, match="non-negative"):
         cut_intensity_bounds(-coeffs, 4.0, 10.0, 0.002)
-
-    seps = np.array([2.0, 4.0, 14.0, 15.0, 16.0])
-    crossing, far = half_far_crossing(seps, np.array([0.1, 0.3, 0.4, 0.4, 0.4]))
-    np.testing.assert_array_max_ulp((crossing, far), (3.0, 0.4), maxulp=4)
 
 
 def _clear_lyot(n_lattice, *, n_pupil=128, radius_lod=5.0):

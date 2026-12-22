@@ -27,7 +27,7 @@ from physicaloptix.design.drawings import (
     CentroidStop,
     DiscOcculter,
 )
-from physicaloptix.elements import SampledOptic
+from physicaloptix.elements import FocalPlaneMask, SampledOptic, WindowMask
 from physicaloptix.elements.stop_renderer import outline_moments
 from physicaloptix.path import OpticalPath, Stage
 
@@ -85,6 +85,21 @@ class Drawn(eqx.Module):
 
     entrance: Field
     path: OpticalPath
+
+    def over_band(self) -> "Drawn":
+        """Return the same drawing with occulters that act at any wavelength.
+
+        ``Prescription.draw`` gives the occulter at the design wavelength. Here its
+        pixels keep their size on the sky, as ``LiveOptics`` needs. Pupil stages and a
+        vortex already hold at every wavelength and stay as they are.
+        """
+        stages = tuple(
+            Stage(stage.name, WindowMask(stage.op))
+            if isinstance(stage.op, FocalPlaneMask)
+            else stage
+            for stage in self.path.stages
+        )
+        return Drawn(self.entrance, OpticalPath(stages))
 
 
 def _pupil_moments(outline, grid, diameter_m, name):

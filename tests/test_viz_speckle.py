@@ -1,4 +1,4 @@
-"""plot_process / plot_speckle_ensemble / plot_field_ellipse contracts."""
+"""plot_speckle_ensemble and plot_field_ellipse contracts."""
 
 import jax.numpy as jnp
 import matplotlib
@@ -16,7 +16,7 @@ pytest.importorskip("eyepiece")
 from optixstuff import FocalResponse
 
 from physicaloptix.speckle import SpeckleMoments, SpeckleProcess
-from physicaloptix.viz import plot_process, plot_speckle_ensemble
+from physicaloptix.viz import plot_speckle_ensemble
 
 # Deliberately far from 1. A contrast delta and a raw intensity differ by
 # exactly this factor, so any law overlaid without BOTH halves of the change
@@ -74,99 +74,6 @@ def _process(npix=8, m=3, knee_hz=1e-4, slope=-2.0, **kwargs):
         **kwargs,
         epoch=EPOCH,
     )
-
-
-def test_drawn_psd_matches_the_process_at_the_plotted_frequencies():
-    """Read the abscissa back off the artist, then ask the process itself.
-
-    Recomputing the source's own expression would pass even if the panel
-    plotted the wrong frequency grid; deriving the expectation FROM the
-    plotted x values is what makes a wrong grid fail.
-    """
-    process = _process()
-    result = plot_process(process)
-    line = result.artists["psd"]
-    f_plotted = np.asarray(line.get_xdata())
-    y_plotted = np.asarray(line.get_ydata())
-
-    from_process = np.asarray(process.psd(jnp.asarray(f_plotted)))
-    np.testing.assert_allclose(
-        y_plotted, from_process / from_process.sum(), rtol=1e-10, atol=0.0
-    )
-    plt.close("all")
-
-
-def test_line_weights_curve_is_the_processes_own_weights():
-    process = _process()
-    result = plot_process(process)
-    y_plotted = np.asarray(result.artists["weights"].get_ydata())
-
-    weights = np.asarray(process.line_weights())[0]
-    np.testing.assert_allclose(y_plotted, weights / weights.sum(), rtol=1e-10, atol=0.0)
-    plt.close("all")
-
-
-def test_weights_and_psd_shares_actually_differ():
-    """Guard the panel's whole point: df weighting is not a no-op.
-
-    If these two curves coincided the panel would be decoration. They differ
-    because the grid is logarithmic, which is the pre-2026-07-25 bug story.
-    """
-    process = _process()
-    result = plot_process(process)
-    psd_share = np.asarray(result.artists["psd"].get_ydata())
-    weight_share = np.asarray(result.artists["weights"].get_ydata())
-    assert not np.allclose(psd_share, weight_share, rtol=1e-3, atol=0.0)
-    plt.close("all")
-
-
-def test_autocorrelation_decays_and_the_realized_curve_tracks_the_target():
-    process = _process(slope=-2.0)
-    result = plot_process(process)
-    target = np.asarray(result.artists["target"].get_ydata())
-    realized = np.asarray(result.artists["realized"].get_ydata())
-
-    # The OU target starts at 1 and decays monotonically with lag.
-    assert target[0] == pytest.approx(1.0)
-    assert np.all(np.diff(target) < 0.0)
-    assert target[-1] < 0.05
-    # The slope -2 synthesis reproduces it to a few percent over the lags the
-    # grid spans (the guide quotes ~4% at the default 64-line grid).
-    assert realized[0] == pytest.approx(1.0, abs=1e-6)
-    assert np.max(np.abs(realized - target)) < 0.06
-    plt.close("all")
-
-
-def test_target_is_heavy_and_realized_is_dashed():
-    """The line-weight hierarchy is normative, not decorative."""
-    process = _process()
-    result = plot_process(process)
-    for target_key, realized_key in (("psd", "weights"), ("target", "realized")):
-        target = result.artists[target_key]
-        realized = result.artists[realized_key]
-        assert target.get_linewidth() > realized.get_linewidth()
-        assert target.get_linestyle() == "-"
-        assert realized.get_linestyle() == "--"
-    plt.close("all")
-
-
-def test_caller_axes_are_used_and_shape_is_enforced():
-    process = _process()
-    _, axes = plt.subplots(1, 2)
-    result = plot_process(process, axes=axes)
-    assert result.axes[0] is axes[0]
-    assert result.axes[1] is axes[1]
-    plt.close("all")
-
-    _, three = plt.subplots(1, 3)
-    with pytest.raises(ValueError, match=r"expected axes shape \(2,\), got \(3,\)"):
-        plot_process(process, axes=three)
-    plt.close("all")
-
-    _, grid = plt.subplots(2, 2)
-    with pytest.raises(ValueError, match=r"expected axes shape \(2,\), got \(2, 2\)"):
-        plot_process(process, axes=grid)
-    plt.close("all")
 
 
 def _integral(line):

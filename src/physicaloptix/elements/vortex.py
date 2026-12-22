@@ -41,6 +41,7 @@ differentiable runtime: a fixed unrolled sum of matmuls.
 """
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array
@@ -249,9 +250,11 @@ class MultiScaleVortex(LinearStage):
         Returns:
             A ready ``MultiScaleVortex`` stage.
         """
-        x, levels = build_multiscale_vortex(
-            charge, npup, outer_taper=outer_taper, **kwargs
-        )
+        # The ladder depends on nothing traced, so a compiled function builds it too.
+        with jax.ensure_compile_time_eval():
+            x, levels = build_multiscale_vortex(
+                charge, npup, outer_taper=outer_taper, **kwargs
+            )
         return cls(
             pupil_coords=x,
             levels=tuple((u, mask) for u, mask in levels),

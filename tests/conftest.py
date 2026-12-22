@@ -17,6 +17,7 @@ from optixstuff.spectral import Band, Quadrature
 
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
+from physicaloptix.core.stage import apply, inner
 from physicaloptix.elements import ModeBasis, SampledOptic
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.transforms import Fraunhofer
@@ -286,3 +287,21 @@ def analytic_from_density(
         field,
         (amplitudes, frequencies_hz, phases),
     )
+
+
+def adjoint_defect(op, u, v):
+    """Normalized failure of ``<v, T u> = <T* v, u>`` for a stage ``T``.
+
+    Args:
+        op: A ``LinearStage``.
+        u: A field in the input plane of ``op``.
+        v: A field in the output plane of ``op``.
+
+    Returns:
+        ``|<v, T u> - <T* v, u>| / (|T u| |v|)`` with the weighted norms.
+    """
+    t_u = apply(op, u)
+    t_star_v = op.adjoint(v, template=u)
+    gap = jnp.abs(inner(v, t_u) - inner(t_star_v, u))
+    norm = jnp.sqrt(jnp.real(inner(t_u, t_u))) * jnp.sqrt(jnp.real(inner(v, v)))
+    return gap / norm

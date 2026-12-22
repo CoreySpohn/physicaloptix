@@ -254,14 +254,6 @@ def test_camera_inputs_and_ownership():
         probe_residual(pupil, polynomial, [], 1)
 
 
-@pytest.mark.float32_only(reason="image interpolation requires double precision")
-@vv.case("design-requirement-controls", "code-verification", basis="exact-algebra")
-def test_camera_refuses_single_precision_lane():
-    """Fails if a camera can silently narrow a double precision pupil."""
-    with pytest.raises(PrecisionError):
-        synthetic_pupil(np.eye(2, dtype=np.complex128), 0.5)
-
-
 @vv.case("design-requirement-controls", "code-verification", basis="mutation")
 def test_camera_schedule_limits():
     """Fails if a policy admits an unsupported size or near-identical orders."""

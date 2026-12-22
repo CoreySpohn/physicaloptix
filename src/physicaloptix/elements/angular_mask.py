@@ -1,4 +1,4 @@
-"""Angular focal masks sampled at the wavelength of the incident field."""
+"""Focal masks that have a fixed size on the sky, at any wavelength in a band."""
 
 import inspect
 from typing import ClassVar
@@ -9,8 +9,9 @@ from optixstuff.grids import PixelGrid
 
 from physicaloptix.core import AbstractChromaticOp, PlaneKind
 from physicaloptix.core.grid import grid_axis
+from physicaloptix.diagnostics import mft_sampling_parameter
 from physicaloptix.elements.focal_mask import FocalPlaneMask
-from physicaloptix.transforms import FullBandFraunhofer
+from physicaloptix.transforms import Fraunhofer, FullBandFraunhofer
 
 
 class AngularMask(AbstractChromaticOp):
@@ -78,3 +79,98 @@ class AngularMask(AbstractChromaticOp):
             kwargs["wavelength_nm"] = wavelength_nm
         amplitude = transmission(theta[None, :], theta[:, None], **kwargs)
         return FocalPlaneMask(self.transform, jnp.broadcast_to(amplitude, grid.shape))
+
+
+class WindowMask(AbstractChromaticOp):
+    """A mask drawn once, whose pixels keep their size on the sky at every wavelength.
+
+    A small mask such as an occulter is drawn on a window of pixels for one wavelength.
+    At another one the same pixels are other steps in lambda/D, and only the kernel of
+    the Fourier transform follows. So an edge that is drawn with gray pixels stays where
+    it is, and no leak changes with the wavelength because an edge moved from one sample
+    to the next. ``AngularMask`` instead samples a profile again at each wavelength, on
+    the full Fourier band, and suits a mask that does not end inside a window.
+
+    At a wavelength w the window has ``w / w0`` times the samples per lambda/D that it
+    has at the wavelength w0 of the drawing, fewest at the blue edge. For four discs of
+    2 to 3.2 lambda/D and s samples there, the field behind the mask was off by at most
+    ``0.15 / s**2`` of the open field with gray edge pixels, and by up to
+    ``0.2 / s**1.5`` with a hard edge. ``LiveOptics`` and ``OpticalPath.focal_field``
+    refuse a band whose blue edge the window or the pupil no longer samples.
+
+    Attributes:
+        mask: The mask as drawn, on a window around everything that is not clear.
+        plane_in: Incident pupil.
+        plane_out: Relayed pupil.
+    """
+
+    mask: FocalPlaneMask
+    plane_in: ClassVar[PlaneKind] = PlaneKind.PUPIL
+    plane_out: ClassVar[PlaneKind] = PlaneKind.PUPIL
+
+    def __check_init__(self):
+        """Require a window in lambda/D whose frame gives its size on the sky."""
+        transform = self.mask.transform
+        if not isinstance(transform, Fraunhofer) or transform.grid_out.frame is None:
+            raise ValueError(
+                "expected a mask on a window in lambda/D with a frame; a mask on the "
+                "full band follows the wavelength as an AngularMask"
+            )
+        if (self.mask.plane_in, self.mask.plane_out) != (PlaneKind.PUPIL,) * 2:
+            raise ValueError("expected a mask from pupil to pupil")
+
+    @property
+    def grid(self) -> PixelGrid:
+        """The pupil grid that the mask was drawn for."""
+        return self.mask.transform.grid_in
+
+    @property
+    def diameter_m(self) -> float:
+        """The diameter in meters that defines the size of the window on the sky."""
+        return self.mask.transform.grid_out.frame.diameter_m
+
+    def spectral_breaks_nm(self) -> np.ndarray:
+        """Return the wavelength breaks of the mask as drawn.
+
+        Returns:
+            Wavelength breaks in nanometers.
+        """
+        return self.mask.spectral_breaks_nm()
+
+    def resolves(self, low_nm) -> bool:
+        """Whether the window is sampled well enough down to a wavelength.
+
+        Toward the blue its pixels grow in lambda/D, and it can reach beyond the
+        Fourier band of the pupil samples. The gate is that of ``Fraunhofer``.
+
+        Args:
+            low_nm: Shortest wavelength in nm.
+
+        Returns:
+            True if both the window and the pupil sample the kernel.
+        """
+        transform = self.mask.transform
+        window = transform.grid_out
+        ratio = window.frame.reference_wavelength_nm / low_nm
+        pupil = grid_axis(transform.grid_in)
+        return mft_sampling_parameter(pupil, ratio * grid_axis(window)) >= 1
+
+    def at_wavelength(self, wavelength_nm):
+        """Bind the kernel of the window to a wavelength.
+
+        Args:
+            wavelength_nm: Scalar wavelength in nm, possibly traced.
+
+        Returns:
+            The mask at that wavelength.
+        """
+        drawn = self.mask.transform
+        transform = Fraunhofer(
+            drawn.grid_in,
+            drawn.grid_out,
+            on_undersampled="record",
+            reference_wavelength_nm=drawn.grid_out.frame.reference_wavelength_nm,
+            wavelength_nm=wavelength_nm,
+            matmul_precision=drawn.matmul_precision,
+        )
+        return FocalPlaneMask(transform, self.mask.transmission)

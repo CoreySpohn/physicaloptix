@@ -123,7 +123,6 @@ def test_dir_lists_lazy_names():
         "contrast_row",
         "field_columns",
         "plot_path",
-        "minimap",
     )
     for name in (*names, "prepare_speckles"):
         assert name in listing
@@ -135,7 +134,7 @@ def test_viz_extra_hwostyle_interface_is_present():
     ``viz/train.py`` and ``viz/modes.py`` import hwostyle directly, so the
     extra pins it directly. Asserting on ``hwostyle.__version__`` would pass
     against a yanked or mis-tagged build and fail against a valid dev
-    checkout; the thing that actually breaks ``plot_mode_gallery`` is a
+    checkout; the thing that actually breaks ``plot_zernike_pyramid`` is a
     missing ``cmaps.opd``, so that is what is asserted -- the same
     interface-over-presence rewrite the R2 gate needed.
     """

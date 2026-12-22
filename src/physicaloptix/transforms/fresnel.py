@@ -105,7 +105,7 @@ class Fresnel(LinearStage):
                 spectrum with a decaying evanescent branch).
             npad: Real-domain zero-pad factor to suppress FFT wrap-around; the field is
                 embedded in an npad * npix grid and cropped back (see
-                :func:`physicaloptix.diagnostics.fresnel_pad_factor`).
+                :func:`physicaloptix.diagnostics.fresnel_sampling_parameter`).
             on_undersampled: Policy when the chirp Nyquist ratio is below 1: 'raise'
                 fails construction, 'warn' emits a warning, 'record' only stores the
                 metric. The gate is a conservative operator bound, so band-limited

@@ -554,19 +554,10 @@ frequency's cosine and sine responses interfere constructively, so the
 homogeneity argument does not apply there and $\eta$ is large even for a paired
 basis. Read any measured $\eta$ together with how its basis was built.
 
-{func}`~physicaloptix.quadrature_audit` settles the question rather than leaving
-it to judgement. It builds each mode's missing quadrature with a half-plane
-Hilbert operator, propagates the doubled basis through the same chain, and
-compares the two impropriety statistics; the counterfactual is the
-homogeneous-drift hypothesis, equal variance in both quadratures of every
-spatial frequency. A ratio near 1 means the basis had nothing to add and $\eta$
-is physical; a ratio far below 1 means the reported $\eta$ was a property of the
-parameterization, and completing the basis would collapse it. The useful output
-is which side of the threshold the ratio lands on, not its magnitude: the audit
-predicts what a rebuilt basis would measure without performing the rebuild.
-{func}`~physicaloptix.quadrature_audit_from_jacobians` is the same check for
-builders that propagate mode by mode, since a production mode stack does not fit
-in memory twice.
+To settle the question, add each mode's missing quadrature to the basis, with
+equal variance in both quadratures of every spatial frequency, and measure
+$\eta$ again. If it stays, it is physical. If it collapses, the first value was
+a property of the parameterization.
 
 ## The full spatio-spectral covariance
 

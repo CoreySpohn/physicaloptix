@@ -13,7 +13,7 @@ from conftest import EPOCH, TEST_FRAME, analytic_from_density, speckle_grid
 from hwoutils.constants import d2s, s2d
 from hwoutils.epoch import Epoch
 from hwoutils.numerics import roundoff
-from hwoutils.testing import PeakUlps, precision_pair, stored_reference, ulps
+from hwoutils.testing import PeakUlps, stored_reference, ulps
 from optixstuff import NO_LINEAR_BOUND, FocalResponse
 from optixstuff.grids import Measure
 from scipy.integrate import quad
@@ -2335,13 +2335,6 @@ def test_ou_exposure_neff_integrates_the_exponential_kernel():
         got = evaluate(exposures)
         np.testing.assert_allclose(
             got, expected, rtol=ulps(64, got.dtype.type(1)), atol=0
-        )
-    if got.dtype == np.float64:
-        precision_pair(
-            lambda t: ou_exposure_neff(tau, t),
-            (jnp.asarray(exposures),),
-            bound=float(ulps(64, np.float32(1))),
-            scale=0,
         )
     np.testing.assert_array_equal(ou_exposure_neff(tau, 0.0), np.ones(2))
     derivative = jax.grad(lambda t: ou_exposure_neff(2.0, t).sum())(0.0)

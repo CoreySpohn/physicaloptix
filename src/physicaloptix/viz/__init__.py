@@ -13,7 +13,6 @@ _LAZY = {
     "draw_dark_zone": "fields",
     "field_columns": "columns",
     "plot_path": "train",
-    "minimap": "train",
     "native_dpi": "train",
     "prepare_speckles": "_prepare",
     "animate_speckles": "boiling",
@@ -27,10 +26,8 @@ _LAZY = {
     "ray_train": "rays",
     "mirror_train": "rays",
     "plot_mirror": "rays",
-    "plot_mode_gallery": "modes",
     "plot_zernike_pyramid": "modes",
     "plot_field_ellipse": "speckle",
-    "plot_process": "speckle",
     "plot_speckle_ensemble": "speckle",
 }
 

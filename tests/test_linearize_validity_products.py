@@ -315,44 +315,6 @@ def test_interpolated_slice_keeps_query_precision():
     assert sampled.realize(wavelength_nm=nodes[0]).status == OUT_OF_LINEAR_RANGE
 
 
-@pytest.mark.float32_only(reason="the intermediate intensities overflow float32")
-@pytest.mark.parametrize("average", [False, True])
-def test_affine_image_overflow_status(average):
-    """Fails if an overflowing snapshot or sum of finite snapshots is certified."""
-    grid = PixelGrid.focal(2, 1.0, TEST_FRAME)
-    amplitude = 1 if average else 2.0**60
-    command = 3.0 * 2**62 if average else 16.0
-    field = Field(jnp.full(grid.shape, amplitude, jnp.complex64), grid, PlaneKind.FOCAL)
-    basis = ModeBasis(jnp.ones((1, *grid.shape)), jnp.zeros(1), "amplitude")
-    model = linearize(OpticalPath(()), field, basis, wavelength_nm=500)
-    process = model.to_speckle_process(per_mode_rms=1, knee_hz=1, epoch=EPOCH)
-    frozen = AnalyticSpeckleField(
-        response=process.response,
-        amplitudes=jnp.array([[command]]),
-        frequencies_hz=jnp.zeros(1),
-        phases=jnp.zeros((1, 1)),
-        epoch=EPOCH,
-    )
-    # A uniform affine field deposits the same excess in all four pixels.
-    expected = (2 * command + command**2) / 4
-    snapshot = frozen.realize(wavelength_nm=500)
-    if average:
-        np.testing.assert_array_max_ulp(
-            snapshot.image.data, jnp.full(grid.shape, expected), 2
-        )
-        assert snapshot.status == 0
-        image = frozen.realize_average(wavelength_nm=500, exposure_s=1, n_sub=8)
-    else:
-        image = snapshot
-    if jnp.all(jnp.isfinite(image.image.data)):
-        np.testing.assert_array_max_ulp(
-            image.image.data, jnp.full(grid.shape, expected), 2
-        )
-        assert image.status == 0
-    else:
-        assert image.status == NONFINITE
-
-
 def test_nonfinite_speckle_inputs_set_their_own_bit():
     """Fails if a NaN command or wavelength sets the linear-range bit.
 

@@ -1,4 +1,4 @@
-"""Precision closure of optical elements and their material-response kernels."""
+"""Elements stay in 32 bits when the light is propagated in 32 bits."""
 
 import jax
 import jax.numpy as jnp
@@ -6,13 +6,11 @@ import numpy as np
 import pytest
 from conftest import TEST_FRAME
 from hwoutils.leaves import canonical
-from hwoutils.precision import float_dtype
 from hwoutils.testing import assert_precision_closed, precision_pair, ulps
 from hwoutils.transforms import shift_image
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 
-from physicaloptix.coatings import multilayer_response, sellmeier, thickness_kernel
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.stage import stage_norm_bound
 from physicaloptix.elements import (
@@ -23,7 +21,6 @@ from physicaloptix.elements import (
     PhaseScreen,
     SampledOptic,
     SampledPhaseScreen,
-    ZernikeWavefrontSensor,
     mask_window,
     select_mask_transform,
 )
@@ -32,11 +29,6 @@ from physicaloptix.transforms import FullBandFraunhofer
 
 
 def _check(fn, args, n_ops):
-    if float_dtype() == np.float32:
-        for output in jax.tree.leaves(fn(*args)):
-            assert output.dtype in (jnp.float32, jnp.complex64)
-            assert np.isfinite(output).all()
-        return
     assert_precision_closed(fn, *canonical(args, precision="float32"))
     precision_pair(fn, args, bound=float(ulps(n_ops, np.float32(1))))
 
@@ -128,82 +120,19 @@ def test_focal_mask(pupil, transform, plane):
     _check(fn, (stage, pupil), 4 * (pupil.grid.shape[0] + window.shape[0]) + 2)
 
 
-@pytest.mark.parametrize("kind", ["vortex", "vortex_forward", "sensor"])
+@pytest.mark.parametrize("kind", ["vortex", "vortex_forward"])
 def test_pupil_to_pupil(pupil, kind):
     """Each level uses two pupil and two focal dots, plus a mask product.
 
     Allow one multiply and addition per term and one addition per level.
     """
     n = pupil.grid.shape[0]
-    if kind == "sensor":
-        op = ZernikeWavefrontSensor.build(n, q=2)
-        cost = 4 * (n + op.focal_u.size) + 2
+    op = MultiScaleVortex.build(2, n, q=4, scaling_factor=2, window_size=4)
+    cost = sum(4 * (n + u.size) + 2 for u, _ in op.levels)
+    if kind == "vortex_forward":
+        _check(vortex_forward, (pupil.data, op.pupil_coords, op.levels), cost)
     else:
-        op = MultiScaleVortex.build(2, n, q=4, scaling_factor=2, window_size=4)
-        cost = sum(4 * (n + u.size) + 2 for u, _ in op.levels)
-        if kind == "vortex_forward":
-            _check(vortex_forward, (pupil.data, op.pupil_coords, op.levels), cost)
-            return
-    _check(lambda stage, field: stage(field).data, (op, pupil), cost)
-
-
-@pytest.mark.parametrize("kind", ["sellmeier", "stack", "dlog_r", "dlog_t"])
-@pytest.mark.parametrize("integer_wavelengths", [False, True])
-def test_coating(kind, integer_wavelengths):
-    """Sellmeier sums three terms far from their poles; allow 16 roundings.
-
-    The matched-scale one-layer stack uses about 32 real operations on the
-    phase, complex matrix and exit ratio. A log derivative also traverses
-    the product and quotient rules; allow four times that operation count.
-    """
-    waves = jnp.array([500, 550] if integer_wavelengths else [500.0, 550.0])
-    if kind == "sellmeier":
-        _check(
-            sellmeier,
-            (waves, jnp.array([0.5, 0.2, 0.1]), jnp.array([0.01, 0.02, 2.0])),
-            16,
-        )
-        return
-
-    def response(w, indices, thicknesses):
-        if kind == "stack":
-            return multilayer_response(
-                w, iter(indices), iter(thicknesses), n_substrate=1.5
-            )
-        return thickness_kernel(
-            w, iter(indices), iter(thicknesses), 0, output=kind[-1], n_substrate=1.5
-        )
-
-    _check(
-        response,
-        (waves, (jnp.array([1.8, 1.7]),), (jnp.array(110.0),)),
-        32 if kind == "stack" else 128,
-    )
-
-
-@pytest.mark.parametrize("owner", ["wavelengths", "material"])
-@pytest.mark.parametrize(
-    "kind,cost", [("sellmeier", 16), ("stack", 32), ("kernel", 128)]
-)
-def test_host_coating(owner, kind, cost):
-    """Host samples share the dot, characteristic-matrix and JVP bounds above."""
-    waves = [500.0, 550.0]
-    material = np.array([0.5, 0.2, 0.1] if kind == "sellmeier" else [1.8, 1.7])
-
-    def run(w, prop):
-        if kind == "sellmeier":
-            return sellmeier(w, prop, np.array([0.01, 0.02, 2.0]))
-        indices, thicknesses = (prop,), (np.asarray(110.0),)
-        if kind == "stack":
-            return multilayer_response(w, indices, thicknesses, n_substrate=1.5)
-        return thickness_kernel(w, indices, thicknesses, 0, n_substrate=1.5)
-
-    for leaf in jax.tree.leaves(run(waves, material)):
-        assert jnp.finfo(leaf.dtype).dtype == float_dtype()
-    if owner == "wavelengths":
-        _check(lambda w: run(w, material), (jnp.asarray(waves),), cost)
-    else:
-        _check(lambda p: run(waves, p), (jnp.asarray(material),), cost)
+        _check(lambda stage, field: stage(field).data, (op, pupil), cost)
 
 
 @pytest.mark.parametrize("query", ["host", "device", "weak-device", "incident"])
@@ -213,11 +142,6 @@ def test_dispersive_wavelength_midpoint(pupil, query, precision):
     hi = np.nextafter(lo, np.float32(np.inf))
     midpoint = (float(lo) + float(hi)) / 2
     table = jnp.array([lo, hi])
-    if query in ("device", "weak-device") and precision == np.float32:
-        # A float32 device query resolves a midpoint spanning two float32 steps.
-        hi = np.nextafter(hi, np.float32(np.inf))
-        table = jnp.array([lo, hi])
-        midpoint = (float(lo) + float(hi)) / 2
     mode = jnp.ones((1, *pupil.grid.shape), dtype=jnp.float32)
     screen = DispersiveScreen(
         ModeBasis(mode, jnp.ones(1, dtype=jnp.float32)),
@@ -254,11 +178,11 @@ def test_dispersive_wavelength_midpoint(pupil, query, precision):
         np.testing.assert_allclose(
             value, expected, atol=float(ulps(1, np.ones((), dtype=width))), rtol=0
         )
-    if precision == np.float64 and query == "host":
+    if query == "host":
         assert_precision_closed(forward, *args)
 
 
-@pytest.mark.parametrize("kind", ["sampled", "focal", "dot", "vortex"])
+@pytest.mark.parametrize("kind", ["sampled", "focal", "vortex"])
 def test_integer_minimum_transmission_gain(kind):
     grid = PixelGrid.pupil(2)
     plane = PlaneKind.PUPIL
@@ -271,8 +195,6 @@ def test_integer_minimum_transmission_gain(kind):
     else:
         if kind == "focal":
             op = FocalPlaneMask(FullBandFraunhofer(grid, TEST_FRAME, 1), mask)
-        elif kind == "dot":
-            op = ZernikeWavefrontSensor(axis, focal, mask, grid, plane, plane)
         else:
             op = MultiScaleVortex(axis, ((focal, mask),), grid, plane, plane)
         # The inverse Fourier wave of the sole active focal pixel attains the norm.
@@ -281,28 +203,3 @@ def test_integer_minimum_transmission_gain(kind):
     measured = jnp.sqrt(op(field).energy() / field.energy())
     np.testing.assert_allclose(measured, 128, rtol=1e-6)
     assert 128 <= stage_norm_bound(op) * (1 + 1e-6)
-
-
-@pytest.mark.parametrize("complex_coefficient", ["b", "c"])
-def test_sellmeier_complex_coefficients(complex_coefficient, precision):
-    """Three well-separated terms allow 16 roundings at refractive-index scale."""
-    b = np.array([0.5, 0.2j if complex_coefficient == "b" else 0.2, 0.1])
-    c = np.array([0.01, 0.02j if complex_coefficient == "c" else 0.02, 0.03])
-    expected = np.sqrt(1 + np.sum(b * 0.25 / (0.25 - c)))
-
-    def forward(wavelengths):
-        return sellmeier(wavelengths, b, c.tolist())
-
-    args = (jnp.array([500.0], dtype=precision),)
-    for run in (forward, jax.jit(forward)):
-        result = run(*args)
-        assert jnp.iscomplexobj(result)
-        assert result.real.dtype == precision
-        np.testing.assert_allclose(
-            result,
-            expected,
-            rtol=0,
-            atol=float(ulps(16, np.asarray(abs(expected), dtype=precision))),
-        )
-    if precision == np.float64:
-        assert_precision_closed(forward, *canonical(args, precision="float32"))

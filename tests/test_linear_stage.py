@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from conftest import TEST_FRAME
+from conftest import TEST_FRAME, adjoint_defect
 from hwoutils.numerics import eps
 from hwoutils.testing import ulps
 from hwoutils.transforms import shift_image
@@ -15,7 +15,7 @@ from hypothesis import strategies as st
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 
-from physicaloptix.core import Field, LinearStage, PlaneKind, adjoint_defect
+from physicaloptix.core import Field, LinearStage, PlaneKind
 from physicaloptix.core.stage import apply, inner
 from physicaloptix.elements import (
     CoordinateInversion,

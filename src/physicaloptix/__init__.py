@@ -26,7 +26,7 @@ from physicaloptix._version import __version__
 from physicaloptix.apertures import (
     eac1_pupil,
 )
-from physicaloptix.coatings import multilayer_response, sellmeier, thickness_kernel
+from physicaloptix.coatings import multilayer_response, thickness_kernel
 from physicaloptix.command import CommandResponse, command_response
 from physicaloptix.core import (
     AbstractChromaticOp,
@@ -35,14 +35,7 @@ from physicaloptix.core import (
     LinearStage,
     PlaneKind,
 )
-from physicaloptix.diagnostics import (
-    QuadratureAudit,
-    mft_sampling_parameter,
-    quadrature_audit,
-    quadrature_audit_from_jacobians,
-    quadrature_partner,
-)
-from physicaloptix.diff import diff_spec
+from physicaloptix.diagnostics import mft_sampling_parameter
 from physicaloptix.elements import (
     AbstractCommandableElement,
     AbstractStopRenderer,
@@ -50,11 +43,8 @@ from physicaloptix.elements import (
     DispersiveScreen,
     GeometricStop,
     GeometricStopRenderer,
-    MaskBasis,
-    MaskModes,
     ModeBasis,
     MultiScaleVortex,
-    ParametricFocalMask,
     PhaseScreen,
     PlacedStop,
     SampledOptic,
@@ -62,10 +52,9 @@ from physicaloptix.elements import (
     TabulatedPhaseScreen,
     TiltFreeBasis,
     TiltFreeColouring,
-    ZernikeWavefrontSensor,
+    WindowMask,
     contour_loops,
     fourier_dm_basis,
-    mask_basis,
     noll_to_nm,
     noll_zernike,
     segment_ptt_basis,
@@ -98,7 +87,6 @@ from physicaloptix.multichannel import (
     ChannelLinearization,
     MultiChannelLinearization,
     linearize_shared,
-    ncpa_differential_opd,
 )
 from physicaloptix.path import OpticalPath, Stage, reference_node_fractions
 from physicaloptix.phasors import (
@@ -109,11 +97,6 @@ from physicaloptix.phasors import (
 )
 from physicaloptix.plan import PlanDomain
 from physicaloptix.polychromatic import PolychromaticPath
-from physicaloptix.robustness import (
-    SensitivityBudget,
-    SensitivityOperators,
-    pastis_matrix,
-)
 from physicaloptix.sources import PointSource, broadcast_to_spectrum, point_source
 from physicaloptix.speckle import (
     AnalyticSpeckleField,
@@ -168,15 +151,12 @@ __all__ = [
     "LinearRemainder",
     "LinearStage",
     "Linearization",
-    "MaskBasis",
-    "MaskModes",
     "MirrorSpec",
     "ModeBasis",
     "MultiChannelLinearization",
     "MultiScaleVortex",
     "OpticalPath",
     "OpticalSystem",
-    "ParametricFocalMask",
     "PathCoronagraph",
     "PhaseScreen",
     "Photometry",
@@ -185,12 +165,9 @@ __all__ = [
     "PlaneKind",
     "PointSource",
     "PolychromaticPath",
-    "QuadratureAudit",
     "RelayCoronagraph",
     "SampledOptic",
     "SampledPhaseScreen",
-    "SensitivityBudget",
-    "SensitivityOperators",
     "SpeckleMoments",
     "SpeckleProcess",
     "SplitterPort",
@@ -198,8 +175,8 @@ __all__ = [
     "TabulatedPhaseScreen",
     "TiltFreeBasis",
     "TiltFreeColouring",
+    "WindowMask",
     "WindowedFraunhofer",
-    "ZernikeWavefrontSensor",
     "__version__",
     "broadcast_to_spectrum",
     "build_mirror_train",
@@ -209,7 +186,6 @@ __all__ = [
     "command_response",
     "contour_loops",
     "detector_scene",
-    "diff_spec",
     "eac1_pupil",
     "field_factor",
     "fourier_dm_basis",
@@ -218,27 +194,20 @@ __all__ = [
     "linearize_shared",
     "linearize_stages",
     "load_train_yaml",
-    "mask_basis",
     "measure_remainder",
     "mft_sampling_parameter",
     "multilayer_response",
-    "ncpa_differential_opd",
     "noll_to_nm",
     "noll_zernike",
     "opd_phasor",
     "ou_exposure_neff",
-    "pastis_matrix",
     "phase_slope_per_nm",
     "point_source",
     "psflet_pack",
     "quadratic_phasor",
-    "quadrature_audit",
-    "quadrature_audit_from_jacobians",
-    "quadrature_partner",
     "reference_node_fractions",
     "remainder_bound",
     "segment_ptt_basis",
-    "sellmeier",
     "stats",
     "synthesize_psd_surface",
     "tails",

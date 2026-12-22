@@ -32,6 +32,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.leaves import as_float_leaf, optional
 from hwoutils.precision import complex_of, float_dtype, like
 from optixstuff.grids import PixelGrid
 
@@ -73,6 +74,8 @@ class Fraunhofer(LinearStage):
             1 mean the kernel is undersampled.
         reference_wavelength_nm: Reference wavelength in nanometers of the fixed angular
             output grid, or None when the output grid is in lambda/D at each wavelength.
+        wavelength_nm: Wavelength in nanometers of a field without a spectrum on a fixed
+            angular grid, or None for the reference wavelength. It may be traced.
         matmul_precision: ``jax.lax.Precision`` of the MFT matrix products, or None
             for the backend default.
         separable: Declared structure: the transform is a product of row and column
@@ -88,15 +91,21 @@ class Fraunhofer(LinearStage):
     on_undersampled: str = eqx.field(static=True)
     sampling_parameter: float = eqx.field(static=True)
     reference_wavelength_nm: float | None = eqx.field(static=True)
+    wavelength_nm: jax.Array | None
     matmul_precision: jax.lax.Precision | None = eqx.field(static=True)
     separable = True
 
     @property
     def norm_bound(self):
-        """Energy gain bound on an achromatic grid; a fixed angular grid needs nodes."""
-        return (
-            self.norm_bound_at(None) if self.reference_wavelength_nm is None else None
-        )
+        """Energy gain bound on an achromatic grid or at the one wavelength it holds."""
+        if self.reference_wavelength_nm is None or self.wavelength_nm is not None:
+            return self.norm_bound_at(None)
+        return None
+
+    @property
+    def _scale(self):
+        """Steps of the output grid in lambda/D at ``wavelength_nm``, over its own."""
+        return self.reference_wavelength_nm / self.wavelength_nm
 
     def norm_bound_at(self, spectrum):
         """Bound the MFT including the wavelength scaling of a fixed angular grid.
@@ -108,6 +117,8 @@ class Fraunhofer(LinearStage):
             Largest MFT gain bound across the field's wavelength nodes.
         """
         x, u = grid_axis(self.grid_in), grid_axis(self.grid_out)
+        if self.wavelength_nm is not None:
+            return cmft_norm_bound(x, u * self._scale)
         if self.reference_wavelength_nm is None or spectrum is None:
             return cmft_norm_bound(x, u)
         scales = self.reference_wavelength_nm / spectrum.nodes_nm[0]
@@ -122,6 +133,7 @@ class Fraunhofer(LinearStage):
         plane_out=PlaneKind.FOCAL,
         on_undersampled="warn",
         reference_wavelength_nm=None,
+        wavelength_nm=None,
         low_nm=None,
         matmul_precision=None,
     ):
@@ -138,6 +150,8 @@ class Fraunhofer(LinearStage):
             reference_wavelength_nm: When set, ``grid_out`` is a FIXED
                 angular grid in reference-wavelength lambda/D and chromatic
                 fields propagate per wavelength with scaled coordinates.
+            wavelength_nm: Wavelength of fields without a spectrum, which then
+                propagate with scaled coordinates too. Needs the reference.
             low_nm: Optional blue end of the band for the
                 construction-time sampling gate (the scaled kernel is
                 densest there); defaults to the reference wavelength.
@@ -156,6 +170,9 @@ class Fraunhofer(LinearStage):
         self.reference_wavelength_nm = (
             None if reference_wavelength_nm is None else float(reference_wavelength_nm)
         )
+        if wavelength_nm is not None and self.reference_wavelength_nm is None:
+            raise ValueError("wavelength_nm needs a reference_wavelength_nm")
+        self.wavelength_nm = optional(as_float_leaf)(wavelength_nm)
         self.matmul_precision = matmul_precision
         gate_coords = grid_axis(grid_out)
         if self.reference_wavelength_nm is not None and low_nm:
@@ -183,7 +200,11 @@ class Fraunhofer(LinearStage):
         return np.empty(0)
 
     def _chromatic_scaling(self, field):
-        """Per-slice coordinate scale factors, or None for the native path."""
+        """Coordinate scales, one per slice or a scalar, or None for the native path."""
+        if self.wavelength_nm is not None:
+            if field.spectrum is not None:
+                raise ValueError("a transform at one wavelength got a spectrum")
+            return like(self._scale, field.data)
         if field.spectrum is None or self.reference_wavelength_nm is None:
             return None
         return self.reference_wavelength_nm / field.spectrum.nodes_nm[0]
@@ -207,9 +228,12 @@ class Fraunhofer(LinearStage):
         if scaling is None:
             data = cmft_fwd(field.data, x, u, precision=self.matmul_precision)
         else:
-            data = jax.vmap(
-                lambda d, s: cmft_fwd(d, x, u * s, precision=self.matmul_precision) * s
-            )(field.data, scaling)
+
+            def scaled(d, s):
+                return cmft_fwd(d, x, u * s, precision=self.matmul_precision) * s
+
+            each = jax.vmap(scaled) if scaling.ndim else scaled
+            data = each(field.data, scaling)
         return Field(
             data=data,
             grid=self.grid_out,
@@ -247,9 +271,12 @@ class Fraunhofer(LinearStage):
         if scaling is None:
             data = cmft_bwd(field.data, x, u, precision=self.matmul_precision)
         else:
-            data = jax.vmap(
-                lambda d, s: cmft_bwd(d, x, u * s, precision=self.matmul_precision) / s
-            )(field.data, scaling)
+
+            def scaled(d, s):
+                return cmft_bwd(d, x, u * s, precision=self.matmul_precision) / s
+
+            each = jax.vmap(scaled) if scaling.ndim else scaled
+            data = each(field.data, scaling)
         return Field(
             data=data,
             grid=self.grid_in,

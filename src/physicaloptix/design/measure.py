@@ -25,8 +25,6 @@ from physicaloptix.design.integrate import core_throughput, region_mean
 from physicaloptix.design.maximum import region_maximum
 from physicaloptix.design.problem import AnnulusRegion, LeakageCap, ThroughputFloor
 from physicaloptix.design.pupil import (
-    entrance_peak,
-    image_samples,
     prepare_pupil,
     region_reach_gate,
     replay_pupil,
@@ -36,58 +34,6 @@ from physicaloptix.design.pupil import (
     unsupported_path_gate,
 )
 from physicaloptix.design.record import Measurement
-
-FAR_RANGE_LOD = (14.0, 16.0)
-
-
-def normalized_image(drawn, frame, image_grid):
-    """Display a picture on a pixel grid. This is not a measurement.
-
-    Args:
-        drawn: The drawn prescription.
-        frame: Frame defining lambda/D.
-        image_grid: Centered square of display positions in that frame.
-
-    Returns:
-        ``(image, peak)``: host array of shape (n, n) and the peak used.
-
-    Raises:
-        ValueError: Invalid grid or entrance normalization.
-        hwoutils.PrecisionError: Double precision is required.
-    """
-    require_float64("normalized image", drawn.entrance.data)
-    peak = entrance_peak(drawn)
-    if not 0 < peak < math.inf:
-        raise ValueError("entrance peak must be finite and positive")
-    pupil, _ = drawn.path.propagate(drawn.entrance)
-    field = np.asarray(image_samples(pupil.data, pupil.grid, image_grid, frame))
-    return np.abs(field) ** 2 / peak, peak
-
-
-def half_far_crossing(separations_lod, throughputs, far_range_lod=FAR_RANGE_LOD):
-    """Smallest separation where throughput reaches half its far mean.
-
-    Args:
-        separations_lod: Increasing separations in lambda/D.
-        throughputs: Core throughput at each separation.
-        far_range_lod: Closed separation interval defining the far mean.
-
-    Returns:
-        ``(separation, far_mean)``; the separation is linearly interpolated
-        between the bracketing samples and is NaN when the curve never
-        reaches half the far mean.
-    """
-    seps = np.asarray(separations_lod)
-    thr = np.asarray(throughputs)
-    far = thr[(seps >= far_range_lod[0]) & (seps <= far_range_lod[1])].mean()
-    above = np.flatnonzero(thr >= 0.5 * far)
-    if above.size == 0:
-        return float("nan"), float(far)
-    i = above[0]
-    if i == 0:
-        return float(seps[0]), float(far)
-    slope = (thr[i] - thr[i - 1]) / (seps[i] - seps[i - 1])
-    return float(seps[i - 1] + (0.5 * far - thr[i - 1]) / slope), float(far)
 
 
 def check_plan(plan):
