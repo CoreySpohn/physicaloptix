@@ -26,6 +26,7 @@ from physicaloptix.elements import (
     MaskRegion,
     ModeBasis,
     MultiScaleVortex,
+    PhaseScreen,
     SampledOptic,
     SampledPhaseScreen,
 )
@@ -67,6 +68,14 @@ def _optic(kind, clock=0.0, n=24):
     return LiveOptics(entrance, OpticalPath(stages), BAND, D, modes, clock)
 
 
+def _with_rear(optic, maps, names, before=()):
+    """Put named modes behind the stages of an optic, and more stages in front."""
+    basis = ModeBasis(maps, jnp.zeros(len(names)), names=names)
+    rear = PhaseScreen(basis, optic.entrance.grid, wavelength_nm=BAND.low_nm)
+    stages = (*before, *optic.path.stages, Stage("rear", rear))
+    return replace(optic, path=OpticalPath(stages))
+
+
 @pytest.mark.slow(
     reason="shared contract compiles all three reads and their derivatives"
 )
@@ -84,6 +93,13 @@ def test_live_optics(kind, clock, single):
     """
     optic = replace(_optic(kind, clock, n=32), single=single)
     optic = eqx.tree_at(lambda o: o.modes.coeffs, optic, jnp.array([4.0, -9.0]))
+    wavefront = Wavefront(("focus", "tip"), [-2.0, 3.0], [[0.5], [0.8]])
+    if kind == "lyot":
+        x, y = optic.entrance.grid.coordinates()
+        optic = _with_rear(optic, 8 * (x * y)[None], ("rear",))
+        at = lambda o: o.path.stage("rear").basis.coeffs  # noqa: E731
+        optic = eqx.tree_at(at, optic, jnp.array([7.0]))
+        wavefront = wavefront + Wavefront(("rear",), [5.0], [[0.6]])
     step = 0.45 * LOD
     grid = PixelGrid.regular((25, 25), step, "arcsec")
     if clock:
@@ -118,7 +134,7 @@ def test_live_optics(kind, clock, single):
         beyond_arcsec=corner * (1.01 * reach / jnp.linalg.norm(corner)),
         refused_nm=561.0,
         throughput=power,
-        wavefront=Wavefront(("focus", "tip"), [-2.0, 3.0], [[0.5], [0.8]]),
+        wavefront=wavefront,
         pose=pose,
         diameter_arcsec=0.1 * LOD,
         tilt=("tip", shift),
@@ -214,6 +230,57 @@ def test_reflected_tilts(axes):
         rtol=0,
         atol=float(ulps(256, expected.max())),
     )
+
+
+@vv.case("airy-fraunhofer", "code-verification", basis="floating-point")
+def test_named_modes_behind_the_mask():
+    """Fails if a tilt acts on the wrong side of the mask or with the wrong sign.
+
+    A tilt in front of the mask is a source that moves. One behind it is a detector
+    that moves, and the light that passes the mask stays the same. Both hold with a
+    reflection in the path. Allow 256 ULPs of the peak for the Fourier sums. An even
+    sky with a spread behind the mask is the average over three wavefronts.
+    """
+    optic = _optic("lyot")
+    pupil = optic.entrance.grid
+    maps = jnp.stack(pupil.coordinates())
+    flip = Stage("flip", CoordinateInversion(pupil, "y"))
+    front = replace(optic, modes=ModeBasis(maps, jnp.zeros(2), names=("x", "y")))
+    relay = _with_rear(front, maps, ("rear x", "rear y"), (flip,))
+    grid = PixelGrid.regular((9, 9), 0.4 * LOD, "arcsec")
+    node, at = jnp.array([BAND.low_nm]), jnp.array([0.7, 0.2]) * LOD
+    move = jnp.array([0.5, -0.8])
+    size = move * BAND.low_nm
+
+    def read(at, names=(), nm=(), pose=None):
+        return relay.columns(at, None, node, grid, Wavefront(names, nm), pose).data
+
+    pointed = read(at + move * LOD)
+    shifted = read(at, pose=Pose(move * LOD))
+    atol = float(ulps(256, 1 / LOD**2))
+    assert abs(pointed - shifted).max() > 0.02 * pointed.max()
+    # The names decide which mode a coefficient belongs to, and not the order.
+    np.testing.assert_allclose(
+        read(at, ("y", "x"), size[::-1]), pointed, rtol=0, atol=atol
+    )
+    np.testing.assert_allclose(
+        read(at, ("rear y", "rear x"), size[::-1]), shifted, rtol=0, atol=atol
+    )
+
+    few = PixelGrid.regular((2, 3), 0.4 * LOD, "arcsec")
+    waves = [Wavefront(("rear x",), [400.0 * k]) for k in (0, np.sqrt(3), -np.sqrt(3))]
+    skies = [relay.uniform(jnp.ones(1), node, few, w).data for w in waves]
+    assert abs(skies[1] - skies[0]).max() > 1e-3 * skies[0].max()
+    wide = relay.uniform(
+        jnp.ones(1), node, few, Wavefront(("rear x",), [0.0], [[400.0]])
+    )
+    expected = (4 * skies[0] + skies[1] + skies[2]) / 6
+    np.testing.assert_allclose(wide.data, expected, rtol=1e-12, atol=0)
+
+    with pytest.raises(ValueError, match="repeat"):
+        _with_rear(optic, maps[:1], ("tip",))
+    with pytest.raises(ValueError, match="follow every reflection"):
+        replace(relay, path=OpticalPath((*relay.path.stages, replace(flip, name="b"))))
 
 
 @vv.case("vortex-null", "code-verification", basis="exact-algebra")

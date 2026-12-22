@@ -100,10 +100,14 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, cells, invaria
     if nodes.ndim != 1 or not nodes.size or light.shape != shape:
         raise ValueError(f"light must have shape {shape}, got {light.shape}")
     shift = None if pose is None else pose.shift_arcsec
-    modes, steps, weights = optic._drift(wavefront)
+    optic, steps, weights = optic._drift(wavefront)
+    modes = optic.modes
     if cells is None:
         modes, steps = None, None
-    drift = None if steps is None else jnp.tensordot(steps, modes.B, axes=1)
+    # Only modes of the entrance have a spread here, and they come first.
+    drift = None
+    if steps is not None:
+        drift = jnp.tensordot(steps[:, : modes.n_modes], modes.B, axes=1)
     entrance = unit_energy(optic.entrance)
     pupil = entrance.grid
     sources, lost = np.zeros((1, 2)), np.zeros((0, 2))

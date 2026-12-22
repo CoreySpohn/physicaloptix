@@ -1,6 +1,7 @@
 """Incoherent focal densities from a live pupil relay."""
 
 import math
+from dataclasses import replace
 from functools import partial
 
 import equinox as eqx
@@ -29,10 +30,12 @@ from physicaloptix._sky import unit_energy
 from physicaloptix.core import ChromaticTable, Field, PlaneKind
 from physicaloptix.elements import (
     AngularMask,
+    CoordinateInversion,
     DispersiveScreen,
     ModeBasis,
     MultiScaleVortex,
     ParametricFocalMask,
+    PhaseScreen,
 )
 from physicaloptix.path import (
     _CLOCK_MATCH_ATOL,
@@ -55,6 +58,11 @@ _READ = 0.5  # tol: algorithm, propagations
 _CELL_LOD = 0.45  # tol: algorithm, lambda/D
 
 
+def _has_names(op):
+    """Whether a wavefront can reach the modes of a stage."""
+    return isinstance(op, PhaseScreen) and op.basis.names is not None
+
+
 class LiveOptics(AbstractOptics):
     """An entrance field and a pupil relay over a continuous band.
 
@@ -68,11 +76,14 @@ class LiveOptics(AbstractOptics):
             normalized at each read, so put losses in the stages.
         path: Stages that relay the pupil to the exit pupil, which must fit inside the
             circle of diameter_m. Maps in a stage are in its own coordinates, after
-            the reflections in front of it.
+            the reflections in front of it. A PhaseScreen with names on its basis is a
+            second place of named modes, for example behind the mask. It has to follow
+            every reflection, so that its modes too have the signs of the detector.
         band: Wavelengths that the optic accepts, in nm.
         diameter_m: Width of the pupil grid in meters.
         modes: Named OPD maps at the entrance, with the handedness of the detector and
-            coefficients in nm. A wavefront adds to the ones that it names.
+            coefficients in nm. A wavefront adds to the ones that it names, here and
+            in the screens of the path.
         clock_rad: Rotation of the axes of all maps, from +x toward +y.
         single: Propagate in 32 bits. Squares, sums and results keep 64 bits. Errors
             grow in deep nulls, and marks of values near zero can differ.
@@ -109,6 +120,13 @@ class LiveOptics(AbstractOptics):
             self.modes.grid_shape != pupil.shape or self.modes.kind != "opd"
         ):
             raise ValueError("expected OPD modes on the entrance pupil")
+        names = self._mode_names
+        if len(set(names)) != len(names):
+            raise ValueError(f"the mode names {names} repeat")
+        ops = [stage.op for stage in self.path.stages]
+        first = next((i for i, op in enumerate(ops) if _has_names(op)), len(ops))
+        if any(isinstance(op, CoordinateInversion) for op in ops[first:]):
+            raise ValueError("a screen with named modes must follow every reflection")
         if self.polarizations is not None and len(self.polarizations) not in (2, 4):
             raise ValueError("expected two or four elements of the Jones pupil")
         for stage in (stage for path in self._paths for stage in path.stages):
@@ -144,6 +162,26 @@ class LiveOptics(AbstractOptics):
         return tuple(
             OpticalPath(own.stages + self.path.stages) for own in self.polarizations
         )
+
+    @property
+    def _mode_names(self) -> tuple[str, ...]:
+        """The names that a wavefront reaches, those of the entrance first."""
+        own = () if self.modes is None else self.modes.names
+        ops = [stage.op for stage in self.path.stages]
+        return sum((op.basis.names for op in ops if _has_names(op)), own)
+
+    def _move(self, step_nm) -> "LiveOptics":
+        """Add a step in nm to the coefficient of every mode, ordered as the names."""
+        at = [i for i, stage in enumerate(self.path.stages) if _has_names(stage.op)]
+
+        def coefficients(optic):
+            own = [] if self.modes is None else [optic.modes.coeffs]
+            return own + [optic.path.stages[i].op.basis.coeffs for i in at]
+
+        old = coefficients(self)
+        ends = np.cumsum([coeffs.size for coeffs in old])[:-1]
+        new = [a + b for a, b in zip(old, jnp.split(step_nm, ends), strict=True)]
+        return eqx.tree_at(coefficients, self, new)
 
     @property
     def _share(self) -> float:
@@ -272,21 +310,27 @@ class LiveOptics(AbstractOptics):
         """Add a wavefront to the optic's own modes.
 
         Returns:
-            The modes at the mean, and the steps (S, M) in nm away from it and their
+            The optic at the mean, and the steps (S, M) in nm away from it and their
             weights (S,), which average an image over the spread.
         """
         if wavefront is None or not wavefront.names:
-            return self.modes, None, np.ones(1)
-        wavefront = wavefront.match(() if self.modes is None else self.modes.names)
-        coeffs = self.modes.coeffs + wavefront.mean_nm
-        modes = eqx.tree_at(lambda m: m.coeffs, self.modes, coeffs)
+            return self, None, np.ones(1)
+        wavefront = wavefront.match(self._mode_names)
+        optic = self._move(wavefront.mean_nm)
         spread = wavefront.spread_nm
         if spread is None or not spread.shape[1]:
-            return modes, None, np.ones(1)
+            return optic, None, np.ones(1)
         count, rank = spread.shape
         root = math.sqrt(3) * spread.T
         steps = jnp.concatenate((jnp.zeros((1, count)), root, -root))
-        return modes, steps, np.array([1 - rank / 3] + [1 / 6] * (2 * rank))
+        return optic, steps, np.array([1 - rank / 3] + [1 / 6] * (2 * rank))
+
+    def _varies_inside(self, wavefront) -> bool:
+        """Whether a spread reaches a mode behind the entrance."""
+        if wavefront is None or wavefront.spread_nm is None:
+            return False
+        own = () if self.modes is None else self.modes.names
+        return wavefront.spread_nm.size > 0 and not set(wavefront.names) <= set(own)
 
     def _unknown(self, grid, shift, nodes, sources) -> Array:
         """Mark samples too far from the axis or from a source, per node.
@@ -326,7 +370,9 @@ class LiveOptics(AbstractOptics):
         - one propagation and 1 + 2R transforms, if the path only multiplies and
           reflects the pupil,
         - otherwise the lower count of C(1 + 2R) propagations, one per cell, and P
-          propagations with P(1 + 2R) reads of the cells.
+          propagations with P(1 + 2R) reads of the cells,
+        - and C(1 + 2R) propagations for any path if the spread reaches a mode behind
+          the entrance.
 
         In the first case a negative value in the image of a point, at steps of half
         lambda/D, marks every sample. A negative sum of light that is nowhere negative
@@ -343,7 +389,8 @@ class LiveOptics(AbstractOptics):
         forward = draws * math.prod(cells.shape)
         backward = (1 + _READ * draws) * math.prod(grid.shape)
         invariant = is_shift_invariant(self.path)
-        if forward <= backward and not invariant:
+        inside = self._varies_inside(wavefront)
+        if inside or (forward <= backward and not invariant):
             return super().apply(light, nodes_nm, grid, wavefront, pose, cells)
         return extended_image(
             self, light, nodes_nm, grid, wavefront, pose, cells, invariant
@@ -360,10 +407,19 @@ class LiveOptics(AbstractOptics):
         """Image an even sky, of light per steradian and shape (Q,), without an edge.
 
         The sky fills the angular band of the sampled pupil, so it includes light from
-        outside the cells, except what the taper of a vortex dims. A wavefront and its
-        spread change nothing. A node costs one propagation if the path only multiplies
-        and reflects the pupil, and otherwise one per sample.
+        outside the cells, except what the taper of a vortex dims. A wavefront at the
+        entrance changes nothing, and neither does its spread. A node costs one
+        propagation if the path only multiplies and reflects the pupil, and otherwise
+        one per sample, 1 + 2R times if the spread reaches a mode behind the entrance.
         """
+        if self._varies_inside(wavefront):
+            optic, steps, weights = self._drift(wavefront)
+
+            def image(step):
+                return optic._move(step).uniform(light, nodes_nm, grid, None, pose)
+
+            images = replace(jax.lax.map(image, steps), axes=("mode",))
+            return images.weigh("mode", weights)
         invariant = is_shift_invariant(self.path)
         return extended_image(
             self, light, nodes_nm, grid, wavefront, pose, None, invariant
@@ -418,7 +474,7 @@ class LiveOptics(AbstractOptics):
         at = jnp.where(placed, offset, 0.0)
         shift = None if pose is None else pose.shift_arcsec
         entrance = unit_energy(self.entrance)
-        modes, steps, weights = self._drift(wavefront)
+        optic, steps, weights = self._drift(wavefront)
 
         positions = at[None]
         if diameter_arcsec is not None:
@@ -433,21 +489,24 @@ class LiveOptics(AbstractOptics):
         node_batch = min(len(nodes), self.batch_size // batch)
 
         def at_node(nm):
-            def point(path, index):
+            def point(i, index):
                 star, draw = jnp.divmod(index, len(weights) // len(positions))
-                basis = modes
-                if steps is not None:
-                    coeffs = modes.coeffs + steps[draw]
-                    basis = eqx.tree_at(lambda m: m.coeffs, modes, coeffs)
-                return self._point(
-                    path, entrance, positions[star], nm, grid, basis, shift
+                here = optic if steps is None else optic._move(steps[draw])
+                return here._point(
+                    here._paths[i],
+                    entrance,
+                    positions[star],
+                    nm,
+                    grid,
+                    here.modes,
+                    shift,
                 )
 
             points = jnp.arange(len(weights))
             images = jnp.stack(
                 [
-                    weighted_sum(partial(point, path), points, weights, batch)
-                    for path in self._paths
+                    weighted_sum(partial(point, i), points, weights, batch)
+                    for i in range(len(self._paths))
                 ]
             )
             return self._share * jnp.sum(images, axis=0), jnp.any(images < 0, axis=0)
