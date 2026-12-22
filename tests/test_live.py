@@ -129,7 +129,9 @@ def test_node_images(kind):
         focus = AffineFraunhofer(field.grid, grid, D).at_wavelength(nm)(out)
         expected.append(abs(focus.data) ** 2 / field.energy())
     wavefront = Wavefront(("focus", "tip"), [0.0, BAND.low_nm / 4])
-    image = optic.columns(jnp.zeros(2), None, nodes, grid, wavefront)
+    image = replace(optic, batch_size=2).columns(
+        jnp.zeros(2), None, nodes, grid, wavefront
+    )
     np.testing.assert_allclose(
         image.data, expected, rtol=0, atol=float(ulps(256, np.max(expected)))
     )
@@ -265,8 +267,7 @@ def test_precision_and_support():
 
         return jax.jvp(image, (jnp.array([1.0, 0.4]),), (jnp.array([0.6, -0.2]),))
 
-    with pytest.warns(UserWarning, match="deep nulls"):
-        single = replace(optic, single=True)
+    single = replace(optic, single=True)
     for actual, expected in zip(read(single), read(optic), strict=True):
         assert actual.dtype == np.float64
         np.testing.assert_allclose(
@@ -281,6 +282,8 @@ def test_precision_and_support():
 def test_incompatible_stages():
     """Fails if an unnamed basis, wrong diameter or clamped table is accepted."""
     optic = _optic("lyot")
+    with pytest.raises(ValueError, match="batch_size"):
+        replace(optic, batch_size=0)
     with pytest.raises(ValueError, match="names"):
         replace(optic, modes=replace(optic.modes, names=None))
     for names in [("tip",), ("tip", "tip")]:
@@ -318,11 +321,13 @@ def test_incompatible_stages():
 
 @vv.case("airy-fraunhofer", "code-verification", basis="mutation")
 def test_fourth_order_leak():
-    """Fails if a stellar disk is replaced by its second derivative.
+    """Fails if a disk loses its fourth moment or its cross term with drift.
 
     Three samples with weights (1,-2,1) have on-axis field 2(cos(t)-1)
     before normalization. Its square is t^4 to relative error <= t^2/6.
-    On the unit disk E[x^4] = 1/8. Allow that remainder plus roundoff.
+    On the unit disk E[x^4] = 1/8 and E[x^2] = 1/4. An independent
+    Gaussian tilt with the disk radius as its rms adds 3 + 6/4 to that
+    fourth moment. Bound the remainder at the largest quadrature tilt.
     """
     n = 9
     pupil = PixelGrid.pupil(n)
@@ -336,3 +341,56 @@ def test_fourth_order_leak():
     phase = np.pi * diameter / (n * LOD)
     leak = phase**4 / (8 * 6 * n**2 * LOD**2)
     np.testing.assert_allclose(light, leak, atol=0, rtol=phase**2 / 6)
+
+    x, _ = pupil.coordinates()
+    modes = ModeBasis(x[None], jnp.zeros(1), names=("tip",))
+    optic = replace(optic, modes=modes)
+    sigma = BAND.low_nm * diameter / (2 * LOD)
+    nodes = jnp.array([500.0, 531.0, 560.0])
+
+    def joint(o, root):
+        wave = Wavefront(modes.names, [0.0], root)
+        return o.columns(jnp.zeros(2), diameter, nodes, grid, wave)
+
+    image = joint(optic, [[sigma]])
+    np.testing.assert_allclose(
+        image.data[0],
+        leak * (1 + 8 * (3 + 6 / 4)),
+        atol=0,
+        rtol=((1 + np.sqrt(3)) * phase) ** 2 / 6,
+    )
+    # The joint point batch splits a pair and has an incomplete tail.
+    padded = joint(replace(optic, batch_size=2), [[0.0, sigma, 0.0, 0.0]])
+    np.testing.assert_allclose(
+        padded.data, image.data, rtol=0, atol=float(ulps(256, image.data.max()))
+    )
+    np.testing.assert_array_equal(padded.status, image.status)
+
+
+@vv.case("airy-fraunhofer", "code-verification", basis="floating-point")
+def test_negative_spread_pixel():
+    """Fails if a negative quadrature result is clipped or readable.
+
+    Four equal columns each move the on-axis peak to the first null of
+    a square pupil. Only the negative center weight contributes, to
+    within 64 peak ULPs of Fourier roundoff.
+    """
+    pupil = PixelGrid.pupil(8)
+    x, _ = pupil.coordinates()
+    modes = ModeBasis(x[None], jnp.zeros(1), names=("tip",))
+    optic = LiveOptics(
+        Field(jnp.ones(pupil.shape), pupil, PlaneKind.PUPIL),
+        OpticalPath(()),
+        BAND,
+        D,
+        modes,
+    )
+    grid = PixelGrid.regular((1, 1), 0.4 * LOD, "arcsec")
+    root = jnp.full((1, 4), BAND.low_nm / np.sqrt(3))
+    wave = Wavefront(modes.names, [0.0], root)
+    image = optic.columns(jnp.zeros(2), None, [BAND.low_nm], grid, wave)
+    peak = 1 / LOD**2
+    np.testing.assert_allclose(
+        image.data, -peak / 3, rtol=0, atol=float(ulps(64, peak))
+    )
+    np.testing.assert_array_equal(image.status, PIXEL_UNKNOWN)

@@ -1,7 +1,6 @@
 """Incoherent focal densities from a live pupil relay."""
 
 import math
-import warnings
 
 import equinox as eqx
 import jax
@@ -49,11 +48,35 @@ class LiveOptics(AbstractOptics):
     +x or +y moves the image like a source displaced in that direction.
     Fixed aberrations in a stage use the local coordinates of that stage.
 
+    A uniform disk takes seven pointings. For NIRCam's mask treat the
+    star as a point (pass None). At 500 nm on a 6 m pupil, for a 1 mas
+    disk at 2 to 5 lambda/D, the largest absolute contrast error was
+    5e-14 for both charge-four and charge-six vortices (mean contrasts
+    3.6e-10 and 7.6e-12). The rule captures 8/9 of a sixth-order leak.
+    For a 2 mas disk at charge six the error rose to 3e-12 at 1.1e-11.
+
+    For a small Gaussian spread in ten modes behind a 2100 nm occulter
+    with 70 nm static error, the worst pixel error at 3 to 6 lambda/D
+    was 0.04 percent of local starlight for 7.5 nm total rms and 1.2
+    percent for 7.5 nm per mode. At 500 nm with a charge-six vortex it
+    was 1.4 percent for 100 pm per mode. Check larger excursions against
+    resolved averages. A root with R columns costs 1 + 2R propagations
+    per pointing per node, or 7(1 + 2R) for a disk. The product retains
+    mixed star and spread terms that matter near a deep null.
+
     The single option narrows the bound path, entrance and propagation.
     Parameters, geometry checks, spectral binding, incoherent averages and
-    returned density stay double. At a mean contrast of 9.5e-11 in a
-    charge-six vortex, relative image errors reached 0.53 percent at
-    the 95th percentile on CPU. Check cancellation for each new design.
+    returned density stay double. On CPU with a charge-six vortex and
+    40 modes at 3 to 8 lambda/D, the median local intensity error and
+    relative least-squares step error were 0.03 and 0.45 percent at
+    2.5e-10 mean contrast, 0.01 and 0.12 percent at 2.9e-9, and 0.004
+    and 0.05 percent at 2.9e-8. At 9.5e-11 in a two-mode test the
+    95th percentile pixel error reached 0.53 percent. Check each design
+    and use double precision for accepted values and uncertainties.
+
+    The positive integer batch_size limits simultaneous propagations
+    (default one). Batch the disk and spread points first, then use
+    any remaining capacity for simultaneous wavelengths.
     """
 
     entrance: Field
@@ -63,10 +86,13 @@ class LiveOptics(AbstractOptics):
     modes: ModeBasis | None = None
     clock_rad: float = eqx.field(static=True, default=0.0)
     single: bool = eqx.field(static=True, default=False)
+    batch_size: int = eqx.field(static=True, default=1)
 
     def __check_init__(self):
         """Reject incompatible pupils, OPD bases and fixed-node stages."""
         require_float64("LiveOptics", self)
+        if type(self.batch_size) is not int or self.batch_size < 1:
+            raise ValueError("batch_size must be a positive integer")
         if not 0 < self.diameter_m < math.inf or not math.isfinite(self.clock_rad):
             raise ValueError("expected a finite positive diameter and a finite clock")
         pupil = self.entrance.grid
@@ -101,13 +127,6 @@ class LiveOptics(AbstractOptics):
                 knots = op.table_wavelengths_nm
                 if not knots.size or (is_concrete(knots) and not self._covers(knots)):
                     raise ValueError(f"stage {stage.name!r} does not cover the band")
-        if self.single:
-            warnings.warn(
-                "Single precision can lose deep nulls and their derivatives near "
-                "1e-10 contrast. Use single=False for precision work.",
-                UserWarning,
-                stacklevel=2,
-            )
 
     def _covers(self, knots):
         return (knots[0] <= self.band.low_nm) & (knots[-1] >= self.band.high_nm)
@@ -181,21 +200,20 @@ class LiveOptics(AbstractOptics):
                     ~self._covers(stage.op.table_wavelengths_nm),
                     f"stage {stage.name!r} does not cover the band",
                 )
-        options = dict(
+        field = self.path._focal_field(
+            entrance,
+            offset,
+            nm,
+            grid,
+            single=self.single,
             band=self.band,
             diameter_m=self.diameter_m,
             clock_rad=self.clock_rad,
             wavefront=modes,
             shift_arcsec=shift,
         )
-        if self.single:
-            field = self.path._focal_field(
-                entrance, offset, nm, grid, single=True, **options
-            )
-            if field.data.dtype != np.complex64:
-                raise ValueError("a stage widened single precision propagation")
-        else:
-            field = self.path.focal_field(entrance, offset, nm, grid, **options)
+        if self.single and field.data.dtype != np.complex64:
+            raise ValueError("a stage widened single precision propagation")
         return (field.data.real**2 + field.data.imag**2).astype(float_dtype())
 
     def columns(
@@ -209,15 +227,17 @@ class LiveOptics(AbstractOptics):
     ) -> Image:
         """Density per square arcsec at each node, with no detector integral.
 
-        A uniform star uses a fifth-degree disk rule. A covariance root
-        with R columns uses the 2R points at plus and minus sqrt(R) times
-        each column. This matches a symmetric distribution through degree
-        three. Higher moments depend on the root. Use small disks and
-        small phase excursions. The two averages form a product. For a
-        diameter of 0.1 lambda/D and two modes with sub-nm rms, the
-        error against finer disk and Gaussian quadrature was below
-        5e-7 of peak on small clear, Lyot and vortex paths. Check larger
-        sources and deeper nulls against resolved points.
+        The disk rule is exact through degree five. For each Gaussian root
+        column, add a sixth of the centered second difference at plus and
+        minus sqrt(3) times the column to the image at the mean. Zero columns
+        contribute nothing. This captures each separate fourth moment but
+        omits mixed fourth moments, so rotating the root can change the result.
+        With more than three columns the center weight is negative. Negative
+        densities remain visible in data and carry PIXEL_UNKNOWN. Resolve
+        the distribution more finely before using those pixels.
+
+        Samples beyond a vortex's untapered square at the node wavelength
+        also carry PIXEL_UNKNOWN, accounting for detector displacement.
         """
         offset = as_float_leaf(offset_arcsec)
         nodes = as_float_leaf(nodes_nm)
@@ -258,34 +278,60 @@ class LiveOptics(AbstractOptics):
             positions = jnp.concatenate((positions, at + radius * ring))
             weights = jnp.array([2.0] + [1.0] * 6) / 8
         means = None
-        if spread is not None and spread.shape[1]:
-            delta = math.sqrt(spread.shape[1]) * spread.T
-            means = modes.coeffs + jnp.concatenate((delta, -delta))
+        rank = 0 if spread is None else spread.shape[1]
+        if rank:
+            delta = math.sqrt(3) * spread.T
+            mean = modes.coeffs[None]
+            pairs = jnp.stack((mean + delta, mean - delta), axis=1)
+            means = jnp.concatenate((mean, pairs.reshape(2 * rank, -1)))
+        draws = 1 + 2 * rank
+        count = draws * len(weights)
+        batch = min(count, self.batch_size)
+        node_batch = min(len(nodes), self.batch_size // batch)
 
         def at_node(nm):
-            if diameter_arcsec is None and means is None:
+            if count == 1:
                 return self._point(entrance, at, nm, grid, modes, shift)
-            count = 1 if means is None else len(means)
 
-            def add(i, total):
-                k = i % len(weights)
+            def point(i):
+                k, draw = divmod(i, draws)
                 basis = modes
                 if means is not None:
-                    basis = eqx.tree_at(
-                        lambda m: m.coeffs, modes, means[i // len(weights)]
-                    )
-                data = self._point(entrance, positions[k], nm, grid, basis, shift)
-                return total + weights[k] * data
+                    basis = eqx.tree_at(lambda m: m.coeffs, modes, means[draw])
+                return self._point(entrance, positions[k], nm, grid, basis, shift)
 
-            return (
-                jax.lax.fori_loop(
-                    0, count * len(weights), jax.checkpoint(add), jnp.zeros(grid.shape)
-                )
-                / count
-            )
+            # Fold in fixed order even when a batch splits a +/- pair.
+            def add(carry, sample):
+                total, center, previous = carry
+                i, value = sample
+                k, draw = divmod(i, draws)
+                center = jnp.where(draw == 0, value, center)
+                change = (previous + value - 2 * center) / 6
+                term = jnp.where(draw == 0, center, change)
+                total = total + jnp.where(draw % 2 == 0, weights[k] * term, 0.0)
+                return (total, center, value), None
 
-        data = jax.lax.map(jax.checkpoint(at_node), nodes)
+            def block(carry, indices):
+                values = jax.vmap(jax.checkpoint(point))(indices)
+                return jax.lax.scan(add, carry, (indices, values))
+
+            full = count - count % batch
+            indices = jnp.arange(full).reshape(-1, batch)
+            dark = jnp.zeros(grid.shape)
+            carry, _ = jax.lax.scan(block, (dark, dark, dark), indices)
+            if full < count:
+                carry, _ = block(carry, jnp.arange(full, count))
+            return carry[0]
+
+        data = jax.lax.map(
+            jax.checkpoint(at_node),
+            nodes,
+            batch_size=node_batch if node_batch > 1 else None,
+        )
+        data = jnp.where(placed, data, 0.0)
         status = _mark_source(self, placed, offset, diameter_arcsec, grid, pose)
+        if rank:
+            status = status | jnp.where(data < 0, PIXEL_UNKNOWN, 0)
         if math.isfinite(self._vortex_limit_lod):
             science = AffineFraunhofer(entrance.grid, grid, self.diameter_m)
             xy = jnp.stack(grid.coordinates(), axis=-1)
@@ -297,6 +343,4 @@ class LiveOptics(AbstractOptics):
                 distance > limit[:, None, None], PIXEL_UNKNOWN, 0
             )
         cutoff = 1 / self._lod_arcsec(self.band.low_nm)
-        return Image(
-            jnp.where(placed, data, 0.0), status, grid, ("node",), "density", cutoff
-        )
+        return Image(data, status, grid, ("node",), "density", cutoff)
