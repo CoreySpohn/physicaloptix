@@ -203,3 +203,7 @@ def test_path_between_measured_wavelengths():
         TabulatedPhaseScreen(maps, (3600.0, 3000.0), pupil)
     with pytest.raises(ValueError, match="one per"):
         TabulatedPhaseScreen(maps, (3000.0,), pupil)
+    with pytest.raises(ValueError, match="two or more"):
+        TabulatedPhaseScreen(maps[:1], (3000.0,), pupil)
+    with pytest.raises(ValueError, match="positive"):
+        TabulatedPhaseScreen(maps, (-100.0, 3500.0), pupil)

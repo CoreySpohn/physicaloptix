@@ -268,7 +268,7 @@ class TabulatedPhaseScreen(AbstractChromaticOp):
 
     Attributes:
         opd_nm: Path at each wavelength of the table, shape (K, n, n).
-        wavelengths_nm: Increasing wavelengths of the table in nm, K of them.
+        wavelengths_nm: Increasing wavelengths of the table in nm, two or more.
         grid: Pupil grid of the maps.
     """
 
@@ -285,8 +285,11 @@ class TabulatedPhaseScreen(AbstractChromaticOp):
                 f"expected maps of shape {(table.size, *self.grid.shape)}, one per "
                 f"wavelength, got {self.opd_nm.shape}"
             )
-        if not np.all(np.diff(table) > 0):
-            raise ValueError("the wavelengths of the table must increase")
+        if table.size < 2 or not table[0] > 0 or not np.all(np.diff(table) > 0):
+            raise ValueError(
+                "a table needs two or more wavelengths that are positive and increase; "
+                "a path that holds at every wavelength is a SampledPhaseScreen"
+            )
 
     def spectral_breaks_nm(self) -> np.ndarray:
         """Return the wavelengths of the table, where the path changes its slope."""
