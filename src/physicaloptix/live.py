@@ -20,7 +20,6 @@ from physicaloptix._extended import (
     extended_data,
     is_pointwise,
     is_shift_invariant,
-    reflect,
 )
 from physicaloptix._sampling import _check_focal_stage
 from physicaloptix._sky import unit_energy
@@ -33,7 +32,6 @@ from physicaloptix.elements import (
     ParametricFocalMask,
 )
 from physicaloptix.path import OpticalPath, _planes
-from physicaloptix.phasors import tilt_phasor
 from physicaloptix.transforms import AffineFraunhofer
 
 # Marking needs only the radius. Let JAX discard the edge propagation
@@ -43,25 +41,6 @@ _mark_source = eqx.filter_jit(AbstractOptics.mark_source)
 # Reading a row of the relay at the cells costs up to a quarter of a propagation, as
 # timed with 128 and 256 pupil samples and 73 by 73 cells.
 _READ = 0.25  # tol: algorithm, propagations
-
-
-def _disk_rule():
-    """Seven points of a disk of unit diameter, and mixtures of their fields.
-
-    The points average polynomials of degree five. A relay is linear, so any unitary
-    mixture of the seven weighted fields gives the same sum of images. These start with
-    the mean field and its two tilts. The others are of second order in the diameter.
-    """
-    angle = np.arange(6) * (math.pi / 3)
-    x = np.append(0.0, np.cos(angle)) / math.sqrt(6)
-    y = np.append(0.0, np.sin(angle)) / math.sqrt(6)
-    root = np.sqrt(np.array([2.0] + [1.0] * 6) / 8)
-    powers = (x**0, x, y, x * y, x**2 - y**2, x**2 + y**2, x**3 - 3 * x * y**2)
-    unitary, _ = np.linalg.qr(root[:, None] * np.stack(powers, axis=1))
-    return np.stack([x, y], axis=1), root[:, None] * unitary
-
-
-_POINTS, _MIXTURES = _disk_rule()
 
 
 class LiveOptics(AbstractOptics):
@@ -97,16 +76,6 @@ class LiveOptics(AbstractOptics):
     for a point and 7(1 + 2R) for a disk, per node. The product retains
     mixed star and spread terms that matter near a deep null.
 
-    star_tolerance is the error in contrast that a disk with a spread may
-    have in exchange for 7 + 6R propagations. The seven fields of the disk are
-    mixed into their mean, two tilts and four small ones, and the spread
-    reaches the first three. What that omits is bounded beforehand from the
-    pupil, the declared gains of the stages and the spread. Where the bound
-    exceeds the tolerance, and with the default of zero, the full product is
-    used. Behind a charge-six vortex, for a 1 mas disk and ten modes, a
-    tolerance of 1e-12 admits 2 pm per mode and refuses 19 pm. The bound is
-    about 1e4 times the error. A read under vmap computes both.
-
     Unpolarized light is the average of two images. polarizations gives each
     of them its own pupil stages (transmissions, OPD screens, dispersive
     screens) in front of the common path. Both see the same entrance, modes
@@ -136,7 +105,6 @@ class LiveOptics(AbstractOptics):
     single: bool = eqx.field(static=True, default=False)
     batch_size: int = eqx.field(static=True, default=1)
     polarizations: tuple[OpticalPath, OpticalPath] | None = None
-    star_tolerance: float = eqx.field(static=True, default=0.0)
 
     def __check_init__(self):
         """Reject incompatible pupils, OPD bases and fixed-node stages."""
@@ -145,8 +113,6 @@ class LiveOptics(AbstractOptics):
             raise ValueError("batch_size must be a positive integer")
         if not 0 < self.diameter_m < math.inf or not math.isfinite(self.clock_rad):
             raise ValueError("expected a finite positive diameter and a finite clock")
-        if not 0 <= self.star_tolerance < math.inf:
-            raise ValueError("expected a finite nonnegative star_tolerance")
         pupil = self.entrance.grid
         if (
             self.entrance.spectrum is not None
@@ -450,83 +416,64 @@ class LiveOptics(AbstractOptics):
         at = jnp.where(placed, offset, 0.0)
         shift = None if pose is None else pose.shift_arcsec
         entrance = unit_energy(self.entrance)
-        science = AffineFraunhofer(entrance.grid, grid, self.diameter_m)
-        turned = science.to_clocked(jnp.where(placed, diameter, 0.0) * _POINTS)
-
         modes, spread = self._modes(wavefront)
-        rank = 0 if spread is None else spread.shape[1]
-        draws = 1 + 2 * rank
+
+        positions, weights = at[None], jnp.ones(1)
+        if diameter_arcsec is not None:
+            # Six equal ring weights and a central weight match the first
+            # two moments of squared radius on a uniform disk.
+            angle = np.arange(6) * (math.pi / 3)
+            ring = np.stack((np.cos(angle), np.sin(angle)), axis=1)
+            radius = jnp.where(placed, diameter, 0.0) / math.sqrt(6)
+            positions = jnp.concatenate((positions, at + radius * ring))
+            weights = jnp.array([2.0] + [1.0] * 6) / 8
         means = None
+        rank = 0 if spread is None else spread.shape[1]
         if rank:
             delta = math.sqrt(3) * spread.T
             pairs = jnp.stack((modes.coeffs + delta, modes.coeffs - delta), axis=1)
             means = jnp.concatenate((modes.coeffs[None], pairs.reshape(2 * rank, -1)))
+        draws = 1 + 2 * rank
+        count = draws * len(weights)
+        batch = min(count, self.batch_size)
+        node_batch = min(len(nodes), self.batch_size // batch)
 
-        size = 1 if diameter_arcsec is None else len(_POINTS)
-        adapts = self.star_tolerance > 0 and rank > 0 and size > 1
-        batch = min(draws * size, self.batch_size)
-        # Mapping a conditional over nodes would evaluate both branches.
-        node_batch = 1 if adapts else min(len(nodes), self.batch_size // batch)
-
-        def total(path, nm, fields, drifting):
-            """Sum the images of the fields, the first ones averaged over the spread."""
-            chosen = [
-                (k, d) for k in range(size) for d in range(draws if k < drifting else 1)
-            ]
-            count = len(chosen)
-
-            def point(k, d):
+        def total(path, nm):
+            def point(i):
+                k, draw = divmod(i, draws)
                 basis = modes
                 if means is not None:
-                    basis = eqx.tree_at(lambda m: m.coeffs, modes, means[d])
-                field = Field(fields[k], entrance.grid, PlaneKind.PUPIL)
-                return self._point(path, field, at, nm, grid, basis, shift)
+                    basis = eqx.tree_at(lambda m: m.coeffs, modes, means[draw])
+                return self._point(path, entrance, positions[k], nm, grid, basis, shift)
 
             if count == 1:
-                return point(0, 0)
+                return point(0)
 
             # Fold in fixed order even when a batch splits a +/- pair.
-            def add(carry, item):
+            def add(carry, sample):
                 data, center, previous = carry
-                d, value = item
-                center = jnp.where(d == 0, value, center)
+                i, value = sample
+                k, draw = divmod(i, draws)
+                center = jnp.where(draw == 0, value, center)
                 change = (previous + value - 2 * center) / 6
-                term = jnp.where(d == 0, center, change)
-                data = data + jnp.where(d % 2 == 0, term, 0.0)
+                term = jnp.where(draw == 0, center, change)
+                data = data + jnp.where(draw % 2 == 0, weights[k] * term, 0.0)
                 return (data, center, value), None
 
-            def block(carry, items):
-                values = jax.vmap(jax.checkpoint(point))(*items)
-                return jax.lax.scan(add, carry, (items[1], values))
+            def block(carry, indices):
+                values = jax.vmap(jax.checkpoint(point))(indices)
+                return jax.lax.scan(add, carry, (indices, values))
 
             full = count - count % batch
-            items = jnp.array(chosen).T
+            indices = jnp.arange(full).reshape(-1, batch)
             dark = jnp.zeros(grid.shape)
-            blocks = items[:, :full].reshape(2, -1, batch).swapaxes(0, 1)
-            carry, _ = jax.lax.scan(block, (dark, dark, dark), blocks)
+            carry, _ = jax.lax.scan(block, (dark, dark, dark), indices)
             if full < count:
-                carry, _ = block(carry, items[:, full:])
+                carry, _ = block(carry, jnp.arange(full, count))
             return carry[0]
 
-        def star(path, nm):
-            fields = entrance.data[None]
-            if size > 1:
-                xy = entrance.grid.coordinates()
-                lod = lambda_d_to_arcsec(1.0, nm, self.diameter_m)
-                tilts = jax.vmap(lambda to: tilt_phasor(xy, to))(turned / lod)
-                mixed = jnp.tensordot(_MIXTURES.T, tilts, axes=1)
-                fields = entrance.data * reflect(path, mixed)
-            if not adapts:
-                return total(path, nm, fields, size)
-            missing = self._missed_contrast(path, nm, fields[3:], spread)
-            return jax.lax.cond(
-                missing <= self.star_tolerance,
-                lambda: total(path, nm, fields, 3),
-                lambda: total(path, nm, fields, size),
-            )
-
         def at_node(nm):
-            return sum(star(path, nm) for path in self._paths) / len(self._paths)
+            return sum(total(path, nm) for path in self._paths) / len(self._paths)
 
         if len(nodes) == 1:
             # The sky sum already streams one node at a time.
@@ -545,25 +492,3 @@ class LiveOptics(AbstractOptics):
             placed & self._outside(grid, shift, nodes), PIXEL_UNKNOWN, 0
         )
         return Image(data, status, grid, ("node",), "density", self._cutoff)
-
-    def _missed_contrast(self, path, nm, fields, spread) -> Array:
-        """Bound what the spread changes in the image of some small fields.
-
-        A column h in radians changes the image of a field f by a third of
-        ``|P f sin d|^2 + |P f cos d|^2 - |P f|^2`` with d = sqrt(3) h. The density of
-        a relay P with gain g is at most g^2 times the power of f over (lambda/D)^2,
-        so the change is at most 2 max(h)^2 of that. The unit is the peak of the star
-        without masks and stops.
-        """
-        gain = 1.0
-        for stage in path.at_wavelength(nm).stages:
-            bound = stage.norm_bound
-            gain = gain * (math.inf if bound is None else bound)
-        entrance = unit_energy(self.entrance)
-        opd = reflect(path, jnp.tensordot(spread.T, self.modes.B, axes=1))
-        opd = jnp.where(entrance.data == 0, 0.0, abs(opd))
-        phases = 2 * math.pi / nm * jnp.max(opd, axis=(1, 2))
-        area = entrance.grid.pixel_area
-        power = area * jnp.sum(abs(fields) ** 2)
-        peak = (area * jnp.sum(abs(entrance.data))) ** 2
-        return 2 * gain**2 * power * jnp.sum(phases**2) / peak

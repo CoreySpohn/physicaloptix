@@ -644,31 +644,3 @@ def test_polarizations():
         replace(optic, polarizations=paths[:1])
     with pytest.raises(ValueError, match="multiply"):
         replace(optic, polarizations=(OpticalPath((flip,)), OpticalPath(())))
-
-
-@pytest.mark.medium(reason="the full and the shorter average, compiled and mapped")
-@vv.case("vortex-null", "code-verification", basis="exact-algebra")
-def test_star_with_drift():
-    """Fails if the shorter average errs by more than allowed, or is never used.
-
-    For a star of 0.2 lambda/D the bound allows a drift of 5 nm per mode at a contrast
-    of 1e-4, with an error of 1.2e-10. It refuses 25 nm, which has to give the full
-    product to 512 ULPs. The unit of contrast is the peak of the open pupil.
-    """
-    optic = _optic("vortex")
-    grid = PixelGrid.regular((5, 5), 0.4 * LOD, "arcsec")
-    nodes = jnp.array([500.0, 560.0])
-
-    def read(optic, size):
-        root = size * jnp.array([[1.0, 0.25], [0.0, 1.0]])
-        wave = Wavefront(optic.modes.names, [1.0, 2.0], root)
-        return optic.columns(jnp.zeros(2), 0.2 * LOD, nodes, grid, wave).data
-
-    mapped = eqx.filter_jit(jax.vmap(read, in_axes=(None, 0)))
-    sizes = jnp.array([5.0, 25.0])
-    full = mapped(optic, sizes)
-    short = mapped(replace(optic, star_tolerance=1e-4), sizes)
-    peak = _optic("open").columns(jnp.zeros(2), None, nodes, grid).data.max()
-    error = jnp.max(abs(short - full), axis=(1, 2, 3))
-    assert 1e-11 * peak < error[0] <= 1e-4 * peak
-    assert error[1] <= ulps(512, full.max())
