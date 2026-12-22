@@ -129,3 +129,21 @@ def test_a_mask_at_one_wavelength_keeps_the_contract_of_a_mask():
     for run in (mask, mask.transform.forward):
         with pytest.raises(ValueError, match="one wavelength"):
             run(two)
+
+
+@pytest.mark.parametrize("nm", [500.0, 550.0])
+def test_a_narrow_field_keeps_its_accuracy_off_the_drawn_wavelength(nm):
+    """Fails if the step of a pixel is the gap of two large rounded coordinates.
+
+    The error was 5e-7 to 7e-7 of the open field with the gap in the middle of a window
+    of 234 pixels, and 4e-6 to 7e-6 with the one at its edge.
+    """
+    wide = _design(DiscOcculter(2.3, 5.0)).draw(SamplingPlan(32, 16.0)).over_band()
+
+    def exit_field(drawn):
+        path = drawn.path.at_wavelength(jnp.asarray(nm))
+        return path.propagate(drawn.entrance)[0].data
+
+    narrow = exit_field(canonical(wide, precision="float32"))
+    assert narrow.dtype == jnp.complex64
+    np.testing.assert_allclose(narrow, exit_field(wide), rtol=0, atol=1.5e-6)

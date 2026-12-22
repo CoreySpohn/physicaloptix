@@ -37,6 +37,9 @@ def _spacing(axis, samples):
     """Difference host coordinates before rounding and avoid integer overflow."""
     a, b = axis[0], axis[1]
     if isinstance(a, jax.Array) or isinstance(b, jax.Array):
+        # The coordinates in the middle are small, and so is the roundoff of their gap.
+        middle = len(axis) // 2
+        a, b = axis[middle - 1], axis[middle]
         return like(b, samples) - like(a, samples)
     # Native Python integers can represent the full signed or unsigned gap.
     a, b = np.asarray((a, b)).tolist()
