@@ -566,6 +566,23 @@ def test_negative_spread_pixels():
     assert disk.data.min() < -0.05 * peak
     np.testing.assert_array_equal(disk.status, np.where(disk.data < 0, 512, 0))
 
+    # Tilts behind a field stop of 3 lambda/D move its even sky by 4, half a period.
+    edges = 1e3 * LOD * np.array([-1.5, 1.5, -1.5, 1.5])
+    regions = MaskRegion.box(-1e5, 1e5, -1e5, 1e5, 0), MaskRegion.box(*edges, 1)
+    window = FullBandFraunhofer(pupil, Frame(BAND.low_nm, D, "circumscribed"), 4)
+    stop = Stage(
+        "stop", AngularMask(BandLimitedRoundMask(1e3, regions=regions), window)
+    )
+    relay = _with_rear(replace(optic, path=OpticalPath((stop,))), x[None], ("rear",))
+    still = relay.uniform(jnp.ones(1), node, grid).data
+    for columns, status in ((3, 0), (4, PIXEL_UNKNOWN)):
+        root = np.full((1, columns), 4 * BAND.low_nm / np.sqrt(3))
+        sky = relay.uniform(jnp.ones(1), node, grid, Wavefront(("rear",), [0.0], root))
+        np.testing.assert_allclose(
+            sky.data, (1 - columns / 3) * still, rtol=0, atol=0.1 * still.max()
+        )
+        np.testing.assert_array_equal(sky.status, status)
+
 
 @pytest.mark.medium(reason="columns, two fast disks and their sums over cells")
 @pytest.mark.parametrize("kind", ("open", "lyot"))

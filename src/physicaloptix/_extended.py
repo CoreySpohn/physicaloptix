@@ -84,15 +84,16 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, cells, invaria
         light: Light in each cell, shape (Q, y, x), or per steradian, shape (Q,).
         nodes_nm: Wavelengths in nm, shape (Q,).
         grid: Points on which to sample the image.
-        wavefront: Wavefront to add, or None. An even sky does not see it.
+        wavefront: Wavefront to add, or None. An even sky sees only what lies behind
+            the entrance.
         pose: Displacement of the detector, or None.
         cells: The cells of the light, on the axes of the grid, or None for an even sky.
         invariant: Whether the common path is shift invariant.
 
     Returns:
         The density per square arcsec. A sample is unknown where the average over the
-        spread makes the image of a cell negative. If the relay is shift invariant, one
-        such value of the image of a point marks every sample.
+        spread makes the image of a cell, or of an even sky, negative. If the relay is
+        shift invariant, one such value of the image of a point marks every sample.
     """
     light, nodes = as_float_leaf(light), as_float_leaf(nodes_nm)
     require_float64("extended light", optic, light, nodes, wavefront, pose)
@@ -102,11 +103,13 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, cells, invaria
     shift = None if pose is None else pose.shift_arcsec
     optic, steps, weights = optic._drift(wavefront)
     modes = optic.modes
+    # An even sky sees no modes of the entrance. Behind them its spread moves the path.
+    inside = cells is None and optic._varies_inside(wavefront)
     if cells is None:
-        modes, steps = None, None
-    # Only modes of the entrance have a spread here, and they come first.
+        modes = None
+    # Under cells only modes of the entrance have a spread, and they come first.
     drift = None
-    if steps is not None:
+    if steps is not None and cells is not None:
         drift = jnp.tensordot(steps[:, : modes.n_modes], modes.B, axes=1)
     entrance = unit_energy(optic.entrance)
     pupil = entrance.grid
@@ -114,10 +117,10 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, cells, invaria
     if cells is not None:
         frame = AffineFraunhofer(pupil, cells, optic.diameter_m)
         ny, nx = cells.shape
-        steps = np.meshgrid(
+        columns_rows = np.meshgrid(
             np.arange(nx) - cells.center_x, np.arange(ny) - cells.center_y
         )
-        xy = np.stack(steps, axis=-1) @ np.asarray(cells.basis).T
+        xy = np.stack(columns_rows, axis=-1) @ np.asarray(cells.basis).T
         placed = np.hypot(xy[..., 0], xy[..., 1]) <= optic.reach_arcsec
         light, lost = light * placed, xy[~placed]
         if placed.any():
@@ -194,8 +197,16 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, cells, invaria
 
     def add_node(total, item):
         data, unknown = total
-        for path in optic._paths:
-            part, bad = at_node(path, *item)
+        for i, path in enumerate(optic._paths):
+            if inside:
+
+                def sky(step, i=i):
+                    return at_node(optic._move(step)._paths[i], *item)[0]
+
+                part = weighted_sum(sky, steps, weights)
+                bad = part < 0
+            else:
+                part, bad = at_node(path, *item)
             data = data + optic._share * part
             unknown = unknown | bad
         return (data, unknown), None

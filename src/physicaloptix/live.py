@@ -1,7 +1,6 @@
 """Incoherent focal densities from a live pupil relay."""
 
 import math
-from dataclasses import replace
 from functools import partial
 
 import equinox as eqx
@@ -426,15 +425,9 @@ class LiveOptics(AbstractOptics):
         entrance changes nothing, and neither does its spread. A node costs one
         propagation if the path only multiplies and reflects the pupil, and otherwise
         one per sample, 1 + 2R times if the spread reaches a mode behind the entrance.
+        A sample whose average over that spread is negative, at any node and in any
+        polarization, carries PIXEL_UNKNOWN.
         """
-        if self._varies_inside(wavefront):
-            optic, steps, weights = self._drift(wavefront)
-
-            def image(step):
-                return optic._move(step).uniform(light, nodes_nm, grid, None, pose)
-
-            images = replace(jax.lax.map(image, steps), axes=("mode",))
-            return images.weigh("mode", weights)
         invariant = is_shift_invariant(self.path)
         return extended_image(
             self, light, nodes_nm, grid, wavefront, pose, None, invariant
