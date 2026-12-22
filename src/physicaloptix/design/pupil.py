@@ -26,34 +26,11 @@ from physicaloptix.design.drawings import AbstractFocalDrawing, DiscOcculter, Vo
 from physicaloptix.design.problem import AnnulusRegion, RectangleRegion
 from physicaloptix.elements import SampledOptic
 from physicaloptix.sources import point_source
-from physicaloptix.transforms import cmft_fwd
 
 # A pixel mean is a difference of antiderivatives divided by the pixel
 # width, so its rounding grows with the samples across the raster. Allow
 # this many roundings at unit amplitude plus one per sample.
 _PASSIVE_ULPS = 64
-
-
-def image_samples(field, pupil_grid, image_grid, frame):
-    """Evaluate the pupil sum on an explicit square of sky positions.
-
-    Args:
-        field: Pupil amplitudes, optionally with a leading mode index.
-        pupil_grid: Centered pupil grid in diameters.
-        image_grid: Centered square in lambda/D.
-        frame: Required wavelength and aperture convention.
-
-    Returns:
-        Complex field values with the same leading dimensions.
-
-    Raises:
-        ValueError: Incompatible grids or frame.
-        hwoutils.PrecisionError: Pupil samples are below double precision.
-    """
-    require_float64("image samples", field)
-    if image_grid.unit != "lod" or image_grid.frame != frame:
-        raise ValueError("image grid must use the prescription's lambda/D frame")
-    return cmft_fwd(field, grid_axis(pupil_grid), grid_axis(image_grid))
 
 
 def entrance_peak(drawn):

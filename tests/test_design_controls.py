@@ -16,6 +16,7 @@ from scipy.special import j0, j1
 
 import physicaloptix.design as design_api
 from physicaloptix.core import Field, PlaneKind, inner
+from physicaloptix.core.grid import grid_axis
 from physicaloptix.core.stage import (
     is_field_linear,
     preserves_spectrum,
@@ -36,17 +37,33 @@ from physicaloptix.design import (
     VortexMask,
     circular_outline,
     evaluate,
-    normalized_image,
     square_outline,
     verify,
 )
 from physicaloptix.design._failure import MeasurementError
+from physicaloptix.design.pupil import entrance_peak
 from physicaloptix.elements import Element
 from physicaloptix.elements.stop_renderer import outline_coverage, outline_moments
+from physicaloptix.transforms import cmft_fwd
 
 WAVELENGTH_NM = 500.0
 DIAMETER_M = 6.0
 HOLE = AnnulusRegion(6.0, 15.0)
+
+
+def _image(drawn, grid):
+    """Read the on-axis image at display points, relative to the entrance peak.
+
+    Args:
+        drawn: The drawn prescription.
+        grid: Centered square of sky positions in lambda/D.
+
+    Returns:
+        Host array of intensities.
+    """
+    pupil, _ = drawn.path.propagate(drawn.entrance)
+    field = cmft_fwd(pupil.data, grid_axis(pupil.grid), grid_axis(grid))
+    return np.abs(np.asarray(field)) ** 2 / entrance_peak(drawn)
 
 
 def _lyot_design(stop):
@@ -87,7 +104,7 @@ def test_open_circle_matches_airy_and_encircled_energy():
     design = Prescription(circular_outline(3.0), (), WAVELENGTH_NM, DIAMETER_M)
     plan = SamplingPlan(128)
     grid = PixelGrid.focal(160, 0.25, design.frame())
-    image, _ = normalized_image(design.draw(plan), design.frame(), grid)
+    image = _image(design.draw(plan), grid)
     axis_lod = (np.arange(160) - 79.5) / 4
     r = np.hypot(axis_lod, axis_lod[:, None])
     inner = r <= 5.0
@@ -170,7 +187,7 @@ def test_even_charge_vortex_reaches_its_null(charge):
     plan = SamplingPlan(128)
     drawn = design.draw(plan)
     grid = PixelGrid.focal(160, 0.25, design.frame())
-    image, _ = normalized_image(drawn, design.frame(), grid)
+    image = _image(drawn, grid)
     region = problem.requirements[0].region
     sky = grid.coordinates()
     assert 0 <= image[region.contains(sky.x, sky.y)].mean() < 1e-10
@@ -544,7 +561,6 @@ def test_public_design_api():
         "CentroidStop",
         "DiscOcculter",
         "Drawn",
-        "FieldProducts",
         "FitPolicy",
         "ImageStatistic",
         "Interval",
@@ -553,7 +569,6 @@ def test_public_design_api():
         "LeakageCap",
         "Measurement",
         "MeasurementError",
-        "Perturbation",
         "Prescription",
         "Problem",
         "RectangleRegion",
@@ -567,9 +582,6 @@ def test_public_design_api():
         "circular_outline",
         "evaluate",
         "field_margin",
-        "field_products",
-        "half_far_crossing",
-        "normalized_image",
         "solve",
         "square_outline",
         "verify",

@@ -32,7 +32,7 @@ from physicaloptix.design.drawings import (
     square_outline,
 )
 from physicaloptix.design.judgment import AxisError, Interval
-from physicaloptix.design.measure import evaluate, half_far_crossing, normalized_image
+from physicaloptix.design.measure import evaluate
 from physicaloptix.design.prescription import Drawn, Prescription, SamplingPlan
 from physicaloptix.design.problem import (
     AnnulusRegion,
@@ -41,7 +41,6 @@ from physicaloptix.design.problem import (
     RectangleRegion,
     ThroughputFloor,
 )
-from physicaloptix.design.products import FieldProducts, Perturbation, field_products
 from physicaloptix.design.record import Measurement, SolveRecord, Verdict, VerifyRecord
 from physicaloptix.design.solve import FitPolicy, field_margin, solve
 from physicaloptix.design.verify import Ladder, verify
@@ -57,7 +56,6 @@ __all__ = [
     "CentroidStop",
     "DiscOcculter",
     "Drawn",
-    "FieldProducts",
     "FitPolicy",
     "ImageStatistic",
     "Interval",
@@ -66,7 +64,6 @@ __all__ = [
     "LeakageCap",
     "Measurement",
     "MeasurementError",
-    "Perturbation",
     "Prescription",
     "Problem",
     "RectangleRegion",
@@ -80,9 +77,6 @@ __all__ = [
     "circular_outline",
     "evaluate",
     "field_margin",
-    "field_products",
-    "half_far_crossing",
-    "normalized_image",
     "solve",
     "square_outline",
     "verify",
