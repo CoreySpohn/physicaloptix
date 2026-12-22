@@ -22,6 +22,7 @@ import jax.ad_checkpoint
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.conversions import lambda_d_to_arcsec
+from hwoutils.leaves import canonical
 from hwoutils.precision import require_float64
 from jaxtyping import Array
 from optixstuff.grids import Frame, PixelGrid
@@ -378,6 +379,34 @@ class OpticalPath(eqx.Module):
             wavefront,
             shift_arcsec,
         )
+        return self._focal_field(
+            entrance,
+            offset_arcsec,
+            wavelength_nm,
+            grid,
+            band=band,
+            diameter_m=diameter_m,
+            clock_rad=clock_rad,
+            wavefront=wavefront,
+            shift_arcsec=shift_arcsec,
+            single=False,
+        )
+
+    def _focal_field(
+        self,
+        entrance,
+        offset_arcsec,
+        wavelength_nm,
+        grid,
+        *,
+        band,
+        diameter_m,
+        clock_rad,
+        wavefront,
+        shift_arcsec,
+        single,
+    ):
+        """Keep geometry and wavelength binding exact across propagation widths."""
         pupil = entrance.grid
         n = pupil.shape[0]
         if entrance.spectrum is not None or n < 2 or pupil != PixelGrid.pupil(n):
@@ -428,6 +457,11 @@ class OpticalPath(eqx.Module):
             _check_focal_stage(stage.name, stage.op, diameter_m)
             if isinstance(stage.op, CoordinateInversion):
                 parity[stage.op.axis] *= -1
+        bound = self.at_wavelength(nm)
+        if single:
+            entrance, bound, wavefront, nm = canonical(
+                (entrance, bound, wavefront, nm), precision="float32"
+            )
         field = PointSource(position).entrance_field(
             entrance, nm, diameter_m, parity=(parity["x"], parity["y"])
         )
@@ -435,7 +469,7 @@ class OpticalPath(eqx.Module):
             if wavefront.kind != "opd" or wavefront.grid_shape != pupil.shape:
                 raise ValueError("expected OPD modes sampled on the entrance pupil")
             field = SampledPhaseScreen(wavefront.opd(), pupil).at_wavelength(nm)(field)
-        exit_field, _ = self.at_wavelength(nm).propagate(field)
+        exit_field, _ = bound.propagate(field)
         return science.evaluate(exit_field, nm)
 
     def linearize(self, field, basis=None, **kwargs):

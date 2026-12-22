@@ -219,6 +219,7 @@ class AffineFraunhofer(AbstractChromaticOp):
         )
         data = field.data
         _, tri = _factor_basis(self.grid_out.basis)
+        tri = like(tri, data)
         lod = lambda_d_to_arcsec(1.0, wavelength_nm, self.pupil_diameter_m)
         ny, nx = self.grid_out.shape
         x = like(grid_axis(self.grid_in), data)

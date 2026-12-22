@@ -1,0 +1,274 @@
+"""A live pupil relay at the sampled-light boundary."""
+
+from dataclasses import replace
+
+import equinox as eqx
+import ineedvalidation as vv
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from hwoutils.conversions import lambda_d_to_arcsec
+from hwoutils.testing import ulps
+from optixstuff.grids import Frame, PixelGrid
+from optixstuff.light import BandRule, Pose, Wavefront
+from optixstuff.spectral import Band
+from optixstuff.testing_optics import check_optics
+
+from physicaloptix.core import Field, PlaneKind
+from physicaloptix.elements import (
+    AngularMask,
+    BandLimitedRoundMask,
+    DispersiveScreen,
+    MaskRegion,
+    ModeBasis,
+    MultiScaleVortex,
+    SampledOptic,
+)
+from physicaloptix.live import LiveOptics
+from physicaloptix.path import OpticalPath, Stage
+from physicaloptix.sources import PointSource
+from physicaloptix.transforms import AffineFraunhofer, FullBandFraunhofer
+
+pytestmark = pytest.mark.float64_only(reason="sampled light requires double precision")
+BAND = Band(500.0, 560.0)
+D = 6.0
+LOD = float(lambda_d_to_arcsec(1.0, BAND.low_nm, D))
+AT = np.array([3.75, -1.55]) * LOD
+
+
+def _optic(kind, clock=0.0):
+    pupil = PixelGrid.pupil(24)
+    x, y = pupil.coordinates()
+    r = jnp.hypot(x, y)
+    entrance = Field(
+        jax.nn.sigmoid(96 * (0.47 - r)) * (r < 0.5), pupil, PlaneKind.PUPIL
+    )
+    modes = ModeBasis(jnp.stack([4 * x, 8 * r**2 - 1]), jnp.zeros(2))
+    stages = ()
+    if kind != "open":
+        stop = SampledOptic(
+            jax.nn.sigmoid(96 * (0.38 - r)) * (r < 0.5), pupil, PlaneKind.PUPIL
+        )
+        if kind == "lyot":
+            frame = Frame(BAND.low_nm, D, "circumscribed")
+            mask = AngularMask(
+                BandLimitedRoundMask(90.0), FullBandFraunhofer(pupil, frame, 2)
+            )
+        else:
+            mask = MultiScaleVortex.build(6, 24, q=8, window_size=4)
+        stages = (Stage("mask", mask), Stage("stop", stop))
+    return LiveOptics(
+        entrance, OpticalPath(stages), BAND, D, modes, ("tip", "focus"), clock
+    )
+
+
+@pytest.mark.slow(
+    reason="shared contract compiles all three reads and their derivatives"
+)
+@pytest.mark.parametrize("kind", ("open", "lyot", "vortex"))
+@pytest.mark.parametrize("clock", (0.0, 0.3))
+@vv.seam("physicaloptix", "optixstuff")
+@vv.case("airy-fraunhofer", "code-verification", basis="spike")
+def test_live_optics(kind, clock):
+    """Fails if position, pose, spread, energy or status changes across reads.
+
+    The energy reference stops in the pupil. Allow 10 percent for the
+    wings beyond the small grid. The cell sum is exact for the same sky.
+    """
+    optic = _optic(kind, clock)
+    step = 0.45 * LOD
+    grid = PixelGrid.regular((25, 25), step, "arcsec")
+    if clock:
+        c, s = step * np.cos(clock), step * np.sin(clock)
+        grid = PixelGrid(
+            (25, 25), 11.6, 12.3, ((c, -s * 1.02), (s, c * 0.97)), "arcsec"
+        )
+    rule = BandRule.from_band(BAND, order=2)
+    science = AffineFraunhofer(optic.entrance.grid, grid, D)
+    source = PointSource(science.to_clocked(AT))
+    power = []
+    for nm in np.asarray(rule.nodes_nm):
+        field = source.entrance_field(optic.entrance, nm, D)
+        out, _ = optic.path.at_wavelength(nm).propagate(field)
+        power.append(out.energy() / field.energy())
+    reach = optic.reach_arcsec
+    check_optics(
+        optic,
+        grid,
+        rule,
+        offset_arcsec=AT,
+        edge_arcsec=[-reach, 0.0],
+        beyond_arcsec=[0.0, 1.01 * reach],
+        refused_nm=561.0,
+        throughput=power,
+        wavefront=Wavefront(("focus", "tip"), [-2.0, 3.0], [[0.5], [0.8]]),
+        pose=Pose(np.array([0.5, -0.3]) * LOD),
+        diameter_arcsec=0.1 * LOD,
+        sky_rtol=1e-9,
+    )
+
+
+@pytest.mark.parametrize("kind", ("open", "lyot", "vortex"))
+@vv.case("airy-fraunhofer", "code-verification", basis="floating-point")
+def test_node_images(kind):
+    """Fails if normalization, tilt sign, mode order or color changes.
+
+    A path ramp of one wavelength per diameter gives the same tilt as a
+    positive source displacement of one lambda/D at that wavelength.
+    Allow 256 ULPs of peak for phase and Fourier summation roundoff.
+    """
+    optic = _optic(kind)
+    grid = PixelGrid.regular((11, 13), 0.41 * LOD, "arcsec")
+    nodes = np.array([500.0, 517.0, 560.0])
+    expected = []
+    for nm in nodes:
+        field = PointSource(np.array([LOD, 0.0])).entrance_field(optic.entrance, nm, D)
+        out, _ = optic.path.at_wavelength(nm).propagate(field)
+        focus = AffineFraunhofer(field.grid, grid, D).at_wavelength(nm)(out)
+        expected.append(abs(focus.data) ** 2 / field.energy())
+    wavefront = Wavefront(("focus", "tip"), [0.0, BAND.low_nm / 4])
+    image = optic.columns(jnp.zeros(2), None, nodes, grid, wavefront)
+    np.testing.assert_allclose(
+        image.data, expected, rtol=0, atol=float(ulps(256, np.max(expected)))
+    )
+
+
+@pytest.mark.medium(reason="forward and reverse products of the joint quadrature")
+@vv.case("linearization", "code-verification", basis="spike")
+def test_joint_derivatives():
+    """Fails if a mask, stop, mode, covariance column or disk tangent is lost.
+
+    The central differences use a step of 1e-4 in scaled parameters. Compare
+    each independently, so a large mode cannot hide a missing weak one.
+    """
+    optic = _optic("lyot")
+    mask = optic.path.stage("mask").profile
+    region = MaskRegion.box(5, 55, -45, -4, 0.35)
+    optic = eqx.tree_at(
+        lambda o: o.path.stage("mask").profile, optic, replace(mask, regions=(region,))
+    )
+    grid = PixelGrid.regular((7, 7), 0.4 * LOD, "arcsec")
+    stop = optic.path.stage("stop").transmission
+
+    def image(z):
+        trial = eqx.tree_at(
+            lambda o: (
+                o.path.stage("mask").profile.regions[0].amplitude,
+                o.path.stage("stop").transmission,
+            ),
+            optic,
+            (region.amplitude + z[0], stop * (1 + z[1])),
+        )
+        wave = Wavefront(
+            optic.names,
+            jnp.array([5.0, -7.0]) + 10 * z[2:4],
+            jnp.array([[2.0, 0.5], [-1.0, 2.0]]) + z[4:8].reshape(2, 2),
+        )
+        return trial.columns(
+            jnp.array([0.8, -0.45]) * LOD,
+            (0.15 + z[8]) * LOD,
+            jnp.array([500.0, 560.0]),
+            grid,
+            wave,
+        ).data
+
+    evaluate = eqx.filter_jit(image)
+    z = jnp.zeros(9)
+    h = 1e-4
+    differences = jnp.stack(
+        [(evaluate(d) - evaluate(-d)) / (2 * h) for d in h * jnp.eye(9)]
+    )
+    slopes = eqx.filter_jit(jax.jacfwd(image))(z)
+    for actual, target in zip(jnp.moveaxis(slopes, -1, 0), differences, strict=True):
+        assert jnp.linalg.norm(actual - target) < 1e-6 * jnp.linalg.norm(target)
+    data, pull = jax.vjp(evaluate, z)
+    weights = jax.random.normal(jax.random.key(0), data.shape)
+    target = jnp.tensordot(weights, slopes, axes=data.ndim)
+    np.testing.assert_allclose(
+        pull(weights)[0], target, atol=float(ulps(512, abs(target).max())), rtol=0
+    )
+
+
+@vv.case("linearization", "code-verification", basis="spike")
+def test_precision_and_support():
+    """Fails if the path casts the model, a derivative or a stored leak goes stale.
+
+    Compare the density and a directional slope to double precision, allowing
+    2e-5 of peak for roundoff in this shallow null.
+    """
+    optic = _optic("lyot")
+    grid = PixelGrid.regular((9, 9), 0.4 * LOD, "arcsec")
+
+    def read(o):
+        def image(x):
+            return o.columns(x * LOD, None, jnp.array([530.0]), grid).data
+
+        return jax.jvp(image, (jnp.array([1.0, 0.4]),), (jnp.array([0.6, -0.2]),))
+
+    with pytest.warns(UserWarning, match="deep nulls"):
+        single = replace(optic, single=True)
+    for actual, expected in zip(read(single), read(optic), strict=True):
+        assert actual.dtype == np.float64
+        np.testing.assert_allclose(
+            actual, expected, atol=2e-5 * abs(expected).max(), rtol=0
+        )
+    change = eqx.tree_at(
+        lambda o: o.path.stage("mask").profile, optic, BandLimitedRoundMask(9.0)
+    )
+    assert change.support.leak_per_arcsec2 < optic.support.leak_per_arcsec2
+
+
+def test_incompatible_stages():
+    """Fails if diameter mismatch or endpoint clamping silently changes the image."""
+    optic = _optic("lyot")
+    with pytest.raises(ValueError, match="diameter"):
+        replace(optic, diameter_m=2 * D)
+    surface = DispersiveScreen(
+        optic.modes,
+        jnp.ones((2, 2)) * 1j,
+        [510.0, 600.0],
+        optic.entrance.grid,
+        wavelength_nm=550.0,
+    )
+    with pytest.raises(ValueError, match="surface"):
+        replace(
+            optic, path=OpticalPath((*optic.path.stages, Stage("surface", surface)))
+        )
+    valid = eqx.tree_at(
+        lambda s: s.table_wavelengths_nm, surface, jnp.array([490.0, 600.0])
+    )
+    relay = replace(optic, path=OpticalPath((Stage("surface", valid),)))
+    grid = PixelGrid.regular((3, 3), 0.4 * LOD, "arcsec")
+
+    @eqx.filter_jit
+    def read(knots):
+        moved = eqx.tree_at(
+            lambda o: o.path.stage("surface").table_wavelengths_nm, relay, knots
+        )
+        return moved.columns(AT, None, [500.0], grid).data
+
+    with pytest.raises(eqx.EquinoxRuntimeError, match="surface"):
+        read(surface.table_wavelengths_nm).block_until_ready()
+
+
+@vv.case("airy-fraunhofer", "code-verification", basis="mutation")
+def test_fourth_order_leak():
+    """Fails if a stellar disk is replaced by its second derivative.
+
+    Three samples with weights (1,-2,1) have on-axis field 2(cos(t)-1)
+    before normalization. Its square is t^4 to relative error <= t^2/6.
+    On the unit disk E[x^4] = 1/8. Allow that remainder plus roundoff.
+    """
+    n = 9
+    pupil = PixelGrid.pupil(n)
+    amplitude = jnp.zeros(pupil.shape).at[4, 3:6].set(jnp.array([1.0, -2.0, 1.0]))
+    optic = LiveOptics(
+        Field(amplitude, pupil, PlaneKind.PUPIL), OpticalPath(()), BAND, D
+    )
+    grid = PixelGrid.regular((1, 1), 0.4 * LOD, "arcsec")
+    diameter = 0.1 * LOD
+    light = optic.columns(jnp.zeros(2), diameter, [BAND.low_nm], grid).data.item()
+    phase = np.pi * diameter / (n * LOD)
+    leak = phase**4 / (8 * 6 * n**2 * LOD**2)
+    np.testing.assert_allclose(light, leak, atol=0, rtol=phase**2 / 6)
