@@ -554,3 +554,33 @@ def test_cheapest_sum(monkeypatch):
     assert not runs_backward(optic, 21)
     assert runs_backward(optic, 21, drift)
     assert runs_backward(_optic("open"), 21)
+
+
+@vv.case("airy-fraunhofer", "code-verification", basis="floating-point")
+def test_added_wavefront():
+    """Fails if a wavefront replaces what the optic holds or shifts a mode by name.
+
+    An optic whose coefficients already hold the sum gives the same image, to 64
+    ULPs of the peak. A star of diameter zero gives the image of a point.
+    """
+    optic = _optic("vortex")
+    optic = eqx.tree_at(lambda o: o.modes.coeffs, optic, jnp.array([20.0, -30.0]))
+    moved = eqx.tree_at(lambda o: o.modes.coeffs, optic, jnp.array([20.0, -25.0]))
+    grid = PixelGrid.regular((7, 7), 0.4 * LOD, "arcsec")
+
+    def read(optic, wavefront, diameter=None):
+        return optic.columns(jnp.zeros(2), diameter, [530.0], grid, wavefront).data
+
+    every = Wavefront(("tip", "focus"), [0.0, 0.0], [[0.0], [6.0]])
+    expected = read(moved, every)
+    atol = float(ulps(64, expected.max()))
+    focus = Wavefront(("focus",), [5.0], [[6.0]])
+    for diameter in (None, 0.0):
+        np.testing.assert_allclose(
+            read(optic, focus, diameter), expected, rtol=0, atol=atol
+        )
+    np.testing.assert_array_equal(
+        read(optic, Wavefront(("focus",), [0.0])), read(optic, None)
+    )
+    with pytest.raises(ValueError, match="'coma'"):
+        read(optic, Wavefront(("coma",), [1.0]))

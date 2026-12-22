@@ -72,7 +72,8 @@ class LiveOptics(AbstractOptics):
     The exit pupil must lie inside that circle, including after a relay.
 
     The modes give entrance OPD maps with coefficients in nm. A supplied
-    wavefront replaces those coefficients by the names on the basis.
+    wavefront adds to those coefficients by name, and a mode that it does not
+    name keeps its own.
     Sample the modes with detector handedness on the clocked axes. The
     path reflects them back to the entrance so that OPD growing toward
     +x or +y moves the image like a source displaced in that direction.
@@ -281,13 +282,20 @@ class LiveOptics(AbstractOptics):
         return (data.real**2 + data.imag**2).astype(float_dtype())
 
     def _modes(self, wavefront):
-        if wavefront is None:
+        """Add a wavefront to the optic's own modes, and return its spread over them."""
+        if wavefront is None or not wavefront.names:
             return self.modes, None
-        if self.modes is None:
-            raise ValueError("this optic has no wavefront modes")
-        wavefront = wavefront.match(self.modes.names)
-        modes = eqx.tree_at(lambda m: m.coeffs, self.modes, wavefront.mean_nm)
-        return modes, wavefront.spread_nm
+        names = () if self.modes is None else self.modes.names
+        unknown = [name for name in wavefront.names if name not in names]
+        if unknown:
+            raise ValueError(f"this optic has no wavefront modes {unknown}")
+        at = np.array([names.index(name) for name in wavefront.names], dtype=int)
+        coeffs = self.modes.coeffs.at[at].add(wavefront.mean_nm)
+        modes = eqx.tree_at(lambda m: m.coeffs, self.modes, coeffs)
+        spread = wavefront.spread_nm
+        if spread is not None:
+            spread = jnp.zeros((len(names), spread.shape[1])).at[at].set(spread)
+        return modes, spread
 
     def _outside(self, grid, shift, nodes):
         if not math.isfinite(self._vortex_limit_lod):
@@ -377,6 +385,8 @@ class LiveOptics(AbstractOptics):
         pose: Pose | None = None,
     ) -> Image:
         """Density per square arcsec at each node, with no detector integral.
+
+        A wavefront adds to the optic's own coefficients by name.
 
         The disk rule is exact through degree five. For each covariance root
         column of the normal law in wavefront.spread_nm,
