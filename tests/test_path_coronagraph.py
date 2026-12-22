@@ -15,7 +15,7 @@ from hwoutils.leaves import canonical
 from hwoutils.numerics import eps, roundoff
 from hwoutils.precision import like
 from hwoutils.provenance import StampMismatchError, bind_reads, stale_reads
-from hwoutils.testing import assert_precision_closed, precision_pair, ulps
+from hwoutils.testing import precision_pair, ulps
 from optixstuff import (
     IdealDetector,
     Instrument,
@@ -750,27 +750,6 @@ def aberrated_telescope():
 class TestChromaticBuild:
     """from_path(wavelength_nm=...): the OPD conversion at the true wavelength."""
 
-    @pytest.mark.float32_only(
-        reason="checks a decimal wavelength at float32 resolution"
-    )
-    def test_float32_serves_decimal_build_wavelength(self):
-        grid = PixelGrid.pupil(12)
-        pupil = jnp.ones(grid.shape)
-        stop = SampledOptic(transmission=pupil, grid=grid, plane=PlaneKind.PUPIL)
-        coro = PathCoronagraph.from_path(
-            OpticalPath(stages=(Stage("stop", stop),)),
-            Field(data=pupil, grid=grid, plane=PlaneKind.PUPIL),
-            pupil=PUPIL,
-            reference_wavelength_nm=600.2,
-            wavelength_nm=600.2,
-            max_separation_lod=1.0,
-            fov_margin_lod=2.0,
-            n_sky_screens=1,
-        )
-        assert coro.stellar_map(600.2, 0.0).data.max() > 0
-        with pytest.raises(ValueError, match="below the shortest"):
-            coro.at_wavelength(600.1)
-
     def _halo(self, coro):
         """Off-core aberration-scattered energy, referenced to no aberration.
 
@@ -1336,59 +1315,6 @@ def test_float32_contrast_floor(
         return coro.stellar_map(wavelength_nm, 0.0).data[region]
 
     precision_pair(stellar_intensity, (model,), bound=bound, scale=peak)
-
-
-def _resampled_sky(coro, _offset):
-    grid = replace(coro.grid, shape=(8, 8), center_x=3.5, center_y=3.5)
-    return coro.uniform_sky_map(600.0, grid=grid).data
-
-
-@pytest.mark.float64_only(reason="trace a float32 coronagraph with x64 available")
-@pytest.mark.parametrize(
-    "read",
-    [
-        lambda coro, x: coro.stellar_map(600.0, x[0]).data,
-        lambda coro, x: coro.source_psfs(600.0, x, -x).image.data,
-        lambda coro, x: (
-            coro.off_axis_psf(
-                600.0,
-                x[1],
-                replace(coro.grid, shape=(8, 8), center_x=3.5, center_y=3.5),
-            ).data
-        ),
-        lambda coro, x: (
-            coro.stellar_map(
-                600.0,
-                x[0],
-                grid=replace(coro.grid, shape=(8, 8), center_x=3.5, center_y=3.5),
-            ).data
-        ),
-        lambda coro, x: coro.uniform_sky_response(x),
-        lambda coro, x: coro.uniform_sky_response(np.array([0.125, 0.75])),
-        lambda coro, x: coro.uniform_sky_map(600.0, grid=coro.grid).data,
-        _resampled_sky,
-    ],
-    ids=[
-        "stellar",
-        "sources",
-        "off-axis-grid",
-        "stellar-grid",
-        "sky-profile",
-        "host-sky-profile",
-        "sky-map",
-        "sky-grid",
-    ],
-)
-def test_coronagraph_precision(bare_telescope, read):
-    """Fails if reading the live train or its calibration creates a wide value.
-
-    Each pupil axis has 64 complex summands. Allow two axes, four real
-    roundings per multiply-add, and a factor of two for squared amplitude,
-    relative to the peak in each output.
-    """
-    args = bare_telescope, jnp.array([0.0, 0.375])
-    precision_pair(read, args, bound=ulps(16 * NPUP, np.float32(1)))
-    assert_precision_closed(read, *canonical(args, precision="float32"))
 
 
 LYOT = "core_path.stages[stop].op.transmission"

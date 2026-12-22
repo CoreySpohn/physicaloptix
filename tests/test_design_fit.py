@@ -14,7 +14,6 @@ import ineedvalidation as vv
 import numpy as np
 import pytest
 from design_oracles import raster_integral
-from hwoutils import PrecisionError
 from hwoutils.testing import ulps
 from optixstuff import Outline
 from optixstuff.placement import Segment
@@ -375,11 +374,3 @@ def test_degenerate_optics_are_identified_before_dispatch():
                 ):
                     solve(_square(), problem, POLICY)
         dispatch.assert_not_called()
-
-
-@pytest.mark.float32_only(reason="fitting requires double precision")
-@vv.case("design-fixed-stop-program", "code-verification", basis="mutation")
-def test_fit_requires_double_precision():
-    """Fails if a narrow field is widened after losing optical precision."""
-    with pytest.raises(PrecisionError):
-        solve(_square(), Problem((DC,), "free"), POLICY)

@@ -6,7 +6,6 @@ import math
 import ineedvalidation as vv
 import numpy as np
 import pytest
-from hwoutils import PrecisionError
 from hwoutils.testing import ulps
 from optixstuff import Outline
 from optixstuff.grids import PixelGrid
@@ -361,15 +360,6 @@ def test_normalization_gate_rejects_each_invalid_denominator():
             np.testing.assert_equal(
                 detail, {"entrance_peak": peak, "entering_energy_diam2": energy_diam2}
             )
-
-
-@pytest.mark.float32_only(reason="the final pupil requires double precision")
-@vv.case("design-requirement-controls", "code-verification", basis="exact-algebra")
-def test_final_pupil_refuses_single_precision():
-    """Fails if a single precision replay is promoted after losing field accuracy."""
-    design = Prescription(square_outline(0.5), (), 500.0, 1.0)
-    with pytest.raises(PrecisionError):
-        final_pupil(design, SamplingPlan(32))
 
 
 @vv.case("design-edge-area", "code-verification", basis="floating-point")

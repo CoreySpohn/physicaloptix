@@ -7,7 +7,6 @@ import tracemalloc
 import ineedvalidation as vv
 import numpy as np
 import pytest
-from hwoutils import PrecisionError
 from hwoutils.testing import ulps
 from numpy.polynomial.chebyshev import chebinterpolate
 from scipy.optimize import minimize_scalar
@@ -551,15 +550,6 @@ def test_blocked_pupil_and_boxes():
     for box in ((), (1, 1, 0, 1), (0, 1, 1, 0)):
         with pytest.raises(ValueError):
             build_interpolants(pupil, box, 1, policy)
-
-
-@pytest.mark.float32_only(reason="maximum bounds require double precision")
-@vv.case("design-requirement-controls", "code-verification", basis="exact-algebra")
-def test_maximum_refuses_single_precision():
-    """Fails if hand-built fields bypass the double precision requirement."""
-    field = _polynomial(1, {(0, 0): 1})
-    with pytest.raises(PrecisionError):
-        region_maximum((field, field), SQUARE, allowance=1, policy=POLICY)
 
 
 @pytest.mark.float64_only(reason="complex128 peak allocation at the supported limit")

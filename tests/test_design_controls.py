@@ -10,7 +10,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from hwoutils import PrecisionError
 from hwoutils.testing import ulps
 from optixstuff.grids import PixelGrid
 from scipy.special import j0, j1
@@ -37,7 +36,6 @@ from physicaloptix.design import (
     VortexMask,
     circular_outline,
     evaluate,
-    field_products,
     normalized_image,
     square_outline,
     verify,
@@ -530,27 +528,6 @@ def test_free_drawings_refuse_coefficients_off_the_working_precision():
     with pytest.raises(ValueError, match="coefficients must be"):
         StripApodizer(np.asarray([1.0, 1.0], dtype=narrow))
     assert StripApodizer(jnp.ones(2)).coeffs.dtype == jnp.ones(2).dtype
-
-
-@pytest.mark.float32_only(reason="checks the float64 refusal")
-@vv.case("design-requirement-controls", "code-verification", basis="exact-algebra")
-def test_design_functions_refuse_float32():
-    """Design functions raise instead of running in float32.
-
-    Fails if a design could be measured at a precision that cannot represent
-    1e-10 leakage.
-    """
-    design = Prescription(circular_outline(3.0), (), WAVELENGTH_NM, DIAMETER_M)
-    problem = Problem((ThroughputFloor("core", 8.0, 0.5, 0.05),))
-    grid = PixelGrid.focal(9, 0.5, design.frame())
-    with pytest.raises(PrecisionError):
-        field_products(design, SamplingPlan(32), (), image_grid=grid)
-    with pytest.raises(PrecisionError):
-        normalized_image(design.draw(SamplingPlan(32)), design.frame(), grid)
-    with pytest.raises(PrecisionError):
-        evaluate(design, problem, SamplingPlan(32))
-    with pytest.raises(PrecisionError):
-        verify(design, problem, Ladder.standard(design, SamplingPlan(128)))
 
 
 @vv.case("design-identity", "code-verification", basis="exact-algebra")

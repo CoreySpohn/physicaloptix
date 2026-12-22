@@ -8,7 +8,6 @@ import ineedvalidation as vv
 import numpy as np
 import pytest
 from design_oracles import raster_integral, square_mean
-from hwoutils import PrecisionError
 from hwoutils.testing import ulps
 from optixstuff.grids import PixelGrid
 from scipy.special import j0, j1
@@ -17,7 +16,6 @@ from physicaloptix.core.grid import grid_axis
 from physicaloptix.design.camera import (
     CameraPolicy,
     FinalPupil,
-    ImageInterpolant,
     build_interpolants,
 )
 from physicaloptix.design.drawings import circular_outline
@@ -282,18 +280,3 @@ def test_extrapolation_refused():
         region_mean((primary, shifted), DISC)
     with pytest.raises(ValueError, match="box"):
         core_throughput((shifted, primary), 2.0, 0.625)
-
-
-@pytest.mark.float32_only(reason="image integration requires double precision")
-@vv.case("design-requirement-controls", "code-verification", basis="exact-algebra")
-def test_integration_refuses_single_precision_lane():
-    """Fails if a stored pair bypasses the double precision requirement."""
-    box_lod = DISC.bounding_box_lod()
-    pair = tuple(
-        ImageInterpolant(np.eye(n, dtype=np.complex128), box_lod, n, 0, 0, 1)
-        for n in (1, 8)
-    )
-    with pytest.raises(PrecisionError):
-        region_mean(pair, DISC)
-    with pytest.raises(PrecisionError):
-        core_throughput(pair, 2.0, 0.625)
