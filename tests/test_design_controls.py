@@ -593,6 +593,7 @@ def test_public_design_api():
         "field_products",
         "half_far_crossing",
         "normalized_image",
+        "score_at_samplings",
         "solve",
         "square_outline",
         "verify",
