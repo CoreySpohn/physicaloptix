@@ -384,9 +384,10 @@ coefficient is `rms_nm` of RMS wavefront error over the full disk for Zernike an
 Fourier modes, and `ptt_nm` over the full *segment* for the piston/tip/tilt basis,
 without the obstructions of the pupil. The factors are closed forms, so a coefficient
 means the same on every grid. The over-aperture RMS of a segment mode is smaller by
-the square root of the segment-to-aperture area ratio. Several unit coefficients of
-one disk add in quadrature. A mode does not end at the rim, where the pupil ends the
-light. [Live optics](../explanation/live_optics) has the errors, and the factors for
+the square root of the segment-to-aperture area ratio. Zernike coefficients add in
+quadrature over the full disk. Waves of a mirror do so only nearly, because waves with
+different whole numbers of cycles are orthogonal on a square and not on a disk. A mode
+does not end at the rim, where the pupil ends the light. [Live optics](../explanation/live_optics) has the errors, and the factors for
 coefficients stored with earlier versions.
 
 An OPD of $h$ nanometers is a phase of $2\pi h/\lambda$.

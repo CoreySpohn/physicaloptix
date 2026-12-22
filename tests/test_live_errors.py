@@ -84,9 +84,7 @@ def test_the_answer_of_the_pupil_is_the_change_of_the_field(kind):
         ]
 
     x_m, y_m = optic.pupil_axes_m()
-    answer = optic.pupil_response(
-        NODES, grid, rows, columns, drift, offset_arcsec=star
-    )
+    answer = optic.pupil_response(NODES, grid, rows, columns, drift, offset_arcsec=star)
     turn = 2 * np.pi / NODES[:, None, None, None, None]
     found = np.sum(answer * (amplitude + 1j * turn * path), axis=(-2, -1))
     change, known = (field(1.0) - field(-1.0)) / 2, field(0.0)

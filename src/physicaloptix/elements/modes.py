@@ -11,7 +11,7 @@ These build the ``B`` stack that ``linearize`` propagates into the sensitivity
   and not the rms of the samples, so a coefficient means the same on every grid.
 - **No edge.** The pupil ends the light, and a mode does not. A mode that stopped at the
   rim would put a step into the cells there, another one on every grid, and an optimizer
-  would use it. Mask a map before you plot it or take its rms.
+  would use it. Take the rms of a map under the light, and not over the whole grid.
 """
 
 import math
@@ -24,7 +24,8 @@ from scipy.special import eval_jacobi, j1
 from physicaloptix.elements.basis import ModeBasis
 from physicaloptix.elements.stop_renderer import meters_per_unit, outline_coverage
 
-# A part of a cell below this can be the rounding of its area, and holds no light.
+# A part of a cell below this can be the rounding of its area. It counts as none, even
+# where nothing else opens the cell, and holds no more light than this.
 _DUST = 1e-9  # tol: algorithm, of a cell
 
 # Light above the open share of a cell that is taken for the same drawing. An edge that
@@ -130,9 +131,9 @@ def _zernike(n, m, rho, theta):
 def noll_zernike(j, rho, theta):
     """Noll Zernike ``Z_j`` evaluated analytically on polar coordinates.
 
-    ``zernike_basis`` is this function at the centers of the cells of a grid. It is
-    defined for any ``rho``, including ``rho > 1`` (the polynomial continues past the
-    unit circle). It is
+    ``zernike_basis`` is this function at the centers of the cells that a disk can
+    light. It is defined for any ``rho``, including ``rho > 1`` (the polynomial
+    continues past the unit circle). It is
     NumPy-only and runs on the host: the arguments are converted with
     ``np.asarray``, so a traced ``rho`` or ``theta`` fails under ``jax.jit``.
     ``proper.ops.noll_z6`` stays a separate traced implementation in the running
@@ -165,6 +166,11 @@ def noll_zernike(j, rho, theta):
     return scale * _zernike(n, m, rho, theta)
 
 
+def _coordinates(grid):
+    """Host x and y of the center of every cell, on a turned or shifted grid too."""
+    return np.tensordot(grid.basis, np.meshgrid(*grid.centered_axes()), axes=1)
+
+
 def segment_ptt_basis(pupil, entrance, *, ptt_nm=1.0):
     """Piston, tip and tilt of each segment as an OPD ``ModeBasis``.
 
@@ -173,55 +179,69 @@ def segment_ptt_basis(pupil, entrance, *, ptt_nm=1.0):
 
     In a cell that a segment shares with another one, its modes are multiplied by its
     share of what is open there. Then the light times the path is right to first order
-    in every cell, if the light is the open share too. So the entrance and the modes
-    have to come from one outline, ``pupil.outline``. This function compares them, and
+    in the path, if the light is the open share too. So the entrance and the modes have
+    to come from one outline, ``pupil.outline``. This function compares them, and
     nothing does so later: do not use the modes under another entrance.
+
+    The next order is half the product of the two shares times the square of the phase
+    step between the segments: 5 percent of the field in an evenly shared cell for a
+    step of 100 nm at 1000 nm, because one path cannot dim the cell. Where a strut
+    covers a part of a shared cell, the shares are those without the strut.
 
     Args:
         pupil: A ``SegmentedPupil``.
         entrance: Field that the modes act on, from ``pupil.outline``: the ``entrance``
             that ``Prescription.draw`` returns, or ``outline_coverage`` in a ``Field``.
             It may have less light than the segments let through, for example behind
-            struts. Its grid, in meters or circumscribed diameters, is that of the
-            modes.
+            struts. With a gray mask in the entrance, make the modes from the entrance
+            without the mask. Its grid, in meters or circumscribed diameters, is that
+            of the modes.
         ptt_nm: Per-mode RMS amplitude in nanometers for a unit coefficient.
 
     Returns:
-        A ``ModeBasis`` with ``B`` of shape ``(3 * n_segments, npix, npix)`` in
-        nanometers and zero coefficients: piston and the tilts along x and y of each
-        segment, in the order of ``pupil.segment_centers_m``.
+        A ``ModeBasis`` with ``B`` of shape ``(3 * n_segments, ny, nx)`` in nanometers
+        and zero coefficients: piston and the tilts along x and y of each segment, in
+        the order of ``pupil.segment_centers_m``.
 
     Raises:
-        ValueError: The entrance has light where the segments leave no opening for it.
-            A traced entrance is not compared.
+        ValueError: The entrance has light where the segments leave no opening for it,
+            no light at all, or a value that is not finite. A traced entrance is not
+            checked.
     """
     grid, diameter_m = entrance.grid, pupil.diameter("circumscribed")
-    opening = outline_coverage(pupil.outline, grid, diameter_m)
+    modes = np.zeros((pupil.n_segments, 3, *grid.shape))
+    for maps, edge in zip(modes, pupil.segment_outlines, strict=True):
+        maps[0] = outline_coverage(edge, grid, diameter_m)
+    opening = modes[:, 0].sum(axis=0)
     if is_concrete(entrance.data):
-        light = np.abs(np.asarray(entrance.data, dtype=complex))
-        brightest = light.max(axis=(-2, -1), keepdims=True)
-        if np.any(light * opening.max() > brightest * (opening + _SAME_DRAWING)):
-            raise ValueError(
-                "the entrance has light where the segments leave no opening for it, so "
-                "it is another pupil or another drawing of this one; draw it from "
-                "pupil.outline, not with SegmentedPupil.sample or amplitude"
-            )
-    scale_m = meters_per_unit(grid, diameter_m)
-    x_m, y_m = (scale_m * axis for axis in np.meshgrid(*grid.regular_axes()))
+        _check_entrance(np.abs(np.asarray(entrance.data, dtype=complex)), opening)
+    x_m, y_m = meters_per_unit(grid, diameter_m) * _coordinates(grid)
     # The mean of x**2 over a hexagon is 5/24 of its squared radius to a corner.
     rms_m = math.sqrt(5 / 24) * pupil.segment_point_to_point_m / 2
-    modes = np.zeros((pupil.n_segments, 3, *grid.shape))
-    for maps, edge, center_m in zip(
-        modes, pupil.segment_outlines, pupil.segment_centers_m, strict=True
-    ):
-        part = outline_coverage(edge, grid, diameter_m)
-        inside = part > _DUST
-        share = ptt_nm * part[inside] / opening[inside]
+    for maps, center_m in zip(modes, pupil.segment_centers_m, strict=True):
+        inside = maps[0] > _DUST
+        share = ptt_nm * maps[0, inside] / opening[inside]
+        maps[0] = 0
         maps[0, inside] = share
         maps[1, inside] = share * (x_m[inside] - center_m[0]) / rms_m
         maps[2, inside] = share * (y_m[inside] - center_m[1]) / rms_m
     stack = jnp.asarray(modes.reshape(-1, *grid.shape))
     return ModeBasis(B=stack, coeffs=jnp.zeros(stack.shape[0]))
+
+
+def _check_entrance(light, opening):
+    """Refuse light that cannot come through the open share of each cell."""
+    brightest = light.max(axis=(-2, -1), keepdims=True)
+    if not np.all(np.isfinite(light)) or not np.all(brightest > 0):
+        raise ValueError("the entrance needs finite light, and some of it")
+    if np.any(light * opening.max() > brightest * (opening + _SAME_DRAWING)):
+        raise ValueError(
+            "the entrance has light where the segments leave no opening for it, so it "
+            "is another pupil or another drawing of this one; draw it from "
+            "pupil.outline, not with SegmentedPupil.sample or amplitude. If it holds a "
+            "gray mask, make the modes from the entrance without the mask, and put the "
+            "mask on afterwards"
+        )
 
 
 def fourier_dm_basis(grid, *, n_actuators, k_min=1.0, k_max=None, rms_nm=1.0):
@@ -240,7 +260,7 @@ def fourier_dm_basis(grid, *, n_actuators, k_min=1.0, k_max=None, rms_nm=1.0):
     the obstructions of the pupil, on every grid.
 
     Args:
-        grid: The pupil ``PixelGrid`` the field is sampled on.
+        grid: The pupil ``PixelGrid`` the field is sampled on, in pupil diameters.
         n_actuators: Actuators across the pupil; sets the Nyquist frequency cap
             ``n_actuators / 2`` on the controllable region.
         k_min: Smallest controlled frequency (inner working angle in lambda/D).
@@ -249,15 +269,18 @@ def fourier_dm_basis(grid, *, n_actuators, k_min=1.0, k_max=None, rms_nm=1.0):
         rms_nm: Per-mode RMS amplitude in nanometers for a unit coefficient.
 
     Returns:
-        A ``ModeBasis`` with ``B`` of shape ``(n_modes, npix, npix)`` in
+        A ``ModeBasis`` with ``B`` of shape ``(n_modes, ny, nx)`` in
         nanometers and zero coefficients, ``n_modes`` even (cosine/sine pairs).
 
     Raises:
-        ValueError: If the band selects no frequencies.
+        ValueError: If the band selects no frequencies, or the grid is not in pupil
+            diameters.
     """
+    if grid.unit != "pupil_diameter":
+        raise ValueError(f"cycles per aperture need pupil diameters, not {grid.unit}")
     nyquist = n_actuators / 2.0
     upper = nyquist if k_max is None else min(k_max, nyquist)
-    x_grid, y_grid = np.meshgrid(*grid.regular_axes())
+    x_grid, y_grid = _coordinates(grid)
 
     modes = []
     kcap = int(np.floor(upper))
@@ -288,10 +311,11 @@ def zernike_basis(grid, n_modes, *, rms_nm=1.0, diameter=1.0):
     coefficient of 1 is ``rms_nm`` nm rms over the full disk of ``diameter``, without
     the obstructions of the pupil, on every grid.
 
-    The polynomial goes on beyond the rim, where a high mode grows as a power of the
-    radius: mode 37 reaches 50,000 nm in the corners of a grid 1.5 disks wide. No light
-    and no slope comes from there, because the pupil is zero. For modes of the amplitude
-    set the far cells to zero first, because their exponential can overflow.
+    The polynomial goes on to the last cell that the disk can light, and beyond it a
+    mode holds the value that it has there, along each direction from the center. So
+    nothing grows in the dark corners of the grid, and there is no step at the rim. A
+    pupil that is wider than ``diameter`` gets the value of the rim in its outer part,
+    where tip and tilt are no planes then.
 
     Args:
         grid: The pupil ``PixelGrid`` the field is sampled on.
@@ -301,11 +325,19 @@ def zernike_basis(grid, n_modes, *, rms_nm=1.0, diameter=1.0):
             whose coordinates span one diameter).
 
     Returns:
-        A ``ModeBasis`` with ``B`` of shape ``(n_modes, npix, npix)`` in
+        A ``ModeBasis`` with ``B`` of shape ``(n_modes, ny, nx)`` in
         nanometers, zero coefficients, and ``kind="opd"``.
+
+    Raises:
+        ValueError: The diameter is not positive.
     """
-    x_grid, y_grid = np.meshgrid(*grid.regular_axes())
-    rho = np.hypot(x_grid, y_grid) / (diameter / 2.0)
+    if not diameter > 0:
+        raise ValueError(f"the disk needs a positive diameter, got {diameter}")
+    x_grid, y_grid = _coordinates(grid)
+    # A cell that the disk touches has its center within half a diagonal of the rim.
+    diagonals = np.asarray(grid.basis) @ [[1, 1], [1, -1]]
+    hold = 1.0 + np.hypot(*diagonals).max() / diameter
+    rho = np.minimum(np.hypot(x_grid, y_grid) / (diameter / 2.0), hold)
     theta = np.arctan2(y_grid, x_grid)
     modes = [rms_nm * noll_zernike(j, rho, theta) for j in range(1, n_modes + 1)]
     return ModeBasis(B=jnp.asarray(np.stack(modes)), coeffs=jnp.zeros(n_modes))

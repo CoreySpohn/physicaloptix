@@ -80,9 +80,10 @@ occulter at one wavelength, and `over_band` keeps the size of its pixels on the 
 is a closed form, so a coefficient means the same wavefront on every grid, and one that was fitted on
 one drawing holds on another.
 
-The light ends at the edge of the pupil, and a mode does not. Zernike polynomials grow fast beyond the
-rim: mode 37 reaches 50,000 nm in the corners of a grid 1.5 pupils wide, for a coefficient of 1 nm.
-No light and no slope comes from there. Mask a map before you plot it or take its rms.
+The light ends at the edge of the pupil, and a mode does not. A Zernike polynomial goes on to the last
+cell that the disk can light. From there on the mode holds the value that it has there, so nothing grows
+in the dark corners of the grid. Take the rms of a map under the light. A pupil that is wider than the
+`diameter` of the modes gets the value of the rim in its outer part.
 
 This is the error of the wave that a mode adds to the image, over that wave, at 200 places from 2 to
 12 $\lambda/D$, against closed Fourier transforms.
@@ -106,6 +107,14 @@ segments share, each mode counts with the share of its segment in what is open t
 share of light in that cell makes the product right. So `segment_ptt_basis` takes the entrance and refuses
 one with light where the segments leave no opening for it, which is another pupil, or this one drawn by
 counting points. With cells in or out the wave of a mode errs by 1.5 to 4.6 percent at 128 samples.
+
+Less light is allowed, because struts take some. A gray mask that rises toward the rim looks like another
+pupil. Make the modes from the entrance without the mask, and put the mask on afterwards.
+
+This is right to first order in the path. The next order is half the product of the two shares times the
+square of the phase step between the segments. In an evenly shared cell it is 5 percent of the field for a
+step of 100 nm at 1000 nm, because one path cannot dim a cell in which two waves cancel. Where a strut covers
+a part of a shared cell, the shares are those without the strut.
 
 ```python
 from optixstuff import SegmentedPupil
@@ -190,10 +199,15 @@ np.testing.assert_allclose(factors[[3, 36]], [0.9982, 0.9935], atol=5e-5)
   pupil.
 - **Tilts of segments** changed by up to 5, 2.3 and 1.4 percent with cells in or out, and by up to 6.5, 3.7 and
   1.6 percent with 8 by 8 points, another factor for each segment.
-- **Coefficients of a tilt-free basis** belong to mixtures of modes. Go back to the modes with the old
-  `TiltFreeBasis.retained`, multiply, and go forward with the new one.
-- **A hole or a fit that used the old modes at its limit** has to be solved again. The factor keeps the wavefront
-  inside the rim, and not the step that the old modes had in the cells on it.
+- **Coefficients of a tilt-free basis** belong to mixtures of modes. With the two bases `old` and `new`, made
+  by `tilt_free_basis` from the old and the new modes, and the factors `f` of those modes, they are
+  `new.retained @ (f * (old.retained.T @ c_old))`.
+- **A covariance** $\Sigma$ of coefficients becomes $D \Sigma D$, with the factors on the diagonal of $D$.
+- **When this holds.** All lit cells lie inside of `diameter`, because the old modes were zero beyond it. The disk
+  of STPSF is one sample narrower than its pupil. There the formula for a tilt-free basis errs by up to 30 percent of
+  a map at 32 samples and 6 percent at 128. All of it inside the disk is piston and tilt, which belong to the pointing.
+- **What has to be done again:** a fit with a prior on the coefficients, unless the prior is carried over in the same
+  way, and a hole or a fit that used the step of the old modes in the cells on the rim.
 
 ## A drift during the exposure
 

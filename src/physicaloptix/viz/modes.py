@@ -3,7 +3,6 @@
 import hwostyle
 import matplotlib
 import numpy as np
-from optixstuff.grids import PixelGrid
 
 from physicaloptix.viz import _require
 
@@ -20,19 +19,10 @@ def _mode_stack(modes):
     return array
 
 
-def _lit(stack, amplitude):
-    """NaN where the pupil is dark, by default beyond a disk as wide as the grid."""
-    if amplitude is None:
-        shape = stack.shape[1:]
-        grid = PixelGrid.regular(shape, 1 / shape[1], "pupil_diameter")
-        amplitude = np.hypot(*np.meshgrid(*grid.regular_axes())) <= 0.5
-    return np.where(np.asarray(amplitude) != 0, stack, np.nan)
-
-
 def plot_zernike_pyramid(
     modes,
+    amplitude,
     *,
-    amplitude=None,
     axes=None,
     labels="name",
     panel_size=1.5,
@@ -52,16 +42,14 @@ def plot_zernike_pyramid(
     Every panel shares one symmetric scale with the ``opd`` colormap, so for
     a unit-RMS basis the eye compares amplitudes directly: a mode that
     concentrates its variance near the rim reaches a larger peak than one
-    that spreads it. A mode goes on beyond the rim, so pixels without light
-    render as the axes ground.
+    that spreads it. Pixels without light render as the axes ground.
 
     Args:
         modes: A ``ModeBasis`` or a bare ``(k, y, x)`` stack in Noll order,
             mode 0 being piston (``j = 1``). A stack that ends partway
             through a radial order leaves the rest of that row empty.
-        amplitude: Light on the pupil, shape ``(y, x)``, zero where the modes
-            are not drawn. None takes a disk as wide as the grid, the default
-            of ``zernike_basis``.
+        amplitude: Light on the pupil, shape ``(y, x)``. A mode does not end at
+            the rim, and it is blank where this is zero.
         axes: A 2D array of Axes of shape ``(n_max + 1, 2 n_max + 1)`` to
             draw into. None creates the figure.
         labels: ``"name"`` titles each panel with ``j`` and its aberration
@@ -86,7 +74,7 @@ def plot_zernike_pyramid(
             f"plot_zernike_pyramid: labels must be 'name', 'nm' or None, got {labels!r}"
         )
         raise ValueError(msg)
-    stack = _lit(_mode_stack(modes), amplitude)
+    stack = np.where(np.asarray(amplitude) != 0, _mode_stack(modes), np.nan)
     indices = [noll_to_nm(j) for j in range(1, len(stack) + 1)]
     n_max = max(n for n, _ in indices)
     cells = [[None] * (2 * n_max + 1) for _ in range(n_max + 1)]

@@ -19,7 +19,7 @@ def test_zernike_pyramid_places_modes_by_radial_and_azimuthal_order():
     from physicaloptix.viz import plot_zernike_pyramid
 
     basis = zernike_basis(PixelGrid.pupil(32), 10)
-    result = plot_zernike_pyramid(basis, labels="nm")
+    result = plot_zernike_pyramid(basis, np.ones((32, 32)), labels="nm")
     images = result.artists["image"]
     assert result.axes.shape == (4, 7)
     # defocus (j=4) is (2, 0): row 2, the center column
@@ -38,33 +38,25 @@ def test_zernike_pyramid_places_modes_by_radial_and_azimuthal_order():
 
 
 def test_zernike_pyramid_is_blank_where_the_pupil_is_dark():
-    """Fails if the far part of a mode is drawn or sets the scale of the colors."""
+    """Fails if a mode is drawn where no light is."""
     from optixstuff.grids import PixelGrid
 
     from physicaloptix.elements.modes import zernike_basis
     from physicaloptix.viz import plot_zernike_pyramid
 
     grid = PixelGrid.regular((48, 48), 1.5 / 48, "pupil_diameter")
-    x, y = np.meshgrid(*grid.regular_axes())
-    ring = (np.hypot(x, y) <= 0.5) & (np.hypot(x, y) >= 0.1)
-    for case, amplitude, lit in (
-        (PixelGrid.pupil(32), None, None),
-        (grid, ring.astype(float), ring),
-    ):
-        basis = zernike_basis(case, 10)
-        result = plot_zernike_pyramid(basis, amplitude=amplitude, labels=None)
-        image = result.artists["image"][3][0]
-        shown = ~np.ma.getmaskarray(np.ma.masked_invalid(image.get_array()))
-        if lit is None:
-            x, y = np.meshgrid(*case.regular_axes())
-            lit = np.hypot(x, y) <= 0.5
-        np.testing.assert_array_equal(shown, lit)
-        assert image.get_clim()[1] < 3.0
-        plt.close(result.fig)
+    radius = np.hypot(*np.meshgrid(*grid.regular_axes()))
+    ring = (radius <= 0.5) & (radius >= 0.1)
+    basis = zernike_basis(grid, 10)
+    result = plot_zernike_pyramid(basis, ring.astype(float), labels=None)
+    image = result.artists["image"][3][0]
+    shown = ~np.ma.getmaskarray(np.ma.masked_invalid(image.get_array()))
+    np.testing.assert_array_equal(shown, ring)
+    plt.close(result.fig)
 
 
 def test_zernike_pyramid_rejects_unknown_labels():
     from physicaloptix.viz import plot_zernike_pyramid
 
     with pytest.raises(ValueError, match="labels must be"):
-        plot_zernike_pyramid(np.ones((3, 8, 8)), labels="bogus")
+        plot_zernike_pyramid(np.ones((3, 8, 8)), np.ones((8, 8)), labels="bogus")

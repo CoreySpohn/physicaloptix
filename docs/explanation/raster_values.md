@@ -320,7 +320,7 @@ family; the scaling is the one derived above.
 | `outline_coverage`, `outline_moments` | The pixel mean itself: the exact area fraction of the pixel inside the outline, with straight edges and circular arcs integrated in closed form. `SegmentedPupil.outline` is the outline of the segments. `outline_moments` also returns the centroid of the covered part of each pixel |
 | `SampledOptic` | The array it was given. A delivered apodizer or stop is whatever its designer optimized |
 | `GeometricStop` | Not a pixel mean: a smooth edge three samples wide, built so that a fitted stop position has continuous derivatives |
-| Phase screens, mode bases, source tilts | The value of the function at the pixel center, on both sides of the rim. The modes of a segment also count with its share of what is open in the pixel, so their pupil has to be the pixel mean of the same outline |
+| Phase screens, mode bases, source tilts | The value of the function at the pixel center, on both sides of the rim. A Zernike mode is held beyond the last pixel that its disk can light. The modes of a segment also count with its share of what is open in the pixel, so their pupil has to be the pixel mean of the same outline |
 
 Two properties of the rasters that count points (the pupil union and the individual segment planes) are worth knowing:
 

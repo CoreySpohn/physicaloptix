@@ -101,7 +101,7 @@ telescope's image. A map in units of that peak reads directly as a contrast.
 
 {func}`~physicaloptix.zernike_basis` builds the classical low-order aberrations (defocus, astigmatism,
 coma, and on up), each scaled so that a coefficient of 1 is one nanometer of root-mean-square (rms) wavefront
-error over the full disk. A mode goes on beyond the rim, where no light sees it, so we mask the maps that we
+error over the full disk. A mode does not end at the rim, where the light does, so we mask the maps that we
 draw. We put 60 nm of one mode at a time on the aperture and look at the image. Defocus
 spreads a symmetric blur, astigmatism makes a cross, coma throws a one-sided flare, and trefoil a three-lobed
 star.

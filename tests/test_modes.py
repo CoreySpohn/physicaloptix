@@ -12,6 +12,7 @@ from conftest import TEST_FRAME
 from hwoutils.testing import ulps
 from optixstuff import SegmentedPupil
 from optixstuff.grids import PixelGrid
+from optixstuff.spectral import Band, Quadrature
 
 from physicaloptix.apertures import eac1_pupil
 from physicaloptix.core import Field, PlaneKind
@@ -22,6 +23,7 @@ from physicaloptix.design import (
     circular_outline,
     score_at_samplings,
 )
+from physicaloptix.elements import ModeBasis
 from physicaloptix.elements.modes import (
     fourier_dm_basis,
     noll_zernike,
@@ -29,8 +31,9 @@ from physicaloptix.elements.modes import (
     zernike_basis,
 )
 from physicaloptix.elements.stop_renderer import outline_coverage
-from physicaloptix.linearize import linearity_residual, linearize
+from physicaloptix.linearize import linearity_residual, linearize, perturbed_map
 from physicaloptix.path import OpticalPath, Stage
+from physicaloptix.sources import broadcast_to_spectrum
 from physicaloptix.transforms import Fraunhofer
 
 DISK = circular_outline(0.5)
@@ -96,9 +99,10 @@ def test_waves_of_one_segment(npix, tolerance):
     """Piston and tilts of an outer segment, against the transform of a hexagon.
 
     A tilt is the slope of the transform along k, taken as a central difference. The
-    size of a tilt of 1 nm rms is sqrt(5 / 24) of the radius to a corner. Root mean
-    square error at 60 places from 2 to 12 lambda/D, over the wave itself. Measured
-    8e-3 to 1.3e-2 at 64 samples and 2e-3 to 3.6e-3 at 128. Fails if a tilt turns about
+    size of a tilt of 1 nm rms comes from the transform too: near k = 0 that of a
+    centered segment is its area times 1 - 2 (pi k)^2 <x^2>. Root mean square error at
+    60 places from 2 to 12 lambda/D, over the wave itself. Measured 8e-3 to 1.3e-2 at
+    64 samples and 2e-3 to 3.6e-3 at 128. Fails if a tilt turns about
     the middle of the pupil, if the share is left out in cells of two segments, or if
     the modes are divided by the rms of their samples.
     """
@@ -109,13 +113,17 @@ def test_waves_of_one_segment(npix, tolerance):
     center = SEGMENTED.segment_centers_m[which] / diameter_m
     corner = SEGMENTED.segment_point_to_point_m / 2 / diameter_m
     piston = _hexagon_wave(center, corner, k)
+    near = np.array([0.2, 0.4, 0.6, 0.8])
+    flat = _hexagon_wave(np.zeros(2), corner, near[:, None] * [[1.0, 0.0]]).real
+    *_, slope, area = np.polyfit(near**2, flat, 3)
+    size = np.sqrt(-slope / area / 2) / np.pi
     truth = [piston]
     for axis in np.eye(2):
         ahead, behind = (
             _hexagon_wave(center, corner, k + sign * 1e-4 * axis) for sign in (1, -1)
         )
         moment = 1j / (2 * np.pi) * (ahead - behind) / 2e-4
-        truth.append((moment - axis @ center * piston) / (np.sqrt(5 / 24) * corner))
+        truth.append((moment - axis @ center * piston) / size)
 
     entrance = _entrance(SEGMENTED, npix)
     basis = segment_ptt_basis(SEGMENTED, entrance, ptt_nm=3.0)
@@ -161,6 +169,9 @@ def test_segments_share_the_light_of_a_cell(gap_m):
         (lambda grid, opening: SEGMENTED.sample(grid), False),
         (lambda grid, opening: SEGMENTED.sample(grid, subpixels=16), False),
         (lambda grid, opening: outline_coverage(DISK, grid, 1.0), False),
+        (lambda grid, opening: 0 * opening, False),
+        (lambda grid, opening: opening.at[0, 0].set(jnp.nan), False),
+        (lambda grid, opening: opening * jnp.minimum(4 * grid.radius() ** 2, 1), False),
         (
             lambda grid, opening: (
                 _entrance(
@@ -170,13 +181,17 @@ def test_segments_share_the_light_of_a_cell(gap_m):
             False,
         ),
     ],
-    ids=["scaled", "strut", "points", "more points", "round", "no gaps"],
+    ids=[
+        *("scaled", "strut", "points", "more points", "round"),
+        *("dark", "not a number", "gray mask", "no gaps"),
+    ],
 )
 def test_segment_modes_need_the_entrance_of_their_outline(light, same):
     """Fails if modes are made for an entrance that is not the drawn outline.
 
     With cells in or out the wave of a mode errs by 1.5 to 4.6 percent at 128 samples.
-    A dimmer light and a strut in front of the segments stay allowed.
+    A dimmer light and a strut in front of the segments stay allowed. A gray mask that
+    rises toward the rim cannot be told from another pupil.
     """
     drawn = _entrance(SEGMENTED, 96)
     entrance = Field(light(drawn.grid, drawn.data), drawn.grid, PlaneKind.PUPIL)
@@ -184,7 +199,7 @@ def test_segment_modes_need_the_entrance_of_their_outline(light, same):
         modes = segment_ptt_basis(SEGMENTED, entrance).B
         np.testing.assert_array_equal(modes, segment_ptt_basis(SEGMENTED, drawn).B)
         return
-    with pytest.raises(ValueError, match="another pupil or another drawing"):
+    with pytest.raises(ValueError, match=r"without the mask|needs finite light"):
         segment_ptt_basis(SEGMENTED, entrance)
 
 
@@ -192,7 +207,8 @@ def test_a_coefficient_means_the_same_on_every_grid():
     """Fails if a factor comes from the samples of a grid.
 
     Every third center of a grid with 99 samples is a center of the one with 33.
-    Segments are compared where a cell of both grids lies inside of one.
+    Disks are compared at the centers inside, and segments where a cell of both grids
+    lies inside of one.
     """
     coarse, fine = PixelGrid.pupil(33), PixelGrid.pupil(99)
     for make in (
@@ -200,6 +216,8 @@ def test_a_coefficient_means_the_same_on_every_grid():
         lambda grid: fourier_dm_basis(grid, n_actuators=12, rms_nm=2.0),
     ):
         old, new = np.asarray(make(coarse).B), np.asarray(make(fine).B)[:, 1::3, 1::3]
+        inside = np.hypot(*np.meshgrid(*coarse.regular_axes())) <= 0.5
+        old, new = old[:, inside], new[:, inside]
         atol = float(ulps(64, np.abs(old).max()))
         np.testing.assert_allclose(new, old, rtol=0, atol=atol)
     old, new = (
@@ -239,31 +257,96 @@ def test_modes_are_orthonormal_over_the_exact_disk():
 
 
 @vv.case("airy-fraunhofer", "code-verification", basis="exact-algebra")
+@pytest.mark.parametrize("diameter", [1.0, 63 / 64])
+def test_a_mode_is_held_beyond_the_last_lit_cell(diameter):
+    """Fails if a cell that the disk touches loses its value, or a dark one grows.
+
+    The plain polynomial of mode 37 reaches 48,000 in the corners of a grid 1.5 disks
+    wide. Held, no mode goes beyond 1.5 times its largest value under the light.
+    """
+    grid = PixelGrid.regular((96, 96), 1 / 64, "pupil_diameter")
+    x, y = np.meshgrid(*grid.regular_axes())
+    rho, theta = np.hypot(x, y) / (diameter / 2), np.arctan2(y, x)
+    lit = outline_coverage(circular_outline(diameter / 2), grid, 1.0) > 0
+    modes = np.asarray(zernike_basis(grid, 37, diameter=diameter).B)
+    plain = np.stack([noll_zernike(j, rho, theta) for j in range(1, 38)])
+    np.testing.assert_array_equal(modes[:, lit], plain.astype(modes.dtype)[:, lit])
+    peak = np.abs(modes[:, lit]).max(axis=1)
+    assert np.abs(plain[36]).max() > 40_000
+    assert np.all(np.abs(modes).max(axis=(1, 2)) < 1.5 * peak)
+
+
+@vv.case("airy-fraunhofer", "code-verification", basis="exact-algebra")
 @pytest.mark.parametrize("nm", [1.0, 300.0])
 def test_no_light_and_no_slope_from_beyond_the_rim(nm):
     """Fails if the far part of a mode reaches the image or makes it NaN.
 
-    Mode 37 on a grid 1.5 pupils wide goes up to 50,000 nm in the corners for a
-    coefficient of 1 nm, and to 6 nm under light. The brightness at one place and its
-    derivative, forward and in reverse, are those of the mode without its far part, to
-    the last bit.
+    Mode 37 on a grid 1.5 disks wide. The brightness at one place and its derivative,
+    forward and in reverse, are those of the mode without its far part, to the last
+    bit: as a path, and as a mode of the amplitude over a band.
     """
     grid = PixelGrid.regular((96, 96), 1.5 / 96, "pupil_diameter")
     light = jnp.asarray(outline_coverage(DISK, grid, 1.0))
     mode = zernike_basis(grid, 37).B[36]
     cut = jnp.where(light > 0, mode, 0.0)
-    assert jnp.abs(mode).max() > 40_000 and jnp.abs(cut).max() < 6
     x, y = grid.coordinates()
     tilt = jnp.exp(-2j * jnp.pi * (4.0 * x + 1.5 * y))
+    rule = Quadrature.build((Band(500.0, 600.0),), order=2)
+    band = broadcast_to_spectrum(Field(light, grid, PlaneKind.PUPIL), rule)
 
-    def brightness(coeff, shape):
+    def as_path(coeff, shape):
         phase = 2 * jnp.pi / 550.0 * coeff * shape
         return jnp.abs(jnp.sum(light * jnp.exp(1j * phase) * tilt)) ** 2
 
-    for derivative in (jax.value_and_grad(brightness), jax.jacfwd(brightness)):
-        far, near = derivative(nm, mode), derivative(nm, cut)
-        assert np.all(np.isfinite(far)) and np.all(np.asarray(far) != 0)
-        np.testing.assert_array_equal(far, near)
+    def as_amplitude(coeff, shape):
+        basis = ModeBasis(shape[None], jnp.zeros(1), "amplitude")
+        field = perturbed_map(
+            OpticalPath(()), band, basis, 550.0, wavelengths_nm=rule.nodes_nm[0]
+        )
+        return jnp.sum(jnp.abs(jnp.sum(field(coeff[None]) * tilt, (-2, -1))) ** 2)
+
+    coeff = jnp.asarray(nm)
+    for brightness, size in ((as_path, coeff), (as_amplitude, coeff / 300)):
+        for derivative in (jax.value_and_grad(brightness), jax.jacfwd(brightness)):
+            far, near = derivative(size, mode), derivative(size, cut)
+            assert np.all(np.isfinite(far)) and np.all(np.asarray(far) != 0)
+            np.testing.assert_array_equal(far, near)
+
+
+@pytest.mark.parametrize("turn", [False, True])
+def test_modes_follow_a_turned_grid(turn):
+    """Fails if a maker reads the axes of a turned grid as those of a straight one.
+
+    On a grid turned by a quarter, row i and column j hold what row j and column
+    n - 1 - i of the straight one hold.
+    """
+    straight, step = PixelGrid.pupil(48), 1 / 48
+    basis = ((0.0, -step), (step, 0.0)) if turn else straight.basis
+    grid = PixelGrid((48, 48), 23.5, 23.5, basis, "pupil_diameter")
+
+    def maps(grid):
+        cover = outline_coverage(
+            SEGMENTED.outline, grid, SEGMENTED.circumscribed_diameter_m
+        )
+        entrance = Field(cover, grid, PlaneKind.PUPIL)
+        return (
+            zernike_basis(grid, 11).B,
+            fourier_dm_basis(grid, n_actuators=6).B,
+            segment_ptt_basis(SEGMENTED, entrance).B,
+        )
+
+    for new, old in zip(maps(grid), maps(straight), strict=True):
+        expected = np.swapaxes(old[..., ::-1], -1, -2) if turn else old
+        atol = float(ulps(4096, np.abs(old).max()))
+        np.testing.assert_allclose(new, expected, rtol=0, atol=atol)
+
+
+def test_a_wrong_grid_or_disk_is_refused():
+    """Fails if meters pass as pupil diameters, or a disk without a size as a disk."""
+    with pytest.raises(ValueError, match="pupil diameters"):
+        fourier_dm_basis(PixelGrid.regular((8, 8), 0.1, "meter"), n_actuators=4)
+    with pytest.raises(ValueError, match="positive diameter"):
+        zernike_basis(PixelGrid.pupil(8), 3, diameter=0.0)
 
 
 @pytest.mark.medium(reason="digs a dark hole at 128 pupil samples, 6 s cold")
@@ -354,13 +437,14 @@ class TestNollIdentity:
         return 2.0 * np.hypot(x_grid, y_grid), np.arctan2(y_grid, x_grid)
 
     def test_modes_match_the_explicit_noll_polynomials(self):
-        """Compare values in every cell, beyond the rim too, with host polynomials.
+        """Compare values in every cell, held beyond the rim, with host polynomials.
 
         The quartic uses two powers, coefficient products and adds, allowing 16
         roundings at peak mode amplitude."""
         grid = PixelGrid.pupil(128)
         basis = zernike_basis(grid, 11, rms_nm=1.0)
         rho, theta = self._polar(grid)
+        rho = np.minimum(rho, 1 + np.sqrt(2) / 128)
         for j, form in self._FORMS.items():
             mode = np.asarray(basis.B[j - 1])
             np.testing.assert_allclose(
