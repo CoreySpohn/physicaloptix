@@ -272,6 +272,42 @@ def test_probe_physical_radii_and_counts(optics, record_property):
 
 
 @vv.case("linearization", "code-verification", basis="exact-algebra")
+@pytest.mark.parametrize("stage", [False, True])
+def test_a_mode_beyond_the_light_does_not_widen_the_bound(stage):
+    """Fails if the bound reads a mode where the pupil is dark.
+
+    A mode goes on beyond the rim, here to 100 times its size under the light. The
+    bound of the basis, that of the same modes behind a stop, and one with another
+    scale are those of the modes without their far part.
+    """
+    grid = PixelGrid.pupil(4)
+    light = jnp.zeros((4, 4)).at[1:3, 1:3].set(1.0)
+    ramp = jnp.arange(16.0).reshape(4, 4) / 16
+    far = jnp.stack([jnp.where(light > 0, ramp, 100.0), ramp])
+    bounds = []
+    for modes in (far, far * light):
+        basis = ModeBasis(modes, jnp.zeros(2))
+        if stage:
+            field = Field(jnp.ones((4, 4)), grid, PlaneKind.PUPIL)
+            stop = SampledOptic(light, grid, PlaneKind.PUPIL)
+            screen = PhaseScreen(basis, grid, wavelength_nm=500.0)
+            path = OpticalPath((Stage("stop", stop), Stage("screen", screen)))
+            lin = linearize(
+                path, field, wavelength_nm=500.0, perturbation_stage="screen"
+            )
+            basis = None
+        else:
+            path, field = OpticalPath(()), Field(light, grid, PlaneKind.PUPIL)
+            lin = linearize(path, field, basis, wavelength_nm=500.0)
+        scaled = measure_remainder(lin, path, field, basis, scale=[1.0, 3.0])
+        records = (lin.response.remainder, scaled)
+        assert all(record.bounded for record in records)
+        bounds.append([record.bound(jnp.ones(2)) for record in records])
+    np.testing.assert_array_equal(*bounds)
+    assert 0 < bounds[0][0] < 1
+
+
+@vv.case("linearization", "code-verification", basis="exact-algebra")
 def test_probe_validation(optics):
     path, field, basis = optics
     lin = linearize(path, field, basis, wavelength_nm=2 * np.pi)

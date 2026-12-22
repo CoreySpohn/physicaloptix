@@ -1038,7 +1038,11 @@ def measure_remainder(
         row = record.row_gain
         if np.isfinite(row):
             modes, factors = _command_basis(linearization, path, field, basis)
-            row, _ = _row_gain(modes, factors, scale)
+            light = field.data
+            if linearization.perturbation_stage is not None:
+                light = linearization.command_amplitude
+            # Without a record of the light at the stage every cell counts.
+            row, _ = _row_gain(modes, factors, scale, 1 if light is None else light)
         record = replace(record, scale=scale, row_gain=row)
     if radii is None:
         gain = float(record.row_gain)

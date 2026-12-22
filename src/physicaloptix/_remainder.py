@@ -170,8 +170,9 @@ def _center(path, field, command):
 
 
 @jax.jit
-def _row_gain(modes, factors, scale):
-    # Accumulate row norms one mode at a time without an (m,w,y,x) stack.
+def _row_gain(modes, factors, scale, light):
+    # Accumulate row norms one mode at a time without an (m,w,y,x) stack. A mode goes on
+    # where the plane is dark, and what it does there changes no light.
     def add_mode(i, state):
         row, phase_only = state
         column = factors[i, ..., None, None] * modes[i]
@@ -191,7 +192,7 @@ def _row_gain(modes, factors, scale):
             jnp.array(True),
         ),
     )
-    return jnp.max(row), phase_only
+    return jnp.max(jnp.where(light == 0, 0, row)), phase_only
 
 
 def _record(
@@ -205,12 +206,13 @@ def _record(
     modes,
     factors,
     *,
+    light,
     linear_path=False,
 ):
     if modes is None:
         row, pure_phase = inf, False
     else:
-        row, pure_phase = _row_gain(modes, factors, scale)
+        row, pure_phase = _row_gain(modes, factors, scale, light)
     # Each node can become the sole photometric reference of a product.
     peak = jnp.max(jnp.abs(field.data), axis=(-2, -1))
     valid_reference = bool(jnp.all((peak > 0) & jnp.isfinite(peak)))
@@ -260,6 +262,7 @@ def _input_record(path, field, basis, plan):
         jnp.ones(basis.n_modes, field.data.real.dtype),
         basis.B,
         plan.factors,
+        light=field.data,
         linear_path=known_basis and _field_linear(path) and _preserves_spectrum(path),
     )
 
@@ -328,6 +331,7 @@ def _stage_record(path, field, response, wavelength_nm, wavelengths_nm=None):
         jnp.ones(element.command.size, field.data.real.dtype),
         None if factors is None else element.basis.B,
         factors,
+        light=response.field.data,
     )
 
 
@@ -398,6 +402,7 @@ def _unverified_record(linearization, path, field, basis):
         jnp.ones(linearization.n_modes, field.data.real.dtype),
         modes,
         factors,
+        light=field.data,
     )
 
 
