@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.interpolation import interp_linear
-from hwoutils.leaves import as_complex_leaf, as_float_leaf
+from hwoutils.leaves import as_complex_leaf, as_float_leaf, is_concrete
 from hwoutils.precision import complex_of
 from jaxtyping import Array
 from optixstuff.grids import PixelGrid
@@ -19,7 +19,7 @@ from physicaloptix.core import (
     PlaneKind,
     validate_field,
 )
-from physicaloptix.elements.base import AbstractCommandableElement
+from physicaloptix.elements.base import AbstractCommandableElement, SampledOptic
 from physicaloptix.elements.basis import ModeBasis
 
 
@@ -223,28 +223,37 @@ class DispersiveScreen(AbstractCommandableElement, AbstractChromaticOp):
         validate_field(
             field, plane=self.plane, grid=self.grid, context="DispersiveScreen"
         )
-        wavelengths = (
-            self.wavelength_nm if field.spectrum is None else field.spectrum.nodes_nm[0]
-        )
-        d = self._kernel_at(wavelengths, field.data, self.command, self.basis.B)
         if field.spectrum is None:
-            log_response = jnp.tensordot(self.command * d[:, 0], self.basis.B, axes=1)
+            response = self._transmission(self.wavelength_nm, field.data)
         else:
+            d = self._kernel_at(
+                field.spectrum.nodes_nm[0], field.data, self.command, self.basis.B
+            )
             log_response = jnp.einsum("m,mw,myx->wyx", self.command, d, self.basis.B)
+            response = jnp.exp(log_response)
         return Field(
-            data=field.data * jnp.exp(log_response),
+            data=field.data * response,
             grid=field.grid,
             plane=field.plane,
             spectrum=field.spectrum,
         )
 
+    def _transmission(self, wavelength_nm, *owners):
+        d = self._kernel_at(wavelength_nm, *owners, self.command, self.basis.B)
+        return jnp.exp(jnp.tensordot(self.command * d[:, 0], self.basis.B, axes=1))
+
     def at_wavelength(self, wavelength_nm):
         """The same screen evaluated at a new monochromatic wavelength.
 
         Args:
-            wavelength_nm: Wavelength in nanometers (a concrete float).
+            wavelength_nm: Scalar wavelength in nanometers.
 
         Returns:
-            A ``DispersiveScreen`` sharing this one's basis, kernel and grid.
+            A ``DispersiveScreen`` sharing the basis, kernel and grid, or a
+            ``SampledOptic`` carrying the response when the wavelength is traced.
         """
+        if not is_concrete(wavelength_nm):
+            return SampledOptic(
+                self._transmission(wavelength_nm), self.grid, self.plane
+            )
         return dataclasses.replace(self, wavelength_nm=wavelength_nm)

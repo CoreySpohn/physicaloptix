@@ -26,9 +26,15 @@ from hwoutils.testing import ulps
 from optixstuff.grids import Frame, PixelGrid
 from optixstuff.spectral import Band, SpectralRow
 
-from physicaloptix.core import Field, PlaneKind
+from physicaloptix.core import ChromaticTable, Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
-from physicaloptix.elements import CoordinateInversion, SampledOptic
+from physicaloptix.elements import (
+    CoordinateInversion,
+    ModeBasis,
+    PhaseScreen,
+    SampledOptic,
+    SampledPhaseScreen,
+)
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.polychromatic import PolychromaticPath
 from physicaloptix.sources import PointSource
@@ -460,6 +466,63 @@ def _clocked_oracle(position, total_rotation, grid, wavelength_nm, entrance, til
 
 REGISTRATION = (0.021, -0.013)
 SCALES = {"sheared": 0.7, "siaf_like": 0.4}  # sub-Nyquist at the 1800 nm node
+
+
+@vv.case("affine-direct-sum", "code-verification", basis="floating-point")
+@pytest.mark.float64_only(reason="traced focal fields require x64")
+def test_unmasked_relay_with_chromatic_surfaces():
+    """Fails if a post-stop surface freezes or the shift rotates with the wrong sign.
+
+    Compare the complex field to a direct sum with explicit sky coordinates.
+    The two OPDs and node-dependent instrument map are in the exit pupil.
+    """
+    pupil = PixelGrid.pupil(NP)
+    grid = _grid_out(_basis("sheared") * SCALES["sheared"])
+    values, sky = _clocked_samples(ROTATIONS["sheared"])
+    entrance = Field(jnp.asarray(values), pupil, PlaneKind.PUPIL)
+    x, y = np.asarray(pupil.coordinates())
+    stop = 0.75 - 0.2 * x
+    maps = (400 * x, -320 * y)
+    phasors = tuple(
+        SampledOptic(jnp.exp(2j * np.pi * opd / nm), pupil, PlaneKind.PUPIL)
+        for opd, nm in zip(maps, NODE_NM, strict=True)
+    )
+    basis = ModeBasis(jnp.asarray([x * y]), jnp.array([850.0]))
+    relay = OpticalPath(
+        (
+            Stage("reflection", CoordinateInversion(pupil)),
+            Stage("stop", SampledOptic(stop, pupil, PlaneKind.PUPIL)),
+            Stage("instrument", ChromaticTable(phasors, NODE_NM)),
+            Stage("offset", SampledPhaseScreen(250 * x**2, pupil)),
+            Stage("mirror", PhaseScreen(basis, pupil, wavelength_nm=WAVELENGTH_NM)),
+        )
+    )
+    position = SOURCES_DET[0]
+
+    def one(nm, shift):
+        return relay.focal_field(
+            entrance,
+            position,
+            nm,
+            grid,
+            band=Band(*NODE_NM),
+            diameter_m=DIAMETER_M,
+            wavefront=None,
+            shift_arcsec=shift,
+        ).data
+
+    nodes = jnp.array(NODE_NM)
+    shift = jnp.array(REGISTRATION)
+    mapped = jax.jit(jax.vmap(one, in_axes=(0, None)))(nodes, shift)
+    scanned = jax.lax.map(lambda nm: one(nm, shift), nodes)
+    for i, nm in enumerate(NODE_NM):
+        lod = lambda_d_to_arcsec(1.0, nm, DIAMETER_M)
+        tilt = (position @ sky).reshape(pupil.shape) / lod
+        phase = tilt + (maps[i] + 250 * x**2 + 850 * x * y) / nm
+        exit_pupil = values[::-1] * stop * np.exp(2j * np.pi * phase)
+        expected = _direct_sum(exit_pupil, sky, grid, REGISTRATION, nm)
+        for actual in (one(nm, shift), mapped[i], scanned[i]):
+            np.testing.assert_allclose(actual, expected, atol=_tol(expected), rtol=0)
 
 
 @vv.case("affine-direct-sum", "code-verification", basis="floating-point")

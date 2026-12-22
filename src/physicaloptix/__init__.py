@@ -46,6 +46,7 @@ from physicaloptix.diff import diff_spec
 from physicaloptix.elements import (
     AbstractCommandableElement,
     AbstractStopRenderer,
+    AngularMask,
     DispersiveScreen,
     GeometricStop,
     GeometricStopRenderer,
@@ -147,6 +148,7 @@ __all__ = [
     "AbstractCommandableElement",
     "AbstractStopRenderer",
     "AnalyticSpeckleField",
+    "AngularMask",
     "BeamSplitter",
     "Branch",
     "CalibrationSettings",

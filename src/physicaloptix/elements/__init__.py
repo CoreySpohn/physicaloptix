@@ -1,5 +1,6 @@
 """Optical elements: plane-validated Field -> Field operators."""
 
+from physicaloptix.elements.angular_mask import AngularMask
 from physicaloptix.elements.base import (
     AbstractCommandableElement,
     Element,
@@ -52,6 +53,7 @@ from physicaloptix.elements.zernike_wfs import ZernikeWavefrontSensor
 __all__ = [
     "AbstractCommandableElement",
     "AbstractStopRenderer",
+    "AngularMask",
     "BandLimitedRoundMask",
     "CoordinateInversion",
     "DispersiveScreen",

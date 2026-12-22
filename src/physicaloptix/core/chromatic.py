@@ -14,6 +14,9 @@ import dataclasses
 from typing import ClassVar
 
 import equinox as eqx
+import jax
+import jax.numpy as jnp
+from hwoutils.leaves import is_concrete
 
 from physicaloptix.core.stage import prepare
 
@@ -23,13 +26,14 @@ class AbstractChromaticOp(eqx.Module):
 
     @abc.abstractmethod
     def at_wavelength(self, wavelength_nm):
-        """The op bound to ``wavelength_nm`` (nanometers, a concrete float).
+        """The op bound to ``wavelength_nm`` (nanometers).
 
-        An implementation returns an op that acts at that wavelength. Dynamic
-        leaves are shared with ``self``, not copied.
+        An implementation returns an op that acts at that wavelength. It can
+        share the original leaves or compute a response from them at binding.
 
         Args:
-            wavelength_nm: Wavelength in nanometers.
+            wavelength_nm: Wavelength in nanometers. Stages for mapped paths
+                must also accept a traced scalar.
         """
 
 
@@ -100,11 +104,20 @@ class ChromaticTable(AbstractChromaticOp):
             wavelength_nm: One of the table's node wavelengths.
 
         Returns:
-            The node's op (shared, not copied).
+            The node's op. A concrete lookup shares the original object.
+            Traced lookup gathers its leaves and requires matching pytree
+            structure, static metadata and array shapes across nodes.
 
         Raises:
-            KeyError: ``wavelength_nm`` is not a node of the table.
+            KeyError: A concrete wavelength is absent from the table.
+            equinox.EquinoxRuntimeError: A traced wavelength is absent.
         """
+        if not is_concrete(wavelength_nm):
+            matches = jnp.asarray(self.wavelengths_nm) == wavelength_nm
+            index = eqx.error_if(
+                jnp.argmax(matches), ~matches.any(), "wavelength is not a table node"
+            )
+            return jax.tree.map(lambda *xs: jnp.stack(xs)[index], *self.ops)
         for wavelength, op in zip(self.wavelengths_nm, self.ops, strict=True):
             if wavelength == wavelength_nm:
                 return op

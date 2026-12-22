@@ -129,10 +129,22 @@ class AffineFraunhofer(AbstractChromaticOp):
             Array of the same shape: the vectors on the axes of the clocked frame.
         """
         vectors = jnp.asarray(vectors)
+        return jnp.stack(self._clocked_xy(vectors), axis=-1)
+
+    def _clocked_xy(self, vectors):
+        """Rotate host grid corners or traced positions with the same clock."""
         clock = self.clock_rad
         cos, sin = math.cos(clock), math.sin(clock)
         x, y = vectors[..., 0], vectors[..., 1]
-        return jnp.stack([cos * x + sin * y, -sin * x + cos * y], axis=-1)
+        return cos * x + sin * y, -sin * x + cos * y
+
+    def clocked_corners(self):
+        """Outer grid corners in the pupil frame, before image displacement.
+
+        Returns:
+            Host array of shape (4, 2) in arcsec.
+        """
+        return np.stack(self._clocked_xy(self.grid_out.corners()), axis=-1)
 
     def optical_cutoff_cycles_per_pixel(self):
         """Per-axis optical cutoff of the image on the output grid.
@@ -188,6 +200,18 @@ class AffineFraunhofer(AbstractChromaticOp):
             raise ValueError(
                 "AffineFraunhofer is unbound; call at_wavelength(...) first"
             )
+        return self.evaluate(field, self.wavelength_nm)
+
+    def evaluate(self, field, wavelength_nm):
+        """Evaluate the Fourier sum at a supplied, possibly traced wavelength.
+
+        Args:
+            field: Monochromatic field on the clocked pupil grid.
+            wavelength_nm: Scalar wavelength in nanometers.
+
+        Returns:
+            Focal field in amplitude per arcsec on the affine grid.
+        """
         if field.spectrum is not None:
             raise ValueError("AffineFraunhofer acts on mono fields")
         validate_field(
@@ -195,7 +219,7 @@ class AffineFraunhofer(AbstractChromaticOp):
         )
         data = field.data
         _, tri = _factor_basis(self.grid_out.basis)
-        lod = lambda_d_to_arcsec(1.0, self.wavelength_nm, self.pupil_diameter_m)
+        lod = lambda_d_to_arcsec(1.0, wavelength_nm, self.pupil_diameter_m)
         ny, nx = self.grid_out.shape
         x = like(grid_axis(self.grid_in), data)
         dcol = like(np.arange(nx) - self.grid_out.center_x, data)

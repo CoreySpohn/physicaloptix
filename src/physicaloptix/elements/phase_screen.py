@@ -5,7 +5,7 @@ from typing import Self
 
 import equinox as eqx
 import numpy as np
-from hwoutils.leaves import as_float_leaf
+from hwoutils.leaves import as_float_leaf, is_concrete
 from hwoutils.precision import like
 from jaxtyping import Array
 from optixstuff.grids import PixelGrid
@@ -17,7 +17,11 @@ from physicaloptix.core import (
     PlaneKind,
     validate_field,
 )
-from physicaloptix.elements.base import AbstractCommandableElement, Element
+from physicaloptix.elements.base import (
+    AbstractCommandableElement,
+    Element,
+    SampledOptic,
+)
 from physicaloptix.elements.basis import ModeBasis
 from physicaloptix.phasors import opd_phasor
 
@@ -155,11 +159,16 @@ class PhaseScreen(
         """The same screen with the OPD-to-phase wavelength rebound.
 
         Args:
-            wavelength_nm: Wavelength in nanometers (a concrete float).
+            wavelength_nm: Scalar wavelength in nanometers.
 
         Returns:
-            A ``PhaseScreen`` sharing this one's basis and grid.
+            A ``PhaseScreen`` sharing the basis and grid. A traced wavelength
+            binds the phasor as a ``SampledOptic`` to keep it out of static metadata.
         """
+        if not is_concrete(wavelength_nm):
+            return SampledOptic(
+                opd_phasor(self.opd(), wavelength_nm), self.grid, self.plane
+            )
         return dataclasses.replace(self, wavelength_nm=wavelength_nm)
 
 
@@ -214,11 +223,16 @@ class SampledPhaseScreen(Element, AbstractChromaticOp):
         """The same screen bound to ``wavelength_nm``.
 
         Args:
-            wavelength_nm: Wavelength in nanometers (a concrete float).
+            wavelength_nm: Scalar wavelength in nanometers.
 
         Returns:
-            A ``SampledPhaseScreen`` sharing this one's OPD array.
+            A ``SampledPhaseScreen`` sharing the OPD array, or a ``SampledOptic``
+            carrying the phasor when the wavelength is traced.
         """
+        if not is_concrete(wavelength_nm):
+            return SampledOptic(
+                opd_phasor(self.opd_nm, wavelength_nm), self.grid, self.plane
+            )
         return dataclasses.replace(self, wavelength_nm=float(wavelength_nm))
 
     def __call__(self, field):

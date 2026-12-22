@@ -20,14 +20,23 @@ import jax
 import jax.ad_checkpoint
 import jax.numpy as jnp
 import numpy as np
-from optixstuff.spectral import Quadrature, spectral_breaks
+from hwoutils.conversions import lambda_d_to_arcsec
+from hwoutils.precision import require_float64
+from jaxtyping import Array
+from optixstuff.grids import Frame, PixelGrid
+from optixstuff.spectral import Band, Quadrature, spectral_breaks
 
-from physicaloptix._sky import entrance_energy
-from physicaloptix.core import PlaneKind
+from physicaloptix._sky import entrance_energy, optical_cutoff_cycles_per_sample
+from physicaloptix.core import Field, PlaneKind, validate_field
 from physicaloptix.core.chromatic import AbstractChromaticOp
 from physicaloptix.core.stage import apply, is_field_linear, prepare, stage_norm_bound
+from physicaloptix.elements.angular_mask import AngularMask
 from physicaloptix.elements.base import AbstractCommandableElement
+from physicaloptix.elements.basis import ModeBasis
 from physicaloptix.elements.inversion import CoordinateInversion
+from physicaloptix.elements.phase_screen import SampledPhaseScreen
+from physicaloptix.sources import PointSource
+from physicaloptix.transforms import AffineFraunhofer
 
 
 def _named(field, name):
@@ -133,10 +142,12 @@ class OpticalPath(eqx.Module):
 
         Stages that derive from ``AbstractChromaticOp`` are replaced by
         ``op.at_wavelength(wavelength_nm)``; every other stage is kept as is.
-        Dynamic leaves stay shared with this path.
+        A bound stage can share the original leaves or evaluate its
+        transmission from them at this wavelength.
 
         Args:
-            wavelength_nm: Wavelength in nanometers (a concrete float).
+            wavelength_nm: Wavelength in nanometers. May be traced when all
+                chromatic stages support traced binding.
 
         Returns:
             A new ``OpticalPath`` with the same stage names.
@@ -297,6 +308,119 @@ class OpticalPath(eqx.Module):
             if stage.name in taps:
                 tapped[stage.name] = field
         return field, tapped
+
+    def focal_field(
+        self,
+        entrance: Field,
+        offset_arcsec: Array,
+        wavelength_nm: Array,
+        grid: PixelGrid,
+        *,
+        band: Band,
+        diameter_m: float,
+        wavefront: ModeBasis | None = None,
+        shift_arcsec: Array | None = None,
+    ) -> Field:
+        """Image a point through a pupil-to-pupil path at one traced wavelength.
+
+        Use ordinary stages for stops, inversions, vortices and surfaces.
+        An ``AngularMask`` samples its transmission at each node. Omit that
+        stage for open imaging. Every chromatic stage must accept a traced
+        wavelength, including any instrument surface after the stop.
+
+        Map the returned field's data with ``jax.lax.map`` or ``jax.vmap``.
+        For reverse mode checkpoint each node with
+        ``jax.lax.map(jax.checkpoint(one), nodes_nm)``. For a 256-pixel pupil
+        and 68 nodes this reduced estimated gradient temporaries from
+        1.06-1.09 GB to 0.06 GB in two Lyot calculations.
+
+        The grid must resolve intensity strictly below Nyquist and fit inside
+        the pupil Fourier band at the blue edge, including displacement.
+        A vortex can limit the usable field further. Its default outer taper
+        starts at 0.75 of the coarse half-width along either axis in lambda/D.
+
+        Args:
+            entrance: Monochromatic field on PixelGrid.pupil(n). Sample the
+                pupil and optics in the clocked frame of AffineFraunhofer.
+                The incident amplitude sets the normalization.
+            offset_arcsec: Detector-frame (x, y) source offset. CoordinateInversion
+                stages supply the signs between entrance and detector.
+            wavelength_nm: Scalar wavelength in the inclusive band.
+            grid: Static affine science grid in arcseconds.
+            band: Static wavelength range in nanometers.
+            diameter_m: Static physical width of the pupil grid in meters.
+            wavefront: Optional entrance OPD modes in nanometers.
+            shift_arcsec: Optional detector-frame (x, y) image displacement
+                applied only at the final Fourier evaluation.
+
+        Returns:
+            Complex focal field whose squared magnitude is power per square arcsec.
+        """
+        require_float64(
+            "OpticalPath.focal_field",
+            self,
+            entrance,
+            offset_arcsec,
+            wavelength_nm,
+            wavefront,
+            shift_arcsec,
+        )
+        pupil = entrance.grid
+        n = pupil.shape[0]
+        if entrance.spectrum is not None or n < 2 or pupil != PixelGrid.pupil(n):
+            raise ValueError("expected a mono entrance on PixelGrid.pupil(n), n >= 2")
+        validate_field(entrance, plane=PlaneKind.PUPIL, grid=pupil, context="entrance")
+        if jnp.shape(offset_arcsec) != (2,) or jnp.shape(wavelength_nm) != ():
+            raise ValueError("expected one (x, y) offset and a scalar wavelength")
+
+        frame = Frame(band.low_nm, diameter_m, "circumscribed")
+        shift = (0.0, 0.0) if shift_arcsec is None else shift_arcsec
+        science = AffineFraunhofer(pupil, grid, frame.diameter_m, shift)
+        cutoff = optical_cutoff_cycles_per_sample(grid, band.low_nm, diameter_m)
+        if max(cutoff) >= 0.5:
+            raise ValueError("science grid undersamples intensity at the blue edge")
+        corners = science.clocked_corners()
+        limit = frame.lod_to_arcsec(band.low_nm) * (0.5 / pupil.step)
+        if np.max(np.abs(corners)) > limit:
+            raise ValueError("science grid extends beyond the pupil Nyquist band")
+        nm = jnp.asarray(wavelength_nm)
+        nm = eqx.error_if(
+            nm,
+            ~((nm >= band.low_nm) & (nm <= band.high_nm)),
+            f"wavelength outside [{band.low_nm}, {band.high_nm}] nm",
+        )
+        if shift_arcsec is not None:
+            shifted = corners - science.to_clocked(shift)
+            nm = eqx.error_if(
+                nm,
+                ~jnp.all(jnp.abs(shifted) <= limit),
+                "shifted grid extends beyond the pupil Nyquist band",
+            )
+        position = science.to_clocked(offset_arcsec)
+        reach = lambda_d_to_arcsec(0.5 / pupil.step, nm, diameter_m)
+        position = eqx.error_if(
+            position,
+            ~jnp.all(jnp.abs(position) < reach),
+            "source offset outside the pupil Nyquist band",
+        )
+        parity = {"x": 1, "y": 1}
+        for stage in self.stages:
+            if isinstance(stage.op, CoordinateInversion):
+                parity[stage.op.axis] *= -1
+            if (
+                isinstance(stage.op, AngularMask)
+                and stage.op.transform.frame.diameter_m != diameter_m
+            ):
+                raise ValueError("angular mask and pupil diameters must agree")
+        field = PointSource(position).entrance_field(
+            entrance, nm, diameter_m, parity=(parity["x"], parity["y"])
+        )
+        if wavefront is not None:
+            if wavefront.kind != "opd" or wavefront.grid_shape != pupil.shape:
+                raise ValueError("expected OPD modes sampled on the entrance pupil")
+            field = SampledPhaseScreen(wavefront.opd(), pupil).at_wavelength(nm)(field)
+        exit_field, _ = self.at_wavelength(nm).propagate(field)
+        return science.evaluate(exit_field, nm)
 
     def linearize(self, field, basis=None, **kwargs):
         """Build the (E_nom, G) linearization of this path around ``field``.

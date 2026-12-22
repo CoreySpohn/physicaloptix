@@ -132,6 +132,10 @@ class TestDispersiveResponse:
         got = screen.kernel_at(query)
         expected = jnp.stack([(0.001 + 0.002j) * query] * basis.n_modes)
         np.testing.assert_allclose(got, expected, rtol=0, atol=1e-12)
+        field = _flat_field(grid)
+        mapped = jax.vmap(lambda nm: screen.at_wavelength(nm)(field).data)(query)
+        response = jnp.exp(jnp.einsum("m,mw,myx->wyx", basis.coeffs, expected, basis.B))
+        np.testing.assert_allclose(mapped, response, rtol=0, atol=1e-12)
 
     def test_gradient_through_coefficients(self):
         grid = _grid()

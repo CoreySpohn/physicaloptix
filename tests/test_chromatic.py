@@ -145,6 +145,10 @@ class TestChromaticTable:
         _, table = self._table()
         with pytest.raises(KeyError, match="not a table node"):
             table.at_wavelength(500.0 + 1e-9)
+        with pytest.raises(eqx.EquinoxRuntimeError, match="not a table node"):
+            jax.vmap(lambda nm: table.at_wavelength(nm).transmission)(
+                jnp.array([500.0, 600.0])
+            ).block_until_ready()
 
     def test_unbound_table_refuses_to_propagate(self):
         _, table = self._table()

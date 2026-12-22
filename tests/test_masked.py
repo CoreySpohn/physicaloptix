@@ -1,6 +1,7 @@
 """Complex fields and optical derivatives across one angular band."""
 
 import equinox as eqx
+import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -12,6 +13,7 @@ from optixstuff.spectral import Band
 
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.elements import (
+    AngularMask,
     BandLimitedRoundMask,
     CoordinateInversion,
     FocalPlaneMask,
@@ -22,14 +24,14 @@ from physicaloptix.elements import (
     SampledOptic,
     mask_window,
 )
-from physicaloptix.masked import MaskedPath
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.sources import PointSource
-from physicaloptix.transforms import Fraunhofer
+from physicaloptix.transforms import Fraunhofer, FullBandFraunhofer
 
 pytestmark = pytest.mark.float64_only(reason="masked field propagation requires x64")
 BAND = Band(480.0, 680.0)
 DIAMETER_M = 2.4
+FRAME = Frame(BAND.low_nm, DIAMETER_M, "circumscribed")
 NODES = (480.0, 517.5, 602.0, 680.0)
 
 
@@ -44,16 +46,14 @@ def relay(request):
     if request.param == "lyot":
         region = MaskRegion.box(10, 90, -80, -15, 0.37)
         mask = BandLimitedRoundMask(38.0, regions=(region,))
-        oversample = 2
+        mask = AngularMask(mask, FullBandFraunhofer(pupil, FRAME, 2))
     else:
         mask = MultiScaleVortex.build(2, 10, q=8, window_size=4)
-        oversample = None
-    path = MaskedPath(
-        entrance, mask, stop, grid, BAND, DIAMETER_M, mask_oversample=oversample
-    )
-    return path, modes, jnp.array([0.057, -0.032])
+    path = OpticalPath((Stage("mask", mask), Stage("lyot", stop)))
+    return path, entrance, grid, modes, jnp.array([0.057, -0.032])
 
 
+@vv.case("airy-fraunhofer", "code-verification", basis="floating-point")
 def test_mapped_fields_match_monochromatic_paths(relay):
     """Fails if wavelength freezes in the phase, mask, tilt or final Fourier sum.
 
@@ -61,24 +61,26 @@ def test_mapped_fields_match_monochromatic_paths(relay):
     transform in place of the full-band FFT. Allow roundoff from both matrix
     products at each pass, measured against the peak complex amplitude.
     """
-    path, modes, offset = relay
-    pupil = path.entrance.grid
+    path, base, grid, modes, offset = relay
+    pupil = base.grid
     source = PointSource(offset)
     expected = []
     for nm in NODES:
         frame = Frame(nm, DIAMETER_M, "circumscribed")
-        entrance = source.entrance_field(path.entrance, nm, DIAMETER_M)
-        mask = path.mask
-        if isinstance(mask, BandLimitedRoundMask):
+        entrance = source.entrance_field(base, nm, DIAMETER_M)
+        mask = path.stage("mask")
+        if isinstance(mask, AngularMask):
             window = mask_window(pupil, 2, frame=frame)
             x, y = window.to_arcsec(nm).coordinates()
-            mask = FocalPlaneMask(Fraunhofer(pupil, window), mask.transmission(x, y))
-        science = Fraunhofer(pupil, path.grid.to_lod(nm, frame))
+            mask = FocalPlaneMask(
+                Fraunhofer(pupil, window), mask.profile.transmission(x, y)
+            )
+        science = Fraunhofer(pupil, grid.to_lod(nm, frame))
         mono = OpticalPath(
             (
                 Stage("wavefront", PhaseScreen(modes, pupil, wavelength_nm=nm)),
                 Stage("mask", mask),
-                Stage("lyot", path.lyot),
+                Stage("lyot", path.stage("lyot")),
                 Stage("science", science),
             )
         )
@@ -88,50 +90,69 @@ def test_mapped_fields_match_monochromatic_paths(relay):
     tol = float(ulps(128, abs(reference).max()))
 
     def field(nm):
-        return path(modes, offset, nm).data
+        return path.focal_field(
+            base, offset, nm, grid, band=BAND, diameter_m=DIAMETER_M, wavefront=modes
+        ).data
 
     nodes = jnp.asarray(NODES)
     eager = jnp.stack([field(nm) for nm in NODES])
     mapped = jax.vmap(field)(nodes)
-    compiled = eqx.filter_jit(lambda waves: jax.lax.map(field, waves))(nodes)
+    compiled = eqx.filter_jit(lambda waves: jax.lax.map(jax.checkpoint(field), waves))(
+        nodes
+    )
     for data in (eager, mapped, compiled):
         np.testing.assert_allclose(data, reference, atol=tol, rtol=0)
 
 
+@vv.case("linearization", "code-verification", basis="spike")
 def test_field_products(relay):
-    """Fails if any mode, stop, mask or offset tangent is lost or conjugated.
+    """Fails if a mode, stop, mask, offset or shift tangent is lost or conjugated.
 
     Scale each direction to order one. A centered step of 1e-5 leaves
     second-order truncation and roundoff below 1e-8 of each column's norm.
     Split real and imaginary parts to test the real Euclidean transpose.
     """
-    path, modes, offset = relay
-    x, y = path.entrance.grid.coordinates()
+    path, base, grid, modes, offset = relay
+    x, y = base.grid.coordinates()
 
     def images(z):
         wave = eqx.tree_at(lambda m: m.coeffs, modes, modes.coeffs + 100 * z[:2])
+        entrance = eqx.tree_at(lambda e: e.data, base, base.data + z[2] * x)
         moved = eqx.tree_at(
-            lambda p: (p.entrance.data, p.lyot.transmission),
+            lambda p: p.stage("lyot").transmission,
             path,
-            (path.entrance.data + z[2] * x, path.lyot.transmission + z[3] * y),
+            replace_fn=lambda t: t + z[3] * y,
         )
-        if isinstance(path.mask, MultiScaleVortex):
+        if isinstance(path.stage("mask"), MultiScaleVortex):
             moved = eqx.tree_at(
-                lambda p: p.mask.levels[-1][1],
+                lambda p: p.stage("mask").levels[-1][1],
                 moved,
                 replace_fn=lambda a: a * (1j * z[4] + 1),
             )
         else:
             moved = eqx.tree_at(
-                lambda p: p.mask.regions[0].amplitude, moved, 0.37 + z[4]
+                lambda p: p.stage("mask").profile.regions[0].amplitude,
+                moved,
+                0.37 + z[4],
             )
-        data = jax.vmap(lambda nm: moved(wave, offset + z[5:] * 0.03, nm).data)(
-            jnp.asarray(NODES)
-        )
+
+        def one(nm):
+            return moved.focal_field(
+                entrance,
+                offset + z[5:7] * 0.03,
+                nm,
+                grid,
+                band=BAND,
+                diameter_m=DIAMETER_M,
+                wavefront=wave,
+                shift_arcsec=z[7:] * 0.02,
+            ).data
+
+        data = jax.vmap(one)(jnp.asarray(NODES))
         return jnp.stack([data.real, data.imag])
 
-    origin = jnp.zeros(7)
-    directions = jnp.eye(7)
+    origin = jnp.zeros(9)
+    directions = jnp.eye(9)
     evaluate = eqx.filter_jit(images)
     step = 1e-5
     differences = jnp.stack(
@@ -144,12 +165,13 @@ def test_field_products(relay):
 
     _, pull = jax.vjp(evaluate, origin)
     weights = jax.random.normal(jax.random.key(0), columns.shape[1:])
-    expected = columns.reshape((7, -1)) @ weights.ravel()
+    expected = columns.reshape((9, -1)) @ weights.ravel()
     np.testing.assert_allclose(
         pull(weights)[0], expected, rtol=0, atol=float(ulps(256, abs(expected).max()))
     )
 
 
+@vv.case("airy-fraunhofer", "code-verification", basis="floating-point")
 def test_complex_peak_and_sampling_guards():
     """Fails if a reflection moves the peak or a bad node silently aliases.
 
@@ -165,41 +187,117 @@ def test_complex_peak_and_sampling_guards():
     lyot = SampledOptic(0.6 * flat, pupil, PlaneKind.PUPIL)
     lod = lambda_d_to_arcsec(1.0, BAND.low_nm, DIAMETER_M)
 
-    def build(step):
-        grid = PixelGrid.regular((7, 11), step, "arcsec")
-        return MaskedPath(
-            entrance,
-            mask,
-            lyot,
-            grid,
-            BAND,
-            DIAMETER_M,
-            mask_oversample=2,
-            inversion=CoordinateInversion(pupil),
+    transform = FullBandFraunhofer(pupil, FRAME, 2)
+    path = OpticalPath(
+        (
+            Stage("flip", CoordinateInversion(pupil)),
+            Stage("mask", AngularMask(mask, transform)),
+            Stage("lyot", lyot),
         )
-
-    path = build(lod / 3)
+    )
+    grid = PixelGrid.regular((7, 11), lod / 3, "arcsec")
     offset = jnp.array([2, -1]) * lod / 3
     modes = ModeBasis(flat[None], jnp.array([BAND.low_nm / 4]))
-    field = path(modes, offset, BAND.low_nm)
-    assert field.grid == path.grid and field.plane == PlaneKind.FOCAL
+
+    def image(p, position, nm, output=grid, shift=None):
+        return p.focal_field(
+            entrance,
+            position,
+            nm,
+            output,
+            band=BAND,
+            diameter_m=DIAMETER_M,
+            wavefront=modes,
+            shift_arcsec=shift,
+        )
+
+    field = image(path, offset, BAND.low_nm)
+    assert field.grid == grid and field.plane == PlaneKind.FOCAL
     peak = 0.7 * 0.6j / lod
     np.testing.assert_allclose(
         field.data[2, 7], peak, rtol=0, atol=float(ulps(32, peak))
     )
+    coarse = FullBandFraunhofer(pupil, FRAME, 1)
+    with pytest.raises(ValueError, match="at least 2"):
+        AngularMask(mask, coarse)
+    replaced = eqx.tree_at(lambda p: p.stage("mask").transform, path, coarse)
+    with pytest.raises(ValueError, match="at least 2"):
+        image(replaced, offset, BAND.low_nm)
     with pytest.raises(ValueError, match="undersamples"):
-        build(0.55 * lod)
+        image(
+            path, offset, BAND.high_nm, PixelGrid.regular(grid.shape, lod / 2, "arcsec")
+        )
     with pytest.raises(ValueError, match="Nyquist"):
-        build(lod)
+        image(path, offset, BAND.high_nm, PixelGrid.regular((7, 25), lod / 3, "arcsec"))
     with pytest.raises(eqx.EquinoxRuntimeError, match="wavelength outside"):
-        path(modes, offset, BAND.low_nm - 1)
+        image(path, offset, BAND.low_nm - 1)
 
     @eqx.filter_jit
-    def batch(nodes, position):
-        return jax.vmap(lambda nm: path(modes, position, nm).data)(nodes)
+    def batch(nodes, position, shift=None):
+        return jax.vmap(lambda nm: image(path, position, nm, shift=shift).data)(nodes)
 
     for invalid in (BAND.low_nm - 1e-7, BAND.high_nm + 1e-7, jnp.nan):
         with pytest.raises(eqx.EquinoxRuntimeError, match="wavelength outside"):
             batch(jnp.array([BAND.low_nm, invalid]), offset).block_until_ready()
     with pytest.raises(eqx.EquinoxRuntimeError, match="source offset"):
         batch(jnp.asarray(NODES[:2]), offset * 10).block_until_ready()
+    with pytest.raises(eqx.EquinoxRuntimeError, match="shifted grid"):
+        batch(
+            jnp.asarray(NODES[:2]), offset, jnp.array([3 * lod, 0.0])
+        ).block_until_ready()
+
+
+class _Square:
+    def transmission(self, x_arcsec, y_arcsec):
+        return jnp.maximum(abs(x_arcsec), abs(y_arcsec)) >= 0.12
+
+
+@vv.case(
+    "focal-mask-traced-profile",
+    "solution-verification",
+    refined_parameter="mask samples per lambda/D",
+    basis="spike",
+)
+def test_mask_sampling_at_band_edges(record_property):
+    """Fails if smooth-mask leakage aliases or a fixed angular edge stops moving.
+
+    Compare on-axis leaked power over a 20 lambda/D image (blue scale)
+    with a 48-sample Fourier grid. In a refinement study the smooth mask
+    converged within 20 ppm at two samples and improved on each doubling.
+    The 0.24 arcsec square snaps to different cells at each wavelength.
+    A red-edge error below 2 percent at four samples hides a blue error
+    over 10 percent. Refining to 16 samples brings both below 3 percent.
+    """
+    n = 24
+    pupil = PixelGrid.pupil(n)
+    radius = pupil.radius()
+    ap = jnp.clip((0.5 - radius) * n + 0.5, 0, 1)
+    stop = jnp.clip((0.4 - radius) * n + 0.5, 0, 1)
+    entrance = Field(ap, pupil, PlaneKind.PUPIL)
+    lyot = SampledOptic(stop, pupil, PlaneKind.PUPIL)
+    grid = PixelGrid.regular((61, 61), FRAME.lod_to_arcsec(BAND.low_nm) / 3, "arcsec")
+
+    def leak(profile, samples):
+        mask = AngularMask(profile, FullBandFraunhofer(pupil, FRAME, samples))
+        path = OpticalPath((Stage("mask", mask), Stage("lyot", lyot)))
+
+        def one(nm):
+            field = path.focal_field(
+                entrance, jnp.zeros(2), nm, grid, band=BAND, diameter_m=DIAMETER_M
+            )
+            return field.energy()
+
+        return np.asarray(jax.lax.map(one, jnp.array([BAND.low_nm, BAND.high_nm])))
+
+    smooth = BandLimitedRoundMask(38.0)
+    reference = leak(smooth, 48)
+    errors = np.abs([leak(smooth, k) / reference - 1 for k in (2, 4, 8)])
+    record_property("smooth_order", (np.log2(errors[0] / errors[-1]) / 2).tolist())
+    assert np.all(errors[0] < 2e-5)
+    assert np.all(np.diff(errors, axis=0) < 0)
+    square = _Square()
+    reference = leak(square, 48)
+    blue, red = abs(leak(square, 4) / reference - 1)
+    record_property("square_relative_errors", [float(blue), float(red)])
+    assert blue > 0.10 and red < 0.02
+    np.testing.assert_allclose(leak(square, 16), reference, rtol=0.03, atol=0)
