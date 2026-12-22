@@ -52,18 +52,51 @@ In another case with two modes and a mean contrast of 9.5e-11, one pixel in twen
 
 ## Extended light
 
-`apply` sums the light of all cells. All of its ways give the same sum. These are times for one
-wavelength, 122 by 122 samples and 73 by 73 cells, without a drift.
+`apply` counts every cell of light as a point at its center.
+
+### The width of the cells
+
+The optic's own cells are 0.45 $\lambda/D$ wide at the blue edge. This is the largest error over the
+peak, for an exozodi with a sharp inner edge at 1.9 $\lambda/D$, 48 pupil samples and 12 by 12
+samples, against cells of 0.11 $\lambda/D$. A drift of ten modes of 5 nm changed it by a tenth of itself
+at most.
+
+| Width | No mask | Vortex of charge four | Occulter |
+|---:|---:|---:|---:|
+| 0.9 | 12 percent | 5.5 percent | 4.7 percent |
+| **0.45** | 1.5 | 0.75 | 0.63 |
+| 0.225 | 0.42 | 0.23 | 0.18 |
+
+A cell holds the mean of the light over its area. Subtract from it a 24th of the second difference of
+the light between neighboring cells, along both axes, and it is the light at the center to the next
+order. With that the errors at 0.45 are 0.74, 0.30 and 0.29 percent. For an edge at 4.4 $\lambda/D$ they
+are 9 percent without a mask and 3.7 percent behind the vortex, and 0.9 and 0.3 with the subtraction.
+
+Give `apply` narrower `cells` where that is not enough. Without a mask they are nearly free. Behind one the
+time grows with the reads of the cells. These are the times of the sum that runs backward from each
+sample, over its time with 73 by 73 cells, for 128 and 256 pupil samples.
+
+| Cells | Occulter | Occulter, ten columns of drift | Vortex | Vortex, ten columns |
+|---:|---:|---:|---:|---:|
+| 146 by 146 | 1.1 to 1.2 | 1.7 to 1.9 | 1.0 | 1.1 to 1.6 |
+| 292 by 292 | 1.3 to 1.8 | 2.9 to 6.3 | 1.1 | 1.9 to 2.4 |
+
+### The choice between the sums
+
+All ways to form the sum give the same image. These are times for one wavelength, 122 by 122 samples
+and 73 by 73 cells, without a drift.
 
 | Relay | One propagation per cell | One backward propagation per sample | One product |
 |---|---:|---:|---:|
-| Stop alone | 5.4 s | | 6 ms |
+| Stop alone | 5.4 s | | 6 to 12 ms |
 | Occulter and stop | 9 to 16 s | 20 to 27 s | |
 
-Behind a mask the optic compares counts, and takes the read of all cells as a quarter of a
-propagation. That was measured for 73 by 73 cells and 128 and 256 pupil samples behind an occulter
-(0.2 to 0.3). A vortex has 0.03. So for a vortex, for few cells or in 32 bits the choice can cost a
-few times more than the other sum would. The image is the same.
+The first grows with the number of cells, the second as in the table above. Behind a mask the optic
+compares counts, and takes the read of all cells as half a propagation. For 146 by 146 cells and 128 and
+256 pupil samples it was 0.4 to 1.2 behind an occulter and 0.04 to 0.13 for a vortex. So for a vortex,
+for few cells or in 32 bits the choice can cost a few times more than the other sum would.
+
+### An even sky
 
 An even sky behind a mask took 16 to 23 s at that size. It holds light from outside the cells that
 the mask scatters into the image. Without that light an even sky loses, on the axis behind a vortex

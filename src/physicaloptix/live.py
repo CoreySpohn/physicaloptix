@@ -34,16 +34,25 @@ from physicaloptix.elements import (
     MultiScaleVortex,
     ParametricFocalMask,
 )
-from physicaloptix.path import OpticalPath, _check_entrance, _planes
+from physicaloptix.path import (
+    _CLOCK_MATCH_ATOL,
+    OpticalPath,
+    _check_entrance,
+    _planes,
+)
 from physicaloptix.transforms import AffineFraunhofer
 
 # Marking needs only the radius. Let JAX discard the edge propagation
 # even for an eager call to columns.
 _mark_source = eqx.filter_jit(AbstractOptics.mark_source)
 
-# The time of one read of the cells over that of one propagation, for 73 by 73 cells
-# and 128 or 256 pupil samples on one CPU thread behind an occulter. A vortex has 0.03.
-_READ = 0.25  # tol: algorithm, propagations
+# The time of one read of the cells over that of one propagation, for 146 by 146 cells
+# and 128 or 256 pupil samples on one CPU thread. It was 0.4 to 1.2 behind an occulter
+# and 0.04 to 0.13 for a vortex.
+_READ = 0.5  # tol: algorithm, propagations
+
+# Width of the optic's own cells in lambda/D at the blue edge.
+_CELL_LOD = 0.45  # tol: algorithm, lambda/D
 
 
 class LiveOptics(AbstractOptics):
@@ -203,13 +212,13 @@ class LiveOptics(AbstractOptics):
     def cells(self, grid: PixelGrid) -> PixelGrid:
         """Return the cells of light that apply sums, on the clocked axes.
 
-        They are 0.9 lambda/D wide at the blue edge. They cover the grid and the wings
+        They are 0.45 lambda/D wide at the blue edge. They cover the grid and the wings
         around it, up to the square inside the reach. They do not follow a pose, and
         whether they hold all of the light is for the caller to check.
         """
         if grid.unit != "arcsec":
             raise ValueError("expected a grid in arcsec")
-        pitch = 0.9 * self._lod_arcsec(self.band.low_nm)
+        pitch = _CELL_LOD * self._lod_arcsec(self.band.low_nm)
         science = AffineFraunhofer(self.entrance.grid, grid, self.diameter_m)
         half = np.max(np.abs(science.clocked_corners())) + self._radius_arcsec
         extent = min(
@@ -279,20 +288,21 @@ class LiveOptics(AbstractOptics):
         steps = jnp.concatenate((jnp.zeros((1, count)), root, -root))
         return modes, steps, np.array([1 - rank / 3] + [1 / 6] * (2 * rank))
 
-    def _unknown(self, grid, shift, nodes, source, half_width) -> Array:
-        """Mark samples too far from the axis or from a square of light, per node.
+    def _unknown(self, grid, shift, nodes, sources) -> Array:
+        """Mark samples too far from the axis or from a source, per node.
 
-        The source is the center of the square on the clocked axes. A sample farther
-        than half the angular band of the pupil from a point of light holds a copy of
-        its image from the other side.
+        The sources (S, 2) are on the clocked axes. A sample farther than half the
+        angular band of the pupil from one, along either axis, holds a copy of its
+        image from the other side.
         """
         science = AffineFraunhofer(self.entrance.grid, grid, self.diameter_m)
         xy = jnp.stack(grid.coordinates(), axis=-1)
-        seen = science.to_clocked(xy if shift is None else xy - shift)
+        seen = science.to_clocked(xy if shift is None else xy - shift)[..., None, :]
         lod = lambda_d_to_arcsec(1.0, nodes, self.diameter_m)[:, None, None]
-        apart = jnp.max(jnp.abs(seen - source), axis=-1) + half_width
-        copied = apart > 0.5 / self.entrance.grid.step * lod
-        return copied | (jnp.max(jnp.abs(seen), axis=-1) > self._vortex_limit_lod * lod)
+        copied = (
+            jnp.abs(seen - sources).max((-2, -1)) > 0.5 / self.entrance.grid.step * lod
+        )
+        return copied | (jnp.abs(seen).max((-2, -1)) > self._vortex_limit_lod * lod)
 
     def apply(
         self,
@@ -301,12 +311,15 @@ class LiveOptics(AbstractOptics):
         grid: PixelGrid,
         wavefront: Wavefront | None = None,
         pose: Pose | None = None,
+        cells: PixelGrid | None = None,
     ) -> Image:
         """Image the light in each cell, shape (Q, y, x), summed over the nodes.
 
-        It is the sum of columns over the cells, to 1e-12 of the largest value, or 1e-5
-        with the single option. It images the light that it is given: light outside
-        the cells is not in it, and no sample is marked for that.
+        It is the sum of columns over the cells, to 1e-12 of its peak, or 1e-5 with the
+        single option. The peak may lie off the grid, where the light is. The cells may
+        be any in arcsec on the axes of the grid, and are the optic's own by default.
+        Every cell counts as a point at its center. Light outside the cells is not in
+        the image, and no sample is marked for that.
 
         For C cells, P samples and R columns of spread, a node costs
 
@@ -321,12 +334,17 @@ class LiveOptics(AbstractOptics):
         """
         spread = None if wavefront is None else wavefront.spread_nm
         draws = 1 if spread is None else 1 + 2 * spread.shape[1]
-        cells = self.cells(grid)
+        cells = self.cells(grid) if cells is None else cells
+        turned = AffineFraunhofer(self.entrance.grid, cells, self.diameter_m).clock_rad
+        if not math.isclose(
+            turned, self.clock_rad, rel_tol=0, abs_tol=_CLOCK_MATCH_ATOL
+        ):
+            raise ValueError("expected cells on the axes of the grid")
         forward = draws * math.prod(cells.shape)
         backward = (1 + _READ * draws) * math.prod(grid.shape)
         invariant = is_shift_invariant(self.path)
         if forward <= backward and not invariant:
-            return super().apply(light, nodes_nm, grid, wavefront, pose)
+            return self.sum_cells(light, cells, nodes_nm, grid, wavefront, pose)
         return extended_image(
             self, light, nodes_nm, grid, wavefront, pose, cells, invariant
         )
@@ -445,7 +463,7 @@ class LiveOptics(AbstractOptics):
             )
         data = jnp.where(placed, data, 0.0)
         source = AffineFraunhofer(entrance.grid, grid, self.diameter_m).to_clocked(at)
-        unknown = negative | self._unknown(grid, shift, nodes, source, 0.0)
+        unknown = negative | self._unknown(grid, shift, nodes, source)
         status = _mark_source(self, placed, place, diameter_arcsec, grid, pose)
         status = status | jnp.where(placed & unknown, PIXEL_UNKNOWN, 0)
         return Image(data, status, grid, ("node",), "density", self._cutoff)

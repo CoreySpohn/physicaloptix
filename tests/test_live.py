@@ -483,14 +483,17 @@ def test_negative_spread_pixels():
     np.testing.assert_array_equal(disk.status, np.where(disk.data < 0, 512, 0))
 
 
+@pytest.mark.medium(reason="columns, two fast disks and their sums over cells")
 @pytest.mark.parametrize("kind", ("open", "lyot"))
 @vv.case("airy-fraunhofer", "code-verification", basis="exact-algebra")
-def test_copied_light(kind):
-    """Fails if light from the other side of the angular band is readable.
+def test_given_cells(kind):
+    """Fails if light on given cells, or its marks, differ from the sum over them.
 
-    Half the band is 12 lambda/D for 24 samples, so 12 at the blue edge and 13.44 blue
-    lambda/D at the red one. The outermost cells lie at 6.3. A disk has the marks of
-    the sum over its cells, whichever way it is summed.
+    Half the angular band is 12 lambda/D for 24 samples, so 12 at the blue edge and
+    13.44 blue lambda/D at the red one. Light from farther away is a copy. Some of the
+    cells lie beyond the reach of 9 lambda/D, and their light is left out. The cells
+    are sheared, off center and not the optic's own. Allow 1e-12 of the peak that one
+    cell has behind an open pupil, because the light lies off the grid.
     """
     optic = _optic(kind)
     grid = PixelGrid((1, 9), -7, 0, ((0.4 * LOD, 0.0), (0.0, 0.4 * LOD)), "arcsec")
@@ -499,11 +502,24 @@ def test_copied_light(kind):
     image = optic.columns(offset, None, [500.0, 560.0], grid)
     expected = [x + 7.7 > 12, x + 7.7 > 13.44]
     np.testing.assert_array_equal(image.status[:, 0] != 0, expected)
-    light = jnp.ones((1, *optic.cells(grid).shape))
-    disk = optic.apply(light, [500.0], grid)
-    np.testing.assert_array_equal(disk.status[0] != 0, x + 6.3 > 12)
-    cells = AbstractOptics.apply(optic, light, [500.0], grid)
-    np.testing.assert_array_equal(disk.status, cells.status)
+
+    basis = ((0.7 * LOD, 0.1 * LOD), (0.0, 0.6 * LOD))
+    rng = np.random.default_rng(0)
+    near = PixelGrid((3, 5), 9.6, 1.2, basis, "arcsec")
+    beyond = PixelGrid((3, 5), 14.6, 1.2, basis, "arcsec")
+    for cells in (near, beyond):
+        light = jnp.asarray(rng.uniform(0.1, 1.0, (2, *cells.shape)))
+        rest = [500.0, 560.0], grid
+        disk = optic.apply(light, *rest, cells=cells)
+        plain = optic.sum_cells(light, cells, *rest)
+        np.testing.assert_array_equal(disk.status, plain.status)
+        atol = 1e-12 * light.max() / LOD**2
+        np.testing.assert_allclose(disk.data, plain.data, rtol=0, atol=atol)
+    assert np.unique(plain.status).size > 1
+
+    turned = PixelGrid((3, 3), 1, 1, ((0.0, -LOD), (LOD, 0.0)), "arcsec")
+    with pytest.raises(ValueError, match="axes of the grid"):
+        optic.apply(jnp.ones((1, 3, 3)), [500.0], grid, cells=turned)
 
 
 @vv.case("linearization", "code-verification", basis="mutation")
@@ -552,9 +568,11 @@ def test_extended_light(kind, single):
     pose = Pose(np.array([0.5, -0.3]) * LOD)
     rest = nodes, grid, wave, pose
     rng = np.random.default_rng(0)
-    light = jnp.asarray(rng.uniform(-0.3, 1.0, (2, *optic.cells(grid).shape)))
-    disk = eqx.filter_jit(LiveOptics.apply)(optic, light, *rest)
-    cells = AbstractOptics.apply(replace(optic, single=False), light, *rest)
+    a, b = 0.9 * LOD * np.cos(0.3), 0.9 * LOD * np.sin(0.3)
+    coarse = PixelGrid((13, 13), 6, 6, ((a, -b), (b, a)), "arcsec")
+    light = jnp.asarray(rng.uniform(-0.3, 1.0, (2, *coarse.shape)))
+    disk = eqx.filter_jit(LiveOptics.apply)(optic, light, *rest, coarse)
+    cells = replace(optic, single=False).sum_cells(light, coarse, *rest)
     np.testing.assert_array_equal(disk.status, cells.status)
     rtol = 1e-5 if single else 1e-12
     np.testing.assert_allclose(
@@ -596,7 +614,7 @@ def test_extended_slopes(masked):
         wave = Wavefront(optic.modes.names, jnp.array([1.0, 3.0]) + z[1:3], root)
         pose = Pose(LOD * (jnp.array([0.1, -0.25]) + z[4:6]))
         rest = jnp.array([519.0, 542.0]) + z[6], grid, wave, pose
-        disk = trial.apply(light.at[0, 6, 7].add(9 * z[7]), *rest).data
+        disk = trial.apply(light.at[0, 13, 15].add(9 * z[7]), *rest).data
         sky = trial.uniform(jnp.array([1.0, 0.4]) + z[7], *rest).data
         return jnp.stack([disk, sky / arcsec_to_rad(1.0) ** 2])
 
@@ -616,8 +634,8 @@ def test_extended_slopes(masked):
 def test_cheapest_sum(monkeypatch):
     """Fails if a disk behind a mask is summed the way that needs more propagations.
 
-    There are 169 cells for the small grid of 25 samples, and 225 for the large one of
-    441. Three columns of drift take seven propagations per cell and no more per sample.
+    There are 441 cells for the small grid of 25 samples, and 841 for the large one of
+    961. Three columns of drift take seven propagations per cell and no more per sample.
     """
     optic = _optic("lyot")
     backward = []
@@ -639,9 +657,9 @@ def test_cheapest_sum(monkeypatch):
 
     drift = Wavefront(("tip", "focus"), [0.0, 0.0], jnp.ones((2, 3)))
     assert runs_backward(optic, 5)
-    assert not runs_backward(optic, 21)
-    assert runs_backward(optic, 21, drift)
-    assert runs_backward(_optic("open"), 21)
+    assert not runs_backward(optic, 31)
+    assert runs_backward(optic, 31, drift)
+    assert runs_backward(_optic("open"), 31)
 
 
 @vv.case("airy-fraunhofer", "code-verification", basis="floating-point")
@@ -701,7 +719,7 @@ def test_polarizations():
     nodes = jnp.array([503.0, 559.0])
     wave = Wavefront(("focus", "tip"), [3.0, -8.0], [[0.5], [2.0]])
     rest = nodes, grid, wave, Pose([0.1 * LOD, 0.2 * LOD])
-    light = jnp.zeros((2, *optic.cells(grid).shape)).at[:, 6, 8].set(1)
+    light = jnp.zeros((2, *optic.cells(grid).shape)).at[:, 12, 15].set(1)
     radiance = jnp.array([0.6, 1.3])
     actual = (
         pair.columns(AT, 0.001, *rest),

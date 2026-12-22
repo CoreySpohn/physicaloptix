@@ -86,7 +86,7 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, cells, invaria
         grid: Points on which to sample the image.
         wavefront: Wavefront to add, or None. An even sky does not see it.
         pose: Displacement of the detector, or None.
-        cells: The cells of the light, or None for an even sky.
+        cells: The cells of the light, on the axes of the grid, or None for an even sky.
         invariant: Whether the common path is shift invariant.
 
     Returns:
@@ -106,6 +106,20 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, cells, invaria
     drift = None if steps is None else jnp.tensordot(steps, modes.B, axes=1)
     entrance = unit_energy(optic.entrance)
     pupil = entrance.grid
+    sources, lost = np.zeros((1, 2)), np.zeros((0, 2))
+    if cells is not None:
+        frame = AffineFraunhofer(pupil, cells, optic.diameter_m)
+        ny, nx = cells.shape
+        steps = np.meshgrid(
+            np.arange(nx) - cells.center_x, np.arange(ny) - cells.center_y
+        )
+        xy = np.stack(steps, axis=-1) @ np.asarray(cells.basis).T
+        placed = np.hypot(xy[..., 0], xy[..., 1]) <= optic.reach_arcsec
+        light, lost = light * placed, xy[~placed]
+        if placed.any():
+            # The farthest cells along the clocked axes decide about copies.
+            seen = np.stack(frame._clocked_xy(xy[placed]), axis=-1)
+            sources = np.stack([seen.min(axis=0), seen.max(axis=0)])
 
     def average(square, field, nm):
         """Average a square of the field over the drift."""
@@ -184,7 +198,12 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, cells, invaria
 
     dark = jnp.zeros(grid.shape), jnp.zeros(grid.shape, bool)
     (data, unknown), _ = jax.lax.scan(jax.checkpoint(add_node), dark, (nodes, light))
-    extent = 0.0 if cells is None else cells.center_x * np.hypot(*cells.basis[0])
-    outside = optic._unknown(grid, shift, nodes, 0.0, extent).any(axis=0)
+    outside = optic._unknown(grid, shift, nodes, sources).any(axis=0)
     status = jnp.where(unknown | outside, PIXEL_UNKNOWN, 0)
+    if len(lost):
+
+        def mark(words, at):
+            return words | optic.mark_source(False, at, None, grid, pose), None
+
+        status, _ = jax.lax.scan(mark, status, jnp.asarray(lost))
     return Image(data, status, grid, (), "density", optic._cutoff)
