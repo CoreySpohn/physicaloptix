@@ -101,7 +101,8 @@ telescope's image. A map in units of that peak reads directly as a contrast.
 
 {func}`~physicaloptix.zernike_basis` builds the classical low-order aberrations (defocus, astigmatism,
 coma, and on up), each scaled so that a coefficient of 1 is one nanometer of root-mean-square (rms) wavefront
-error over the aperture. We put 60 nm of one mode at a time on the aperture and look at the image. Defocus
+error over the full disk. A mode goes on beyond the rim, where no light sees it, so we mask the maps that we
+draw. We put 60 nm of one mode at a time on the aperture and look at the image. Defocus
 spreads a symmetric blur, astigmatism makes a cross, coma throws a one-sided flare, and trefoil a three-lobed
 star.
 
@@ -464,7 +465,7 @@ error scatters around it.
 You can write a wavefront as a nanometer budget over a mode basis, apply it with a
 {class}`~physicaloptix.PhaseScreen`, read its Strehl ratio and its speckles, and predict the level of the
 scattered halo to a factor of a few before propagating. Other bases exist for other jobs:
-{func}`~physicaloptix.segment_ptt_basis` gives per-segment piston, tip and tilt for a segmented primary, and a
+{func}`~physicaloptix.segment_ptt_basis` gives per-segment piston, tip and tilt for the entrance of a segmented primary, and a
 `ModeBasis` can hold any set of shapes you supply.
 
 The next page, [Speckles from first principles](speckles_from_first_principles), builds the scattered term one

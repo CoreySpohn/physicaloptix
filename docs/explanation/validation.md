@@ -236,26 +236,25 @@ data and always runs) anchor the angular-spectrum propagator to closed forms:
 
 ### Mode bases and wavefront sensing
 
-- **Noll identity** (`test_modes.py`): Zernike mode $j$ is checked against
-  the explicit Noll-indexed polynomial (tilts, defocus, both astigmatisms,
-  spherical) by normalized correlation above $1-10^{-9}$, with a
-  swapped-parity control proving a sine/cosine swap would fail. Unit-RMS
-  normalization contracts hold at $10^{-12}$.
-- **Mutual orthogonality** (`test_modes.py`): distinct unit-RMS Zernikes
-  have a worst pairwise cross-correlation of $1.5\times10^{-3}$ over the
-  sampled aperture, bounded at $3\times10^{-3}$. The residual is not a
-  property of the basis, which is orthogonal on the continuous disk, but of
-  the aperture edge being pixelated: it falls from $5.9\times10^{-3}$ at 64
-  pixels across to $3.8\times10^{-5}$ at 512, non-monotonically, because
-  which edge pixels fall inside a hard mask jumps around with the grid. That
-  also sets what is achievable: a quadrature-free binary aperture cannot
-  reach the $10^{-9}$ an analytic quadrature would, so this bound is a
-  sampling statement rather than a weaker claim about the basis. It is
-  calibrated against a mutation: contaminating one mode with a fraction of
-  another and renormalizing raises the statistic to about that fraction, so
-  the bound fails at one percent contamination. Ordering is not this test's
-  concern, since a permutation leaves an orthogonal set orthogonal; the Noll
-  identity above covers it.
+- **Noll identity** (`test_modes.py`): Zernike mode $j$ equals the explicit
+  Noll-indexed polynomial (tilts, defocus, both astigmatisms, spherical) in
+  every cell to 16 roundings, with a swapped-parity control proving a
+  sine/cosine swap would fail.
+- **Far field of a mode** (`test_modes.py`): the wave of modes 4, 8, 11 and 27
+  on a clear round pupil, against the closed transform of Noll (1976, Eq. 8), to
+  $2\times10^{-4}$ of the wave of a piston at 128 samples and
+  $5\times10^{-5}$ at 256. Piston and tilts of one segment, against the
+  transform of a hexagon by its edges.
+- **Orthonormality** (`test_modes.py`): over the exact disk, each cell counted
+  with its share inside, the Gram matrix of the first eleven modes differs from
+  the identity by $8.3\times10^{-3}$, $2.2\times10^{-3}$ and
+  $5.7\times10^{-4}$ at 64, 128 and 256 samples, of order 1.9. Modes that stop
+  at the rim give $3.6\times10^{-2}$ to $8.9\times10^{-3}$, of order one.
+  Ordering is not this test's concern, since a permutation leaves an orthogonal
+  set orthogonal; the Noll identity above covers it.
+- **A dark hole on another drawing** (`test_modes.py`): modes that null a star
+  at 16 places on 128 samples leave a contrast below $10^{-9}$ on 97, from
+  $4\times10^{-6}$. Modes with an edge of their own leave $7\times10^{-8}$.
 
 ### The differentiability contract
 

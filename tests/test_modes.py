@@ -3,21 +3,39 @@
 import math
 import typing
 
+import ineedvalidation as vv
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from conftest import TEST_FRAME
 from hwoutils.testing import ulps
+from optixstuff import SegmentedPupil
 from optixstuff.grids import PixelGrid
 
 from physicaloptix.apertures import eac1_pupil
 from physicaloptix.core import Field, PlaneKind
-from physicaloptix.core.grid import grid_axis
-from physicaloptix.elements import ModeBasis
-from physicaloptix.elements.modes import noll_zernike, segment_ptt_basis, zernike_basis
+from physicaloptix.design import (
+    Prescription,
+    SamplingPlan,
+    VortexMask,
+    circular_outline,
+    score_at_samplings,
+)
+from physicaloptix.elements.modes import (
+    fourier_dm_basis,
+    noll_zernike,
+    segment_ptt_basis,
+    zernike_basis,
+)
+from physicaloptix.elements.stop_renderer import outline_coverage
 from physicaloptix.linearize import linearity_residual, linearize
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.transforms import Fraunhofer
+
+DISK = circular_outline(0.5)
+# Nineteen hexagons with a gap of a fifth of a cell at 128 samples.
+SEGMENTED = SegmentedPupil(n_rings=2, segment_point_to_point_m=1.5, segment_gap_m=0.01)
 
 
 @pytest.fixture(scope="module")
@@ -25,137 +43,300 @@ def primary():
     return eac1_pupil()
 
 
-def _aperture(grid, diameter=1.0):
-    coords = np.asarray(grid_axis(grid))
-    x_grid, y_grid = np.meshgrid(coords, coords)
-    return np.sqrt(x_grid**2 + y_grid**2) <= diameter / 2.0
+def _entrance(pupil, npix):
+    """The exact drawing of a segmented pupil."""
+    grid = PixelGrid.pupil(npix)
+    opening = outline_coverage(pupil.outline, grid, pupil.circumscribed_diameter_m)
+    return Field(opening, grid, PlaneKind.PUPIL)
 
 
-class TestSegmentPTT:
-    def test_three_modes_per_segment(self, primary):
-        basis = segment_ptt_basis(primary, PixelGrid.pupil(48))
-        assert isinstance(basis, ModeBasis)
-        assert basis.n_modes == 3 * primary.n_segments
+def _waves(maps, grid, places):
+    """Far field of each map at places in lambda/D, with a sample as a point."""
+    x, y = grid.regular_axes()
+    along_x = np.exp(-2j * np.pi * np.outer(places[:, 0], x))
+    along_y = np.exp(-2j * np.pi * np.outer(places[:, 1], y))
+    waves = np.einsum("ky,myx,kx->mk", along_y, maps, along_x, optimize=True)
+    return waves * grid.pixel_area
 
-    def test_kind_is_opd(self, primary):
-        assert segment_ptt_basis(primary, PixelGrid.pupil(48)).kind == "opd"
 
-    def test_modes_are_segment_local(self, primary):
-        """Each of the center segment's three modes is zero outside the
-        center hexagon, so a segment-local error cannot leak."""
-        npix = 48
-        basis = segment_ptt_basis(primary, PixelGrid.pupil(npix))
-        centre_support = (
-            np.asarray(primary.sample(PixelGrid.pupil(npix), per_segment=True))[0] > 0
+def _hexagon_wave(center, radius, k):
+    """Transform of a flat-top hexagon at k of shape (K, 2), by its edges."""
+    angle = np.arange(6) * np.pi / 3
+    start = center + radius * np.stack([np.cos(angle), np.sin(angle)], axis=1)
+    edge = np.roll(start, -1, axis=0) - start
+    phase = np.sinc(k @ edge.T) * np.exp(-2j * np.pi * k @ (start + edge / 2).T)
+    normal = k[:, 1:] * edge[:, 0] - k[:, :1] * edge[:, 1]
+    return np.sum(normal * phase, axis=1) / (2j * np.pi * np.sum(k**2, axis=1))
+
+
+@vv.case("airy-fraunhofer", "code-verification", basis="literature")
+@pytest.mark.parametrize(("npix", "tolerance"), [(128, 2e-4), (256, 5e-5)])
+def test_wave_of_a_noll_mode(npix, tolerance):
+    """The far field of 1 rad of a mode over that of 1 rad of piston on the axis.
+
+    At 5.3 lambda/D and 0.7 rad from +x, for a clear round pupil. Noll (1976, J. Opt.
+    Soc. Am. 66, 207), Eq. 8: sqrt(n + 1) 2 J_(n+1)(v) / v with v = 5.3 pi, times
+    (-1)^((n - m) / 2) (-i)^m, and sqrt(2) times the cosine or sine of m phi. The
+    numbers are that formula worked out. The tolerance is the error of the samples,
+    of second order. Fails if a mode stops at the rim or is divided by the rms of its
+    samples: at 256 samples modes 4 and 11 are then off by 8e-4 and 1e-3.
+    """
+    known = {4: -0.01672251, 8: -0.04161413j, 11: -0.04225546, 27: 0.08016338}
+    grid = PixelGrid.pupil(npix)
+    cover = outline_coverage(DISK, grid, 1.0)
+    modes = np.asarray(zernike_basis(grid, 27).B)[[j - 1 for j in known]]
+    place = 5.3 * np.array([[np.cos(0.7), np.sin(0.7)]])
+    waves = _waves(cover * modes, grid, place)[:, 0] / (np.pi / 4)
+    np.testing.assert_allclose(waves, list(known.values()), rtol=0, atol=tolerance)
+
+
+@vv.case("unit-segment-phase", "code-verification", basis="mutation")
+@pytest.mark.parametrize(("npix", "tolerance"), [(64, 1.4e-2), (128, 4e-3)])
+def test_waves_of_one_segment(npix, tolerance):
+    """Piston and tilts of an outer segment, against the transform of a hexagon.
+
+    A tilt is the slope of the transform along k, taken as a central difference. The
+    size of a tilt of 1 nm rms is sqrt(5 / 24) of the radius to a corner. Root mean
+    square error at 60 places from 2 to 12 lambda/D, over the wave itself. Measured
+    8e-3 to 1.3e-2 at 64 samples and 2e-3 to 3.6e-3 at 128. Fails if a tilt turns about
+    the middle of the pupil, if the share is left out in cells of two segments, or if
+    the modes are divided by the rms of their samples.
+    """
+    rng = np.random.default_rng(0)
+    radius, angle = rng.uniform(2, 12, 60), rng.uniform(0, 2 * np.pi, 60)
+    k = radius[:, None] * np.stack([np.cos(angle), np.sin(angle)], axis=1)
+    diameter_m, which = SEGMENTED.circumscribed_diameter_m, 5
+    center = SEGMENTED.segment_centers_m[which] / diameter_m
+    corner = SEGMENTED.segment_point_to_point_m / 2 / diameter_m
+    piston = _hexagon_wave(center, corner, k)
+    truth = [piston]
+    for axis in np.eye(2):
+        ahead, behind = (
+            _hexagon_wave(center, corner, k + sign * 1e-4 * axis) for sign in (1, -1)
         )
-        for k in range(3):  # piston, tip, tilt of the center segment
-            mode = np.asarray(basis.B[k])
-            assert np.all(mode[~centre_support] == 0.0)
+        moment = 1j / (2 * np.pi) * (ahead - behind) / 2e-4
+        truth.append((moment - axis @ center * piston) / (np.sqrt(5 / 24) * corner))
 
-    def test_piston_honours_the_nm_unit_contract(self, primary):
-        """A piston coefficient of 1 gives ptt_nm of area-weighted RMS over
-        its segment: B is delivered in nanometers, not a dimensionless mode."""
-        npix = 48
-        ptt_nm = 7.0
-        basis = segment_ptt_basis(primary, PixelGrid.pupil(npix), ptt_nm=ptt_nm)
-        area = np.asarray(primary.sample(PixelGrid.pupil(npix), per_segment=True))[
-            0
-        ].sum()
-        piston = np.asarray(basis.B[0])
-        rms = np.sqrt((piston**2).sum() / area)
-        np.testing.assert_allclose(rms, ptt_nm, rtol=1e-12)
-
-    def test_tip_carries_no_piston(self, primary):
-        """The tip mode is zero-mean over its segment (hexagon symmetry), so
-        it is orthogonal to that segment's piston."""
-        basis = segment_ptt_basis(primary, PixelGrid.pupil(48))
-        tip = np.asarray(basis.B[1])
-        assert abs(tip.sum()) < 1e-9 * np.abs(tip).sum()
+    entrance = _entrance(SEGMENTED, npix)
+    basis = segment_ptt_basis(SEGMENTED, entrance, ptt_nm=3.0)
+    assert basis.B.shape == (3 * 19, npix, npix) and basis.kind == "opd"
+    modes = np.asarray(basis.B)[3 * which : 3 * which + 3] / 3.0
+    waves = _waves(np.asarray(entrance.data.real) * modes, entrance.grid, k)
+    error = np.linalg.norm(waves - truth, axis=1) / np.linalg.norm(truth, axis=1)
+    assert np.all(error < tolerance), error
 
 
-class TestZernike:
-    def test_mode_count_and_kind(self):
-        basis = zernike_basis(PixelGrid.pupil(64), 10)
-        assert basis.n_modes == 10
-        assert basis.kind == "opd"
+@vv.case("unit-segment-phase", "code-verification", basis="floating-point")
+@pytest.mark.parametrize("gap_m", [0.0, 0.01, 0.2])
+def test_segments_share_the_light_of_a_cell(gap_m):
+    """Fails if a segment reaches a cell without it, or if shares do not sum to one.
 
-    def test_piston_is_constant_over_the_aperture(self):
-        """Noll mode 1 is a constant (the aperture), zero outside it."""
-        grid = PixelGrid.pupil(64)
-        piston = np.asarray(zernike_basis(grid, 4, rms_nm=3.0).B[0])
-        aperture = _aperture(grid)
-        assert np.all(piston[~aperture] == 0.0)
-        vals = piston[aperture]
-        np.testing.assert_allclose(vals, vals[0], rtol=1e-12)
+    The pistons of all segments together are one piston of the pupil. In a cell that
+    segments share, each has its part of the open area, for touching segments, for a
+    gap within a cell and for one of two cells.
+    """
+    pupil = SegmentedPupil(n_rings=1, segment_point_to_point_m=2.0, segment_gap_m=gap_m)
+    entrance = _entrance(pupil, 64)
+    opening = np.asarray(entrance.data.real)
+    modes = np.asarray(segment_ptt_basis(pupil, entrance).B).reshape(7, 3, 64, 64)
+    lit = opening > 1e-9
+    share = modes[:, 0]
+    together = share.sum(axis=0)
+    np.testing.assert_allclose(together, lit, atol=float(ulps(4096, 1.0)), rtol=0)
+    d_m = pupil.circumscribed_diameter_m
+    for edge, part in zip(pupil.segment_outlines, share, strict=True):
+        own = outline_coverage(edge, entrance.grid, d_m)
+        # The areas of a cell are differences of sums along its row.
+        np.testing.assert_allclose(
+            part * opening, own, atol=float(ulps(4096, 1.0)), rtol=0
+        )
+    assert np.all(modes[np.broadcast_to(share[:, None] == 0, modes.shape)] == 0)
 
-    def test_unit_contract_rms_over_aperture(self):
-        """Every mode carries rms_nm of RMS over the aperture (B is in nm)."""
-        grid = PixelGrid.pupil(64)
-        rms_nm = 5.0
-        basis = zernike_basis(grid, 8, rms_nm=rms_nm)
-        npupil = _aperture(grid).sum()
-        for j in range(8):
-            mode = np.asarray(basis.B[j])
-            rms = np.sqrt((mode**2).sum() / npupil)
-            np.testing.assert_allclose(rms, rms_nm, rtol=1e-12)
 
-    @staticmethod
-    def _worst_cross_correlation(npix, n_modes=6):
+@pytest.mark.parametrize(
+    ("light", "same"),
+    [
+        (lambda grid, opening: 0.3 * opening, True),
+        (lambda grid, opening: opening * (abs(grid.coordinates().x) > 0.02), True),
+        (lambda grid, opening: SEGMENTED.sample(grid), False),
+        (lambda grid, opening: SEGMENTED.sample(grid, subpixels=16), False),
+        (lambda grid, opening: outline_coverage(DISK, grid, 1.0), False),
+        (
+            lambda grid, opening: (
+                _entrance(
+                    SegmentedPupil(n_rings=2, segment_point_to_point_m=1.5), 96
+                ).data
+            ),
+            False,
+        ),
+    ],
+    ids=["scaled", "strut", "points", "more points", "round", "no gaps"],
+)
+def test_segment_modes_need_the_entrance_of_their_outline(light, same):
+    """Fails if modes are made for an entrance that is not the drawn outline.
+
+    With cells in or out the wave of a mode errs by 1.5 to 4.6 percent at 128 samples.
+    A dimmer light and a strut in front of the segments stay allowed.
+    """
+    drawn = _entrance(SEGMENTED, 96)
+    entrance = Field(light(drawn.grid, drawn.data), drawn.grid, PlaneKind.PUPIL)
+    if same:
+        modes = segment_ptt_basis(SEGMENTED, entrance).B
+        np.testing.assert_array_equal(modes, segment_ptt_basis(SEGMENTED, drawn).B)
+        return
+    with pytest.raises(ValueError, match="another pupil or another drawing"):
+        segment_ptt_basis(SEGMENTED, entrance)
+
+
+def test_a_coefficient_means_the_same_on_every_grid():
+    """Fails if a factor comes from the samples of a grid.
+
+    Every third center of a grid with 99 samples is a center of the one with 33.
+    Segments are compared where a cell of both grids lies inside of one.
+    """
+    coarse, fine = PixelGrid.pupil(33), PixelGrid.pupil(99)
+    for make in (
+        lambda grid: zernike_basis(grid, 22, rms_nm=2.0),
+        lambda grid: fourier_dm_basis(grid, n_actuators=12, rms_nm=2.0),
+    ):
+        old, new = np.asarray(make(coarse).B), np.asarray(make(fine).B)[:, 1::3, 1::3]
+        atol = float(ulps(64, np.abs(old).max()))
+        np.testing.assert_allclose(new, old, rtol=0, atol=atol)
+    old, new = (
+        np.asarray(segment_ptt_basis(SEGMENTED, _entrance(SEGMENTED, n)).B)
+        for n in (33, 99)
+    )
+    new = new[:, 1::3, 1::3]
+    whole = np.repeat((abs(old[::3] - 1) < 1e-6) & (abs(new[::3] - 1) < 1e-6), 3, 0)
+    assert np.all(whole.any(axis=(1, 2)))
+    np.testing.assert_allclose(new[whole], old[whole], rtol=0, atol=float(ulps(256, 2)))
+
+
+@vv.case(
+    "airy-fraunhofer",
+    "solution-verification",
+    refined_parameter="npix",
+    basis="mutation",
+)
+def test_modes_are_orthonormal_over_the_exact_disk():
+    """Fails if a mode has a part of another one, a wrong size or an edge of its own.
+
+    The samples count with the share of their cell inside of the disk. Measured worst
+    entry of the Gram matrix less one: 8.3e-3, 2.2e-3 and 5.7e-4 at 64, 128 and 256
+    samples, of order 1.9. Modes that stop at the rim and are divided by the rms of
+    their samples give 3.6e-2, 1.9e-2 and 8.9e-3.
+    """
+    worst = []
+    for npix in (64, 128, 256):
         grid = PixelGrid.pupil(npix)
-        stack = np.asarray(zernike_basis(grid, n_modes).B)
-        npupil = _aperture(grid).sum()
-        pairs = [
-            abs((stack[i] * stack[j]).sum() / npupil)
-            for i in range(n_modes)
-            for j in range(i + 1, n_modes)
-        ]
-        return max(pairs)
+        cover = outline_coverage(DISK, grid, 1.0)
+        modes = np.asarray(zernike_basis(grid, 11, rms_nm=3.0).B) / 3.0
+        gram = np.einsum("iyx,jyx,yx->ij", modes, modes, cover) / cover.sum()
+        worst.append(np.abs(gram - np.eye(11)).max())
+    order = np.log2(np.divide(worst[:-1], worst[1:]))
+    assert np.all(order > 1.7), order
+    assert worst[-1] < 8e-4
 
-    def test_modes_are_orthogonal_over_the_aperture(self):
-        """Distinct unit-RMS Zernikes have a small cross-correlation.
 
-        The failure this guards against is CONTAMINATION -- one mode
-        carrying a share of another, as a wrong (n, m) mapping produces.
-        (Reordering is a different failure and is caught by the Noll
-        identity below, since a permutation leaves an orthogonal set
-        orthogonal.)
+@vv.case("airy-fraunhofer", "code-verification", basis="exact-algebra")
+@pytest.mark.parametrize("nm", [1.0, 300.0])
+def test_no_light_and_no_slope_from_beyond_the_rim(nm):
+    """Fails if the far part of a mode reaches the image or makes it NaN.
 
-        The bound is what this grid measures (worst pair 1.5e-3 at npix 96)
-        rather than a round number, because the round number was not
-        catching anything: mutating one mode to carry a fraction of another
-        and renormalizing gives a cross-correlation of about that fraction,
-        so a 5e-2 bound tolerates 5 percent contamination while this one
-        fails at 1 percent.
-        """
-        assert self._worst_cross_correlation(96) < 3e-3
+    Mode 37 on a grid 1.5 pupils wide goes up to 50,000 nm in the corners for a
+    coefficient of 1 nm, and to 6 nm under light. The brightness at one place and its
+    derivative, forward and in reverse, are those of the mode without its far part, to
+    the last bit.
+    """
+    grid = PixelGrid.regular((96, 96), 1.5 / 96, "pupil_diameter")
+    light = jnp.asarray(outline_coverage(DISK, grid, 1.0))
+    mode = zernike_basis(grid, 37).B[36]
+    cut = jnp.where(light > 0, mode, 0.0)
+    assert jnp.abs(mode).max() > 40_000 and jnp.abs(cut).max() < 6
+    x, y = grid.coordinates()
+    tilt = jnp.exp(-2j * jnp.pi * (4.0 * x + 1.5 * y))
 
-    def test_orthogonality_is_limited_only_by_edge_quantization(self):
-        """Zernikes are orthogonal on the CONTINUOUS disk, so the residual
-        here is the hard aperture edge being pixelated -- a boundary term
-        that shrinks as the aperture is resolved (5.9e-3 at npix 64 to
-        3.8e-5 at 512).
+    def brightness(coeff, shape):
+        phase = 2 * jnp.pi / 550.0 * coeff * shape
+        return jnp.abs(jnp.sum(light * jnp.exp(1j * phase) * tilt)) ** 2
 
-        It shrinks non-monotonically, because which edge pixels fall inside
-        the mask jumps around with the grid, so this pins the endpoints
-        rather than a per-step trend. That mechanism is also why a
-        quadrature-free binary aperture cannot reach the 1e-9 an analytic
-        quadrature would: the tolerance above is a sampling statement about
-        this grid, not a looser claim about the basis.
-        """
-        coarse = self._worst_cross_correlation(64)
-        fine = self._worst_cross_correlation(512)
-        assert fine < coarse / 20.0
-        assert fine < 1e-4
+    for derivative in (jax.value_and_grad(brightness), jax.jacfwd(brightness)):
+        far, near = derivative(nm, mode), derivative(nm, cut)
+        assert np.all(np.isfinite(far)) and np.all(np.asarray(far) != 0)
+        np.testing.assert_array_equal(far, near)
+
+
+@pytest.mark.medium(reason="digs a dark hole at 128 pupil samples, 6 s cold")
+@pytest.mark.float64_only(reason="a dark hole five decades below its start")
+@vv.case("design-sampling", "code-verification", basis="mutation")
+def test_a_hole_dug_with_modes_is_there_on_another_drawing():
+    """Fails if modes have an edge of their own that a solver can use.
+
+    A round pupil, a vortex of charge four, a round stop, and 3 nm rms of waves of a
+    closed form. Zernike modes 4 to 45 null the star at 16 places on 128 samples, and
+    the same coefficients meet a drawing with 97. What is left there is what a drawing
+    of the pupil errs by: 3.3e-10 of the peak, from 4.0e-6. Modes that stop at the rim
+    leave 6.8e-8.
+    """
+    rng = np.random.default_rng(2)
+    cycles, phases = rng.uniform(-7, 7, (40, 2)), rng.uniform(0, 2 * np.pi, 40)
+    size_nm = rng.normal(0, 1, 40) / (1 + np.hypot(*cycles.T) ** 1.5)
+    size_nm *= 3.0 / np.sqrt(np.sum(size_nm**2) / 2)
+    angle = np.linspace(-1.2, 1.2, 8)
+    ring = np.stack([np.cos(angle), np.sin(angle)], axis=1)
+    places = np.concatenate([3.5 * ring, 5.0 * ring])
+    peak = (np.pi / 4 * (2.5 / 3.0) ** 2) ** 2
+    stages = (("mask", VortexMask(4, 64)), ("stop", circular_outline(2.5)))
+    design = Prescription(circular_outline(3.0), stages, 550.0, 6.0)
+
+    def star(drawn):
+        """The field of the star at the places, as a function of the coefficients."""
+        entrance, grid = drawn.entrance, drawn.entrance.grid
+        x, y = grid.coordinates()
+        arg = 2 * jnp.pi * jnp.tensordot(cycles, jnp.stack([x, y]), axes=1)
+        own_nm = jnp.tensordot(size_nm, jnp.cos(arg + phases[:, None, None]), axes=1)
+        modes = zernike_basis(grid, 45).B[3:]
+        waves = jnp.exp(-2j * jnp.pi * places @ jnp.stack([x.ravel(), y.ravel()]))
+
+        def field(coeffs):
+            opd_nm = own_nm + jnp.tensordot(coeffs, modes, axes=1)
+            light = entrance.data * jnp.exp(2j * jnp.pi * opd_nm / 550.0)
+            pupil, _ = drawn.path.propagate(Field(light, grid, entrance.plane))
+            return waves @ pupil.data.ravel() * grid.step**2
+
+        return field
+
+    plans = [SamplingPlan(128), SamplingPlan(97)]
+    field = star(design.draw(plans[0]))
+
+    @jax.jit
+    def step(coeffs):
+        value, rows = field(coeffs), jax.jacfwd(field)(coeffs)
+        rows = jnp.concatenate([rows.real, rows.imag])
+        value = jnp.concatenate([value.real, value.imag])
+        return coeffs - jnp.linalg.lstsq(rows, value, rcond=1e-8)[0]
+
+    start = dug = jnp.zeros(42)
+    for _ in range(8):
+        dug = step(dug)
+
+    def contrast(drawn):
+        fields = jnp.stack([star(drawn)(coeffs) for coeffs in (start, dug)])
+        return jnp.mean(jnp.abs(fields) ** 2, axis=1) / peak
+
+    before, after = score_at_samplings(design, plans, contrast).T
+    np.testing.assert_allclose(before, 4.0e-6, rtol=0.05)
+    assert after[0] < 1e-12
+    assert after[1] < 1e-9
 
 
 class TestNollIdentity:
     """Mode j must BE Noll mode j, not merely an orthonormal basis member.
 
-    The RMS/orthogonality/piston tests all survive an index permutation or a
-    sin/cos swap in the (n, m) mapping; a wrong Noll order silently corrupts
-    every downstream WFE budget labeled "Z4 defocus". Normalized samples
-    of explicit polynomials pin identity and sign; the swapped-
-    parity control pins Noll's odd-j-is-sine rule.
+    The test of orthonormality survives an index permutation or a sin/cos swap in
+    the (n, m) mapping; a wrong Noll order silently corrupts every downstream WFE
+    budget labeled "Z4 defocus". Explicit polynomials pin identity, sign and size;
+    the swapped-parity control pins Noll's odd-j-is-sine rule.
     """
 
     _FORMS: typing.ClassVar = {
@@ -169,25 +350,22 @@ class TestNollIdentity:
 
     @staticmethod
     def _polar(grid):
-        coords = np.asarray(grid_axis(grid))
-        x_grid, y_grid = np.meshgrid(coords, coords)
+        x_grid, y_grid = np.meshgrid(*grid.regular_axes())
         return 2.0 * np.hypot(x_grid, y_grid), np.arctan2(y_grid, x_grid)
 
     def test_modes_match_the_explicit_noll_polynomials(self):
-        """Compare normalized values directly with host polynomials. The quartic uses
-        two powers, coefficient products, adds and normalization, allowing 16
+        """Compare values in every cell, beyond the rim too, with host polynomials.
+
+        The quartic uses two powers, coefficient products and adds, allowing 16
         roundings at peak mode amplitude."""
         grid = PixelGrid.pupil(128)
         basis = zernike_basis(grid, 11, rms_nm=1.0)
         rho, theta = self._polar(grid)
-        aperture = rho <= 1.0
         for j, form in self._FORMS.items():
-            mode = np.asarray(basis.B[j - 1])[aperture]
-            ref = form(rho, theta)[aperture]
-            expected = ref / np.sqrt(np.mean(ref**2))
+            mode = np.asarray(basis.B[j - 1])
             np.testing.assert_allclose(
                 mode,
-                expected,
+                form(rho, theta),
                 rtol=0,
                 atol=float(ulps(16, abs(mode).max())),
                 err_msg=f"Noll j={j}",
@@ -224,13 +402,8 @@ class TestLinearizeIntegration:
         residual.
         """
         pupil = PixelGrid.pupil(48)
-        aperture = _aperture(pupil).astype(float)
         path = _science_path(pupil)
-        field = Field(
-            data=jnp.asarray(aperture, dtype=complex),
-            grid=pupil,
-            plane=PlaneKind.PUPIL,
-        )
+        field = Field(outline_coverage(DISK, pupil, 1.0), pupil, PlaneKind.PUPIL)
         basis = zernike_basis(pupil, 6, rms_nm=1.0)
         lin = linearize(path, field, basis, wavelength_nm=500.0)
         assert lin.response.G[0].shape == (6, 32, 32)
@@ -250,15 +423,9 @@ class TestLinearizeIntegration:
         Args:
             primary: Segmented entrance pupil geometry.
         """
-        pupil = PixelGrid.pupil(48)
-        pupil_arr = primary.sample(PixelGrid.pupil(48), subpixels=4)
-        path = _science_path(pupil)
-        field = Field(
-            data=jnp.asarray(pupil_arr, dtype=complex),
-            grid=pupil,
-            plane=PlaneKind.PUPIL,
-        )
-        basis = segment_ptt_basis(primary, pupil, ptt_nm=1.0, subpixels=4)
+        field = _entrance(primary, 48)
+        path = _science_path(field.grid)
+        basis = segment_ptt_basis(primary, field, ptt_nm=1.0)
         lin = linearize(path, field, basis, wavelength_nm=500.0)
         assert lin.response.G[0].shape == (3 * primary.n_segments, 32, 32)
         direction = jnp.asarray(

@@ -72,6 +72,129 @@ assert scores[2] < scores[1] < scores[0]
 For a design with a `DiscOcculter`, build the optic from `drawn.over_band()`. The drawing itself has the
 occulter at one wavelength, and `over_band` keeps the size of its pixels on the sky at all of them.
 
+## The size of a wavefront mode
+
+{func}`~physicaloptix.zernike_basis`, {func}`~physicaloptix.fourier_dm_basis` and
+{func}`~physicaloptix.segment_ptt_basis` make the maps of `LiveOptics.modes`. **A coefficient of 1 is
+1 nm rms over the full disk or the full segment, without the obstructions of the pupil.** The factor
+is a closed form, so a coefficient means the same wavefront on every grid, and one that was fitted on
+one drawing holds on another.
+
+The light ends at the edge of the pupil, and a mode does not. Zernike polynomials grow fast beyond the
+rim: mode 37 reaches 50,000 nm in the corners of a grid 1.5 pupils wide, for a coefficient of 1 nm.
+No light and no slope comes from there. Mask a map before you plot it or take its rms.
+
+This is the error of the wave that a mode adds to the image, over that wave, at 200 places from 2 to
+12 $\lambda/D$, against closed Fourier transforms.
+
+| Pupil samples | Noll modes 4 to 37 | Piston and tilts of one segment of 19 |
+|---:|---:|---:|
+| 64 | 0.7 to 2.5 percent | 0.8 to 1.3 percent |
+| 128 | 0.16 to 0.62 | 0.2 to 0.4 |
+| 256 | 0.04 to 0.15 | 0.05 to 0.08 |
+| 512 | 0.01 to 0.04 | 0.02 to 0.03 |
+
+If a mode stopped at the rim, the cells there would have a step, another one on every grid, and a
+solver would use it. Noll modes 4 to 45 dig a dark hole at 16 places behind a vortex of charge four on
+a drawing with 128 samples, from a contrast of 4e-6 to below 1e-12. On drawings with 97, 193 and 256
+samples 1.5e-10 to 3.3e-10 is left. With modes that stop at the rim it is 4e-9 to 7e-8.
+
+### Modes of segments
+
+The entrance and the modes have to come from one outline, `SegmentedPupil.outline`. In a cell that two
+segments share, each mode counts with the share of its segment in what is open there, and only the exact
+share of light in that cell makes the product right. So `segment_ptt_basis` takes the entrance and refuses
+one with light where the segments leave no opening for it, which is another pupil, or this one drawn by
+counting points. With cells in or out the wave of a mode errs by 1.5 to 4.6 percent at 128 samples.
+
+```python
+from optixstuff import SegmentedPupil
+from physicaloptix import segment_ptt_basis
+from physicaloptix.design import Prescription, SamplingPlan
+
+pupil = SegmentedPupil(n_rings=2, segment_point_to_point_m=1.5, segment_gap_m=0.01)
+design = Prescription(pupil.outline, (), 500.0, pupil.circumscribed_diameter_m)
+entrance = design.draw(SamplingPlan(128)).entrance
+modes = segment_ptt_basis(pupil, entrance)
+assert modes.n_modes == 3 * pupil.n_segments
+```
+
+### Coefficients stored with earlier versions
+
+Before version 5 a mode was divided by the rms of its own samples inside the rim. **Multiply a stored
+coefficient by the factor of its mode and of its grid** to get the same wavefront inside the rim. The first
+three columns are for a disk as wide as the grid, which is the default. The others are for a disk through the
+outermost centers of the cells, `diameter=(n - 1) / n`, which is that of STPSF.
+
+| Noll mode | 64 samples | 128 | 256 | 64, STPSF | 128, STPSF | 256, STPSF |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 0.9966 | 0.9982 | 1.0001 | 1.0068 | 1.0019 | 1.0006 |
+| 5 | 0.9979 | 0.9982 | 1.0006 | 1.0027 | 1.0001 | 0.9996 |
+| 6 | 0.9953 | 0.9981 | 0.9996 | 1.0111 | 1.0036 | 1.0016 |
+| 7 | 0.9950 | 0.9973 | 1.0001 | 1.0102 | 1.0028 | 1.0009 |
+| 8 | 0.9950 | 0.9973 | 1.0001 | 1.0102 | 1.0028 | 1.0009 |
+| 9 | 0.9949 | 0.9972 | 1.0001 | 1.0103 | 1.0028 | 1.0009 |
+| 10 | 0.9949 | 0.9972 | 1.0001 | 1.0103 | 1.0028 | 1.0009 |
+| 11 | 0.9933 | 0.9964 | 1.0002 | 1.0134 | 1.0037 | 1.0012 |
+| 12 | 0.9915 | 0.9964 | 0.9994 | 1.0202 | 1.0066 | 1.0029 |
+| 13 | 0.9951 | 0.9964 | 1.0009 | 1.0070 | 1.0009 | 0.9995 |
+| 14 | 0.9879 | 0.9959 | 0.9997 | 1.0197 | 1.0091 | 1.0022 |
+| 15 | 0.9988 | 0.9968 | 1.0006 | 1.0080 | 0.9985 | 1.0001 |
+| 16 | 0.9918 | 0.9956 | 1.0002 | 1.0166 | 1.0046 | 1.0015 |
+| 17 | 0.9918 | 0.9956 | 1.0002 | 1.0166 | 1.0046 | 1.0015 |
+| 18 | 0.9917 | 0.9955 | 1.0002 | 1.0168 | 1.0046 | 1.0015 |
+| 19 | 0.9917 | 0.9955 | 1.0002 | 1.0168 | 1.0046 | 1.0015 |
+| 20 | 0.9916 | 0.9954 | 1.0002 | 1.0173 | 1.0047 | 1.0015 |
+| 21 | 0.9916 | 0.9954 | 1.0002 | 1.0173 | 1.0047 | 1.0015 |
+| 22 | 0.9903 | 0.9948 | 1.0002 | 1.0194 | 1.0055 | 1.0017 |
+| 23 | 0.9919 | 0.9947 | 1.0013 | 1.0117 | 1.0017 | 0.9994 |
+| 24 | 0.9886 | 0.9949 | 0.9992 | 1.0278 | 1.0093 | 1.0041 |
+| 25 | 0.9969 | 0.9952 | 1.0009 | 1.0127 | 0.9984 | 1.0003 |
+| 26 | 0.9835 | 0.9942 | 0.9996 | 1.0277 | 1.0129 | 1.0032 |
+| 27 | 0.9833 | 0.9946 | 1.0003 | 1.0009 | 1.0041 | 1.0002 |
+| 28 | 0.9968 | 0.9945 | 1.0002 | 1.0421 | 1.0072 | 1.0033 |
+| 29 | 0.9890 | 0.9941 | 1.0003 | 1.0221 | 1.0063 | 1.0020 |
+| 30 | 0.9890 | 0.9941 | 1.0003 | 1.0221 | 1.0063 | 1.0020 |
+| 31 | 0.9888 | 0.9940 | 1.0003 | 1.0225 | 1.0064 | 1.0020 |
+| 32 | 0.9888 | 0.9940 | 1.0003 | 1.0225 | 1.0064 | 1.0020 |
+| 33 | 0.9886 | 0.9939 | 1.0003 | 1.0233 | 1.0065 | 1.0020 |
+| 34 | 0.9886 | 0.9939 | 1.0003 | 1.0233 | 1.0065 | 1.0020 |
+| 35 | 0.9884 | 0.9937 | 1.0003 | 1.0244 | 1.0066 | 1.0021 |
+| 36 | 0.9884 | 0.9937 | 1.0003 | 1.0244 | 1.0066 | 1.0021 |
+| 37 | 0.9878 | 0.9935 | 1.0003 | 1.0244 | 1.0071 | 1.0023 |
+
+This is the factor for other grids and disks:
+
+```python
+import numpy as np
+from optixstuff.grids import PixelGrid
+from physicaloptix import zernike_basis
+
+
+def new_over_old(n_samples, last_mode, diameter=1.0):
+    """What to multiply stored coefficients of Noll modes 1 to last_mode by."""
+    grid = PixelGrid.pupil(n_samples)
+    inside = np.hypot(*np.meshgrid(*grid.regular_axes())) <= diameter / 2
+    modes = np.asarray(zernike_basis(grid, last_mode, diameter=diameter).B)
+    return 1 / np.sqrt(np.mean(modes[:, inside] ** 2, axis=1))
+
+
+factors = new_over_old(128, 37)
+np.testing.assert_allclose(factors[[3, 36]], [0.9982, 0.9935], atol=5e-5)
+```
+
+- **Fourier modes** of up to 10 cycles across the pupil changed by at most 0.17, 0.05 and 0.01 percent at 64, 128
+  and 256 samples.
+- **Pistons of segments** did not change if cells were in or out, the old default. With 8 by 8 points in each
+  cell the factor is 1.022 to 1.030, 1.012 to 1.015 and 1.006 to 1.007 at 64, 128 and 256 samples on the EAC1
+  pupil.
+- **Tilts of segments** changed by up to 5, 2.3 and 1.4 percent with cells in or out, and by up to 6.5, 3.7 and
+  1.6 percent with 8 by 8 points, another factor for each segment.
+- **Coefficients of a tilt-free basis** belong to mixtures of modes. Go back to the modes with the old
+  `TiltFreeBasis.retained`, multiply, and go forward with the new one.
+- **A hole or a fit that used the old modes at its limit** has to be solved again. The factor keeps the wavefront
+  inside the rim, and not the step that the old modes had in the cells on it.
+
 ## A drift during the exposure
 
 The spread of a wavefront is averaged with two points per column of its root. The error is that of

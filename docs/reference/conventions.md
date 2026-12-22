@@ -108,10 +108,11 @@ plt.show()
 
 An amplitude raster built from geometry holds **pixel means**: the fraction of each
 pixel's area that the aperture or stop leaves open (`outline_coverage` computes it
-exactly from the outline; `SegmentedPupil.sample` estimates it by counting a lattice of
-points in each pixel).
+exactly from the outline, which is `SegmentedPupil.outline` for segments;
+`SegmentedPupil.sample` estimates it by counting a lattice of points in each pixel).
 Phases, mode bases and source tilts hold the value of the function at the **pixel
-center**. A `SampledOptic` holds the array it was given, and a delivered design is
+center**. The modes of a segment also count with its share of what is open in the pixel.
+A `SampledOptic` holds the array it was given, and a delivered design is
 that array: no drawing rule applies on top of it.
 
 A raster of pixel means propagates to the true far field times
@@ -378,12 +379,15 @@ not jit-compatible.
 Wavefront error is an {term}`optical path difference` in **nanometers**, the
 same length unit as the wavelength. A {class}`~physicaloptix.ModeBasis` is an
 unnormalized container; the normalization contract belongs to the mode
-constructors in `physicaloptix.elements.modes`, and it is **per mode, over
-that mode's own support**: a unit coefficient produces `rms_nm` of RMS
-wavefront error over the aperture disk for Zernike and Fourier modes, and
-`ptt_nm` over the *individual segment* for the piston/tip/tilt basis, whose
-over-aperture RMS is smaller by the square root of the segment-to-aperture
-area ratio. Several unit coefficients add in quadrature.
+constructors in `physicaloptix.elements.modes`, and it is **per mode**: a unit
+coefficient is `rms_nm` of RMS wavefront error over the full disk for Zernike and
+Fourier modes, and `ptt_nm` over the full *segment* for the piston/tip/tilt basis,
+without the obstructions of the pupil. The factors are closed forms, so a coefficient
+means the same on every grid. The over-aperture RMS of a segment mode is smaller by
+the square root of the segment-to-aperture area ratio. Several unit coefficients of
+one disk add in quadrature. A mode does not end at the rim, where the pupil ends the
+light. [Live optics](../explanation/live_optics) has the errors, and the factors for
+coefficients stored with earlier versions.
 
 An OPD of $h$ nanometers is a phase of $2\pi h/\lambda$.
 An explicit basis passed to `linearize` perturbs the input field.

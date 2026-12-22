@@ -12,9 +12,6 @@ import pytest
 pytest.importorskip("eyepiece")
 
 
-_NPIX = 24
-
-
 def test_zernike_pyramid_places_modes_by_radial_and_azimuthal_order():
     from optixstuff.grids import PixelGrid
 
@@ -40,16 +37,30 @@ def test_zernike_pyramid_places_modes_by_radial_and_azimuthal_order():
     plt.close(result.fig)
 
 
-def test_zernike_pyramid_masks_outside_the_pupil():
+def test_zernike_pyramid_is_blank_where_the_pupil_is_dark():
+    """Fails if the far part of a mode is drawn or sets the scale of the colors."""
     from optixstuff.grids import PixelGrid
 
     from physicaloptix.elements.modes import zernike_basis
     from physicaloptix.viz import plot_zernike_pyramid
 
-    result = plot_zernike_pyramid(zernike_basis(PixelGrid.pupil(32), 3), labels=None)
-    data = result.artists["image"][1][0].get_array()
-    assert np.ma.is_masked(data) or np.isnan(np.asarray(data)[0, 0])
-    plt.close(result.fig)
+    grid = PixelGrid.regular((48, 48), 1.5 / 48, "pupil_diameter")
+    x, y = np.meshgrid(*grid.regular_axes())
+    ring = (np.hypot(x, y) <= 0.5) & (np.hypot(x, y) >= 0.1)
+    for case, amplitude, lit in (
+        (PixelGrid.pupil(32), None, None),
+        (grid, ring.astype(float), ring),
+    ):
+        basis = zernike_basis(case, 10)
+        result = plot_zernike_pyramid(basis, amplitude=amplitude, labels=None)
+        image = result.artists["image"][3][0]
+        shown = ~np.ma.getmaskarray(np.ma.masked_invalid(image.get_array()))
+        if lit is None:
+            x, y = np.meshgrid(*case.regular_axes())
+            lit = np.hypot(x, y) <= 0.5
+        np.testing.assert_array_equal(shown, lit)
+        assert image.get_clim()[1] < 3.0
+        plt.close(result.fig)
 
 
 def test_zernike_pyramid_rejects_unknown_labels():
