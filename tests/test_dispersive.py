@@ -1,5 +1,6 @@
 """Tests for DispersiveScreen (chromatic per-element response)."""
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -9,7 +10,12 @@ from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 
 from physicaloptix.core import Field, PlaneKind
-from physicaloptix.elements import DispersiveScreen, ModeBasis, PhaseScreen
+from physicaloptix.elements import (
+    DispersiveScreen,
+    ModeBasis,
+    PhaseScreen,
+    TabulatedPhaseScreen,
+)
 
 NPIX = 64
 WL0 = 550.0
@@ -172,3 +178,28 @@ class TestValidation:
             DispersiveScreen(
                 basis, kernel, jnp.array([400.0, 700.0]), grid, wavelength_nm=WL0
             )
+
+
+def test_path_between_measured_wavelengths():
+    """Fails if phase and not path is interpolated, or a table is extended.
+
+    Two maps of 90 and 30 nm at 3000 and 3600 nm give 70 nm at 3200 nm.
+    """
+    pupil = PixelGrid.pupil(4)
+    maps = np.stack([np.full((4, 4), 90.0), np.full((4, 4), 30.0)])
+    screen = TabulatedPhaseScreen(maps, (3000.0, 3600.0), pupil)
+    expected = np.exp(2j * np.pi * 70.0 / 3200.0)
+
+    @eqx.filter_jit
+    def bound(screen, nm):
+        return screen.at_wavelength(nm).transmission
+
+    got = bound(screen, jnp.asarray(3200.0))
+    np.testing.assert_allclose(got, expected, rtol=0, atol=float(ulps(16, 1.0)))
+    np.testing.assert_array_equal(screen.spectral_breaks_nm(), [3000.0, 3600.0])
+    with pytest.raises(eqx.EquinoxRuntimeError, match="knot range"):
+        bound(screen, jnp.asarray(3601.0)).block_until_ready()
+    with pytest.raises(ValueError, match="increase"):
+        TabulatedPhaseScreen(maps, (3600.0, 3000.0), pupil)
+    with pytest.raises(ValueError, match="one per"):
+        TabulatedPhaseScreen(maps, (3000.0,), pupil)

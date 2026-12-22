@@ -16,7 +16,7 @@ from physicaloptix.elements.basis import (
     tilt_free_basis,
     tilt_free_colouring,
 )
-from physicaloptix.elements.dispersive import DispersiveScreen
+from physicaloptix.elements.dispersive import DispersiveScreen, TabulatedPhaseScreen
 from physicaloptix.elements.focal_mask import (
     BandLimitedRoundMask,
     FocalPlaneMask,
@@ -71,6 +71,7 @@ __all__ = [
     "PlacedStop",
     "SampledOptic",
     "SampledPhaseScreen",
+    "TabulatedPhaseScreen",
     "TiltFreeBasis",
     "TiltFreeColouring",
     "ZernikeWavefrontSensor",
