@@ -1,5 +1,6 @@
 """Angular focal masks sampled at the wavelength of the incident field."""
 
+import inspect
 from typing import ClassVar
 
 import jax.numpy as jnp
@@ -25,7 +26,9 @@ class AngularMask(AbstractChromaticOp):
     Attributes:
         profile: Object with a JAX-compatible transmission(x_arcsec, y_arcsec)
             returning real or complex amplitudes on broadcast coordinates.
-            The coordinates use the same clocked axes as the pupil and stops.
+            A profile that declares a wavelength_nm parameter receives the
+            traced node as a keyword. Its optional spectral_breaks_nm() gives
+            the integration breaks. Coordinates use the clocked pupil axes.
         transform: Full-band FFT pair on a unit-diameter pupil. Its frame
             sets the physical diameter and its oversample must be at least 2.
         plane_in: Incident pupil.
@@ -49,7 +52,9 @@ class AngularMask(AbstractChromaticOp):
             raise ValueError("AngularMask needs at least 2 samples per lambda/D")
 
     def spectral_breaks_nm(self):
-        """The profile is fixed in angle with no declared spectral breaks."""
+        """Include any transmission breaks declared by the profile."""
+        if hasattr(self.profile, "spectral_breaks_nm"):
+            return self.profile.spectral_breaks_nm()
         return np.empty(0)
 
     def at_wavelength(self, wavelength_nm):
@@ -67,5 +72,9 @@ class AngularMask(AbstractChromaticOp):
         theta = jnp.asarray(grid_axis(grid)) * self.transform.frame.lod_to_arcsec(
             wavelength_nm
         )
-        amplitude = self.profile.transmission(theta[None, :], theta[:, None])
+        transmission = self.profile.transmission
+        kwargs = {}
+        if "wavelength_nm" in inspect.signature(transmission).parameters:
+            kwargs["wavelength_nm"] = wavelength_nm
+        amplitude = transmission(theta[None, :], theta[:, None], **kwargs)
         return FocalPlaneMask(self.transform, jnp.broadcast_to(amplitude, grid.shape))

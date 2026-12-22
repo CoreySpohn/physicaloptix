@@ -368,3 +368,39 @@ def test_mask_sampling_at_band_edges(record_property):
     blue, red = abs(leak(square, 4) / reference - 1)
     record_property("square_relative_errors", [float(blue), float(red)])
     np.testing.assert_allclose(leak(square, 16), reference, rtol=0.03, atol=0)
+
+
+@vv.case("focal-mask-traced-profile", "code-verification", basis="exact-algebra")
+def test_chromatic_amplitude():
+    """Fails if an angular mask drops dispersion or loses its complex phase.
+
+    A spatially constant amplitude commutes with the Fourier pair. Allow
+    128 peak ULPs for the round trip and its wavelength derivative.
+    """
+
+    class Film:
+        def transmission(self, x_arcsec, y_arcsec, *, wavelength_nm):
+            return 0.5 + 1j * (wavelength_nm / BAND.low_nm - 1)
+
+        def spectral_breaks_nm(self):
+            return np.array([NODES[1]])
+
+    pupil = PixelGrid.pupil(8)
+    mask = AngularMask(Film(), FullBandFraunhofer(pupil, FRAME, 2))
+    field = Field(jnp.eye(8), pupil, PlaneKind.PUPIL)
+
+    def propagate(nm):
+        return mask.at_wavelength(nm)(field).data
+
+    nodes = jnp.array(NODES)
+    actual, slope = eqx.filter_jit(
+        jax.vmap(lambda nm: jax.jvp(propagate, (nm,), (nm,)))
+    )(nodes)
+    expected = 1j * nodes[:, None, None] / BAND.low_nm * field.data
+    np.testing.assert_allclose(
+        slope, expected, atol=ulps(128, nodes.max() / BAND.low_nm), rtol=0
+    )
+    np.testing.assert_allclose(
+        actual, expected + (0.5 - 1j) * field.data, atol=ulps(128, 1.0), rtol=0
+    )
+    np.testing.assert_array_equal(mask.spectral_breaks_nm(), [NODES[1]])
