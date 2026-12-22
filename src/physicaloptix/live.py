@@ -57,6 +57,13 @@ _READ = 0.5  # tol: algorithm, propagations
 _CELL_LOD = 0.45  # tol: algorithm, lambda/D
 
 
+# Points on a star of unit diameter, and their weights. A central one and six on a ring
+# match the first two moments of squared radius on a uniform disk.
+_ANGLE = np.arange(6) * (math.pi / 3)
+_RING = np.stack((np.cos(_ANGLE), np.sin(_ANGLE)), axis=1) / math.sqrt(6)
+_STAR = np.concatenate((np.zeros((1, 2)), _RING)), np.array([2.0] + [1.0] * 6) / 8
+
+
 def _has_names(op):
     """Whether a wavefront can reach the modes of a stage."""
     return isinstance(op, PhaseScreen) and op.basis.names is not None
@@ -312,12 +319,14 @@ class LiveOptics(AbstractOptics):
             raise ValueError("a stage widened single precision propagation")
         return field, science, nm
 
-    def _point(self, path, entrance, offset, nm, grid, modes, shift) -> Array:
+    def _wave(self, path, entrance, offset, nm, grid, modes, shift) -> Array:
         field, science, nm = self._exit_field(
             path, entrance, offset, nm, grid, modes, shift
         )
-        data = science.evaluate(field, like(nm, field.data)).data
-        return power(data)
+        return science.evaluate(field, like(nm, field.data)).data
+
+    def _point(self, *args) -> Array:
+        return power(self._wave(*args))
 
     def _drift(self, wavefront):
         """Add a wavefront to the optic's own modes.
@@ -485,13 +494,10 @@ class LiveOptics(AbstractOptics):
 
         positions = at[None]
         if diameter_arcsec is not None:
-            # Six equal ring weights and a central weight match the first
-            # two moments of squared radius on a uniform disk.
-            angle = np.arange(6) * (math.pi / 3)
-            ring = np.stack((np.cos(angle), np.sin(angle)), axis=1)
-            radius = jnp.where(placed, diameter, 0.0) / math.sqrt(6)
-            positions = jnp.concatenate((positions, at + radius * ring))
-            weights = np.outer(np.array([2.0] + [1.0] * 6) / 8, weights).ravel()
+            ring, shares = _STAR
+            radius = jnp.where(placed, diameter, 0.0)
+            positions = at + radius * ring
+            weights = np.outer(shares, weights).ravel()
         batch = min(len(weights), self.batch_size)
         node_batch = min(len(nodes), self.batch_size // batch)
 
@@ -533,3 +539,57 @@ class LiveOptics(AbstractOptics):
         status = _mark_source(self, placed, place, diameter_arcsec, grid, pose)
         status = status | jnp.where(placed & unknown, PIXEL_UNKNOWN, 0)
         return Image(data, status, grid, ("node",), "density", self._cutoff)
+
+    def fields(
+        self,
+        offset_arcsec: ArrayLike,
+        diameter_arcsec: ArrayLike | None,
+        nodes_nm: ArrayLike,
+        grid: PixelGrid,
+        wavefront: Wavefront | None = None,
+        pose: Pose | None = None,
+    ) -> Array:
+        """Return the complex field of one source of unit light, shape (Q, C, y, x).
+
+        The C copies are the points on a star, for each element of the Jones pupil. The
+        field is analytic in the wavefront, so ``jax.linearize`` in its coefficients is
+        the response that a wavefront control needs. A field has no status, so a source
+        beyond the reach and a sample that :meth:`columns` marks are errors: leave such
+        samples off the grid. A wavefront with a spread is refused.
+        """
+        if wavefront is not None and wavefront.spread_nm is not None:
+            raise ValueError("a field belongs to one wavefront, without a spread")
+        offset, nodes = as_float_leaf(offset_arcsec), as_float_leaf(nodes_nm)
+        require_float64("LiveOptics.fields", self, offset, nodes, wavefront, pose)
+        ring, shares = (
+            (np.zeros((1, 2)), np.ones(1)) if diameter_arcsec is None else _STAR
+        )
+        width = 0.0 if diameter_arcsec is None else as_float_leaf(diameter_arcsec)
+        offset = eqx.error_if(
+            offset,
+            ~(jnp.hypot(*offset) + width / 2 <= self.reach_arcsec),
+            "the source lies beyond the reach of the optic",
+        )
+        optic, _, _ = self._drift(wavefront)
+        shift = None if pose is None else pose.shift_arcsec
+        entrance = unit_energy(self.entrance)
+        source = AffineFraunhofer(entrance.grid, grid, self.diameter_m)
+        offset = eqx.error_if(
+            offset,
+            jnp.any(self._unknown(grid, shift, nodes, source.to_clocked(offset))),
+            "some samples of the grid, moved by the pose, lie too far from the source "
+            "or from the axis for the sampled pupil",
+        )
+        roots = np.sqrt(self._share * shares)[:, None, None]
+
+        def at_node(nm):
+            def one(path, at):
+                return optic._wave(path, entrance, at, nm, grid, optic.modes, shift)
+
+            stars = [
+                roots * jax.lax.map(partial(one, path), offset + width * ring)
+                for path in optic._paths
+            ]
+            return jnp.concatenate(stars)
+
+        return jax.lax.map(at_node, nodes)

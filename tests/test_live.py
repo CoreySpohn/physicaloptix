@@ -892,3 +892,43 @@ def test_rotated_polarization():
     kept = kept / optic.entrance.energy()
     star, _ = light(replace(optic, polarizations=jones[:2]))
     np.testing.assert_allclose(star, kept, rtol=0, atol=float(ulps(512, 1.0)))
+
+
+@vv.case("sampled-light", "code-verification")
+def test_the_square_of_the_fields_is_the_image_of_a_source():
+    """Fails if the field and the image of a source are not the same light.
+
+    A point and a star with a diameter, through two Lyot planes and two elements of a
+    Jones pupil. A wavefront with a spread has no one field and is refused, and so are
+    samples that the image marks: here a pose looks at the far side of the band.
+    """
+    optic = _optic("lyot", n=16)
+    pupil = optic.entrance.grid
+
+    def element(value):
+        glass = SampledOptic(jnp.full(pupil.shape, value), pupil, PlaneKind.PUPIL)
+        return OpticalPath((Stage("glass", glass),))
+
+    pair = replace(optic, polarizations=(element(0.8), element(0.3)))
+    nodes = jnp.array([BAND.low_nm, BAND.high_nm])
+    grid = PixelGrid.regular((6, 8), 0.45 * LOD, "arcsec")
+    wave = Wavefront(("tip", "focus"), jnp.array([3.0, -2.0]))
+    for size, copies in ((None, 2), (0.001, 14)):
+        fields = pair.fields(AT, size, nodes, grid, wave)
+        image = pair.columns(AT, size, nodes, grid, wave).data
+        assert fields.shape == (2, copies, 6, 8)
+        np.testing.assert_allclose(
+            jnp.sum(abs(fields) ** 2, axis=1),
+            image,
+            rtol=0,
+            atol=float(ulps(512, image.max())),
+        )
+    spread = Wavefront(("tip",), jnp.zeros(1), jnp.eye(1))
+    with pytest.raises(ValueError, match="without a spread"):
+        pair.fields(AT, None, nodes, grid, spread)
+    aside = jnp.array([-2 * LOD, 0.0]), None, nodes, grid, None
+    pose = Pose(jnp.array([-6 * LOD, 0.0]))
+    marked = pair.columns(*aside, pose).status & PIXEL_UNKNOWN != 0
+    assert 0 < jnp.mean(marked) < 1
+    with pytest.raises(RuntimeError, match="too far from the source"):
+        eqx.filter_jit(pair.fields)(*aside, pose)
