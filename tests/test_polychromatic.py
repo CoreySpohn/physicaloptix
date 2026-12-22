@@ -49,7 +49,7 @@ from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.plan import PlanDomain
 from physicaloptix.polychromatic import PolychromaticPath
 from physicaloptix.sources import PointSource
-from physicaloptix.transforms import Fraunhofer, Fresnel
+from physicaloptix.transforms import Fraunhofer, Fresnel, FullBandFraunhofer
 
 NPUP = 32
 NODES = (1800.0, 2400.0)
@@ -462,17 +462,39 @@ def test_check_grads_per_seam(seam):
     )
 
 
-@pytest.mark.parametrize("kind", ["Fraunhofer", "Fresnel"])
+@pytest.mark.parametrize(
+    "kind", ["Fraunhofer", "frame", "planned", "FullBand", "mask", "Fresnel"]
+)
 def test_fixed_propagator_requires_per_node_binding(kind):
-    """Fails if both wavelengths silently use the first node's propagator."""
+    """Fails if a node silently uses a propagator built for another wavelength.
+
+    The stage is built for the first node: by a reference wavelength, by the frame
+    of its lambda/D grid, or in the cached form ``plan`` returns. The band of both
+    nodes and the second node alone are refused; the first node alone is served.
+    """
     pupil, focal = _grids()
-    if kind == "Fraunhofer":
-        op = Fraunhofer(pupil, focal[NODES[0]], reference_wavelength_nm=NODES[0])
-    else:
-        op = Fresnel(pupil, distance_m=1.0, beam_diameter_m=1.0, wavelength_nm=NODES[0])
+    first = focal[NODES[0]]
+    transform = FullBandFraunhofer(pupil, first.frame, 1)
+    op = {
+        "Fraunhofer": lambda: Fraunhofer(
+            pupil, first, reference_wavelength_nm=NODES[0]
+        ),
+        "frame": lambda: Fraunhofer(pupil, first),
+        "planned": lambda: Fraunhofer(pupil, first),
+        "FullBand": lambda: transform,
+        "mask": lambda: FocalPlaneMask(transform, jnp.ones(transform.grid_out.shape)),
+        "Fresnel": lambda: Fresnel(
+            pupil, distance_m=1.0, beam_diameter_m=1.0, wavelength_nm=NODES[0]
+        ),
+    }[kind]()
     path = OpticalPath((Stage("fixed", op),))
-    with pytest.raises(ValueError, match=r"fixed.*ChromaticTable"):
-        PolychromaticPath(path, _entrance(), _fold().row, DIAMETER_M)
+    if kind == "planned":
+        path = path.plan()
+    alone = [SpectralRow(Band(wl, wl), (wl,), (1.0,)) for wl in NODES]
+    for row in (_fold().row, alone[1]):
+        with pytest.raises(ValueError, match=r"fixed.*ChromaticTable"):
+            PolychromaticPath(path, _entrance(), row, DIAMETER_M)
+    PolychromaticPath(path, _entrance(), alone[0], DIAMETER_M)
 
 
 def test_validation():
@@ -588,14 +610,13 @@ def _masked(planned, checkpoint=True, save_names=(), free=(), nodes=NODES):
     named in ``free``.
     """
     pupil, _ = _grids(nodes=nodes)
-    frame = Frame(nodes[0], DIAMETER_M, "circumscribed")
-    transform = select_mask_transform(
-        pupil, mask_window(pupil, 2, frame=frame), 2, "fft"
-    )
     n = 2 * NPUP
     rng = np.random.default_rng(21)
 
-    def mask(k):
+    def mask(wavelength_nm):
+        frame = Frame(wavelength_nm, DIAMETER_M, "circumscribed")
+        window = mask_window(pupil, 2, frame=frame)
+        transform = select_mask_transform(pupil, window, 2, "fft")
         values = np.ones((n, n)) * rng.uniform(0.5, 1.0, size=(n, 1))
         values[n // 2 - 3 : n // 2 + 3] = rng.uniform(0.2, 1.0, size=(6, n))
         return FocalPlaneMask(transform, jnp.asarray(values))

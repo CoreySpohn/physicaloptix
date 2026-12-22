@@ -22,13 +22,19 @@ import numpy as np
 from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import like
 from optixstuff.grids import Image, Measure, require_band_limit
-from optixstuff.spectral import Band, SpectralRow
+from optixstuff.spectral import Band, SpectralRow, same_wavelength
 
 from physicaloptix._sky import optical_cutoff_cycles_per_sample
 from physicaloptix.core import Field
+from physicaloptix.elements.focal_mask import FocalPlaneMask
 from physicaloptix.path import OpticalPath, illuminated_energy
 from physicaloptix.sources import PointSource
-from physicaloptix.transforms import Fraunhofer, Fresnel
+from physicaloptix.transforms import (
+    Fraunhofer,
+    Fresnel,
+    FullBandFraunhofer,
+    WindowedFraunhofer,
+)
 from physicaloptix.transforms.affine import AffineFraunhofer
 
 _ORTHONORMAL_ATOL = 1e-12  # tol: algorithm, host float64 orthonormality test
@@ -36,6 +42,25 @@ _ORTHONORMAL_ATOL = 1e-12  # tol: algorithm, host float64 orthonormality test
 
 def _matrix2(values):
     return tuple(tuple(float(v) for v in row) for row in values)
+
+
+def _built_wavelength_nm(op):
+    """The wavelength in nanometers a bound stage is built for, or ``None``.
+
+    A transform onto a lambda/D grid is built for the wavelength of the grid's frame,
+    and a sampled focal mask for that of its transform. A grid without a frame gives
+    NaN, which matches no node.
+    """
+    if isinstance(op, FocalPlaneMask):
+        op = op.transform
+    if isinstance(op, Fresnel):
+        return op.wavelength_nm
+    if not isinstance(op, (Fraunhofer, FullBandFraunhofer, WindowedFraunhofer)):
+        return None
+    if getattr(op, "reference_wavelength_nm", None) is not None:
+        return op.reference_wavelength_nm
+    frame = op.grid_out.frame or op.grid_in.frame
+    return np.nan if frame is None else frame.reference_wavelength_nm
 
 
 def _node_image(
@@ -180,22 +205,17 @@ class PolychromaticPath(eqx.Module):
                 raise ValueError(
                     f"unknown save_names {unknown}; stages are {stage_names}"
                 )
-        for stage in self.path.stages:
-            op = stage.op
-            if isinstance(op, Fresnel):
-                fixed = op.wavelength_nm
-            elif isinstance(op, Fraunhofer):
-                fixed = op.reference_wavelength_nm
-            else:
-                continue
-            nodes = self.row.wavelengths_nm
-            if len(nodes) > 1 or (fixed is not None and nodes[0] != fixed):
-                raise ValueError(
-                    f"stage {stage.name!r} uses a fixed {type(op).__name__}; "
-                    "use a ChromaticTable with one transform per wavelength"
-                )
         for wavelength_nm in self.row.wavelengths_nm:
-            self.path.at_wavelength(wavelength_nm)
+            for stage in self.path.at_wavelength(wavelength_nm).stages:
+                built_nm = _built_wavelength_nm(stage.op)
+                if built_nm is None or same_wavelength(built_nm, wavelength_nm):
+                    continue
+                raise ValueError(
+                    f"stage {stage.name!r} uses a {type(stage.op).__name__} fixed at "
+                    f"{built_nm:g} nm on the path node at {wavelength_nm:g} nm; "
+                    "use a ChromaticTable with one stage per wavelength, each built "
+                    "in the frame of its node"
+                )
 
     def plan(self, domain=None):
         """The model with its path planned; see ``OpticalPath.plan``.

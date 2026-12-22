@@ -21,7 +21,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from conftest import TEST_FRAME
 from hwoutils.conversions import lambda_d_to_arcsec
 from hwoutils.testing import ulps
 from optixstuff.grids import Frame, PixelGrid
@@ -530,7 +529,7 @@ def test_a_registration_needs_an_affine_evaluator():
     axis = np.asarray(grid_axis(pupil))
     px, py = np.meshgrid(axis, axis)
     entrance = Field(jnp.asarray(_field_fn(px, py)), pupil, PlaneKind.PUPIL)
-    focal = PixelGrid.focal(NP, 1.0, TEST_FRAME)
+    focal = PixelGrid.focal(NP, 1.0, Frame(2000.0, DIAMETER_M, "circumscribed"))
     model = PolychromaticPath(
         OpticalPath((Stage("to_focal", Fraunhofer(pupil, focal)),)),
         entrance,
