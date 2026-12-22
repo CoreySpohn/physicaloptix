@@ -49,6 +49,8 @@ from optixstuff.grids import PixelGrid
 from physicaloptix.core import Field, LinearStage, PlaneKind, validate_field
 from physicaloptix.transforms.cmft import cmft_bwd, cmft_fwd, cmft_norm_bound
 
+_DEFAULT_TAPER = 0.75
+
 
 def _hann_symmetric(n):
     """Symmetric (palindromic) Hann window (== scipy.signal.windows.tukey(n, 1, True)).
@@ -90,7 +92,7 @@ def build_multiscale_vortex(
     window_size=32,
     cap_num_airy0=128,
     band_subtract=True,
-    outer_taper=0.75,
+    outer_taper=_DEFAULT_TAPER,
 ):
     """Build the static level ladder for a charge-n vortex.
 
@@ -198,6 +200,8 @@ class MultiScaleVortex(LinearStage):
         grid: The pupil grid the stage acts on.
         plane_in: Plane of the incoming field (pupil).
         plane_out: Plane of the returned field (pupil).
+        outer_taper: Fraction of the coarse half-width where the roll-off
+            starts along either axis, or None for a hard edge.
     """
 
     field_linear = True
@@ -207,6 +211,13 @@ class MultiScaleVortex(LinearStage):
     grid: PixelGrid
     plane_in: PlaneKind = eqx.field(static=True)
     plane_out: PlaneKind = eqx.field(static=True)
+    outer_taper: float | None = eqx.field(static=True, default=_DEFAULT_TAPER)
+
+    @property
+    def untapered_half_width_lod(self) -> float:
+        """Usable half-width along each axis at two coarse samples per lambda/D."""
+        half = self.levels[0][0].size / 4
+        return half if self.outer_taper is None else half * self.outer_taper
 
     @property
     def norm_bound(self):
@@ -226,24 +237,28 @@ class MultiScaleVortex(LinearStage):
         return np.empty(0)
 
     @classmethod
-    def build(cls, charge, npup, **kwargs):
+    def build(cls, charge, npup, *, outer_taper=_DEFAULT_TAPER, **kwargs):
         """Construct the ladder for a pupil of ``npup`` samples.
 
         Args:
             charge: Vortex topological charge.
             npup: Pupil grid size; the stage stamps ``PixelGrid.pupil(npup)``.
+            outer_taper: Fraction where the outer roll-off begins, or None.
             **kwargs: Forwarded to :func:`build_multiscale_vortex`.
 
         Returns:
             A ready ``MultiScaleVortex`` stage.
         """
-        x, levels = build_multiscale_vortex(charge, npup, **kwargs)
+        x, levels = build_multiscale_vortex(
+            charge, npup, outer_taper=outer_taper, **kwargs
+        )
         return cls(
             pupil_coords=x,
             levels=tuple((u, mask) for u, mask in levels),
             grid=PixelGrid.pupil(npup),
             plane_in=PlaneKind.PUPIL,
             plane_out=PlaneKind.PUPIL,
+            outer_taper=outer_taper,
         )
 
     def __call__(self, field):

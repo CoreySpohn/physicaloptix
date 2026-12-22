@@ -12,7 +12,7 @@ from hwoutils.leaves import as_float_leaf, is_concrete
 from hwoutils.precision import float_dtype, require_float64
 from jaxtyping import Array, ArrayLike
 from optixstuff.grids import PixelGrid
-from optixstuff.light import Image, Pose, Wavefront
+from optixstuff.light import PIXEL_UNKNOWN, Image, Pose, Wavefront
 from optixstuff.optics import AbstractOptics, Support
 from optixstuff.spectral import Band
 
@@ -27,6 +27,7 @@ from physicaloptix.elements import (
     ParametricFocalMask,
 )
 from physicaloptix.path import OpticalPath, _planes
+from physicaloptix.transforms import AffineFraunhofer
 
 # Marking needs only the radius. Let JAX discard the edge propagation
 # even for an eager call to columns.
@@ -115,17 +116,21 @@ class LiveOptics(AbstractOptics):
         return float(lambda_d_to_arcsec(1.0, nm, self.diameter_m))
 
     @property
-    def reach_arcsec(self) -> float:
-        """Source radius inside the blue Fourier band and default vortex taper.
+    def _vortex_limit_lod(self) -> float:
+        return min(
+            (
+                stage.op.untapered_half_width_lod
+                for stage in self.path.stages
+                if isinstance(stage.op, MultiScaleVortex)
+            ),
+            default=math.inf,
+        )
 
-        A capped ladder limits the radius further. Use the default outer
-        taper or one that begins farther out.
-        """
-        half = 0.5 / self.entrance.grid.step
-        for stage in self.path.stages:
-            if isinstance(stage.op, MultiScaleVortex):
-                half = min(half, stage.op.levels[0][0].size / 4)
-        return 0.75 * half * self._lod_arcsec(self.band.low_nm)
+    @property
+    def reach_arcsec(self) -> float:
+        """Source radius inside the blue Fourier band and every vortex taper."""
+        radius = min(0.375 / self.entrance.grid.step, self._vortex_limit_lod)
+        return radius * self._lod_arcsec(self.band.low_nm)
 
     @property
     def _radius_arcsec(self) -> float:
@@ -281,6 +286,16 @@ class LiveOptics(AbstractOptics):
 
         data = jax.lax.map(jax.checkpoint(at_node), nodes)
         status = _mark_source(self, placed, offset, diameter_arcsec, grid, pose)
+        if math.isfinite(self._vortex_limit_lod):
+            science = AffineFraunhofer(entrance.grid, grid, self.diameter_m)
+            xy = jnp.stack(grid.coordinates(), axis=-1)
+            if shift is not None:
+                xy = xy - shift
+            distance = jnp.max(jnp.abs(science.to_clocked(xy)), axis=-1)
+            limit = lambda_d_to_arcsec(self._vortex_limit_lod, nodes, self.diameter_m)
+            status = status | jnp.where(
+                distance > limit[:, None, None], PIXEL_UNKNOWN, 0
+            )
         cutoff = 1 / self._lod_arcsec(self.band.low_nm)
         return Image(
             jnp.where(placed, data, 0.0), status, grid, ("node",), "density", cutoff

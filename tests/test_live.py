@@ -11,7 +11,7 @@ import pytest
 from hwoutils.conversions import lambda_d_to_arcsec
 from hwoutils.testing import ulps
 from optixstuff.grids import Frame, PixelGrid
-from optixstuff.light import BandRule, Pose, Wavefront
+from optixstuff.light import PIXEL_UNKNOWN, BandRule, Pose, Wavefront
 from optixstuff.spectral import Band
 from optixstuff.testing_optics import check_optics
 
@@ -171,6 +171,26 @@ def test_reflected_tilts(axes):
         rtol=0,
         atol=float(ulps(256, expected.max())),
     )
+
+
+@vv.case("vortex-null", "code-verification", basis="exact-algebra")
+def test_vortex_taper():
+    """Fails if the square taper misses a shift, a rotation or a color.
+
+    The untapered half-width is 6 blue lambda/D and 6.72 at the red edge.
+    The detector is rolled by 45 degrees and shifted by (0.5, 0.25) pixels.
+    """
+    optic = _optic("vortex", np.pi / 4)
+    mask = MultiScaleVortex.build(6, 24, q=8, window_size=4, outer_taper=0.5)
+    optic = eqx.tree_at(lambda o: o.path.stage("mask"), optic, mask)
+    a = 0.4 * LOD / np.sqrt(2)
+    grid = PixelGrid((33, 33), 16, 16, ((a, -a), (a, a)), "arcsec")
+    pose = Pose(jnp.array([a, 3 * a]) / 4)
+    image = optic.columns(AT, None, [500.0, 560.0], grid, pose=pose)
+    expected = np.full(grid.shape, PIXEL_UNKNOWN)
+    expected[2:32, 2:32] = 0
+    np.testing.assert_array_equal(image.status[0], expected)
+    np.testing.assert_array_equal(image.status[1], 0)
 
 
 @pytest.mark.medium(reason="forward and reverse products of the joint quadrature")
