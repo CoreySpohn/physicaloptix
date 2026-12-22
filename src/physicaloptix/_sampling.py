@@ -3,7 +3,7 @@
 import numpy as np
 
 from physicaloptix.core import ChromaticTable
-from physicaloptix.elements.angular_mask import AngularMask
+from physicaloptix.elements.angular_mask import AngularMask, WindowMask
 from physicaloptix.elements.focal_mask import FocalPlaneMask
 from physicaloptix.elements.stop_renderer import PlacedStop
 from physicaloptix.transforms import (
@@ -33,23 +33,30 @@ def _built_wavelength_nm(op):
     return np.nan if frame is None else frame.reference_wavelength_nm
 
 
-def _check_focal_stage(name, op, diameter_m):
+def _check_focal_stage(name, op, diameter_m, band):
     """Check the unbound stage before a traced table lookup stacks its leaves."""
     if isinstance(op, ChromaticTable):
         for entry in op.ops:
-            _check_focal_stage(name, entry, diameter_m)
+            _check_focal_stage(name, entry, diameter_m, band)
         return
 
     built_nm = _built_wavelength_nm(op)
     if built_nm is not None:
         advice = (
-            "use AngularMask to sample the profile at each wavelength"
+            "use AngularMask to sample the profile at each wavelength, or WindowMask "
+            "to keep these pixels"
             if isinstance(op, FocalPlaneMask)
             else "use a stage that accepts a traced wavelength"
         )
         raise ValueError(
             f"stage {name!r} uses a {type(op).__name__} fixed at {built_nm:g} nm, "
             f"which focal_field cannot reuse across wavelengths. {advice}"
+        )
+
+    if isinstance(op, WindowMask) and not op.resolves(band.low_nm):
+        raise ValueError(
+            f"stage {name!r} is drawn too coarsely, or its window is too wide, for "
+            f"{band.low_nm:g} nm; draw it with more samples of the mask or the pupil"
         )
 
     if isinstance(op, AngularMask):

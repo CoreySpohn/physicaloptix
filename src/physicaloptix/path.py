@@ -472,7 +472,7 @@ class OpticalPath(eqx.Module):
             "source offset outside the pupil Nyquist band",
         )
         for stage in self.stages:
-            _check_focal_stage(stage.name, stage.op, diameter_m)
+            _check_focal_stage(stage.name, stage.op, diameter_m, band)
         parity = self._parity
         bound = self.at_wavelength(nm)
         node = nm

@@ -70,14 +70,14 @@ def mask_window(pupil_grid, oversample, *, frame, extent_lod=None):
         The focal ``PixelGrid`` of the window.
 
     Raises:
-        ValueError: The window holds no sample.
+        ValueError: The window holds fewer than two samples along an axis.
     """
     extent = 1.0 / pupil_grid.step if extent_lod is None else extent_lod
     n_mask = round(extent * oversample)
-    if n_mask < 1:
+    if n_mask < 2:
         raise ValueError(
             f"mask-plane window of {extent} lambda/D at {oversample} "
-            "samples per lambda/D holds no sample"
+            "samples per lambda/D holds fewer than two samples"
         )
     return PixelGrid.focal(n_mask, 1.0 / oversample, frame)
 

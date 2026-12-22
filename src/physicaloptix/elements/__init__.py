@@ -1,6 +1,6 @@
 """Optical elements: plane-validated Field -> Field operators."""
 
-from physicaloptix.elements.angular_mask import AngularMask
+from physicaloptix.elements.angular_mask import AngularMask, WindowMask
 from physicaloptix.elements.base import (
     AbstractCommandableElement,
     Element,
@@ -74,6 +74,7 @@ __all__ = [
     "TabulatedPhaseScreen",
     "TiltFreeBasis",
     "TiltFreeColouring",
+    "WindowMask",
     "ZernikeWavefrontSensor",
     "array_leaf",
     "contour_loops",

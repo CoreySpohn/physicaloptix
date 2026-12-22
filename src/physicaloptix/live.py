@@ -137,7 +137,7 @@ class LiveOptics(AbstractOptics):
             raise ValueError("expected two or four elements of the Jones pupil")
         for stage in (stage for path in self._paths for stage in path.stages):
             op = stage.op
-            _check_focal_stage(stage.name, op, self.diameter_m)
+            _check_focal_stage(stage.name, op, self.diameter_m, self.band)
             if isinstance(op, ChromaticTable | ParametricFocalMask):
                 raise ValueError(f"stage {stage.name!r} needs a continuous band")
             if _planes(op) != (PlaneKind.PUPIL, PlaneKind.PUPIL):
