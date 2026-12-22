@@ -117,7 +117,7 @@ coronagraph that nulls an on-axis star.
   [a boiling dark hole](how-to/draw_a_boiling_dark_hole),
   [a field along its path](how-to/draw_a_field_along_its_path) and [a ray train](how-to/draw_a_ray_train).
 - **Understanding the design:** [architecture](explanation/architecture),
-  [near and far field](explanation/near_and_far_field),
+  [near and far field](explanation/near_and_far_field), [live optics](explanation/live_optics),
   [cross-band statistics](explanation/cross-band-statistics), [related work](explanation/related-work) and
   [validation](explanation/validation).
 - **Looking something up:** the [API reference](autoapi/index), the [glossary](reference/glossary) and the
@@ -168,6 +168,7 @@ how-to/draw_a_ray_train
 
 explanation/architecture
 explanation/near_and_far_field
+explanation/live_optics
 explanation/raster_values
 explanation/cross-band-statistics
 explanation/validation

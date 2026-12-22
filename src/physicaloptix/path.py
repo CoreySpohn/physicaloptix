@@ -353,9 +353,8 @@ class OpticalPath(eqx.Module):
 
         Map the returned field's data with ``jax.lax.map`` or ``jax.vmap``.
         For reverse mode checkpoint each node with
-        ``jax.lax.map(jax.checkpoint(one), nodes_nm)``. For a 256-pixel pupil
-        and 68 nodes this reduced estimated gradient temporaries from
-        1.06-1.09 GB to 0.06 GB in two Lyot calculations.
+        ``jax.lax.map(jax.checkpoint(one), nodes_nm)``, so that memory does not grow
+        with the number of nodes.
 
         The grid must resolve intensity strictly below Nyquist and fit inside
         the pupil Fourier band at the blue edge, including displacement.

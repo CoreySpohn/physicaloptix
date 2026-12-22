@@ -1,0 +1,88 @@
+# Live optics
+
+`physicaloptix.live.LiveOptics` propagates light through a pupil relay each time an image is asked
+for. This page gives the errors of its approximations and the times of its sums, each with the case
+in which it was measured. The cases are synthetic, so check a design of your own. All times are for
+one CPU thread of a shared computer and moved by up to 70 percent with its load. No GPU was measured.
+
+## The size of a star
+
+A star is the average of seven points. The rule is exact through degree five, and captures 8/9 of
+a leak of sixth order. The error is in contrast, the largest at 2 to 5 $\lambda/D$ at 500 nm on a
+6 m pupil.
+
+| Diameter | Vortex charge | Mean contrast | Largest error |
+|---:|---:|---:|---:|
+| 1 mas | 4 | 3.6e-10 | 5e-14 |
+| 1 mas | 6 | 7.6e-12 | 5e-14 |
+| 2 mas | 6 | 1.1e-11 | 3e-12 |
+
+## A drift during the exposure
+
+The spread of a wavefront is averaged with two points per column of its root. The error is that of
+the worst pixel, as a share of the starlight in it, for ten modes at 3 to 6 $\lambda/D$. The
+occulter is at 2100 nm with a static error of 70 nm.
+
+| Mask | Spread | Error |
+|---|---|---:|
+| Occulter | 7.5 nm in total | 0.04 percent |
+| Occulter | 7.5 nm per mode | 1.2 percent |
+| Vortex of charge six, 500 nm | 100 pm per mode | 1.4 percent |
+
+Compare a larger drift with an average over more wavefronts.
+
+The star and the drift are averaged together, because their joint terms matter near a deep null. For
+a star of 1 mas behind a vortex of charge six at 500 nm and 6 m, with ten modes of 2 pm each and a
+mean contrast of 1e-10, adding the two changes separately errs by 1.8e-14 in contrast. At 20 pm and a
+mean contrast of 1e-7 it errs by 1.8e-12.
+
+## Propagation in 32 bits
+
+These errors are for a vortex of charge six at 3 to 8 $\lambda/D$ with 40 modes. The step is that of a
+least-squares fit of the modes.
+
+| Mean contrast | Median error of a pixel | Error of the step |
+|---:|---:|---:|
+| 2.5e-10 | 0.03 percent | 0.45 percent |
+| 2.9e-9 | 0.01 percent | 0.12 percent |
+| 2.9e-8 | 0.004 percent | 0.05 percent |
+
+In another case with two modes and a mean contrast of 9.5e-11, one pixel in twenty erred by more than
+0.53 percent. Use 64 bits for accepted values and their uncertainties.
+
+## Extended light
+
+`apply` sums the light of all cells. All of its ways give the same sum. These are times for one
+wavelength, 122 by 122 samples and 73 by 73 cells, without a drift.
+
+| Relay | One propagation per cell | One backward propagation per sample | One product |
+|---|---:|---:|---:|
+| Stop alone | 5.4 s | | 6 ms |
+| Occulter and stop | 9 to 16 s | 20 to 27 s | |
+
+Behind a mask the optic compares counts, and takes the read of all cells as a quarter of a
+propagation. That was measured for 73 by 73 cells and 128 and 256 pupil samples behind an occulter
+(0.2 to 0.3). A vortex has 0.03. So for a vortex, for few cells or in 32 bits the choice can cost a
+few times more than the other sum would. The image is the same.
+
+An even sky behind a mask took 16 to 23 s at that size. It holds light from outside the cells that
+the mask scatters into the image. Without that light an even sky loses, on the axis behind a vortex
+of charge six, 40 percent with 24 pupil samples and 19 percent with 48. Behind an occulter it loses 4
+and 1.6 percent.
+
+### Fewer wavelengths
+
+Behind a mask the way to a faster image is a coarse wavelength rule. These are the largest errors
+over the maximum of the image, against 68 wavelengths and for a spectrum with a line.
+
+| Wavelengths | Disk, occulter | Sky, occulter | Disk, vortex | Sky, vortex |
+|---:|---:|---:|---:|---:|
+| 1 | 1.3e-5 | 4.3e-5 | 1.5e-4 | 2.5e-4 |
+| 2 | 6.6e-7 | 9.8e-7 | 1.1e-6 | 1.1e-6 |
+| 3 | 1.7e-7 | 2.3e-7 | 2.8e-8 | 2.3e-8 |
+
+## Memory of a gradient
+
+For two relays with a stop, 256 pupil samples and 68 wavelengths, the gradient of
+`OpticalPath.focal_field` was estimated to need 1.06 to 1.09 GB for its intermediate values. With a
+checkpoint at each wavelength it needs 0.06 GB. `LiveOptics` has that checkpoint.

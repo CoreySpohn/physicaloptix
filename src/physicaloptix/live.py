@@ -41,64 +41,38 @@ from physicaloptix.transforms import AffineFraunhofer
 # even for an eager call to columns.
 _mark_source = eqx.filter_jit(AbstractOptics.mark_source)
 
-# Reading a row of the relay at the cells costs up to a quarter of a propagation, as
-# timed with 128 and 256 pupil samples and 73 by 73 cells.
+# The time of one read of the cells over that of one propagation, for 73 by 73 cells
+# and 128 or 256 pupil samples on one CPU thread behind an occulter. A vortex has 0.03.
 _READ = 0.25  # tol: algorithm, propagations
 
 
 class LiveOptics(AbstractOptics):
     """An entrance field and a pupil relay over a continuous band.
 
-    The entrance is normalized to unit power at each read. Put losses in the
-    named stages. Sample all maps on the axes of the science grid's rotation
-    (AffineFraunhofer.clock_rad). The pupil diameter sets the bandwidth.
-    The exit pupil must lie inside that circle, including after a relay.
+    Sample every map on the axes of the science grid, turned by clock_rad. A
+    positive OPD slope of a mode moves the image like a source displaced along it.
+    An image is a density per square arcsec for unit power on the entrance pupil.
+    The page "Live optics" of the documentation has the measured errors and times.
 
-    The modes give entrance OPD maps with coefficients in nm. A supplied
-    wavefront adds to those coefficients by name, and a mode that it does not
-    name keeps its own.
-    Sample the modes with detector handedness on the clocked axes. The
-    path reflects them back to the entrance so that OPD growing toward
-    +x or +y moves the image like a source displaced in that direction.
-    Fixed aberrations in a stage use the local coordinates of that stage.
-
-    A uniform disk takes seven propagations, and at diameter zero it is a
-    point, to rounding. For NIRCam's mask treat the star as a point
-    (pass None). At 500 nm on a 6 m pupil, for a 1 mas
-    disk at 2 to 5 lambda/D, the largest absolute contrast error was
-    5e-14 for both charge-four and charge-six vortices (mean contrasts
-    3.6e-10 and 7.6e-12). The rule captures 8/9 of a sixth-order leak.
-    For a 2 mas disk at charge six the error rose to 3e-12 at 1.1e-11.
-
-    For a small Gaussian spread in ten modes behind a 2100 nm occulter
-    with 70 nm static error, the worst pixel error at 3 to 6 lambda/D
-    was 0.04 percent of local starlight for 7.5 nm total rms and 1.2
-    percent for 7.5 nm per mode. At 500 nm with a charge-six vortex it
-    was 1.4 percent for 100 pm per mode. Check larger excursions against
-    resolved averages. A root with R columns costs 1 + 2R propagations
-    for a point and 7(1 + 2R) for a disk, per node. The product retains
-    mixed star and spread terms that matter near a deep null.
-
-    Unpolarized light is half the sum of the images of the elements of the Jones
-    pupil. polarizations gives each element as pupil stages (transmissions, OPD
-    screens, dispersive screens) in front of the common path: the two diagonal
-    elements, or all four with the cross terms. Each costs as much as the one image
-    of an optic without them. Left out are polarized sources, and masks, stops and
-    detectors that act on polarization.
-
-    The single option narrows the bound path, entrance and propagation.
-    Parameters, geometry checks, spectral binding, incoherent averages and
-    returned density stay double. On CPU with a charge-six vortex and
-    40 modes at 3 to 8 lambda/D, the median local intensity error and
-    relative least-squares step error were 0.03 and 0.45 percent at
-    2.5e-10 mean contrast, 0.01 and 0.12 percent at 2.9e-9, and 0.004
-    and 0.05 percent at 2.9e-8. At 9.5e-11 in a two-mode test the
-    95th percentile pixel error reached 0.53 percent. Check each design
-    and use double precision for accepted values and uncertainties.
-
-    The positive integer batch_size limits simultaneous propagations
-    (default one). Batch the disk and spread points first, then use
-    any remaining capacity for simultaneous wavelengths.
+    Attributes:
+        entrance: Field at one wavelength on PixelGrid.pupil(n). Its power is
+            normalized at each read, so put losses in the stages.
+        path: Stages that relay the pupil to the exit pupil, which must fit inside the
+            circle of diameter_m. Maps in a stage are in its own coordinates, after
+            the reflections in front of it.
+        band: Wavelengths that the optic accepts, in nm.
+        diameter_m: Width of the pupil grid in meters.
+        modes: Named OPD maps at the entrance, with the handedness of the detector and
+            coefficients in nm. A wavefront adds to the ones that it names.
+        clock_rad: Rotation of the axes of all maps, from +x toward +y.
+        single: Propagate in 32 bits. Squares, sums and results keep 64 bits. Errors
+            grow in deep nulls, and marks of values near zero can differ.
+        batch_size: Most propagations to hold at a time: first the points of a star
+            and its drift, then wavelengths.
+        polarizations: Elements of the Jones pupil, each as stages that multiply the
+            pupil in front of path: the two on the diagonal, or all four. The image of
+            unpolarized light is half the sum of theirs. Polarized sources are left
+            out, and so are masks, stops and detectors that act on polarization.
     """
 
     entrance: Field
@@ -227,7 +201,12 @@ class LiveOptics(AbstractOptics):
         )
 
     def cells(self, grid: PixelGrid) -> PixelGrid:
-        """Cover the field plus the wings on the clocked axes, within the reach."""
+        """Return the cells of light that apply sums, on the clocked axes.
+
+        They are 0.9 lambda/D wide at the blue edge. They cover the grid and the wings
+        around it, up to the square inside the reach. They do not follow a pose, and
+        whether they hold all of the light is for the caller to check.
+        """
         if grid.unit != "arcsec":
             raise ValueError("expected a grid in arcsec")
         pitch = 0.9 * self._lod_arcsec(self.band.low_nm)
@@ -329,20 +308,22 @@ class LiveOptics(AbstractOptics):
         wavefront: Wavefront | None = None,
         pose: Pose | None = None,
     ) -> Image:
-        """Sum the light of every cell, by the cheapest of three exact ways.
+        """Image the light in each cell, shape (Q, y, x), summed over the nodes.
 
-        All three agree to 1e-12 of the largest value, or 1e-5 with the single option.
+        It is the sum of columns over the cells, to 1e-12 of the largest value, or 1e-5
+        with the single option. It images the light that it is given: light outside
+        the cells is not in it, and no sample is marked for that.
+
         For C cells, P samples and R columns of spread, a node costs
 
         - one propagation and 1 + 2R transforms, if the path only multiplies and
           reflects the pupil,
-        - P propagations, run backward from each sample, and P(1 + 2R) reads of the
-          cells at a quarter of a propagation,
-        - C(1 + 2R) propagations, one per cell, as for columns.
+        - otherwise the lower count of C(1 + 2R) propagations, one per cell, and P
+          propagations with P(1 + 2R) reads of the cells.
 
-        Of the last two the optic takes the one with the lower count. An image
-        without a mask is marked as a whole if the spread makes the image of a point
-        negative anywhere. Light outside the cells is missing.
+        In the first case a negative value in the image of a point, at steps of half
+        lambda/D, marks every sample. A negative sum of light that is nowhere negative
+        is marked too.
         """
         spread = None if wavefront is None else wavefront.spread_nm
         draws = 1 if spread is None else 1 + 2 * spread.shape[1]
@@ -364,13 +345,12 @@ class LiveOptics(AbstractOptics):
         wavefront: Wavefront | None = None,
         pose: Pose | None = None,
     ) -> Image:
-        """Image an even sky that has no edge, exactly.
+        """Image an even sky, of light per steradian and shape (Q,), without an edge.
 
-        The sky fills the whole angular band of the sampled pupil, so it includes
-        light from outside the cells that a mask scatters into the grid. The phase
-        of the entrance drops out, so a wavefront and its spread change nothing. A
-        node costs one propagation if the path only multiplies and reflects the
-        pupil, and otherwise one per sample of the grid.
+        The sky fills the angular band of the sampled pupil, so it includes light from
+        outside the cells, except what the taper of a vortex dims. A wavefront and its
+        spread change nothing. A node costs one propagation if the path only multiplies
+        and reflects the pupil, and otherwise one per sample.
         """
         invariant = is_shift_invariant(self.path)
         return extended_image(
@@ -386,22 +366,23 @@ class LiveOptics(AbstractOptics):
         wavefront: Wavefront | None = None,
         pose: Pose | None = None,
     ) -> Image:
-        """Density per square arcsec at each node, with no detector integral.
+        """Image one source of unit light at each node, per square arcsec.
 
-        A wavefront adds to the optic's own coefficients by name.
+        A star is the average of seven points, exact through degree five in the
+        position on its disk. At diameter zero it is a point. The spread of a
+        wavefront is averaged over the mean and two points per column, at sqrt(3)
+        times the column. That is exact through degree five along each column, and
+        leaves out fourth moments of two columns together, so another root of the same
+        covariance can give another image. With R columns a node costs 1 + 2R
+        propagations for a point and 7(1 + 2R) for a star.
 
-        The disk rule is exact through degree five. For each covariance root
-        column of the normal law in wavefront.spread_nm,
-        add a sixth of the centered second difference at plus and
-        minus sqrt(3) times the column to the image at the mean. Zero columns
-        contribute nothing. This captures each separate fourth moment but
-        omits mixed fourth moments, so rotating the root can change the result.
-        With more than three columns the center weight is negative. Negative
-        densities remain visible in data and carry PIXEL_UNKNOWN. Resolve
-        the distribution more finely before using those pixels.
+        These samples carry PIXEL_UNKNOWN:
 
-        Samples beyond a vortex's untapered square at the node wavelength
-        also carry PIXEL_UNKNOWN, accounting for detector displacement.
+        - negative ones, in the image of any polarization. The mean has a negative
+          weight above three columns.
+        - ones farther than half the angular band of the pupil from the source, along
+          a clocked axis. They hold a copy of its image from the other side.
+        - ones beyond the untapered square of a vortex at the wavelength of the node.
         """
         offset = as_float_leaf(offset_arcsec)
         nodes = as_float_leaf(nodes_nm)
