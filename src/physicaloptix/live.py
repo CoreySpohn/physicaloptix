@@ -1,6 +1,7 @@
 """Incoherent focal densities from a live pupil relay."""
 
 import math
+from dataclasses import replace
 from functools import partial
 
 import equinox as eqx
@@ -593,3 +594,88 @@ class LiveOptics(AbstractOptics):
             return jnp.concatenate(stars)
 
         return jax.lax.map(at_node, nodes)
+
+    def pupil_axes_m(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return the places in meters of the columns and rows of the entrance pupil."""
+        grid = self.entrance.grid
+        step_m = grid.step * self.diameter_m
+        (ny, nx), x, y = grid.shape, grid.center_x, grid.center_y
+        return step_m * (np.arange(nx) - x), step_m * (np.arange(ny) - y)
+
+    def pupil_response(
+        self,
+        nodes_nm: ArrayLike,
+        grid: PixelGrid,
+        rows: ArrayLike,
+        columns: ArrayLike,
+        wavefront: Wavefront | None = None,
+        pose: Pose | None = None,
+        offset_arcsec: ArrayLike = (0.0, 0.0),
+    ) -> Array:
+        """Return how the star's field in some pixels answers to errors on the pupil.
+
+        Shape ``(Q, C, J, ny, nx)``. One propagation backward for each of the J pixels.
+        """
+        if wavefront is not None and wavefront.spread_nm is not None:
+            raise ValueError("a field belongs to one wavefront, without a spread")
+        nodes, offset = as_float_leaf(nodes_nm), as_float_leaf(offset_arcsec)
+        require_float64("LiveOptics.pupil_response", self, nodes, wavefront, pose)
+        optic, _, _ = self._drift(wavefront)
+        shift = None if pose is None else pose.shift_arcsec
+        entrance = unit_energy(self.entrance)
+        share = power(entrance.data) / jnp.sum(power(entrance.data))
+        rows, columns = jnp.asarray(rows), jnp.asarray(columns)
+
+        def backward(path, nm):
+            def field(error):
+                wave = eqx.tree_at(
+                    lambda f: f.data, entrance, entrance.data * (1 + error)
+                )
+                field = optic._wave(path, wave, offset, nm, grid, optic.modes, shift)
+                return field[rows, columns]
+
+            _, pull = jax.vjp(field, jnp.zeros(share.shape, entrance.data.dtype))
+            each = jnp.eye(len(rows), dtype=entrance.data.dtype)
+            rows_of = jax.lax.map(lambda one: pull(one)[0], each, batch_size=16)
+            return rows_of - jnp.sum(rows_of, (-2, -1), keepdims=True) * share
+
+        def at_node(nm):
+            return jnp.stack([backward(path, nm) for path in optic._paths])
+
+        return np.sqrt(self._share) * jax.lax.map(at_node, nodes)
+
+    def without_mask(self) -> "LiveOptics":
+        """Return the optic with its focal masks taken out, and every stop left in."""
+        stages = tuple(
+            stage
+            for stage, bound in zip(
+                self.path.stages, bound_stages(self.path), strict=True
+            )
+            if is_pointwise(bound.op) or isinstance(bound.op, CoordinateInversion)
+        )
+        return replace(self, path=OpticalPath(stages))
+
+    def with_errors(self, path_nm: ArrayLike, log_amplitude: ArrayLike) -> "LiveOptics":
+        """Return the optic with errors of the field on its entrance pupil.
+
+        This is for a simulation that knows the errors. Nothing is linearized, and the
+        errors pass the mask and the stops as those of a telescope do.
+
+        Args:
+            path_nm: Optical path to add at each sample of the pupil, in nm. A slope
+                moves the image like that of a mode.
+            log_amplitude: Logarithm of the factor on the amplitude there.
+        """
+        maps, coeffs = as_float_leaf(path_nm)[None], jnp.ones(1)
+        names = ("error that nobody names",)
+        if self.modes is not None:
+            maps = jnp.concatenate((self.modes.B, maps))
+            coeffs = jnp.concatenate((self.modes.coeffs, coeffs))
+            names = self.modes.names + names
+        entrance = eqx.tree_at(
+            lambda field: field.data,
+            self.entrance,
+            self.entrance.data * jnp.exp(as_float_leaf(log_amplitude)),
+        )
+        modes = ModeBasis(maps, coeffs, names=names)
+        return replace(self, entrance=entrance, modes=modes)
