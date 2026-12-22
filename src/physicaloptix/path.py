@@ -14,6 +14,7 @@ renderer consumes them directly).
 """
 
 import dataclasses
+import math
 
 import equinox as eqx
 import jax
@@ -26,17 +27,19 @@ from jaxtyping import Array
 from optixstuff.grids import Frame, PixelGrid
 from optixstuff.spectral import Band, Quadrature, spectral_breaks
 
+from physicaloptix._sampling import _check_focal_stage
 from physicaloptix._sky import entrance_energy, optical_cutoff_cycles_per_sample
 from physicaloptix.core import Field, PlaneKind, validate_field
 from physicaloptix.core.chromatic import AbstractChromaticOp
 from physicaloptix.core.stage import apply, is_field_linear, prepare, stage_norm_bound
-from physicaloptix.elements.angular_mask import AngularMask
 from physicaloptix.elements.base import AbstractCommandableElement
 from physicaloptix.elements.basis import ModeBasis
 from physicaloptix.elements.inversion import CoordinateInversion
 from physicaloptix.elements.phase_screen import SampledPhaseScreen
 from physicaloptix.sources import PointSource
 from physicaloptix.transforms import AffineFraunhofer
+
+_CLOCK_MATCH_ATOL = 1e-9  # tol: algorithm, radians, two factorizations of one basis
 
 
 def _named(field, name):
@@ -318,6 +321,7 @@ class OpticalPath(eqx.Module):
         *,
         band: Band,
         diameter_m: float,
+        clock_rad: float = 0.0,
         wavefront: ModeBasis | None = None,
         shift_arcsec: Array | None = None,
     ) -> Field:
@@ -326,7 +330,13 @@ class OpticalPath(eqx.Module):
         Use ordinary stages for stops, inversions, vortices and surfaces.
         An ``AngularMask`` samples its transmission at each node. Omit that
         stage for open imaging. Every chromatic stage must accept a traced
-        wavelength, including any instrument surface after the stop.
+        wavelength, including any instrument surface after the stop. Stages
+        fixed at one wavelength are refused even inside a ``ChromaticTable``.
+
+        Hard mask edges snap to a grid that moves with wavelength. Even at
+        four samples per lambda/D, a fit can mistake changes in leaked power
+        for stellar color. Check against finer sampling at several wavelengths,
+        including both band edges.
 
         Map the returned field's data with ``jax.lax.map`` or ``jax.vmap``.
         For reverse mode checkpoint each node with
@@ -349,6 +359,9 @@ class OpticalPath(eqx.Module):
             grid: Static affine science grid in arcseconds.
             band: Static wavelength range in nanometers.
             diameter_m: Static physical width of the pupil grid in meters.
+            clock_rad: Static rotation of the axes on which the pupil, stops,
+                wavefront and mask profile are sampled, in radians. Must match
+                the grid rotation given by ``AffineFraunhofer.clock_rad``.
             wavefront: Optional entrance OPD modes in nanometers.
             shift_arcsec: Optional detector-frame (x, y) image displacement
                 applied only at the final Fourier evaluation.
@@ -376,6 +389,13 @@ class OpticalPath(eqx.Module):
         frame = Frame(band.low_nm, diameter_m, "circumscribed")
         shift = (0.0, 0.0) if shift_arcsec is None else shift_arcsec
         science = AffineFraunhofer(pupil, grid, frame.diameter_m, shift)
+        if not math.isclose(
+            science.clock_rad, clock_rad, rel_tol=0, abs_tol=_CLOCK_MATCH_ATOL
+        ):
+            raise ValueError(
+                f"science grid has clock {science.clock_rad} rad but the optics "
+                f"were sampled at clock_rad={clock_rad}"
+            )
         cutoff = optical_cutoff_cycles_per_sample(grid, band.low_nm, diameter_m)
         if max(cutoff) >= 0.5:
             raise ValueError("science grid undersamples intensity at the blue edge")
@@ -405,13 +425,9 @@ class OpticalPath(eqx.Module):
         )
         parity = {"x": 1, "y": 1}
         for stage in self.stages:
+            _check_focal_stage(stage.name, stage.op, diameter_m)
             if isinstance(stage.op, CoordinateInversion):
                 parity[stage.op.axis] *= -1
-            if (
-                isinstance(stage.op, AngularMask)
-                and stage.op.transform.frame.diameter_m != diameter_m
-            ):
-                raise ValueError("angular mask and pupil diameters must agree")
         field = PointSource(position).entrance_field(
             entrance, nm, diameter_m, parity=(parity["x"], parity["y"])
         )

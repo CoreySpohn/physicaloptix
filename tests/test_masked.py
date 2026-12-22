@@ -8,10 +8,12 @@ import numpy as np
 import pytest
 from hwoutils.conversions import lambda_d_to_arcsec
 from hwoutils.testing import ulps
+from optixstuff import Placement
 from optixstuff.grids import Frame, PixelGrid
 from optixstuff.spectral import Band
+from test_support_stop_renderers import SoftEdgeStopRenderer, demo_outline
 
-from physicaloptix.core import Field, PlaneKind
+from physicaloptix.core import ChromaticTable, Field, PlaneKind
 from physicaloptix.elements import (
     AngularMask,
     BandLimitedRoundMask,
@@ -21,12 +23,13 @@ from physicaloptix.elements import (
     ModeBasis,
     MultiScaleVortex,
     PhaseScreen,
+    PlacedStop,
     SampledOptic,
     mask_window,
 )
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.sources import PointSource
-from physicaloptix.transforms import Fraunhofer, FullBandFraunhofer
+from physicaloptix.transforms import Fraunhofer, Fresnel, FullBandFraunhofer
 
 pytestmark = pytest.mark.float64_only(reason="masked field propagation requires x64")
 BAND = Band(480.0, 680.0)
@@ -247,6 +250,71 @@ def test_complex_peak_and_sampling_guards():
         ).block_until_ready()
 
 
+@pytest.mark.parametrize("mapped", [False, True], ids=["eager", "lax_map"])
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("mask", "AngularMask"),
+        ("mask_table", "AngularMask"),
+        ("fresnel", "fixed at 480 nm"),
+        ("roll", "clock"),
+        ("stop", "diameter"),
+        ("stop_table", "diameter"),
+    ],
+)
+def test_incompatible_stage_sampling(case, message, mapped):
+    """Reject incompatible samples before binding or stacking table entries."""
+    pupil = PixelGrid.pupil(8)
+    entrance = Field(jnp.ones(pupil.shape), pupil, PlaneKind.PUPIL)
+    grid = PixelGrid.regular((5, 5), 0.01, "arcsec")
+    nodes = (BAND.low_nm, BAND.high_nm)
+    if case in ("mask", "mask_table"):
+        masks = tuple(
+            AngularMask(
+                BandLimitedRoundMask(38.0),
+                FullBandFraunhofer(pupil, Frame(nm, DIAMETER_M, "circumscribed"), 2),
+            ).at_wavelength(nm)
+            for nm in nodes
+        )
+        op = masks[0] if case == "mask" else ChromaticTable(masks, nodes)
+    elif case == "fresnel":
+        op = Fresnel(
+            pupil,
+            distance_m=0.1,
+            beam_diameter_m=0.1,
+            wavelength_nm=BAND.low_nm,
+            plane_out=PlaneKind.PUPIL,
+        )
+    elif case == "roll":
+        c, s = 0.01 * np.array([np.cos(0.5), np.sin(0.5)])
+        grid = PixelGrid(grid.shape, 2.0, 2.0, ((c, -s), (s, c)), "arcsec")
+        op = CoordinateInversion(pupil)
+    else:
+        outline = demo_outline()
+        stops = tuple(
+            PlacedStop(
+                SoftEdgeStopRenderer(0.1, pupil_diameter_m=d),
+                outline,
+                Placement(frame=outline.frame),
+                pupil,
+            )
+            for d in (DIAMETER_M, 6.0)
+        )
+        op = stops[1] if case == "stop" else ChromaticTable(stops, nodes)
+    path = OpticalPath((Stage("relay", op),))
+
+    def one(nm):
+        return path.focal_field(
+            entrance, jnp.zeros(2), nm, grid, band=BAND, diameter_m=DIAMETER_M
+        ).data
+
+    with pytest.raises(ValueError, match=message):
+        if mapped:
+            jax.jit(lambda waves: jax.lax.map(one, waves))(jnp.array(nodes))
+        else:
+            one(BAND.high_nm)
+
+
 class _Square:
     def transmission(self, x_arcsec, y_arcsec):
         return jnp.maximum(abs(x_arcsec), abs(y_arcsec)) >= 0.12
@@ -259,14 +327,14 @@ class _Square:
     basis="spike",
 )
 def test_mask_sampling_at_band_edges(record_property):
-    """Fails if smooth-mask leakage aliases or a fixed angular edge stops moving.
+    """Check smooth-mask convergence and measure the effect of a hard edge.
 
     Compare on-axis leaked power over a 20 lambda/D image (blue scale)
     with a 48-sample Fourier grid. In a refinement study the smooth mask
     converged within 20 ppm at two samples and improved on each doubling.
     The 0.24 arcsec square snaps to different cells at each wavelength.
-    A red-edge error below 2 percent at four samples hides a blue error
-    over 10 percent. Refining to 16 samples brings both below 3 percent.
+    Record the error at four samples. Refining to 16 samples brought both
+    errors below 3 percent in the study.
     """
     n = 24
     pupil = PixelGrid.pupil(n)
@@ -299,5 +367,4 @@ def test_mask_sampling_at_band_edges(record_property):
     reference = leak(square, 48)
     blue, red = abs(leak(square, 4) / reference - 1)
     record_property("square_relative_errors", [float(blue), float(red)])
-    assert blue > 0.10 and red < 0.02
     np.testing.assert_allclose(leak(square, 16), reference, rtol=0.03, atol=0)

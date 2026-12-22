@@ -24,17 +24,11 @@ from hwoutils.precision import like
 from optixstuff.grids import Image, Measure, require_band_limit
 from optixstuff.spectral import Band, SpectralRow, same_wavelength
 
+from physicaloptix._sampling import _built_wavelength_nm
 from physicaloptix._sky import optical_cutoff_cycles_per_sample
 from physicaloptix.core import Field
-from physicaloptix.elements.focal_mask import FocalPlaneMask
 from physicaloptix.path import OpticalPath, illuminated_energy
 from physicaloptix.sources import PointSource
-from physicaloptix.transforms import (
-    Fraunhofer,
-    Fresnel,
-    FullBandFraunhofer,
-    WindowedFraunhofer,
-)
 from physicaloptix.transforms.affine import AffineFraunhofer
 
 _ORTHONORMAL_ATOL = 1e-12  # tol: algorithm, host float64 orthonormality test
@@ -42,25 +36,6 @@ _ORTHONORMAL_ATOL = 1e-12  # tol: algorithm, host float64 orthonormality test
 
 def _matrix2(values):
     return tuple(tuple(float(v) for v in row) for row in values)
-
-
-def _built_wavelength_nm(op):
-    """The wavelength in nanometers a bound stage is built for, or ``None``.
-
-    A transform onto a lambda/D grid is built for the wavelength of the grid's frame,
-    and a sampled focal mask for that of its transform. A grid without a frame gives
-    NaN, which matches no node.
-    """
-    if isinstance(op, FocalPlaneMask):
-        op = op.transform
-    if isinstance(op, Fresnel):
-        return op.wavelength_nm
-    if not isinstance(op, (Fraunhofer, FullBandFraunhofer, WindowedFraunhofer)):
-        return None
-    if getattr(op, "reference_wavelength_nm", None) is not None:
-        return op.reference_wavelength_nm
-    frame = op.grid_out.frame or op.grid_in.frame
-    return np.nan if frame is None else frame.reference_wavelength_nm
 
 
 def _node_image(

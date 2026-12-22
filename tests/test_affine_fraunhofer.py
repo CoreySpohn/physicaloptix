@@ -507,6 +507,7 @@ def test_unmasked_relay_with_chromatic_surfaces():
             grid,
             band=Band(*NODE_NM),
             diameter_m=DIAMETER_M,
+            clock_rad=ROTATIONS["sheared"],
             wavefront=None,
             shift_arcsec=shift,
         ).data

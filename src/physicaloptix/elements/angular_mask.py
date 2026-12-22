@@ -25,6 +25,7 @@ class AngularMask(AbstractChromaticOp):
     Attributes:
         profile: Object with a JAX-compatible transmission(x_arcsec, y_arcsec)
             returning real or complex amplitudes on broadcast coordinates.
+            The coordinates use the same clocked axes as the pupil and stops.
         transform: Full-band FFT pair on a unit-diameter pupil. Its frame
             sets the physical diameter and its oversample must be at least 2.
         plane_in: Incident pupil.
