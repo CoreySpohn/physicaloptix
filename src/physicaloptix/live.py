@@ -157,13 +157,7 @@ class LiveOptics(AbstractOptics):
 
     @property
     def support(self) -> Support:
-        """Estimate the wings from one blue-edge propagation of the current path.
-
-        Sample a source at 90 percent of the reach. Allow a factor of four
-        in intensity for sampling, color and small aberrations. This empirical
-        envelope needs checking for each design and range of wavefronts.
-        A single direction cannot certify an arbitrary asymmetric mask.
-        """
+        """Estimate the wings from one blue-edge propagation of the current path."""
         n = self.entrance.grid.shape[0]
         step = 0.4 * self._lod_arcsec(self.band.low_nm)
         c, s = math.cos(self.clock_rad), math.sin(self.clock_rad)
@@ -174,7 +168,16 @@ class LiveOptics(AbstractOptics):
         data = self._point(unit_energy(self.entrance), at, nm, grid, self.modes, None)
         x, y = grid.coordinates()
         far = jnp.hypot(x - at[0], y - at[1]) > self._radius_arcsec
-        return Support(self._radius_arcsec, 4 * jnp.max(jnp.where(far, data, 0.0)))
+        return Support(
+            radius_arcsec=self._radius_arcsec,
+            leak_estimate_per_arcsec2=4 * jnp.max(jnp.where(far, data, 0.0)),
+            basis=(
+                "Four times the peak density sampled outside the radius for a "
+                "point at 90 percent of the reach along clocked +x, at the blue "
+                "band edge with the current pupil and mode coefficients. Check "
+                "other directions, wavelengths and wavefronts separately."
+            ),
+        )
 
     def cells(self, grid: PixelGrid) -> PixelGrid:
         """Cover the field plus the wings, clipped to a placeable square."""
@@ -227,8 +230,9 @@ class LiveOptics(AbstractOptics):
     ) -> Image:
         """Density per square arcsec at each node, with no detector integral.
 
-        The disk rule is exact through degree five. For each Gaussian root
-        column, add a sixth of the centered second difference at plus and
+        The disk rule is exact through degree five. For each covariance root
+        column of the normal law in wavefront.spread_nm,
+        add a sixth of the centered second difference at plus and
         minus sqrt(3) times the column to the image at the mean. Zero columns
         contribute nothing. This captures each separate fourth moment but
         omits mixed fourth moments, so rotating the root can change the result.
@@ -323,11 +327,15 @@ class LiveOptics(AbstractOptics):
                 carry, _ = block(carry, jnp.arange(full, count))
             return carry[0]
 
-        data = jax.lax.map(
-            jax.checkpoint(at_node),
-            nodes,
-            batch_size=node_batch if node_batch > 1 else None,
-        )
+        if len(nodes) == 1:
+            # The sky sum already streams one node at a time.
+            data = at_node(nodes[0])[None]
+        else:
+            data = jax.lax.map(
+                jax.checkpoint(at_node),
+                nodes,
+                batch_size=node_batch if node_batch > 1 else None,
+            )
         data = jnp.where(placed, data, 0.0)
         status = _mark_source(self, placed, offset, diameter_arcsec, grid, pose)
         if rank:
@@ -340,7 +348,7 @@ class LiveOptics(AbstractOptics):
             distance = jnp.max(jnp.abs(science.to_clocked(xy)), axis=-1)
             limit = lambda_d_to_arcsec(self._vortex_limit_lod, nodes, self.diameter_m)
             status = status | jnp.where(
-                distance > limit[:, None, None], PIXEL_UNKNOWN, 0
+                placed & (distance > limit[:, None, None]), PIXEL_UNKNOWN, 0
             )
         cutoff = 1 / self._lod_arcsec(self.band.low_nm)
         return Image(data, status, grid, ("node",), "density", cutoff)

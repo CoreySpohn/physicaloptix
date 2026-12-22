@@ -69,15 +69,16 @@ def _optic(kind, clock=0.0):
 )
 @pytest.mark.parametrize("kind", ("open", "lyot", "vortex"))
 @pytest.mark.parametrize("clock", (0.0, 0.3))
+@pytest.mark.parametrize("single", (False, True), ids=("double", "single"))
 @vv.seam("physicaloptix", "optixstuff")
 @vv.case("airy-fraunhofer", "code-verification", basis="spike")
-def test_live_optics(kind, clock):
+def test_live_optics(kind, clock, single):
     """Fails if position, pose, spread, energy or status changes across reads.
 
     The energy reference stops in the pupil. Allow 10 percent for the
     wings beyond the small grid. The cell sum is exact for the same sky.
     """
-    optic = _optic(kind, clock)
+    optic = replace(_optic(kind, clock), single=single)
     step = 0.45 * LOD
     grid = PixelGrid.regular((25, 25), step, "arcsec")
     if clock:
@@ -94,6 +95,9 @@ def test_live_optics(kind, clock):
         out, _ = optic.path.at_wavelength(nm).propagate(field)
         power.append(out.energy() / field.energy())
     reach = optic.reach_arcsec
+    # The tip map rises by four nm across the clocked pupil per nm of tip.
+    shift = 4 * LOD / BAND.low_nm * np.array([np.cos(clock), np.sin(clock)])
+    rtol = 1e-5 if single else 1e-9
     check_optics(
         optic,
         grid,
@@ -106,7 +110,10 @@ def test_live_optics(kind, clock):
         wavefront=Wavefront(("focus", "tip"), [-2.0, 3.0], [[0.5], [0.8]]),
         pose=Pose(np.array([0.5, -0.3]) * LOD),
         diameter_arcsec=0.1 * LOD,
-        sky_rtol=1e-9,
+        tilt=("tip", shift),
+        rtol=rtol,
+        sky_rtol=rtol,
+        slope_rtol=1e-4 if single else 1e-5,
     )
 
 
@@ -193,6 +200,10 @@ def test_vortex_taper():
     expected[2:32, 2:32] = 0
     np.testing.assert_array_equal(image.status[0], expected)
     np.testing.assert_array_equal(image.status[1], 0)
+    beyond = jnp.array([0.0, 1.01 * optic.reach_arcsec])
+    lost = optic.columns(beyond, None, [500.0, 560.0], grid, pose=pose)
+    marks = optic.mark_source(False, beyond, None, grid, pose)
+    np.testing.assert_array_equal(lost.status, np.broadcast_to(marks, lost.data.shape))
 
 
 @pytest.mark.medium(reason="forward and reverse products of the joint quadrature")
@@ -276,7 +287,10 @@ def test_precision_and_support():
     change = eqx.tree_at(
         lambda o: o.path.stage("mask").profile, optic, BandLimitedRoundMask(9.0)
     )
-    assert change.support.leak_per_arcsec2 < optic.support.leak_per_arcsec2
+    assert (
+        change.support.leak_estimate_per_arcsec2
+        < optic.support.leak_estimate_per_arcsec2
+    )
 
 
 def test_incompatible_stages():
