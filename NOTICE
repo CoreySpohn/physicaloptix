@@ -11,7 +11,7 @@ library (John Krist, Jet Propulsion Laboratory; Python translation by Navtej Sai
 with Luis Marchen and Nikta Amiri):
 
 - physicaloptix/proper/ops.py: ellipse_mask (from prop_ellipse),
-  cubic_conv_weights and resample_map (the prop_cubic_conv edge rule),
+  resample_map (the prop_cubic_conv edge rule),
   szoom_weights (from prop_szoom_c).
 - physicaloptix/proper/beam.py: the pilot-beam schedule and its
   operations (from prop_propagate, prop_lens, prop_ptp, prop_stw and prop_wts).

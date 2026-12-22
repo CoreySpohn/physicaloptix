@@ -39,7 +39,6 @@ from physicaloptix.elements import (
     PlacedStop,
     SampledOptic,
     SampledPhaseScreen,
-    ZernikeWavefrontSensor,
 )
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.system import BeamSplitter, SplitterPort
@@ -378,10 +377,6 @@ def _norm_cases(grid):
         FocalPlaneMask: masks,
         MultiScaleVortex: lambda: (
             MultiScaleVortex.build(charge=2, npup=n, q=8, window_size=4),
-        ),
-        ZernikeWavefrontSensor: lambda: (
-            ZernikeWavefrontSensor.build(n),
-            ZernikeWavefrontSensor.build(n, fov_lod=5.0, q=2),
         ),
         Fresnel: lambda: tuple(
             Fresnel(

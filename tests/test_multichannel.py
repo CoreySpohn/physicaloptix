@@ -15,7 +15,7 @@ from optixstuff.spectral import Band, Quadrature
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements import ModeBasis, PhaseScreen, SampledOptic
-from physicaloptix.multichannel import linearize_shared, ncpa_differential_opd
+from physicaloptix.multichannel import linearize_shared
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.sources import broadcast_to_spectrum
 from physicaloptix.system import BeamSplitter, Branch, OpticalSystem
@@ -330,62 +330,3 @@ class TestLinearizeShared:
         system, field, _basis = _entrance_system()
         with pytest.raises(ValueError, match="shared_stage"):
             linearize_shared(system, field, wavelength_nm=WL)
-
-
-class TestNcpaDifferential:
-    def test_differential_opd_between_branches(self):
-        """Both branch OPDs contract three modes before subtraction. The largest
-        coefficient times peak mode height bounds their scale at near-zero
-        differences."""
-        grid, xx, yy, _disk = _grid_bits()
-        focal = PixelGrid.focal(2 * NPIX, 0.5, TEST_FRAME)
-        basis = _mode_basis(xx, yy)
-        ncpa_a = PhaseScreen(
-            ModeBasis(B=basis.B, coeffs=jnp.asarray([1.0, 0.0, 0.5])),
-            grid,
-            wavelength_nm=WL,
-        )
-        ncpa_b = PhaseScreen(
-            ModeBasis(B=basis.B, coeffs=jnp.asarray([0.0, 2.0, 0.0])),
-            grid,
-            wavelength_nm=WL,
-        )
-        trunk = OpticalPath(stages=())
-        split = BeamSplitter.energy(0.5, grid=grid, plane=PlaneKind.PUPIL)
-        arm_a = OpticalPath(
-            stages=(
-                Stage("ncpa", ncpa_a),
-                Stage("science", Fraunhofer(grid_in=grid, grid_out=focal)),
-            )
-        )
-        arm_b = OpticalPath(stages=(Stage("ncpa", ncpa_b),))
-        system = OpticalSystem(
-            trunk=trunk,
-            split=split,
-            branches=(Branch("a", "transmit", arm_a), Branch("b", "reflect", arm_b)),
-        )
-        diff = ncpa_differential_opd(system, "a", "b")
-        expected = np.tensordot(
-            np.asarray([1.0, 0.0, 0.5]), np.asarray(basis.B), axes=1
-        ) - np.tensordot(np.asarray([0.0, 2.0, 0.0]), np.asarray(basis.B), axes=1)
-        np.testing.assert_allclose(
-            np.asarray(diff),
-            expected,
-            rtol=0,
-            atol=float(ulps(2 * basis.n_modes + 1, abs(basis.B).max() * 2)),
-        )
-
-    def test_unknown_branch_name_raises_key_error(self):
-        """An unknown branch name is refused with a ``KeyError`` naming it."""
-        grid, _xx, _yy, _disk = _grid_bits()
-        split = BeamSplitter.energy(0.5, grid=grid, plane=PlaneKind.PUPIL)
-        system = OpticalSystem(
-            trunk=OpticalPath(stages=()),
-            split=split,
-            branches=(
-                Branch("a", "transmit", OpticalPath(stages=())),
-                Branch("b", "reflect", OpticalPath(stages=())),
-            ),
-        )
-        with pytest.raises(KeyError, match="no branch named 'c'"):
-            ncpa_differential_opd(system, "a", "c")

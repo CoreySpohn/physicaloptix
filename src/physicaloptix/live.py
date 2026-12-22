@@ -33,7 +33,6 @@ from physicaloptix.elements import (
     DispersiveScreen,
     ModeBasis,
     MultiScaleVortex,
-    ParametricFocalMask,
     PhaseScreen,
     TabulatedPhaseScreen,
 )
@@ -138,7 +137,7 @@ class LiveOptics(AbstractOptics):
         for stage in (stage for path in self._paths for stage in path.stages):
             op = stage.op
             _check_focal_stage(stage.name, op, self.diameter_m)
-            if isinstance(op, ChromaticTable | ParametricFocalMask):
+            if isinstance(op, ChromaticTable):
                 raise ValueError(f"stage {stage.name!r} needs a continuous band")
             if _planes(op) != (PlaneKind.PUPIL, PlaneKind.PUPIL):
                 raise ValueError(f"stage {stage.name!r} must relay the pupil")

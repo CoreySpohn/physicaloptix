@@ -1,7 +1,6 @@
 """Contract a factored complex field against real per-pixel intensity weights."""
 
 import math
-from collections.abc import Sequence
 
 import equinox as eqx
 import jax
@@ -149,56 +148,6 @@ def contract(field_factor: FieldFactor, weights: Array) -> StatisticContraction:
     linear = 2 * (e.conj()[:, None] * f).real.T @ weights
     quadratic = (f.conj().T @ (weights[:, None] * f)).real
     return StatisticContraction(constant, linear, (quadratic + quadratic.T) / 2)
-
-
-def contract_incoherent(
-    field_factors: Sequence[FieldFactor], weights: Array
-) -> StatisticContraction:
-    """Sum weighted flux fractions for incoherent fields sharing one latent a.
-
-    All fields use the same pixel weights and latent mode ordering. Each
-    intensity is integrated with its own pixel areas and input energy.
-
-    Args:
-        field_factors: Fields of the incoherent components.
-        weights: Real weight per pixel.
-
-    Returns:
-        The summed constant, linear and quadratic coefficients.
-    """
-    if not field_factors:
-        raise ValueError("expected at least one field factor")
-    total = contract(field_factors[0], weights)
-    for field in field_factors[1:]:
-        if field.factor.shape[1] != total.linear.size:
-            raise ValueError("incoherent fields must share the same latent modes")
-        term = contract(field, weights)
-        total = StatisticContraction(
-            total.constant + term.constant,
-            total.linear + term.linear,
-            total.quadratic + term.quadratic,
-        )
-    return total
-
-
-def quadratic_share(contraction: StatisticContraction) -> Array:
-    """Return the dimensionless fraction of variance due to the quadratic term.
-
-    A constant statistic (no linear part and a zero quadratic part) has zero
-    variance and no defined share: the result is NaN, and so is its gradient.
-
-    Args:
-        contraction: Coefficients of the statistic.
-
-    Returns:
-        The quadratic share of the variance, between 0 and 1, or NaN.
-    """
-    scale = contraction._scale()
-    scale = jnp.where(scale == 0, 1.0, scale)
-    b, m = contraction.linear / scale, contraction.quadratic / scale
-    quadratic = 2 * jnp.sum(m**2)
-    variance = b @ b + quadratic
-    return quadratic / variance
 
 
 def cumulants(contraction: StatisticContraction, order: int = 4) -> Array:

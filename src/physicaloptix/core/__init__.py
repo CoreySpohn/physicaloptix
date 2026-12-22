@@ -2,7 +2,7 @@
 
 from physicaloptix.core.chromatic import AbstractChromaticOp, ChromaticTable
 from physicaloptix.core.field import Field, PlaneKind, validate_field
-from physicaloptix.core.stage import LinearStage, adjoint_defect, apply, inner
+from physicaloptix.core.stage import LinearStage, apply, inner
 
 __all__ = [
     "AbstractChromaticOp",
@@ -10,7 +10,6 @@ __all__ = [
     "Field",
     "LinearStage",
     "PlaneKind",
-    "adjoint_defect",
     "apply",
     "inner",
     "validate_field",

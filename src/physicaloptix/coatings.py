@@ -16,7 +16,6 @@ the one used here.
 import jax
 import jax.numpy as jnp
 from hwoutils.constants import two_pi
-from hwoutils.conversions import nm_to_um
 from hwoutils.precision import complex_of, precision_of
 
 
@@ -24,31 +23,6 @@ def _wavelengths(wavelengths_nm, *properties):
     """Give host wavelengths and optical constants the precision of the JAX inputs."""
     dtype = precision_of((wavelengths_nm, properties))
     return jnp.asarray(wavelengths_nm, dtype=dtype)
-
-
-def sellmeier(wavelengths_nm, b, c_um2):
-    """Refractive index from the three-term Sellmeier relation.
-
-    Args:
-        wavelengths_nm: Wavelengths in nanometers, shape ``(w,)``.
-        b: The three real or complex B coefficients, shape ``(3,)``.
-        c_um2: The three real or complex C coefficients in square microns,
-            shape ``(3,)``.
-
-    Returns:
-        ``n(lambda)``, shape ``(w,)``.
-    """
-    lam2 = nm_to_um(_wavelengths(wavelengths_nm, b, c_um2)) ** 2
-
-    def coefficients(values):
-        complex_values = any(jnp.iscomplexobj(v) for v in jax.tree.leaves(values))
-        dtype = complex_of(lam2.dtype) if complex_values else lam2.dtype
-        return jnp.asarray(values, dtype=dtype)
-
-    b = coefficients(b)
-    c_um2 = coefficients(c_um2)
-    terms = b * lam2[:, None] / (lam2[:, None] - c_um2)
-    return jnp.sqrt(1.0 + jnp.sum(terms, axis=1))
 
 
 def multilayer_response(

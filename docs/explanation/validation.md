@@ -256,14 +256,6 @@ data and always runs) anchor the angular-spectrum propagator to closed forms:
   the bound fails at one percent contamination. Ordering is not this test's
   concern, since a permutation leaves an orthogonal set orthogonal; the Noll
   identity above covers it.
-- **Zernike wavefront sensor** (`test_zernike_wfs.py`): the sensor response
-  matches the full first-order interferometric model
-  $\Delta I = 2P\,(b\,\varphi - K\!\ast\!(P\varphi))$, where $b$ is the
-  dot-filtered reference wave, to 6 percent at 0.05 rad RMS with the residual
-  scaling as $\varphi^2$. The test also pins that the naive gain map
-  $2Pb\varphi$ is measurably incomplete for low-order modes (the
-  convolutional term is first-order), which is why calibration uses an
-  interaction matrix.
 
 ### The differentiability contract
 
@@ -408,9 +400,6 @@ coating transfer-matrix model carry that kernel through full optical paths.
   three-layer real-index stack conserves energy,
   $|r|^2 + (n_s/n_0)|t|^2 = 1$, at $\mathrm{rtol}=10^{-10}$ across 31
   wavelengths.
-- **Sellmeier anchor.** `test_fused_silica_at_reference_wavelength` checks
-  that the Malitson (1965) fused-silica coefficients reproduce
-  $n(587.6\,\mathrm{nm}) \approx 1.4585$ to $2\times10^{-4}$.
 - **Signed hcipy cross-check.**
   `tests/validation/test_coatings_crosscheck.py` compares the bare-interface
   Fresnel amplitude against `hcipy.fresnel_reflection_coefficients` for

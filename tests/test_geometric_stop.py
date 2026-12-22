@@ -17,14 +17,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from conftest import TEST_FRAME
+from conftest import TEST_FRAME, adjoint_defect
 from hwoutils.transforms import shift_image
 from optixstuff.grids import PixelGrid
 
 import physicaloptix.elements.geometric_stop as geometric_stop
 from physicaloptix import GeometricStop
 from physicaloptix.core import Field, PlaneKind
-from physicaloptix.core.stage import adjoint_defect
 from physicaloptix.elements import SampledOptic
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.plan import PlanDomain, plan

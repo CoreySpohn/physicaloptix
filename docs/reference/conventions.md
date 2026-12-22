@@ -559,8 +559,8 @@ transform are still cached, because they depend on static grids. Plan outside `j
 
 `physicaloptix.proper` holds the operations of the PROPER propagation
 library's conventions, with integer-centered samples at `n // 2`. `ops` has the
-centered transforms `shift_center`, `fft_forward`, `fft_backward`, `ffts` and
-`mft2`; the resampling tools `cubic_conv_weights`, `resample_map`,
+centered transforms `shift_center`, `fft_forward`, `fft_backward` and
+`mft2`; the resampling tools `resample_map`,
 `szoom_weights` and `proper_trim`; and the helpers `ellipse_mask` and
 `noll_z6`. `beam` has the Gaussian pilot beam `PilotBeam`, the planners
 `plan_propagate` and `plan_lens`, and the executors `apply_op` and `run_ops`

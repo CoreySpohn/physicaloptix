@@ -8,10 +8,10 @@ centered FFT and matrix Fourier transform. Samples are
 integer-centered at ``n // 2``. The weight builders and the mask run in NumPy at
 build time; the transforms are JAX.
 
-ellipse_mask, cubic_conv_weights, resample_map and szoom_weights are ported from
+ellipse_mask, resample_map and szoom_weights are ported from
 PROPER (prop_ellipse, prop_cubic_conv, prop_szoom_c; Copyright California
 Institute of Technology, designated Technology and Software Publicly Available);
-ffts, mft2 and noll_z6 follow PROPER's centered-transform and Zernike
+mft2 and noll_z6 follow PROPER's centered-transform and Zernike
 conventions. See the NOTICE file for the terms.
 """
 
@@ -66,24 +66,6 @@ def fft_backward(a, n=1):
     """
     size = a.shape[-2] * a.shape[-1]
     return jnp.fft.ifft2(a) * size / n
-
-
-def ffts(a, direction):
-    """Centered FFT (``direction=-1``, divided by the size) or its inverse (``+1``).
-
-    The inverse is multiplied by the size, so the pair round-trips.
-
-    Args:
-        a: Complex array, trailing axes (n, n), center-layout.
-        direction: -1 for the forward transform, +1 for the inverse.
-
-    Returns:
-        The transformed array in center layout, with the shape of the input.
-    """
-    n = a.shape[-1]
-    a = jnp.roll(a, (-n // 2, -n // 2), axis=(-2, -1))
-    a = fft_forward(a) if direction == -1 else fft_backward(a)
-    return shift_center(a)
 
 
 def mft2(field, dout, d, nout, direction):
@@ -156,23 +138,6 @@ def ellipse_mask(n, dx, radius_m, xc_m=0.0, yc_m=0.0, nsub=11):
 
 def _roundval(x):
     return np.floor(x + 0.5) if x > 0.0 else -np.floor(-x + 0.5)
-
-
-def cubic_conv_weights(coords, n_in, a=-0.5):
-    """1-D cubic-convolution weights ``(len(coords), n_in)`` with PROPER's C edge rule.
-
-    Output sample ``k`` is ``weights[k] @ samples``; the 2-D kernel is the
-    product of two such rows.
-
-    Args:
-        coords: 1D output sample positions in units of input samples.
-        n_in: Number of input samples.
-        a: Cubic convolution parameter.
-
-    Returns:
-        Weight matrix of shape (len(coords), n_in).
-    """
-    return _cubic_rows(coords, n_in, a).toarray()
 
 
 def _cubic_rows(coords, n_in, a=-0.5):

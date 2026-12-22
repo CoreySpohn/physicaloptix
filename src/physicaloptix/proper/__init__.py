@@ -14,11 +14,9 @@ from physicaloptix.proper.beam import (
     run_ops,
 )
 from physicaloptix.proper.ops import (
-    cubic_conv_weights,
     ellipse_mask,
     fft_backward,
     fft_forward,
-    ffts,
     mft2,
     noll_z6,
     proper_trim,
@@ -31,11 +29,9 @@ __all__ = [
     "Op",
     "PilotBeam",
     "apply_op",
-    "cubic_conv_weights",
     "ellipse_mask",
     "fft_backward",
     "fft_forward",
-    "ffts",
     "mft2",
     "noll_z6",
     "plan_lens",

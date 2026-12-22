@@ -25,7 +25,7 @@ from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.system import BeamSplitter, Branch, OpticalSystem
 from physicaloptix.transforms import Fraunhofer
 from physicaloptix.viz import native_dpi, plot_path
-from physicaloptix.viz.train import _GLYPH_FOR_KIND, _infer_kind, _minimap_accent
+from physicaloptix.viz.train import _GLYPH_FOR_KIND, _infer_kind
 
 
 def _setup():
@@ -432,66 +432,3 @@ def test_plot_path_system_fig_passthrough_is_the_same_figure():
     assert res.fig is fig
     res.fig.savefig(io.BytesIO(), format="png")
     plt.close(fig)
-
-
-def test_minimap_draws_into_reserved_ax_and_greys():
-    from physicaloptix.viz import minimap
-
-    path, _ = _setup()
-    fig, (_main, slot) = plt.subplots(1, 2, width_ratios=[4, 1])
-    res = minimap(path, ax=slot, active="cam")
-    assert res.ax is slot
-    assert not slot.axison  # axis off, watermark styling
-    plt.close(fig)
-
-
-def test_minimap_owned_figure():
-    from physicaloptix.viz import minimap
-
-    path, _ = _setup()
-    res = minimap(path)
-    assert res.fig is not None
-    plt.close(res.fig)
-
-
-def test_minimap_no_inset_on_caller_ax():
-    """minimap must never carve an inset out of a caller-supplied ax -- the
-    caller reserves the slot; a sibling function shipped this exact defect."""
-    from physicaloptix.viz import minimap
-
-    path, _ = _setup()
-    fig, ax = plt.subplots()
-    minimap(path, ax=ax)
-    assert ax.child_axes == []
-    plt.close(fig)
-
-
-def test_minimap_mutes_non_active_planes():
-    from physicaloptix.viz import minimap
-
-    path, _ = _setup()
-    res = minimap(path, active="cam")
-    input_idx, cam_idx = 0, 1
-    assert res.artists["text"][cam_idx].get_alpha() in (None, 1.0)
-    assert res.artists["text"][input_idx].get_alpha() < 1.0
-    assert res.artists["lines"][input_idx].get_alpha() < 1.0
-    plt.close(res.fig)
-
-
-def test_minimap_accents_the_active_plane():
-    # The mute loop above only proves alpha behavior, which is minimap's OWN
-    # logic and would pass even if `active=` never reached eyepiece.plot.rail's
-    # highlight= at all. This pins the actual accent color -- the active
-    # plane's marker and label must be drawn in it, and a non-active plane's
-    # must not.
-    from physicaloptix.viz import minimap
-
-    path, _ = _setup()
-    res = minimap(path, active="cam")
-    input_idx, cam_idx = 0, 1
-    accent = _minimap_accent()
-    assert res.artists["lines"][cam_idx].get_color() == accent
-    assert res.artists["text"][cam_idx].get_color() == accent
-    assert res.artists["lines"][input_idx].get_color() != accent
-    assert res.artists["text"][input_idx].get_color() != accent
-    plt.close(res.fig)

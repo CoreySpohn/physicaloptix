@@ -12,7 +12,7 @@ from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 
 from physicaloptix.core import Field, PlaneKind
-from physicaloptix.diagnostics import fresnel_pad_factor, fresnel_sampling_parameter
+from physicaloptix.diagnostics import fresnel_sampling_parameter
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.sources import broadcast_to_spectrum
 from physicaloptix.transforms import Fraunhofer, Fresnel
@@ -124,20 +124,6 @@ class TestFresnelSamplingGate:
         )  # 4x points, same pitch
         p4 = fresnel_sampling_parameter(padded, alpha)
         np.testing.assert_allclose(p4 / p1, 2.0, rtol=1e-12)
-
-    def test_pad_factor_reaches_nyquist(self):
-        grid = PixelGrid.pupil(256)
-        alpha = 5e-3  # undersampled: p < 1
-        assert fresnel_sampling_parameter(grid, alpha) < 1.0
-        npad = fresnel_pad_factor(grid, alpha)
-        assert npad >= 2
-        padded = PixelGrid.regular(
-            (256 * npad, 256 * npad), grid.step, "pupil_diameter"
-        )
-        assert fresnel_sampling_parameter(padded, alpha) >= 1.0
-
-    def test_pad_factor_is_one_when_well_sampled(self):
-        assert fresnel_pad_factor(PixelGrid.pupil(512), 1e-6) == 1
 
 
 class TestFresnelParaxial:

@@ -38,7 +38,6 @@ from physicaloptix.core.stage import (
     preserves_spectrum,
     stage_norm_bound,
 )
-from physicaloptix.elements import PhaseScreen
 from physicaloptix.linearize import _replace_data, linearize
 from physicaloptix.path import OpticalPath
 from physicaloptix.system import OpticalSystem, SplitterPort
@@ -263,34 +262,3 @@ def linearize_shared(
         kind=kind,
         input_energy=input_energy,
     )
-
-
-def ncpa_differential_opd(system, name_a, name_b):
-    """The differential (non-common-path) OPD map between two branches.
-
-    Sum the applied ``PhaseScreen`` OPD maps in each branch and return
-    branch ``a`` minus branch ``b``.
-
-    Args:
-        system: The ``OpticalSystem``.
-        name_a: First branch name.
-        name_b: Second branch name.
-
-    Returns:
-        The differential OPD map, shape ``(npix, npix)``, in the basis's
-        length unit (nm by convention).
-
-    Raises:
-        KeyError: A branch name does not resolve.
-    """
-    branch_a, branch_b = system.branch(name_a), system.branch(name_b)
-
-    def branch_opd(branch):
-        npix = system.split.grid.shape[0]
-        total = jnp.zeros((npix, npix))
-        for stage in branch.path.stages:
-            if isinstance(stage.op, PhaseScreen):
-                total = total + stage.op.opd()
-        return total
-
-    return branch_opd(branch_a) - branch_opd(branch_b)
