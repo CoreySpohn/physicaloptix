@@ -29,6 +29,7 @@ from physicaloptix.elements import (
     PhaseScreen,
     SampledOptic,
     SampledPhaseScreen,
+    TabulatedPhaseScreen,
 )
 from physicaloptix.live import LiveOptics
 from physicaloptix.path import OpticalPath, Stage
@@ -409,7 +410,10 @@ def test_precision_and_support():
 
 
 def test_incompatible_stages():
-    """Fails if an unnamed basis, wrong diameter or clamped table is accepted."""
+    """Fails if an unnamed basis, wrong diameter or clamped table is accepted.
+
+    So is a name in a Jones element, which a wavefront would pass over.
+    """
     optic = _optic("lyot")
     with pytest.raises(ValueError, match="batch_size"):
         replace(optic, batch_size=0)
@@ -434,6 +438,15 @@ def test_incompatible_stages():
     valid = eqx.tree_at(
         lambda s: s.table_wavelengths_nm, surface, jnp.array([490.0, 600.0])
     )
+    pupil = optic.entrance.grid
+    table = TabulatedPhaseScreen(jnp.zeros((2, 24, 24)), [510.0, 600.0], pupil)
+    with pytest.raises(ValueError, match="'table' does not cover"):
+        replace(optic, path=OpticalPath((Stage("table", table),)))
+    named = PhaseScreen(optic.modes, pupil, wavelength_nm=550.0)
+    for screen in (named, valid):
+        pair = OpticalPath((Stage("retarder", screen),)), OpticalPath(())
+        with pytest.raises(ValueError, match="Jones element"):
+            replace(optic, polarizations=pair)
     relay = replace(optic, path=OpticalPath((Stage("surface", valid),)))
     grid = PixelGrid.regular((3, 3), 0.4 * LOD, "arcsec")
 

@@ -36,6 +36,7 @@ from physicaloptix.elements import (
     MultiScaleVortex,
     ParametricFocalMask,
     PhaseScreen,
+    TabulatedPhaseScreen,
 )
 from physicaloptix.path import (
     _CLOCK_MATCH_ATOL,
@@ -127,6 +128,12 @@ class LiveOptics(AbstractOptics):
         first = next((i for i, op in enumerate(ops) if _has_names(op)), len(ops))
         if any(isinstance(op, CoordinateInversion) for op in ops[first:]):
             raise ValueError("a screen with named modes must follow every reflection")
+        own = [stage.op for path in self.polarizations or () for stage in path.stages]
+        if any(getattr(getattr(op, "basis", None), "names", None) for op in own):
+            raise ValueError(
+                "a wavefront does not reach a Jones element; take the names off its "
+                "basis, or put the modes into the entrance or the path"
+            )
         if self.polarizations is not None and len(self.polarizations) not in (2, 4):
             raise ValueError("expected two or four elements of the Jones pupil")
         for stage in (stage for path in self._paths for stage in path.stages):
@@ -143,10 +150,18 @@ class LiveOptics(AbstractOptics):
             )
             if grid != pupil:
                 raise ValueError(f"stage {stage.name!r} has a different pupil grid")
+            knots = None
             if isinstance(op, DispersiveScreen):
                 knots = op.table_wavelengths_nm
-                if not knots.size or (is_concrete(knots) and not self._covers(knots)):
-                    raise ValueError(f"stage {stage.name!r} does not cover the band")
+            elif isinstance(op, TabulatedPhaseScreen):
+                knots = op.wavelengths_nm.values
+            if knots is not None and (
+                not knots.size or (is_concrete(knots) and not self._covers(knots))
+            ):
+                raise ValueError(
+                    f"stage {stage.name!r} does not cover the band; give it "
+                    "wavelengths up to both edges, or make the band narrower"
+                )
         for stage in (stage for path in self._paths for stage in bound_stages(path)):
             if not stage.field_linear:
                 raise ValueError(f"stage {stage.name!r} must declare field_linear")
