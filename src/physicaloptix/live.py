@@ -96,6 +96,16 @@ class LiveOptics(AbstractOptics):
     for a point and 7(1 + 2R) for a disk, per node. The product retains
     mixed star and spread terms that matter near a deep null.
 
+    star_tolerance is the error in contrast that a disk with a spread may
+    have in exchange for 7 + 6R propagations. The seven fields of the disk are
+    mixed into their mean, two tilts and four small ones, and the spread
+    reaches the first three. What that omits is bounded beforehand from the
+    pupil, the declared gains of the stages and the spread. Where the bound
+    exceeds the tolerance, and with the default of zero, the full product is
+    used. Behind a charge-six vortex, for a 1 mas disk and ten modes, a
+    tolerance of 1e-12 admits 2 pm per mode and refuses 19 pm. The bound is
+    about 1e4 times the error. A read under vmap computes both.
+
     The single option narrows the bound path, entrance and propagation.
     Parameters, geometry checks, spectral binding, incoherent averages and
     returned density stay double. On CPU with a charge-six vortex and
@@ -119,6 +129,7 @@ class LiveOptics(AbstractOptics):
     clock_rad: float = eqx.field(static=True, default=0.0)
     single: bool = eqx.field(static=True, default=False)
     batch_size: int = eqx.field(static=True, default=1)
+    star_tolerance: float = eqx.field(static=True, default=0.0)
 
     def __check_init__(self):
         """Reject incompatible pupils, OPD bases and fixed-node stages."""
@@ -127,6 +138,8 @@ class LiveOptics(AbstractOptics):
             raise ValueError("batch_size must be a positive integer")
         if not 0 < self.diameter_m < math.inf or not math.isfinite(self.clock_rad):
             raise ValueError("expected a finite positive diameter and a finite clock")
+        if not 0 <= self.star_tolerance < math.inf:
+            raise ValueError("expected a finite nonnegative star_tolerance")
         pupil = self.entrance.grid
         if (
             self.entrance.spectrum is not None
@@ -434,12 +447,16 @@ class LiveOptics(AbstractOptics):
             means = jnp.concatenate((modes.coeffs[None], pairs.reshape(2 * rank, -1)))
 
         size = 1 if diameter_arcsec is None else len(_POINTS)
+        adapts = self.star_tolerance > 0 and rank > 0 and size > 1
         batch = min(draws * size, self.batch_size)
-        node_batch = min(len(nodes), self.batch_size // batch)
+        # Mapping a conditional over nodes would evaluate both branches.
+        node_batch = 1 if adapts else min(len(nodes), self.batch_size // batch)
 
-        def total(path, nm, fields):
-            """Sum the images of the fields, each averaged over the spread."""
-            chosen = [(k, d) for k in range(size) for d in range(draws)]
+        def total(path, nm, fields, drifting):
+            """Sum the images of the fields, the first ones averaged over the spread."""
+            chosen = [
+                (k, d) for k in range(size) for d in range(draws if k < drifting else 1)
+            ]
             count = len(chosen)
 
             def point(k, d):
@@ -483,7 +500,14 @@ class LiveOptics(AbstractOptics):
                 tilts = jax.vmap(lambda to: tilt_phasor(xy, to))(turned / lod)
                 mixed = jnp.tensordot(_MIXTURES.T, tilts, axes=1)
                 fields = entrance.data * reflect(path, mixed)
-            return total(path, nm, fields)
+            if not adapts:
+                return total(path, nm, fields, size)
+            missing = self._missed_contrast(path, nm, fields[3:], spread)
+            return jax.lax.cond(
+                missing <= self.star_tolerance,
+                lambda: total(path, nm, fields, 3),
+                lambda: total(path, nm, fields, size),
+            )
 
         def at_node(nm):
             return sum(star(path, nm) for path in self._paths) / len(self._paths)
@@ -505,3 +529,25 @@ class LiveOptics(AbstractOptics):
             placed & self._outside(grid, shift, nodes), PIXEL_UNKNOWN, 0
         )
         return Image(data, status, grid, ("node",), "density", self._cutoff)
+
+    def _missed_contrast(self, path, nm, fields, spread) -> Array:
+        """Bound what the spread changes in the image of some small fields.
+
+        A column h in radians changes the image of a field f by a third of
+        ``|P f sin d|^2 + |P f cos d|^2 - |P f|^2`` with d = sqrt(3) h. The density of
+        a relay P with gain g is at most g^2 times the power of f over (lambda/D)^2,
+        so the change is at most 2 max(h)^2 of that. The unit is the peak of the star
+        without masks and stops.
+        """
+        gain = 1.0
+        for stage in path.at_wavelength(nm).stages:
+            bound = stage.norm_bound
+            gain = gain * (math.inf if bound is None else bound)
+        entrance = unit_energy(self.entrance)
+        opd = reflect(path, jnp.tensordot(spread.T, self.modes.B, axes=1))
+        opd = jnp.where(entrance.data == 0, 0.0, abs(opd))
+        phases = 2 * math.pi / nm * jnp.max(opd, axis=(1, 2))
+        area = entrance.grid.pixel_area
+        power = area * jnp.sum(abs(fields) ** 2)
+        peak = (area * jnp.sum(abs(entrance.data))) ** 2
+        return 2 * gain**2 * power * jnp.sum(phases**2) / peak
