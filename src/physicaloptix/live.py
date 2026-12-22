@@ -18,6 +18,7 @@ from optixstuff.spectral import Band
 from physicaloptix._extended import (
     bound_stages,
     extended_data,
+    is_pointwise,
     is_shift_invariant,
     reflect,
 )
@@ -106,6 +107,11 @@ class LiveOptics(AbstractOptics):
     tolerance of 1e-12 admits 2 pm per mode and refuses 19 pm. The bound is
     about 1e4 times the error. A read under vmap computes both.
 
+    Unpolarized light is the average of two images. polarizations gives each
+    of them its own pupil stages (transmissions, OPD screens, dispersive
+    screens) in front of the common path. Both see the same entrance, modes
+    and wavefront, and cost twice as much.
+
     The single option narrows the bound path, entrance and propagation.
     Parameters, geometry checks, spectral binding, incoherent averages and
     returned density stay double. On CPU with a charge-six vortex and
@@ -129,6 +135,7 @@ class LiveOptics(AbstractOptics):
     clock_rad: float = eqx.field(static=True, default=0.0)
     single: bool = eqx.field(static=True, default=False)
     batch_size: int = eqx.field(static=True, default=1)
+    polarizations: tuple[OpticalPath, OpticalPath] | None = None
     star_tolerance: float = eqx.field(static=True, default=0.0)
 
     def __check_init__(self):
@@ -154,6 +161,8 @@ class LiveOptics(AbstractOptics):
             self.modes.grid_shape != pupil.shape or self.modes.kind != "opd"
         ):
             raise ValueError("expected OPD modes on the entrance pupil")
+        if self.polarizations is not None and len(self.polarizations) != 2:
+            raise ValueError("expected the stages of two polarizations")
         for stage in (stage for path in self._paths for stage in path.stages):
             op = stage.op
             _check_focal_stage(stage.name, op, self.diameter_m)
@@ -175,11 +184,18 @@ class LiveOptics(AbstractOptics):
         for stage in (stage for path in self._paths for stage in bound_stages(path)):
             if not stage.field_linear:
                 raise ValueError(f"stage {stage.name!r} must declare field_linear")
+        for path in self.polarizations or ():
+            if not all(is_pointwise(stage.op) for stage in bound_stages(path)):
+                raise ValueError("a polarization may only multiply the pupil")
 
     @property
     def _paths(self) -> tuple[OpticalPath, ...]:
-        """The paths whose images are averaged."""
-        return (self.path,)
+        """The whole path of each polarization, or the one path of both."""
+        if self.polarizations is None:
+            return (self.path,)
+        return tuple(
+            OpticalPath(own.stages + self.path.stages) for own in self.polarizations
+        )
 
     def _covers(self, knots):
         return (knots[0] <= self.band.low_nm) & (knots[-1] >= self.band.high_nm)

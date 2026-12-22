@@ -26,6 +26,7 @@ from physicaloptix.elements import (
     ModeBasis,
     MultiScaleVortex,
     SampledOptic,
+    SampledPhaseScreen,
 )
 from physicaloptix.live import LiveOptics
 from physicaloptix.path import OpticalPath, Stage
@@ -584,6 +585,65 @@ def test_added_wavefront():
     )
     with pytest.raises(ValueError, match="'coma'"):
         read(optic, Wavefront(("coma",), [1.0]))
+
+
+@pytest.mark.medium(reason="three polarized reads and independent scalar channels")
+@vv.case("airy-fraunhofer", "code-verification", basis="floating-point")
+def test_polarizations():
+    """Fails if the two fields interfere, or if a read skips one of them.
+
+    Compare with the average of two optics to 512 ULPs of the peak.
+    A reflected axis tests the distinction between local OPD and drift.
+    """
+    optic = _optic("lyot")
+    pupil = optic.entrance.grid
+    x, y = pupil.coordinates()
+    flip = Stage("flip", CoordinateInversion(pupil, "x"))
+    relay = OpticalPath((flip, *optic.path.stages))
+    paths = tuple(
+        OpticalPath(
+            (
+                Stage("glass", SampledOptic(t + x / 4, pupil, PlaneKind.PUPIL)),
+                Stage("figure", SampledPhaseScreen(100 * t * y, pupil)),
+            )
+        )
+        for t in (0.55, 0.85)
+    )
+    pair = replace(optic, path=relay, polarizations=paths)
+    grid = PixelGrid.regular((5, 6), LOD * 0.4, "arcsec")
+    nodes = jnp.array([503.0, 559.0])
+    wave = Wavefront(("focus", "tip"), [3.0, -8.0], [[0.5], [2.0]])
+    rest = nodes, grid, wave, Pose([0.1 * LOD, 0.2 * LOD])
+    light = jnp.zeros((2, *optic.cells(grid).shape)).at[:, 6, 8].set(1)
+    radiance = jnp.array([0.6, 1.3])
+    actual = (
+        pair.columns(AT, 0.001, *rest),
+        pair.apply(light, *rest),
+        pair.uniform(radiance, *rest),
+    )
+    singles = []
+    for path in paths:
+        scalar = replace(optic, path=OpticalPath(path.stages + relay.stages))
+        singles.append(
+            (
+                scalar.columns(AT, 0.001, *rest),
+                AbstractOptics.apply(scalar, light, *rest),
+                _full_sky(scalar, radiance, nodes, grid, rest[-1]),
+            )
+        )
+    for result, first, second in zip(actual, *singles, strict=True):
+        if isinstance(first, jax.Array):
+            expected = (first + second) / 2
+        else:
+            np.testing.assert_array_equal(result.status, first.status | second.status)
+            expected = (first.data + second.data) / 2
+        np.testing.assert_allclose(
+            result.data, expected, rtol=0, atol=ulps(512, expected.max())
+        )
+    with pytest.raises(ValueError, match="two polarizations"):
+        replace(optic, polarizations=paths[:1])
+    with pytest.raises(ValueError, match="multiply"):
+        replace(optic, polarizations=(OpticalPath((flip,)), OpticalPath(())))
 
 
 @pytest.mark.medium(reason="the full and the shorter average, compiled and mapped")
