@@ -83,6 +83,7 @@ def test_live_optics(kind, clock, single):
     extend past the rolled corners.
     """
     optic = replace(_optic(kind, clock, n=32), single=single)
+    optic = eqx.tree_at(lambda o: o.modes.coeffs, optic, jnp.array([4.0, -9.0]))
     step = 0.45 * LOD
     grid = PixelGrid.regular((25, 25), step, "arcsec")
     if clock:
@@ -96,7 +97,8 @@ def test_live_optics(kind, clock, single):
     power = []
     for nm in np.asarray(rule.nodes_nm):
         field = source.entrance_field(optic.entrance, nm, D)
-        out, _ = optic.path.at_wavelength(nm).propagate(field)
+        own = SampledPhaseScreen(optic.modes.opd(), field.grid)
+        out, _ = optic.path.at_wavelength(nm).propagate(own.at_wavelength(nm)(field))
         power.append(out.energy() / field.energy())
     reach = optic.reach_arcsec
     # The tip map rises by four nm across the clocked pupil per nm of tip.

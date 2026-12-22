@@ -266,23 +266,17 @@ class LiveOptics(AbstractOptics):
             The modes at the mean, and the steps (S, M) in nm away from it and their
             weights (S,), which average an image over the spread.
         """
-        weights = np.ones(1)
         if wavefront is None or not wavefront.names:
-            return self.modes, None, weights
-        names = () if self.modes is None else self.modes.names
-        unknown = [name for name in wavefront.names if name not in names]
-        if unknown:
-            raise ValueError(f"this optic has no wavefront modes {unknown}")
-        at = np.array([names.index(name) for name in wavefront.names], dtype=int)
-        coeffs = self.modes.coeffs.at[at].add(wavefront.mean_nm)
+            return self.modes, None, np.ones(1)
+        wavefront = wavefront.match(() if self.modes is None else self.modes.names)
+        coeffs = self.modes.coeffs + wavefront.mean_nm
         modes = eqx.tree_at(lambda m: m.coeffs, self.modes, coeffs)
         spread = wavefront.spread_nm
         if spread is None or not spread.shape[1]:
-            return modes, None, weights
-        rank = spread.shape[1]
+            return modes, None, np.ones(1)
+        count, rank = spread.shape
         root = math.sqrt(3) * spread.T
-        steps = jnp.concatenate((jnp.zeros((1, len(at))), root, -root))
-        steps = jnp.zeros((1 + 2 * rank, len(names))).at[:, at].set(steps)
+        steps = jnp.concatenate((jnp.zeros((1, count)), root, -root))
         return modes, steps, np.array([1 - rank / 3] + [1 / 6] * (2 * rank))
 
     def _unknown(self, grid, shift, nodes, source, half_width) -> Array:
