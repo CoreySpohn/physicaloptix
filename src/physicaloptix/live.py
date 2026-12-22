@@ -344,7 +344,7 @@ class LiveOptics(AbstractOptics):
         backward = (1 + _READ * draws) * math.prod(grid.shape)
         invariant = is_shift_invariant(self.path)
         if forward <= backward and not invariant:
-            return self.sum_cells(light, cells, nodes_nm, grid, wavefront, pose)
+            return super().apply(light, nodes_nm, grid, wavefront, pose, cells)
         return extended_image(
             self, light, nodes_nm, grid, wavefront, pose, cells, invariant
         )

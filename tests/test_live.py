@@ -511,7 +511,7 @@ def test_given_cells(kind):
         light = jnp.asarray(rng.uniform(0.1, 1.0, (2, *cells.shape)))
         rest = [500.0, 560.0], grid
         disk = optic.apply(light, *rest, cells=cells)
-        plain = optic.sum_cells(light, cells, *rest)
+        plain = AbstractOptics.apply(optic, light, *rest, cells=cells)
         np.testing.assert_array_equal(disk.status, plain.status)
         atol = 1e-12 * light.max() / LOD**2
         np.testing.assert_allclose(disk.data, plain.data, rtol=0, atol=atol)
@@ -572,7 +572,8 @@ def test_extended_light(kind, single):
     coarse = PixelGrid((13, 13), 6, 6, ((a, -b), (b, a)), "arcsec")
     light = jnp.asarray(rng.uniform(-0.3, 1.0, (2, *coarse.shape)))
     disk = eqx.filter_jit(LiveOptics.apply)(optic, light, *rest, coarse)
-    cells = replace(optic, single=False).sum_cells(light, coarse, *rest)
+    double = replace(optic, single=False)
+    cells = AbstractOptics.apply(double, light, *rest, coarse)
     np.testing.assert_array_equal(disk.status, cells.status)
     rtol = 1e-5 if single else 1e-12
     np.testing.assert_allclose(
