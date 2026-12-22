@@ -381,7 +381,7 @@ class OpticalPath(eqx.Module):
             wavefront,
             shift_arcsec,
         )
-        return self._focal_field(
+        exit_field, science, nm = self._exit_field(
             entrance,
             offset_arcsec,
             wavelength_nm,
@@ -393,8 +393,9 @@ class OpticalPath(eqx.Module):
             shift_arcsec=shift_arcsec,
             single=False,
         )
+        return science.evaluate(exit_field, nm)
 
-    def _focal_field(
+    def _exit_field(
         self,
         entrance,
         offset_arcsec,
@@ -408,7 +409,14 @@ class OpticalPath(eqx.Module):
         shift_arcsec,
         single,
     ):
-        """Keep geometry and wavelength binding exact across propagation widths."""
+        """Propagate a point to the exit pupil, after every check of focal_field.
+
+        Geometry and wavelength binding stay exact across propagation widths.
+
+        Returns:
+            The exit field, the evaluator of the science grid and the checked
+            wavelength, which stays in double precision.
+        """
         pupil = entrance.grid
         n = pupil.shape[0]
         if entrance.spectrum is not None or n < 2 or pupil != PixelGrid.pupil(n):
@@ -460,21 +468,22 @@ class OpticalPath(eqx.Module):
             if isinstance(stage.op, CoordinateInversion):
                 parity[stage.op.axis] *= -1
         bound = self.at_wavelength(nm)
+        node = nm
         if single:
-            entrance, bound, wavefront, nm = canonical(
+            entrance, bound, wavefront, node = canonical(
                 (entrance, bound, wavefront, nm), precision="float32"
             )
         field = PointSource(position).entrance_field(
-            entrance, nm, diameter_m, parity=(parity["x"], parity["y"])
+            entrance, node, diameter_m, parity=(parity["x"], parity["y"])
         )
         if wavefront is not None:
             if wavefront.kind != "opd" or wavefront.grid_shape != pupil.shape:
                 raise ValueError("expected OPD modes sampled on the entrance pupil")
             # Reflect the sum once, with the same parity as the source tilt.
             opd = wavefront.opd()[:: parity["y"], :: parity["x"]]
-            field = SampledPhaseScreen(opd, pupil).at_wavelength(nm)(field)
+            field = SampledPhaseScreen(opd, pupil).at_wavelength(node)(field)
         exit_field, _ = bound.propagate(field)
-        return science.evaluate(exit_field, nm)
+        return exit_field, science, nm
 
     def linearize(self, field, basis=None, **kwargs):
         """Build the (E_nom, G) linearization of this path around ``field``.
