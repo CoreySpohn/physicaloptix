@@ -106,7 +106,8 @@ def select_mask_transform(pupil_grid, window, oversample, mask_transform="auto")
     padding, remainder = divmod(window.shape[0], pupil_grid.shape[0])
     if mask_transform != "mft" and padding and not remainder:
         fft = FullBandFraunhofer(pupil_grid, window.frame, padding)
-        if fft.grid_out == window:
+        # The reciprocal pitch of an ordinary pupil size carries roundoff.
+        if fft.grid_out.same_registration(window):
             return fft
     if mask_transform == "fft":
         raise ValueError(

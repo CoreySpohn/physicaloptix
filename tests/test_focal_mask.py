@@ -184,7 +184,17 @@ class TestFullBandMaskStage:
         assert isinstance(select_mask_transform(pupil, small, 2), Fraunhofer)
 
     def test_padded_pupil_uses_its_physical_band(self):
-        """Fails if 16 samples spanning two diameters imply a 16 lod band."""
+        """Fails if 16 samples spanning two diameters imply a 16 lod band.
+
+        At 49, 98 and 196 samples the reciprocal pitch misses 1 / 4 by roundoff,
+        which must not lose the FFT.
+        """
+        for n in (49, 98, 196):
+            grid = PixelGrid.pupil(n)
+            window = mask_window(grid, 4, frame=TEST_FRAME)
+            for choice in ("auto", "fft"):
+                transform = select_mask_transform(grid, window, 4, choice)
+                assert isinstance(transform, FullBandFraunhofer)
         pupil = PixelGrid.regular((16, 16), 1 / 8, "pupil_diameter")
         full = mask_window(pupil, 4, frame=TEST_FRAME)
         assert full == PixelGrid.focal(32, 0.25, TEST_FRAME)
