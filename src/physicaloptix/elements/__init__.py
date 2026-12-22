@@ -44,7 +44,6 @@ from physicaloptix.elements.stop_renderer import (
     PlacedStop,
 )
 from physicaloptix.elements.vortex import MultiScaleVortex
-from physicaloptix.elements.zernike_wfs import ZernikeWavefrontSensor
 
 __all__ = [
     "AbstractCommandableElement",
@@ -67,7 +66,6 @@ __all__ = [
     "TabulatedPhaseScreen",
     "TiltFreeBasis",
     "TiltFreeColouring",
-    "ZernikeWavefrontSensor",
     "array_leaf",
     "contour_loops",
     "fourier_dm_basis",
