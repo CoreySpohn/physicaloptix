@@ -582,6 +582,7 @@ def test_public_design_api():
         "circular_outline",
         "evaluate",
         "field_margin",
+        "score_at_samplings",
         "solve",
         "square_outline",
         "verify",

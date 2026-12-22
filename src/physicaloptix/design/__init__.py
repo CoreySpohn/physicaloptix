@@ -3,6 +3,8 @@
 Give a prescription and a problem to ``evaluate`` for measurements on one
 sampling plan without a status, ``solve`` for a single fit that never awards
 a pass, or ``verify`` for a status per requirement on a refinement ladder.
+``score_at_samplings`` gives any other score of a design, such as an exposure
+time, on several drawings of it. Use it after every optimization.
 The interval calculations run on the host in float64 because the intervals
 are meant to enclose the measured quantities.
 
@@ -42,6 +44,7 @@ from physicaloptix.design.problem import (
     ThroughputFloor,
 )
 from physicaloptix.design.record import Measurement, SolveRecord, Verdict, VerifyRecord
+from physicaloptix.design.samplings import score_at_samplings
 from physicaloptix.design.solve import FitPolicy, field_margin, solve
 from physicaloptix.design.verify import Ladder, verify
 
@@ -77,6 +80,7 @@ __all__ = [
     "circular_outline",
     "evaluate",
     "field_margin",
+    "score_at_samplings",
     "solve",
     "square_outline",
     "verify",

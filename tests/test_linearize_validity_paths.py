@@ -39,6 +39,7 @@ from physicaloptix.elements import (
     PlacedStop,
     SampledOptic,
     SampledPhaseScreen,
+    WindowMask,
 )
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.system import BeamSplitter, SplitterPort
@@ -329,7 +330,12 @@ def _norm_cases(grid):
                 np.full(x.shape, 2.0),
                 np.zeros(x.shape),
             ):
-                yield FocalPlaneMask(transform, jnp.asarray(transmission))
+                mask = FocalPlaneMask(transform, jnp.asarray(transmission))
+                yield mask
+                if isinstance(transform, Fraunhofer):
+                    for ratio in (0.5, 0.8, 1.0, 1.13):
+                        nm = TEST_FRAME.reference_wavelength_nm * ratio
+                        yield WindowMask(mask).at_wavelength(nm)
 
     return {
         Stage: lambda: (Stage("focus", FullBandFraunhofer(grid, TEST_FRAME, 2)),),

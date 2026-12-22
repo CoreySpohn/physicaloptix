@@ -17,6 +17,61 @@ a leak of sixth order. The error is in contrast, the largest at 2 to 5 $\lambda/
 | 1 mas | 6 | 7.6e-12 | 5e-14 |
 | 2 mas | 6 | 1.1e-11 | 3e-12 |
 
+## The number of pupil samples
+
+A drawing turns the edges of the pupil into a staircase, which scatters light into a deep null. This is
+the leakage of an on-axis point at eight places from 3 to 7.6 $\lambda/D$, behind a clear round pupil and a
+vortex of charge four, where the true value is zero. The unit is arbitrary. The second mask has a gray
+apodizer that was changed by at most 0.05, so that the field at those places vanishes at 32 samples.
+
+| Pupil samples | Uniform mask | Mask fitted at 32 samples |
+|---:|---:|---:|
+| 32 | 9.7e-8 | 1.3e-34 |
+| 64 | 2.1e-9 | 1.1e-7 |
+| 128 | 3.1e-11 | 9.8e-8 |
+
+**An optimizer that works on one drawing finds such masks.** The score improves, its derivative is right and no
+sample is marked. A fit that frees a stop or a wavefront against a deep null can do the same. So score every
+result on finer drawings, together with the design from which it started:
+
+```python
+import jax
+
+jax.config.update("jax_enable_x64", True)
+
+import jax.numpy as jnp
+from optixstuff.grids import Frame, PixelGrid
+from optixstuff.spectral import Band
+from physicaloptix.design import (
+    Prescription,
+    SamplingPlan,
+    VortexMask,
+    circular_outline,
+    score_at_samplings,
+)
+from physicaloptix.live import LiveOptics
+
+stages = (("mask", VortexMask(4)), ("stop", circular_outline(2.4)))
+design = Prescription(circular_outline(2.9), stages, 500.0, 6.0)
+lod = Frame(500.0, 6.0, "circumscribed").lod_to_arcsec(500.0)
+grid = PixelGrid.regular((41, 41), 0.25 * lod, "arcsec")
+
+
+def leakage(drawn):
+    """Brightest starlight from 3 to 5 lambda/D, for a star of 1 mas."""
+    optic = LiveOptics(drawn.entrance, drawn.path, Band(495.0, 505.0), 6.0)
+    star = optic.columns(jnp.zeros(2), 1e-3, jnp.array([500.0]), grid).data[0]
+    r = jnp.hypot(*grid.coordinates()) / lod
+    return jnp.max(jnp.where((r > 3) & (r < 5), star, 0.0)) * lod**2
+
+
+scores = score_at_samplings(design, [SamplingPlan(n) for n in (32, 49, 73)], leakage)
+assert scores[2] < scores[1] < scores[0]
+```
+
+For a design with a `DiscOcculter`, build the optic from `drawn.over_band()`. The drawing itself has the
+occulter at one wavelength, and `over_band` keeps the size of its pixels on the sky at all of them.
+
 ## A drift during the exposure
 
 The spread of a wavefront is averaged with two points per column of its root. The error is that of
