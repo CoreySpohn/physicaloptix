@@ -195,12 +195,10 @@ with any external code or transcribing any formula.
   for vortex masks and Zernike modes alike, and a positive vortex charge
   applies $e^{+i\ell\theta}$. The on-axis null is blind to the sign of
   $\ell$; the handedness matters whenever it couples to anything external.
-- **Off-axis offsets run along $+x$**, and exporting a coronagraph with a 1D
-  offset list asserts azimuthal symmetry: table readers rotate those PSFs
-  to arbitrary position angles. A design without that symmetry must export
-  2D offsets. The optical axis of an emitted map sits at pixel coordinate
-  $(\mathrm{npix}-1)/2$ (0-based), which `emit_yip` records as
-  XCENTER/YCENTER.
+- **Yield input packages** come from `yippy.write_optics`, which reads any optic
+  through the shared contract and lays the source offsets that its symmetry
+  needs. The optical axis of an emitted map sits at pixel coordinate
+  $(\mathrm{npix}-1)/2$ (0-based), recorded as XCENTER/YCENTER.
 
 ## Transform normalization and sampling gates
 
@@ -273,7 +271,7 @@ brightness, not a per-pixel photon count. The matching `backward` divides
 each slice by the same factor, so it is the adjoint of `forward` under the
 fixed grids' weighted inner products at every wavelength (not only the
 reference) and, at a wavelength whose native spacing makes the fixed focal
-grid a complete conjugate grid, the exact inverse propagation. Both `emit_yip` and `PathCoronagraph` use this native
+grid a complete conjugate grid, the exact inverse propagation. `PathCoronagraph` uses this native
 sky-angle grid for all wavelengths. Their native source and stellar images
 are point densities. Requesting a grid from the live or table-backed model
 integrates the density over each pixel, including at native pitch. A live
@@ -338,7 +336,7 @@ coexist in the stack and must not be mixed:
   sampling-dependent, which is why the peak is never stored). The two
   conventions differ by the peak-pixel fraction (tens of times at typical
   sampling).
-- **Intensity density** (`emit_yip` map values before the cell-area factor):
+- **Intensity density**:
   intensity per $(\lambda_0/D)^2$ for unit pre-coronagraph energy, the
   design-survey pipeline's internal convention: larger than the per-pixel
   fractions shipped survey packages carry by the inverse pixel cell area.
@@ -359,7 +357,7 @@ When a normalization crosses a library seam, pass the primitive references
 as the peak-pixel fraction are sampling-dependent, and a bare number carries
 no record of which convention it encodes. `FocalResponse` carries
 `input_energy` and grid/frame provenance with the amplitude densities.
-The npz/YIP exports record those same references alongside their maps.
+The npz exports record those same references alongside their maps.
 
 A wrong *call* fails loudly; a wrong *value* does not. Passing a peak
 intensity where a total energy belongs is type-correct, so the process builds
@@ -499,9 +497,9 @@ values and density convention are unchanged. `Field` subclasses `GridArray`.
 are `Image` objects with `measure=Measure.integral()` and
 `quantity="stellar_flux_fraction"`. Their values are fractions of the
 unocculted source flux in each pixel. With `grid=None`, the live coronagraph
-returns its propagated point densities per grid unit squared. The stellar and off-axis images from
-`emit_yip` return point densities per grid unit squared. Their FITS values
-are centre samples multiplied by the cell area. Sky transmission maps
+returns its propagated point densities per grid unit squared. In a yield input
+package the stellar and off-axis FITS values are centre samples multiplied by
+the cell area. Sky transmission maps
 use `measure=Measure.intensive()`, `quantity="transmission"`, and no area factor.
 Use `detector.collect(image, grid)` for pixel integration. For displaced
 footprints, `footprint_overlap(source, grid, shift_xy_px=(dx, dy))` moves

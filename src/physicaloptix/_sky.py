@@ -8,7 +8,6 @@ from hwoutils.conversions import lambda_d_to_arcsec
 from hwoutils.numerics import COARSEST
 from hwoutils.precision import like
 from optixstuff.grids import Image, Measure
-from optixstuff.spectral import Band, Quadrature
 
 from physicaloptix.core import Field
 
@@ -71,29 +70,18 @@ def unit_energy(field):
 
 
 @eqx.filter_jit
-def _screen_sum(core_path, science, base, key, n_screens, band):
+def _screen_sum(core_path, science, base, key, n_screens):
     """Sum the focal intensity of the screens, one propagation held at a time."""
     grid = base.grid
 
     @jax.checkpoint
     def add(total, index):
-        k_screen, k_wavelength = jax.random.split(jax.random.fold_in(key, index))
+        # The first of two keys, so a seed keeps the screens that it always gave.
+        k_screen = jax.random.split(jax.random.fold_in(key, index))[0]
         # Draw at one precision, so a seed gives the same screens at any other.
         real, imag = jax.random.normal(k_screen, (2, *grid.shape), COARSEST)
         data = base.data * like(jax.lax.complex(real, imag), base.data)
-        spectrum = base.spectrum
-        if band is not None:
-            ends = COARSEST(0), COARSEST(1)
-            fraction = jax.random.uniform(k_wavelength, (), COARSEST, *ends)
-            wavelength = band.low_nm + band.width_nm * like(fraction, base.data)
-            # Each Monte Carlo draw estimates the mean over the same static band.
-            spectrum = Quadrature(
-                (band,),
-                wavelength[None, None],
-                like([[band.width_nm or 1.0]], base.data),
-            )
-            data = data[None] * (wavelength / science.reference_wavelength_nm)
-        lyot, _ = core_path.propagate(Field(data, grid, base.plane, spectrum))
+        lyot, _ = core_path.propagate(Field(data, grid, base.plane, base.spectrum))
         return total + science.forward(lyot).intensity().data, None
 
     zero = jnp.zeros(science.grid_out.shape, dtype=base.data.real.dtype)
@@ -122,15 +110,12 @@ def _require_inside_pupil_nyquist(grid, input_field, *, low_nm=None):
         )
 
 
-def uniform_sky_image(core_path, science, base, *, n_screens, seed, sky_band_nm=None):
+def uniform_sky_image(core_path, science, base, *, n_screens, seed):
     """Propagate independent Gaussian screens through a unit-energy pupil.
 
-    A live model uses its entrance field and quadrature at every draw. On
-    a fixed angular YIP grid each draw selects a wavelength in sky_band_nm
-    and scales its field by lambda/lambda_ref for uniform surface brightness.
-    Both use the same seeded screen sequence and open-pupil normalization. The
-    screens are drawn inside a scan, so neither the compiled program nor the memory
-    of a read or its gradient grows with their number.
+    The entrance field keeps its quadrature at every draw. The screens are drawn
+    inside a scan, so neither the compiled program nor the memory of a read or its
+    gradient grows with their number.
 
     Args:
         core_path: Optical path from the entrance field to the Lyot pupil plane.
@@ -140,12 +125,9 @@ def uniform_sky_image(core_path, science, base, *, n_screens, seed, sky_band_nm=
         base: Unit-energy entrance field, mono (y, x) or chromatic (wavelength, y, x);
             each screen multiplies its data.
         n_screens: Number of independent complex Gaussian screens, at least 1.
-        seed: Seed of the random key that draws the screens and the wavelength
-            fractions. The draw does not depend on the working precision, and a
-            larger ``n_screens`` extends the same sequence.
-        sky_band_nm: Optional (low, high) wavelength interval in nanometers. When given,
-            each draw selects one wavelength in the interval; when None, the spectrum of
-            base is used as it stands.
+        seed: Seed of the random key that draws the screens. The draw does not
+            depend on the working precision, and a larger ``n_screens`` extends the
+            same sequence.
 
     Returns:
         Dimensionless intensive transmission image of uniform sky on the output grid of
@@ -153,8 +135,7 @@ def uniform_sky_image(core_path, science, base, *, n_screens, seed, sky_band_nm=
     """
     if n_screens < 1:
         raise ValueError("n_screens must be positive")
-    band = None if sky_band_nm is None else Band(*sky_band_nm)
-    sky = _screen_sum(core_path, science, base, jax.random.key(seed), n_screens, band)
+    sky = _screen_sum(core_path, science, base, jax.random.key(seed), n_screens)
     return Image(
         sky / (2.0 * n_screens * base.grid.pixel_area),
         science.grid_out,

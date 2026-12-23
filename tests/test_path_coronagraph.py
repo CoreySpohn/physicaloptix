@@ -651,38 +651,16 @@ class TestSamplingExplicitContract:
                 n_sky_screens=2,
             )
 
-    def test_uniform_sky_matches_extended_illumination(
-        self, vortex_coronagraph, tmp_path
-    ):
+    def test_uniform_sky_matches_extended_illumination(self, vortex_coronagraph):
         """Fails if a radial point-energy curve is painted onto the target.
 
-        Identical monochromatic illumination and seed give the same sky as
-        the fixed-angle YIP emitter to floating-point propagation roundoff.
+        The central vortex null rejects an axial point but admits sky photons
+        diffracted by off-axis illumination.
         """
-        from physicaloptix.yip import emit_yip
-
         c = vortex_coronagraph
-        wl = c.frame.reference_wavelength_nm
-        sky = c.uniform_sky_map(wl, grid=c.grid)
-        package = emit_yip(
-            tmp_path,
-            c.core_path,
-            c.input_field,
-            science_grid=c.grid,
-            reference_wavelength_nm=wl,
-            spectrum=Quadrature.monochromatic(wl),
-            offsets_x_lod=[4.0],
-            stellar_diameters_lod=[0.0],
-            n_sky_screens=32,
-            diameter_m=DIAMETER_M,
-        )
-        np.testing.assert_allclose(
-            sky.data, package["sky_transmission"].data, rtol=1e-12
-        )
+        sky = c.uniform_sky_map(c.frame.reference_wavelength_nm, grid=c.grid)
         radii, means, counts = radial_profile(sky)
         populated = np.asarray(counts) > 0
-        # The central vortex null rejects an axial point but admits sky
-        # photons diffracted by off-axis illumination.
         assert c.uniform_sky_response(radii[0]) > _point_energy(c, 0.0, 0.0)
         np.testing.assert_allclose(
             c.uniform_sky_response(radii[populated]), means[populated], rtol=1e-12
