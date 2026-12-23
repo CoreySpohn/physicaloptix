@@ -1014,6 +1014,85 @@ def test_modes_of_the_amplitude():
         )
 
 
+@pytest.mark.medium(reason="columns, sums over points and derivatives of two relays")
+@pytest.mark.parametrize("kind", ("open", "lyot"))
+@vv.case("airy-fraunhofer", "code-verification", basis="exact-algebra")
+def test_the_size_of_the_image(kind):
+    """Fails if a sample is not the light of the angle that the magnification names.
+
+    Magnified by s, a sample at x shows what a sample at x / s showed, divided by s**2.
+    A disk and an even sky follow their points, the factor is a line in the wavelength,
+    and a size of zero changes no bit. Behind an open pupil, where nothing else depends
+    on the wavelength, the image at nm is that of the wavelength nm * s.
+    """
+    optic = _optic(kind, 0.3)
+    c, s = 0.44 * LOD * np.cos(0.3), 0.44 * LOD * np.sin(0.3)
+    basis = np.array([[c, -s], [s, c]])
+
+    def on(steps):
+        return PixelGrid((5, 6), 2.7, 1.8, tuple(map(tuple, steps)), "arcsec")
+
+    grid, node = on(basis), jnp.array([530.0])
+
+    def sized(size):
+        return replace(optic, size=size, size_reference_nm=510.0)
+
+    zero = sized(jnp.zeros(2))
+    np.testing.assert_array_equal(
+        zero.columns(AT, None, node, grid).data,
+        optic.columns(AT, None, node, grid).data,
+    )
+
+    grown = sized(jnp.array([0.02, 0.5]))
+    factor = 1 + 0.02 + 0.5 * 0.02
+    np.testing.assert_allclose(
+        grown.columns(AT, None, node, grid).data,
+        optic.columns(AT, None, node, on(basis / factor)).data / factor**2,
+        rtol=1e-11,
+    )
+    if kind == "open":
+        np.testing.assert_allclose(
+            grown.columns(AT, None, node, grid).data,
+            optic.columns(AT * factor, None, node * factor, grid).data,
+            rtol=1e-11,
+        )
+
+    rng = np.random.default_rng(0)
+    a, b = 0.45 * LOD * np.cos(0.3), 0.45 * LOD * np.sin(0.3)
+    points = PixelGrid((13, 13), 6, 6, ((a, -b), (b, a)), "arcsec")
+    given = Lattice(points, 1 / LOD, half=None)
+    light = jnp.asarray(rng.uniform(0.1, 1.0, (1, *points.shape)))
+    pose = Pose(np.array([0.5, -0.3]) * LOD)
+    rest = node, grid, None, pose
+    disk = grown.apply(light, *rest, given).data
+    summed = AbstractOptics.apply(grown, light, *rest, given).data
+    np.testing.assert_allclose(disk, summed, rtol=0, atol=1e-11 * summed.max())
+    radiance = jnp.ones(1)
+    nearer = Pose(pose.shift_arcsec / factor)
+    np.testing.assert_allclose(
+        grown.uniform(radiance, *rest).data,
+        optic.uniform(radiance, node, on(basis / factor), None, nearer).data
+        / factor**2,
+        rtol=1e-11,
+    )
+
+    def reads(size):
+        one = sized(size)
+        return jnp.stack(
+            [
+                one.columns(AT, None, node, grid).data[0],
+                one.apply(light, *rest, given).data,
+            ]
+        )
+
+    at, along = jnp.array([0.02, 0.5]), jnp.array([1.0, -3.0])
+    _, slope = jax.jvp(reads, (at,), (along,))
+    step = 1e-6
+    ends = [reads(at + sign * step * along) for sign in (1, -1)]
+    for found, target in zip(slope, (ends[0] - ends[1]) / (2 * step), strict=True):
+        assert jnp.linalg.norm(found - target) < 1e-7 * jnp.linalg.norm(target)
+
+
 def test_a_lattice_of_a_smaller_mirror_is_refused():
     """Fails if light on points too coarse for the mirror is taken.
 
