@@ -311,6 +311,11 @@ over the maximum of the image, against 68 wavelengths and for a spectrum with a 
 | 2 | 6.6e-7 | 9.8e-7 | 1.1e-6 | 1.1e-6 |
 | 3 | 1.7e-7 | 2.3e-7 | 2.8e-8 | 2.3e-8 |
 
+## A package for yield codes
+
+`yippy.write_optics` writes the yield input package of a `LiveOptics`, as of any
+optic. This library does not import it.
+
 ## Memory of a gradient
 
 For two relays with a stop, 256 pupil samples and 68 wavelengths, the gradient of

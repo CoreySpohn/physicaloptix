@@ -27,7 +27,6 @@ dependencies = [
     "numpy>=2.2",
     "optixstuff>=8.0.0",
     "scipy>=1.15",
-    "yippy>=5.0.0",
 ]
 
 [project.optional-dependencies]
@@ -56,7 +55,7 @@ test = [
     "pytest-markdown-docs>=0.5.0",
     "pytest-timeout>=1.3.1",
     "scipy>=1.15",
-    # tests/test_yip.py and the EAC-1 pupil validation read FITS files.
+    # The EAC-1 pupil validation reads FITS files.
     "astropy>=6.1",
     "hcipy>=0.7.0",
     # The jaxedith rate cross-check in test_path_coronagraph.
