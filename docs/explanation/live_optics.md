@@ -293,6 +293,20 @@ The points also lie around the square that the light comes from, 9 on each side,
 inside `reach_arcsec`. A pupil with few samples therefore has a small square: `lattice.room_arcsec` is
 half of its width.
 
+### Light from beyond the points
+
+The square ends 8 $\lambda/D$ past the samples of the image, for every optic
+(`Lattice.room_for`). The sky does not end there. The wings of an image fall as the third power of the
+distance, so an even sky behind a clear pupil still gets one percent of its light from farther than
+20 $\lambda/D$, and behind a mask the share is several times larger where the mask is dark. No square
+is wide enough to leave that out.
+
+`apply` gives the light on the points and no more, and marks nothing. `optixstuff.far_sky.FarSky`
+stands for the rest: `uniform`, an even sky without an end, less `apply` of an even sky on the same
+points is what an even sky beyond them gives, and `FarSky` says how bright the real sky is out there as
+each pixel sees it, and how far that can be wrong. `coronagraphoto` adds this light for the disk and
+the galaxies of a scene, and marks the pixels for which it is not good enough.
+
 ### The choice between the sums
 
 All ways to form the sum give the same image. These are times for one wavelength, 122 by 122 samples
