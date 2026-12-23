@@ -19,23 +19,9 @@ def _mode_stack(modes):
     return array
 
 
-def _masked_opd(stack):
-    """NaN outside the basis's common support.
-
-    The support is inferred from the stack itself: a pixel that is EXACTLY
-    zero in every mode is outside the aperture, since no mode of a basis
-    built on a pupil reaches there. A pixel that is zero in one mode but not
-    another is a genuine node of that mode and stays drawn. Callers who
-    already carry a NaN-masked stack keep their own mask -- NaN propagates
-    through the ``!= 0`` test as True, i.e. "in support", and is then
-    rendered by the colormap's bad color either way.
-    """
-    support = np.any(stack != 0.0, axis=0)
-    return np.where(support[None, :, :], stack, np.nan)
-
-
 def plot_zernike_pyramid(
     modes,
+    amplitude,
     *,
     axes=None,
     labels="name",
@@ -56,13 +42,14 @@ def plot_zernike_pyramid(
     Every panel shares one symmetric scale with the ``opd`` colormap, so for
     a unit-RMS basis the eye compares amplitudes directly: a mode that
     concentrates its variance near the rim reaches a larger peak than one
-    that spreads it. Pixels outside the common support render as the axes
-    ground.
+    that spreads it. Pixels without light render as the axes ground.
 
     Args:
         modes: A ``ModeBasis`` or a bare ``(k, y, x)`` stack in Noll order,
             mode 0 being piston (``j = 1``). A stack that ends partway
             through a radial order leaves the rest of that row empty.
+        amplitude: Light on the pupil, shape ``(y, x)``. A mode does not end at
+            the rim, and it is blank where this is zero.
         axes: A 2D array of Axes of shape ``(n_max + 1, 2 n_max + 1)`` to
             draw into. None creates the figure.
         labels: ``"name"`` titles each panel with ``j`` and its aberration
@@ -87,7 +74,7 @@ def plot_zernike_pyramid(
             f"plot_zernike_pyramid: labels must be 'name', 'nm' or None, got {labels!r}"
         )
         raise ValueError(msg)
-    stack = _masked_opd(_mode_stack(modes))
+    stack = np.where(np.asarray(amplitude) != 0, _mode_stack(modes), np.nan)
     indices = [noll_to_nm(j) for j in range(1, len(stack) + 1)]
     n_max = max(n for n, _ in indices)
     cells = [[None] * (2 * n_max + 1) for _ in range(n_max + 1)]

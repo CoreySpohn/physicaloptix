@@ -52,7 +52,10 @@ def score_at_samplings(
         score: Function of the drawn optics that returns numbers whose shapes do not
             depend on the sampling, such as a leakage or an exposure time. Anything
             sampled on the pupil, such as the modes of a drift, has to be made in it,
-            on ``drawn.entrance.grid``.
+            on ``drawn.entrance.grid``. The coefficients of ``zernike_basis``,
+            ``fourier_dm_basis`` and ``segment_ptt_basis`` mean the same on every grid,
+            so those of one drawing hold for all. Leave plans with an offset out then:
+            they move the optics and not the grid, and a score does not learn how far.
 
     Returns:
         What ``score`` returns, with a new first axis in the order of ``plans``. It can

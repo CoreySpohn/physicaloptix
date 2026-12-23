@@ -12,9 +12,6 @@ import pytest
 pytest.importorskip("eyepiece")
 
 
-_NPIX = 24
-
-
 def test_zernike_pyramid_places_modes_by_radial_and_azimuthal_order():
     from optixstuff.grids import PixelGrid
 
@@ -22,7 +19,7 @@ def test_zernike_pyramid_places_modes_by_radial_and_azimuthal_order():
     from physicaloptix.viz import plot_zernike_pyramid
 
     basis = zernike_basis(PixelGrid.pupil(32), 10)
-    result = plot_zernike_pyramid(basis, labels="nm")
+    result = plot_zernike_pyramid(basis, np.ones((32, 32)), labels="nm")
     images = result.artists["image"]
     assert result.axes.shape == (4, 7)
     # defocus (j=4) is (2, 0): row 2, the center column
@@ -40,15 +37,21 @@ def test_zernike_pyramid_places_modes_by_radial_and_azimuthal_order():
     plt.close(result.fig)
 
 
-def test_zernike_pyramid_masks_outside_the_pupil():
+def test_zernike_pyramid_is_blank_where_the_pupil_is_dark():
+    """Fails if a mode is drawn where no light is."""
     from optixstuff.grids import PixelGrid
 
     from physicaloptix.elements.modes import zernike_basis
     from physicaloptix.viz import plot_zernike_pyramid
 
-    result = plot_zernike_pyramid(zernike_basis(PixelGrid.pupil(32), 3), labels=None)
-    data = result.artists["image"][1][0].get_array()
-    assert np.ma.is_masked(data) or np.isnan(np.asarray(data)[0, 0])
+    grid = PixelGrid.regular((48, 48), 1.5 / 48, "pupil_diameter")
+    radius = np.hypot(*np.meshgrid(*grid.regular_axes()))
+    ring = (radius <= 0.5) & (radius >= 0.1)
+    basis = zernike_basis(grid, 10)
+    result = plot_zernike_pyramid(basis, ring.astype(float), labels=None)
+    image = result.artists["image"][3][0]
+    shown = ~np.ma.getmaskarray(np.ma.masked_invalid(image.get_array()))
+    np.testing.assert_array_equal(shown, ring)
     plt.close(result.fig)
 
 
@@ -56,4 +59,4 @@ def test_zernike_pyramid_rejects_unknown_labels():
     from physicaloptix.viz import plot_zernike_pyramid
 
     with pytest.raises(ValueError, match="labels must be"):
-        plot_zernike_pyramid(np.ones((3, 8, 8)), labels="bogus")
+        plot_zernike_pyramid(np.ones((3, 8, 8)), np.ones((8, 8)), labels="bogus")
