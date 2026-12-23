@@ -6,6 +6,7 @@ Butler (2007, Saddlepoint Approximations with Applications).
 
 import jax
 import jax.numpy as jnp
+from hwoutils import linalg
 from hwoutils.precision import require_float64
 from jax import lax
 from jax.scipy.special import log_ndtr
@@ -177,7 +178,7 @@ def saddlepoint_logsf(contraction: StatisticContraction, threshold: Array) -> Ar
     b = jnp.where(constant, unit, b / jnp.where(constant, 1.0, scale))
     m = jnp.where(constant, 0.0, m / jnp.where(constant, 1.0, scale))
     level = jnp.where(constant, 0.0, level / jnp.where(constant, 1.0, scale))
-    lam, vectors = jnp.linalg.eigh(m)
+    lam, vectors = linalg.eigh(m)
     # Eigenvectors only implement solves and locate support. Their derivatives
     # are undefined in repeated eigenspaces; the resolvent itself is smooth.
     vectors = lax.stop_gradient(vectors)
