@@ -302,16 +302,18 @@ class LiveOptics(AbstractOptics):
         """Return the points on which apply takes extended light, on the clocked axes.
 
         They are a quarter of a lambda/D apart at the blue edge. Their room is a square
-        that covers the grid and the wings around it, and 9 more points lie on each
-        side of it. All points lie inside the reach, so the room is smaller where the
-        pupil has few samples. They do not follow a pose, and whether the room holds
-        all of the light is for the caller to check.
+        that covers the grid and the sky around it that every optic draws
+        (:meth:`~optixstuff.light.Lattice.room_for`), and 9 more points lie on each side
+        of it. All points lie inside the reach, so the room is smaller where the pupil
+        has few samples. They do not follow a pose. The light from beyond the room is
+        for the caller to add, with :class:`~optixstuff.far_sky.FarSky`.
         """
         if grid.unit != "arcsec":
             raise ValueError("expected a grid in arcsec")
         step = _STEP_LOD * self._lod_arcsec(self.band.low_nm)
         science = self._focus(grid)
-        square = np.max(np.abs(science.clocked_corners())) + self._radius_arcsec
+        farthest = np.max(np.abs(science.clocked_corners()))
+        square = Lattice.room_for(farthest, self._lod_arcsec(self.band.high_nm))
         room = min(
             math.ceil(square / step),
             math.floor(self.reach_arcsec / (math.sqrt(2) * step)) - (_HALF - 1),
