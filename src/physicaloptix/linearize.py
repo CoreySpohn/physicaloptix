@@ -208,7 +208,7 @@ class Linearization(eqx.Module):
         (``decorr_hours`` + ``total_rms``). The process inherits the recorded
         photometric primitives (``input_energy``, ``grid``) and,
         for a chromatic linearization, the recorded ``wavelengths_nm``, so
-        realized maps are per-pixel flux fractions (per channel, chromatic)
+        its moments are per-pixel flux fractions (per channel, chromatic)
         with no further input; pass ``input_energy=...`` explicitly to
         re-reference (e.g. when a coronagraph mask was baked into the input
         field instead of living in the path). A change to pixel area or
@@ -220,15 +220,14 @@ class Linearization(eqx.Module):
             knee_hz: Temporal PSD knee frequency (with ``per_mode_rms``).
             decorr_hours: Decorrelation time (with ``total_rms``).
             total_rms: Total WFE budget, split evenly over modes.
-            tolerance: Maximum normalized field remainder for each realized
-                displacement. The default requires a zero bound.
-            **kwargs: Forwarded to ``SpeckleProcess``. ``epoch``, the day zero
-                of the drawn fields' clock, is required and has no default.
-                ``epoch_d`` is optional and defaults to 0.0 days.
+            tolerance: Maximum normalized field remainder that the response of
+                the process allows for a displacement. The default requires a
+                zero bound.
+            **kwargs: Forwarded to ``SpeckleProcess``.
 
         Returns:
-            The parameter object whose ``draw(key)`` yields
-            ``AnalyticSpeckleField`` realizations.
+            The parameter object whose ``draw(key, times_s)`` yields histories of
+            the wavefront, and whose ``response`` makes the star that they move.
 
         Raises:
             ValueError: A requested wavelength list relabels the propagated nodes.
@@ -475,7 +474,7 @@ def _stage(response, plan):
     return e_nom_field, g, response.element.command_kind
 
 
-def _assemble(plan, field, e_nom_field, g, kind, basis=None):
+def _assemble(plan, field, e_nom_field, g, kind, names, basis=None):
     """Normalize the column layout and record the provenance of the product."""
     grid = e_nom_field.grid
     waves = plan.wavelengths_nm
@@ -499,6 +498,7 @@ def _assemble(plan, field, e_nom_field, g, kind, basis=None):
         input_energy=jnp.atleast_1d(_stored_energy(field)),
         wavelengths_nm=waves,
         wavelength_law=law,
+        names=names,
     )
     return Linearization(
         response=response,
@@ -583,7 +583,9 @@ def linearize(
             owners omit the default record and require an exact check.
 
     Returns:
-        A ``Linearization``.
+        A ``Linearization``. Its response has the names of the basis, or of that of
+        the stage, so a history or a drift finds the modes that a live optic with
+        this basis has.
     """
     if remainder not in ("bound", "bound+probe", None):
         raise ValueError("remainder must be 'bound', 'bound+probe' or None")
@@ -607,10 +609,13 @@ def linearize(
     if plan.stage is not None:
         response = command_response(path, field, plan.stage)
         e_nom_field, g, kind = _stage(response, plan)
+        owner = getattr(response.element, "basis", None)
     else:
         e_nom_field, _ = path.propagate(field)
         g, kind = _METHODS[plan.method](path, field, basis, plan)
-    result = _assemble(plan, field, e_nom_field, g, kind, basis=basis)
+        owner = basis
+    names = getattr(owner, "names", None)
+    result = _assemble(plan, field, e_nom_field, g, kind, names, basis=basis)
     # Stamp and certify concrete owners only. A missing record rejects
     # finite-displacement use while leaving the optical map differentiable.
     if remainder is None:
@@ -670,7 +675,8 @@ def linearize_stages(
         linearization (``e_nom`` and the recorded normalization primitives
         are shared across stages by construction, so those are checked
         rather than merged) and each stage's column slice into ``G``'s mode
-        axis. The merged model records all command stage names for exact
+        axis. Modes that two stages name alike get the name of the stage in front.
+        The merged model records all command stage names for exact
         joint evaluations. Perturbations at multiple planes have no
         single-plane remainder bound. The merged product records
         ``dispersion=None`` (no single per-mode table is coherent once
@@ -710,11 +716,15 @@ def linearize_stages(
                 raise ValueError(f"linearize_stages: stage parts disagree on {name}")
 
     g = jnp.concatenate([part.response.G for part in parts], axis=1)
-    slices, start = {}, 0
+    slices, start, names = {}, 0, []
     for name, part in zip(stage_names, parts, strict=True):
         m = part.n_modes
         slices[name] = slice(start, start + m)
         start += m
+        names += [(name, mode) for mode in part.response.names]
+    modes = [mode for _, mode in names]
+    if len(set(modes)) < len(modes):
+        modes = [f"{stage} {mode}" for stage, mode in names]
 
     if len(parts) == 1:
         return first, slices
@@ -731,7 +741,7 @@ def linearize_stages(
             center=_center(path, field, stage_names),
         )
     merged = Linearization(
-        response=replace(base, G=g, remainder=record),
+        response=replace(base, G=g, names=modes, remainder=record),
         method=first.method,
         perturbation_stage=",".join(stage_names),
         command_stages=stage_names,

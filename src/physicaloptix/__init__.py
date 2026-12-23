@@ -15,8 +15,8 @@ EAC-1 AAVC (acceptance gates in ``tests/validation/``).
 
 ``PathCoronagraph`` wraps an ``OpticalPath`` behind optixstuff's
 ``AbstractImagingCoronagraph`` with performance curves derived from the propagated
-PSFs. The speckle layer (``SpeckleProcess`` / ``AnalyticSpeckleField``) is
-the linear speckle generator (E_nom, G) and is backend-free.
+PSFs. The speckle layer (``SpeckleProcess``) draws histories of the wavefront
+for a linearized path and states the moments of its starlight.
 """
 
 from optixstuff import NO_LINEAR_BOUND, OUT_OF_LINEAR_RANGE
@@ -99,8 +99,6 @@ from physicaloptix.plan import PlanDomain
 from physicaloptix.polychromatic import PolychromaticPath
 from physicaloptix.sources import PointSource, broadcast_to_spectrum, point_source
 from physicaloptix.speckle import (
-    AnalyticSpeckleField,
-    ChromaticAnalyticSpeckleField,
     CrossBandMoments,
     Photometry,
     SpeckleMoments,
@@ -131,13 +129,11 @@ __all__ = [
     "AbstractChromaticOp",
     "AbstractCommandableElement",
     "AbstractStopRenderer",
-    "AnalyticSpeckleField",
     "AngularMask",
     "BeamSplitter",
     "Branch",
     "CalibrationSettings",
     "ChannelLinearization",
-    "ChromaticAnalyticSpeckleField",
     "ChromaticTable",
     "CommandResponse",
     "CrossBandMoments",

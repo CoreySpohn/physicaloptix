@@ -1,8 +1,9 @@
 """plot_speckle_ensemble and plot_field_ellipse contracts."""
 
+import jax
 import jax.numpy as jnp
 import matplotlib
-from conftest import EPOCH, speckle_grid
+from conftest import speckle_grid
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -72,7 +73,6 @@ def _process(npix=8, m=3, knee_hz=1e-4, slope=-2.0, **kwargs):
         knee_hz=knee_hz,
         slope=slope,
         **kwargs,
-        epoch=EPOCH,
     )
 
 
@@ -441,22 +441,13 @@ def test_viz_speckle_module_never_touches_the_private_eps():
 
 
 def test_field_ellipse_consumes_delta_e_from_a_real_field():
-    """End-to-end: the documented cloud recipe runs on a real speckle field."""
+    """End-to-end: the documented cloud recipe runs on a drawn history."""
     from physicaloptix.viz import plot_field_ellipse
 
     process = _process()
-    field = process.draw(__import__("jax").random.key(0))
     times = np.linspace(0.0, 3600.0, 64)
-    draws = np.stack(
-        [
-            np.asarray(
-                jnp.einsum(
-                    "m,myx->yx", field.coefficients(elapsed_s=t), field.response.G[0]
-                )
-            )
-            for t in times
-        ]
-    )
+    history = process.draw(jax.random.key(0), times)
+    draws = np.asarray(process.response.increment(history.nm))[:, 0]
     _, ax = plt.subplots()
     result = plot_field_ellipse(
         (2, 3), draws=draws, e_nom=np.asarray(process.response.e_nom[0]), ax=ax

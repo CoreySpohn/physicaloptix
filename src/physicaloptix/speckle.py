@@ -1,33 +1,33 @@
-"""Spectral-synthesis speckles on the shared linear per-pixel field law.
+"""A dark hole that boils: how the modes of a wavefront wander, and the light of it.
 
-optixstuff's FocalResponse stores the density amplitudes, converts them to
-per-pixel amplitudes for the shared excess intensity law and carries the
-remainder record that sets each realization's status word. Random spectral
-amplitudes and phases are frozen at construction.
+``SpeckleProcess`` holds the linear response of a path and the spectrum of each of its
+modes. It draws a ``WavefrontHistory``, and states the mean and the variance of the
+starlight in closed form::
+
+    process = linearize(path, field, basis, wavelength_nm=550.0).to_speckle_process(
+        decorr_hours=2.0, total_rms=0.1
+    )
+    history = process.draw(key, times_s)
+    star = star_of(process.response, rest, reach_nm=0.5)
+
+An observatory with this star as its optic and this history on its telescope makes
+images and frames of the hole. ``star_of`` is that of ``optixstuff.delivered_star``.
 """
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from math import factorial
-from typing import ClassVar
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.epoch import Epoch
-from hwoutils.leaves import is_concrete
+from hwoutils.leaves import as_float_leaf, is_concrete
 from hwoutils.numerics import COARSEST
 from hwoutils.precision import float_dtype, like
 from jaxtyping import Array
-from optixstuff import (
-    NONFINITE,
-    FocalResponse,
-    LinearRemainder,
-    LinearSpeckleField,
-    SpeckleRealization,
-)
+from optixstuff import FocalResponse, LinearRemainder
 from optixstuff.grids import PixelGrid
-from optixstuff.speckle import spectral_axis_names
+from optixstuff.history import WavefrontHistory
 from optixstuff.spectral import trapezoid_weights
 
 from physicaloptix.transforms.fraunhofer import Fraunhofer
@@ -70,10 +70,9 @@ def ou_exposure_neff(timescales_s, exposure_s):
     frozen field (``T`` far below ``tau``) to the familiar ``T / (2 tau)``
     once the exposure spans many decorrelation times.
 
-    Use it to decide whether an exposure needs
-    ``LinearSpeckleField.realize_average`` at all: at ``N_eff`` near 1 an
-    instantaneous realization IS the exposure, and at large ``N_eff`` a
-    snapshot overstates the speckle fluctuation by ``sqrt(N_eff)``.
+    Use it to read the moments of an instant for an exposure: at ``N_eff`` near 1
+    an instant IS the exposure, and at large ``N_eff`` an instant overstates the
+    speckle fluctuation by ``sqrt(N_eff)``.
 
     Args:
         timescales_s: Per-mode decorrelation timescale in seconds, a scalar
@@ -160,8 +159,8 @@ def telescope_peak(field, grid_out):
 
     Propagates ``field`` (monochromatic, pupil plane) through a bare
     Fraunhofer transform to ``grid_out`` and returns the maximum intensity
-    density -- the caller-side reference that converts flux-fraction maps to
-    peak-referenced contrast (:meth:`AnalyticSpeckleField.peak_contrast`).
+    density. A flux fraction per pixel times ``input_energy / (peak *
+    grid.pixel_area)`` is a contrast (:meth:`SpeckleProcess.photometry`).
     Computed on the grid in use because the sampled peak value depends on the
     pixel scale; do not cache it across grids.
 
@@ -176,213 +175,15 @@ def telescope_peak(field, grid_out):
     return float(jnp.max(transform.forward(field).intensity().data))
 
 
-class AnalyticSpeckleField(LinearSpeckleField):
-    """Frozen spectral synthesis using the shared per-pixel field law.
-
-    A pure halo uses a zero nominal response. The caller's response supplies
-    the wavelength law for its sensitivity.
-
-    Attributes:
-        amplitudes: Spectral-synthesis amplitudes, shape (m, f), in mode-coefficient
-            units. Keyword-only.
-        frequencies_hz: Synthesis frequencies in Hz, shape (f,) shared by all modes or
-            (m, f) per mode. Keyword-only.
-        phases: Spectral-synthesis phases in radians, shape (m, f). Keyword-only.
-    """
-
-    amplitudes: Array = eqx.field(kw_only=True)
-    frequencies_hz: Array = eqx.field(kw_only=True)
-    phases: Array = eqx.field(kw_only=True)
-
-    def __check_init__(self):
-        """Require one spectral row per response mode and one phase per line."""
-        n_modes = self.response.G.shape[-3]
-        shape = jnp.shape(self.amplitudes)
-        phase_shape = jnp.shape(self.phases)
-        if len(shape) != 2 or shape[0] != n_modes or phase_shape != shape:
-            raise ValueError(
-                f"amplitudes {shape} and phases {phase_shape} must both have "
-                f"shape ({n_modes}, f) for a response with {n_modes} modes"
-            )
-        freq_shape = jnp.shape(self.frequencies_hz)
-        if freq_shape not in ((shape[1],), shape):
-            raise ValueError(
-                f"frequencies_hz has shape {freq_shape}; "
-                f"expected ({shape[1]},) or {shape}"
-            )
-
-    def coefficients(self, *, elapsed_s):
-        """Synthesize ``(*time_shape, n_modes)`` coefficients at ``elapsed_s``.
-
-        ``elapsed_s`` is seconds since the clock origin:
-        ``sum_f amplitudes * cos(2 pi frequencies_hz * elapsed_s + phases)``.
-
-        Args:
-            elapsed_s: Seconds since the field's clock origin; any shape.
-
-        Returns:
-            Mode coefficients of shape ``(*time_shape, n_modes)``, in the mode units of
-            the response.
-        """
-        t = like(elapsed_s, self.frequencies_hz)
-        phase = 2.0 * jnp.pi * self.frequencies_hz * t[..., None, None] + self.phases
-        return jnp.sum(self.amplitudes * jnp.cos(phase), axis=-1)
-
-    def peak_contrast(
-        self, *, telescope_peak, wavelength_nm, elapsed_s=0.0, return_status=False
-    ):
-        """Peak-referenced delta; telescope_peak is an intensity density.
-
-        Args:
-            telescope_peak: Peak intensity density of the unocculted telescope PSF on
-                the same grid, as returned by telescope_peak.
-            wavelength_nm: Wavelength in nanometers.
-            elapsed_s: Seconds since the field's clock origin.
-            return_status: Include the range word for each wavelength and time.
-
-        Returns:
-            Delta map referenced to the telescope peak (dimensionless contrast), on the
-            grid of the response. With return_status, the pair of the map
-            and its status word, which adds NONFINITE where the peak or a
-            contrast pixel is not finite. Without the word, every sample with
-            a nonzero word is NaN; a response with no remainder record has a
-            nonzero word everywhere.
-        """
-        realization = self.realize(wavelength_nm=wavelength_nm, elapsed_s=elapsed_s)
-        contrast = (
-            realization.image.data
-            * self.response.input_energy[0]
-            / (telescope_peak * self.grid.pixel_area)
-        )
-        finite = jnp.all(jnp.isfinite(contrast), axis=(-2, -1))
-        finite &= jnp.isfinite(telescope_peak)
-        status = realization.status | jnp.where(
-            finite, jnp.int32(0), jnp.int32(NONFINITE)
-        )
-        if return_status:
-            return contrast, status
-        valid = status[..., None, None] == 0
-        return jnp.where(valid, contrast, jnp.nan)
-
-
-class ChromaticAnalyticSpeckleField(AnalyticSpeckleField):
-    """Propagated chromatic amplitudes with the shared intensity law.
-
-    Stored node amplitudes are densities. Each query linearly interpolates
-    the complex e_nom and G and the input energy (endpoints are clamped).
-    This replaces reference/lambda scaling, retaining propagated morphology,
-    dispersion and nominal leakage exactly at stored nodes. Between nodes
-    it is an amplitude interpolation approximation, not new propagation.
-    Tables share one native lod grid/frame; angular dilation remains the
-    consumer's responsibility. broadened and realize_average are inherited.
-
-    """
-
-    _response_ndim: ClassVar[int] = 3
-
-    @property
-    def wavelengths_nm(self):
-        """Use response.wavelengths_nm for the propagated nodes."""
-        return self.response.wavelengths_nm
-
-    def spectral_breaks_nm(self) -> np.ndarray:
-        """Nodes of the interpolated complex-amplitude and energy tables [nm].
-
-        Returns:
-            Node wavelengths in nanometers of the interpolated tables.
-        """
-        return np.asarray(self.wavelengths_nm)
-
-    def at_wavelength(self, wavelength_nm):
-        """A mono field whose shared law equals the interpolated node law.
-
-        The interpolated G already includes the node's chromatic response
-        and is used as given. The interpolated e_nom supplies its nominal floor.
-
-        Args:
-            wavelength_nm: Wavelength in nanometers at which the tables are
-                interpolated.
-
-        Returns:
-            Monochromatic AnalyticSpeckleField whose response is the interpolated node
-            response at that wavelength.
-        """
-        node = self.response.at_wavelength(wavelength_nm)
-        return AnalyticSpeckleField(
-            response=replace(node, wavelength_law="amplitude"),
-            epoch=self.epoch,
-            epoch_d=self.epoch_d,
-            amplitudes=self.amplitudes,
-            frequencies_hz=self.frequencies_hz,
-            phases=self.phases,
-        )
-
-    @jax.jit
-    def realize(self, *, wavelength_nm, elapsed_s=0.0):
-        """Evaluate every requested node through LinearSpeckleField.realize.
-
-        Args:
-            wavelength_nm: Wavelength in nanometers: a scalar, or an array whose axes
-                become leading axes of the result.
-            elapsed_s: Seconds since the field's clock origin.
-
-        Returns:
-            Flux-fraction delta image on the response grid, with the wavelength axes
-            leading, and the status word of each wavelength and time.
-        """
-        wavelengths = jnp.asarray(wavelength_nm)
-
-        def node(wavelength):
-            return self.at_wavelength(wavelength).realize(
-                wavelength_nm=wavelength, elapsed_s=elapsed_s
-            )
-
-        if wavelengths.ndim == 0:
-            return node(wavelengths)
-        nodes = jax.vmap(node)(wavelengths.reshape(-1))
-        axes = spectral_axis_names(wavelengths.ndim)
-        images = nodes.image
-        image = replace(
-            images,
-            data=images.data.reshape((*wavelengths.shape, *images.data.shape[1:])),
-            leading_axes=axes + images.leading_axes,
-        )
-        status = nodes.status.reshape((*wavelengths.shape, *nodes.status.shape[1:]))
-        return SpeckleRealization(image, status)
-
-    def peak_contrast(
-        self, *, telescope_peak, wavelength_nm, elapsed_s=0.0, return_status=False
-    ):
-        """Peak contrast at a scalar wavelength using its interpolated energy.
-
-        Args:
-            telescope_peak: Peak intensity density of the unocculted telescope PSF on
-                the same grid.
-            wavelength_nm: Scalar wavelength in nanometers.
-            elapsed_s: Seconds since the field's clock origin.
-            return_status: Include the wavelength and displacement status word.
-
-        Returns:
-            Delta map referenced to the telescope peak (dimensionless contrast), on the
-            grid of the response, optionally paired with its status word.
-        """
-        return self.at_wavelength(jnp.asarray(wavelength_nm)).peak_contrast(
-            telescope_peak=telescope_peak,
-            wavelength_nm=wavelength_nm,
-            elapsed_s=elapsed_s,
-            return_status=return_status,
-        )
-
-
 class SpeckleMoments(eqx.Module):
-    """Closed-form ensemble moments of a :class:`SpeckleProcess` contrast field.
+    """Closed-form ensemble moments of the starlight of a :class:`SpeckleProcess`.
 
     The frozen output of :meth:`SpeckleProcess.moments`: the per-pixel mean and
-    variance maps of the flux-fraction delta (the units :meth:`realize`
-    returns), the raw kernels they are built from (``Gamma``, the complex
-    pseudo-covariance ``P``, and the pinning-quadrature variance ``Var(X)``,
-    in energy-per-pixel units), and -- when a dark-zone mask is supplied
-    -- the mask-averaged mean and variance.
+    variance maps of the flux-fraction delta at an instant, which is the light of
+    the star over that of the still optics, the raw kernels they are built from
+    (``Gamma``, the complex pseudo-covariance ``P``, and the pinning-quadrature
+    variance ``Var(X)``, in energy-per-pixel units), and -- when a dark-zone mask
+    is supplied -- the mask-averaged mean and variance.
 
     Attributes:
         grid: Focal grid of the maps.
@@ -504,9 +305,8 @@ class CrossBandMoments(eqx.Module):
         N_i N_j Cov[delta_i, delta_j] = |Gamma_ij|^2 + |P_ij|^2
             + 2 Re[conj(A_i) A_j Gamma_ij + conj(A_i) conj(A_j) P_ij]
 
-    with ``A_i = e_nom[i] * sqrt(grid.pixel_area)``, ``N_i = input_energy[i]``,
-    and the heterodyne bracket present only for a
-    ``coherent`` process. ``tau_s`` is the lag both kernels are damped by
+    with ``A_i = e_nom[i] * sqrt(grid.pixel_area)`` and ``N_i = input_energy[i]``.
+    ``tau_s`` is the lag both kernels are damped by
     (``rho_k`` is the synthesis autocorrelation); the equal-time container has
     ``tau_s = 0.0`` and its band-diagonal reproduces the per-channel
     :meth:`SpeckleProcess.moments` exactly. ``mean_map`` is time-independent.
@@ -593,21 +393,25 @@ class SpeckleProcess(eqx.Module):
 
     Holds a density-amplitude FocalResponse together with the
     per-mode temporal PSD specification (knee + slope + per-mode rms), so the
-    generator view and any future inference view (the state-space ``(A, Q)``
+    drawn histories and any future inference view (the state-space ``(A, Q)``
     of a filter) derive from the SAME parameters and cannot drift apart ("one
     parameter set, two views").
 
-    :meth:`draw` samples one frozen realization -- spectral-synthesis
-    amplitudes from the PSD and uniform random phases -- and returns it as an
-    :class:`AnalyticSpeckleField` (the sampled/generator view, unchanged).
-    Ensembles are many draws with different keys; each draw's per-mode rms is
-    exact (the random amplitudes are renormalized mode-by-mode), so the WFE
-    budget is honored draw by draw rather than only in expectation.
+    :meth:`draw` gives the modes at the times that are asked for, as a
+    ``WavefrontHistory``: a sum of cosines with amplitudes from the PSD and random
+    phases. Ensembles are many draws with different keys. The history goes to the
+    ``Telescope`` of a camera, and ``optixstuff.delivered_star.star_of`` makes the
+    star from ``response``. The names of the modes are those of the response.
+
+    **The moments are those of an instant.** They are of the light over that of the
+    still optics, ``|e_nom + G eps|^2 - |e_nom|^2``, with the interference of the two.
+    For the halo alone take a response with an ``e_nom`` of zeros. An exposure sees the
+    same mean and less variance: that of the interference falls by
+    :meth:`exposure_neff`, and that of the halo faster.
 
     All responses retain their leading wavelength axis. A response with
-    no analytic law supplies its own interpolation nodes. Its draws are
-    ``ChromaticAnalyticSpeckleField`` instances, with one shared trajectory
-    across channels. Use ``cross_band_moments`` for their joint statistics.
+    no analytic law supplies its own interpolation nodes, and one history moves
+    all of its channels. Use ``cross_band_moments`` for their joint statistics.
 
     The PSD is the SCoOB-style knee form ``(1 + (f / knee)^2)^(slope / 2)``,
     evaluated on a log-spaced frequency grid straddling the knee. ``knee_hz``
@@ -642,9 +446,6 @@ class SpeckleProcess(eqx.Module):
         per_mode_rms: RMS drift per mode, shape (m,), in the mode units of the response.
         knee_hz: Temporal PSD knee frequency per mode in Hz, shape (m,).
         slope: High-frequency PSD slope per mode, shape (m,).
-        epoch: Day zero of the drawn fields' clock; static host metadata.
-        epoch_d: Days from ``epoch`` at which elapsed time is zero.
-        coherent: Whether drawn fields include the pinning cross term.
         n_freq: Number of spectral-synthesis frequencies.
         decades_below: Frequency-grid extent below the knee, in decades.
         decades_above: Frequency-grid extent above the knee, in decades.
@@ -656,9 +457,6 @@ class SpeckleProcess(eqx.Module):
     per_mode_rms: Array  # float (m,): rms drift per mode
     knee_hz: Array  # float (m,): per-mode temporal PSD knee
     slope: Array  # float (m,): per-mode high-frequency PSD slope
-    epoch: Epoch = eqx.field(static=True)
-    epoch_d: float = eqx.field(static=True)
-    coherent: bool = eqx.field(static=True)
     n_freq: int = eqx.field(static=True)
     decades_below: float = eqx.field(static=True)
     decades_above: float = eqx.field(static=True)
@@ -684,10 +482,7 @@ class SpeckleProcess(eqx.Module):
         per_mode_rms,
         knee_hz,
         *,
-        epoch,
         slope=-2.0,
-        epoch_d=0.0,
-        coherent=False,
         n_freq=64,
         decades_below=1.7,
         decades_above=2.3,
@@ -703,13 +498,8 @@ class SpeckleProcess(eqx.Module):
                 (``1 / (2 pi tau)`` for a decorrelation time ``tau``);
                 scalar (shared by every mode) or shape ``(m,)`` for
                 per-mode timescales.
-            epoch: Day zero of the drawn fields' clock, an ``Epoch``. Pass the
-                scene epoch to keep the meaning of ``epoch_d``.
             slope: High-frequency PSD power-law slope. Default -2; scalar
                 or shape ``(m,)`` for per-mode slopes.
-            epoch_d: Days from ``epoch`` at which elapsed time is zero.
-                Default 0.0.
-            coherent: Drawn fields include the pinning cross term.
             n_freq: Number of spectral-synthesis frequencies.
             decades_below: Frequency-grid extent below the knee (decades).
                 Default 1.7, which puts the lowest line about 50x below the
@@ -734,14 +524,11 @@ class SpeckleProcess(eqx.Module):
             bool(jnp.all(self.knee_hz == self.knee_hz[0]))
             and bool(jnp.all(self.slope == self.slope[0]))
         )
-        self.epoch = epoch
-        self.epoch_d = float(epoch_d)
         if wavelengths_nm is not None:
             if response.wavelength_law is not None:
                 raise ValueError("chromatic ingredients require a table")
             if not np.array_equal(wavelengths_nm, response.wavelengths_nm):
                 raise ValueError("wavelengths_nm must match the linearization's nodes")
-        self.coherent = coherent
         self.n_freq = n_freq
         self.decades_below = decades_below
         self.decades_above = decades_above
@@ -782,9 +569,7 @@ class SpeckleProcess(eqx.Module):
             decorr_hours: Decorrelation time in hours.
             total_rms: Total WFE budget, split evenly over the modes, in the mode units
                 of the response.
-            **kwargs: Forwarded to the ``SpeckleProcess`` constructor. ``epoch``,
-                the day zero of the drawn fields' clock, is required and has no
-                default. ``epoch_d`` is optional and defaults to 0.0 days.
+            **kwargs: Forwarded to the ``SpeckleProcess`` constructor.
 
         Returns:
             The process parameter object.
@@ -922,12 +707,10 @@ class SpeckleProcess(eqx.Module):
 
         Read it as a regime test rather than a correction factor. ``N_eff``
         near 1 means the exposure is short against the mode's decorrelation
-        time, the field is effectively frozen, and one instantaneous
-        ``realize`` IS the exposure. Large ``N_eff`` means the exposure
-        averages over many independent speckle realizations, so a snapshot
-        overstates the fluctuation by ``sqrt(N_eff)`` and
-        ``realize_average`` (with enough sub-steps to resolve the fastest
-        line) is the honest sampler.
+        time, the field is effectively frozen, and one instant IS the exposure.
+        Large ``N_eff`` means the exposure averages over many independent
+        speckle realizations, so an instant overstates the fluctuation by
+        ``sqrt(N_eff)``.
 
         This is the exact ``N_eff`` of the synthesis AS BUILT, and it inherits
         the same limit :meth:`autocorrelation` documents: the finite line sum
@@ -949,19 +732,33 @@ class SpeckleProcess(eqx.Module):
         reduction = self._line_average(exposure_s, lambda f, t: jnp.sinc(f * t) ** 2)
         return 1.0 / reduction
 
-    def draw(self, key, *, renormalize=True) -> AnalyticSpeckleField:
-        """Sample one frozen realization of the process.
+    def draw(self, key, times_s, *, renormalize=True) -> WavefrontHistory:
+        """Draw the modes of the wavefront at some times.
 
-        The drawn field inherits the wavelength law of the caller's response.
-        Phases are uniform on ``[0, 2 pi)`` and independent realizations come
-        from independent keys. ``renormalize`` selects the draw statistics:
+        A history is the wavefront at these instants, so it says nothing finer than
+        they do. The path is one function of time: with the same key, other times are
+        other samples of the same path. Independent keys give independent paths.
 
-        - ``True`` (default): PSD-shaped Gaussian amplitudes renormalized so
-          each mode's synthesized ``eps_k(t)`` has EXACTLY ``per_mode_rms[k]``
-          rms per draw (``Var[eps_k] = 0.5 sum_j a_kj^2``). The WFE budget is
-          honored draw by draw, but the per-draw renormalization makes the
-          fourth moment sub-Gaussian by order ``1 / N_eff`` (see
-          :meth:`moments`).
+        **How fine the times have to be.** Between two of them the history puts the
+        light on a line. That is right on average at any step, and one exposure errs
+        by chance. For the default spectrum, and ``tau = 1 / (2 pi knee_hz)`` of the
+        mode with the shortest memory, a step of ``tau / 30`` keeps the mean light of
+        an exposure that lasts one ``tau`` to 1 percent (rms, for one mode alone). An
+        exposure of ten ``tau`` allows ``tau / 20``. A coarse step ``h`` errs by
+        ``sqrt(2 / (3 tau T)) h`` over an exposure ``T``: 8 percent at ``tau / 10`` for
+        one ``tau``.
+
+        **``renormalize``** selects the statistics of the draw:
+
+        - ``True`` (default): Gaussian amplitudes with the shape of the PSD, scaled so
+          that the lines of each mode have EXACTLY ``per_mode_rms[k]`` together
+          (``0.5 sum_j a_kj^2 = rms_k^2``). This is the rms over the whole path, and
+          not over the times asked for: a table that lasts 1, 10 or 100 memories
+          has on average 0.52, 0.91 or 0.995 of it about its own mean (default
+          spectrum), and its mean square scatters by 1.0, 0.38 or 0.08 of
+          ``rms_k^2`` between draws. Forcing every short table to the same rms would
+          hide the slow part of the drift. The scaling makes the fourth moment
+          sub-Gaussian by order ``1 / N_eff`` (see :meth:`moments`).
         - ``False``: a circularly-symmetric complex-normal spectrum (Rayleigh
           amplitudes, PSD-weighted so the ENSEMBLE ``Var[eps_k] = rms_k^2``).
           The equal-time modal coefficients are then exactly Gaussian, so the
@@ -970,34 +767,27 @@ class SpeckleProcess(eqx.Module):
 
         Args:
             key: JAX random key; independent keys give independent realizations.
-            renormalize: True renormalizes each mode to exactly its per-mode rms per
+            times_s: Times in seconds from the epoch of the scene, which grow. Two or
+                more.
+            renormalize: True gives the lines of each mode exactly its rms in every
                 draw; False draws the exact improper-Gaussian ensemble.
 
         Returns:
-            Frozen realization of the process; a ChromaticAnalyticSpeckleField when
-            the response is tabulated.
+            The modes at these times, with the names of ``response`` and in its unit.
         """
-        m = self.response.G.shape[-3]
-        f, weights = self._lines()
-        shape = (m, self.n_freq)
-        power = jnp.broadcast_to(weights, shape)
+        times = as_float_leaf(times_s)
+        shape = (self.response.G.shape[-3], self.n_freq)
+        f, weights = (jnp.broadcast_to(x, shape) for x in self._lines())
         rms = self.per_mode_rms[:, None]
         draw = self._draw_renormalized if renormalize else self._draw_gaussian
-        amp, phases = draw(key, power, rms, shape)
-        response = self.response
-        if not self.coherent:
-            response = replace(response, e_nom=jnp.zeros_like(response.e_nom))
-        common = dict(
-            response=response,
-            epoch=self.epoch,
-            epoch_d=self.epoch_d,
-            amplitudes=amp,
-            frequencies_hz=f,
-            phases=phases,
-        )
-        if self.wavelengths_nm is None:
-            return AnalyticSpeckleField(**common)
-        return ChromaticAnalyticSpeckleField(**common)
+
+        def path(lines):
+            hertz, amplitudes, phases = (like(x, times) for x in lines)
+            turns = hertz * times[:, None]
+            return jnp.cos(2.0 * jnp.pi * turns + phases) @ amplitudes
+
+        nm = jax.lax.map(path, (f, *draw(key, weights, rms, shape))).T
+        return WavefrontHistory(self.response.names, times, nm, held="linear")
 
     @staticmethod
     def _draw_renormalized(key, power, rms, shape):
@@ -1096,9 +886,9 @@ class SpeckleProcess(eqx.Module):
         - **Degenerate contrast scale** (heuristic, needs ``telescope_peak``).
           If ``input_energy / (telescope_peak * grid.pixel_area)`` is exactly 1, then
           ``input_energy`` was almost certainly obtained as
-          ``telescope_peak * grid.pixel_area`` rather than measured. That
-          reproduces peak-referenced contrast out of :meth:`realize`, which
-          silently breaks any consumer expecting a flux fraction.
+          ``telescope_peak * grid.pixel_area`` rather than measured. The star of
+          a camera and the moments would then be contrasts, where their readers
+          take them for shares of the star's light.
 
         Args:
             telescope_peak: Peak intensity density of the unocculted
@@ -1139,10 +929,10 @@ class SpeckleProcess(eqx.Module):
             warnings.append(
                 "input_energy / peak-pixel energy is 1, so input_energy looks "
                 "like telescope_peak * grid.pixel_area rather than a "
-                "measured energy; realize() would then return peak-referenced "
-                "contrast while its consumers expect a flux fraction. Pass the "
-                "real input energy and use peak_contrast(telescope_peak=...) "
-                "wherever contrast is wanted"
+                "measured energy; the moments and the star would then be "
+                "contrasts, where a share of the star's light is expected. Pass "
+                "the real input energy, and multiply by contrast_scale wherever "
+                "contrast is wanted"
             )
 
         return Photometry(
@@ -1154,7 +944,10 @@ class SpeckleProcess(eqx.Module):
         )
 
     def moments(self, *, mask=None, renormalized=False) -> "SpeckleMoments":
-        """Closed-form ensemble moments of the delta ``realize`` returns.
+        """Closed-form ensemble moments of the light at an instant.
+
+        The delta is the light of the star over that of the still optics, as a
+        fraction of the light that entered, per pixel.
 
         Implements the improper (non-circular) complex-Gaussian moment
         theorem for the diagonal modal covariance ``C_a = diag(rms_k^2)``:
@@ -1166,8 +959,7 @@ class SpeckleProcess(eqx.Module):
             E[delta]   = Gamma / norm
             Var[delta] = (4 I_C Var(X) + Gamma^2 + |P|^2) / norm^2
 
-        with the heterodyne term ``4 I_C Var(X)`` dropped when
-        ``coherent=False``. These are EXACT for a ``renormalize=False``
+        These are EXACT for a ``renormalize=False``
         ensemble (Gaussian modal coefficients). A ``renormalize=True``
         ensemble is sub-Gaussian; ``renormalized=True`` adds its closed-form
         correction ``sum_k kappa_k rms_k^4 |g_k|^4 / norm^2`` to the
@@ -1202,8 +994,7 @@ class SpeckleProcess(eqx.Module):
         var_x = 0.5 * (gamma + jnp.real(p * jnp.exp(-2j * phi_c)))
         norm = self.response.input_energy[0]
         mean_map = gamma / norm
-        heterodyne = 4.0 * i_c * var_x if self.coherent else 0.0
-        var_map = (heterodyne + gamma**2 + jnp.abs(p) ** 2) / norm**2
+        var_map = (4.0 * i_c * var_x + gamma**2 + jnp.abs(p) ** 2) / norm**2
         if renormalized:
             kappa = self.renormalization_kurtosis()
             var_map = var_map + (
@@ -1281,11 +1072,9 @@ class SpeckleProcess(eqx.Module):
         w = self.wavelengths_nm.shape[0]
         norms = jnp.broadcast_to(self.response.input_energy, (w,))
         denom = norms[:, None, None, None] * norms[None, :, None, None]
+        a_i, a_j = jnp.conj(e_pixel)[:, None], e_pixel[None, :]
         cov = jnp.abs(gamma) ** 2 + jnp.abs(p) ** 2
-        if self.coherent:
-            a_i = jnp.conj(e_pixel)[:, None]
-            a_j = e_pixel[None, :]
-            cov = cov + 2.0 * jnp.real(a_i * a_j * gamma + a_i * jnp.conj(a_j) * p)
+        cov = cov + 2.0 * jnp.real(a_i * a_j * gamma + a_i * jnp.conj(a_j) * p)
         if renormalized:
             cov = cov + jnp.einsum(
                 "m,imyx,jmyx->ijyx",
@@ -1365,10 +1154,8 @@ class SpeckleProcess(eqx.Module):
         damped = self.per_mode_rms**2 * self.autocorrelation(tau_s)
         gamma = jnp.einsum("m,imp,jmq->ipjq", damped, g, jnp.conj(g))
         p_kern = jnp.einsum("m,imp,jmq->ipjq", damped, g, g)
+        a_i, a_j = jnp.conj(e)[:, :, None, None], e[None, None, :, :]
         cov = jnp.abs(gamma) ** 2 + jnp.abs(p_kern) ** 2
-        if self.coherent:
-            a_i = jnp.conj(e)[:, :, None, None]
-            a_j = e[None, None, :, :]
-            cov = cov + 2.0 * jnp.real(a_i * a_j * gamma + a_i * jnp.conj(a_j) * p_kern)
+        cov = cov + 2.0 * jnp.real(a_i * a_j * gamma + a_i * jnp.conj(a_j) * p_kern)
         norms = jnp.broadcast_to(self.response.input_energy, (w,))
         return cov / (norms[:, None, None, None] * norms[None, None, :, None])

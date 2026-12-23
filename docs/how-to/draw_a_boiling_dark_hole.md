@@ -9,14 +9,12 @@ kernelspec:
 
 A boiling dark hole is shown in several forms: a paper still, a strip of
 selected epochs, a movie, and a clip in a talk. Each form needs the same
-science: the speckle field evaluated at every epoch, the deterministic floor
-added back, the frames referenced to the telescope peak, one display scale for
-the whole sequence, and the dark-zone trace. `physicaloptix.viz.prepare_speckles`
-does that work once and returns an [eyepiece](https://eyepiece.readthedocs.io/en/latest/explanation/prepared-views.html)
+science: the star of the optic at every epoch, the frames referenced to the
+telescope peak, one display scale for the whole sequence, and the dark-zone trace.
+`physicaloptix.viz.prepare_speckles` does that work once and returns an [eyepiece](https://eyepiece.readthedocs.io/en/latest/explanation/prepared-views.html)
 prepared `Sequence`. Every output below reads that one sequence, so none of
-them evaluates the field again, and they cannot disagree about the data.
+them asks the optic again, and they cannot disagree about the data.
 
-The preparation imports NumPy, hwoutils, and `eyepiece.prepared` only.
 Drawing is left to eyepiece's renderer, `eyepiece.mpl`, for figures and
 movies. The `viz` extra (`pip install 'physicaloptix[viz]'`) installs eyepiece
 with its Matplotlib renderer. The records, scales, and sample-and-hold time rules
@@ -33,16 +31,33 @@ matplotlib.rcParams["font.sans-serif"] += ["DejaVu Sans"]
 
 ```{code-cell} python
 import hwostyle
+import jax
+import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
 from IPython.display import HTML
-from optixstuff import FocalResponse, SpeckleRealization
+from optixstuff.delivered_star import star_of
+from optixstuff.grids import Frame, PixelGrid
+from optixstuff.spectral import Band
 
 import eyepiece.mpl as mpl
 from eyepiece.prepared import find_element
 from eyepiece.style import snapshot_profile
+from physicaloptix import (
+    Field,
+    Fraunhofer,
+    MultiScaleVortex,
+    OpticalPath,
+    PlaneKind,
+    SampledOptic,
+    Stage,
+    fourier_dm_basis,
+    linearize,
+)
+from physicaloptix.live import LiveOptics
 from physicaloptix.viz import boiling_strip, prepare_speckles
 
+jax.config.update("jax_enable_x64", True)
 hwostyle.use("light")
 # Docs-build only, to keep the page images small. A figure script keeps the
 # style's print resolution and omits this line.
@@ -56,143 +71,99 @@ PROFILE = snapshot_profile(
 )
 ```
 
-## A speckle field to prepare
+## A star and its history
 
-`prepare_speckles` is typed on the speckle-field protocol, not on a concrete
-class: anything with `realize(wavelength_nm=..., elapsed_s=...)` returning an
-{class}`optixstuff.SpeckleRealization`, whose `image` holds `(y, x)` data and its `grid`, drives it. The
-figure draws the image; the realization's status word is for the consumers that build rates from it. The
-synthetic field below follows that protocol and, being exact at every time, reports a zero word. A static pupil phase error behind an ideal
-coronagraph sets the deterministic field `e_nom`, and twelve sine ripples
-drift on top of it with periods between half an hour and two hours.
+`prepare_speckles` takes two things, and no camera is needed. **An optic** shows the
+star for a wavefront. **A history** says which wavefront there was at each time, as a
+table of named modes. Any optic will do whose modes have the names of the history: the
+star of a linearized path, as here, a star that somebody else delivered, or a live
+optic, which propagates the whole wavefront.
 
-As the protocol requires, `realize` returns only the change in intensity over
-the deterministic floor $|E_\mathrm{nom}|^2$, in flux-fraction units. The
-field also carries a `FocalResponse` so that preparation can reconstruct
-the floor from the nominal amplitude density and input energy. The field counts its own evaluations so the
-page can show when the science runs.
-
-A linearization is known on its model grid only. A renderer that adds the
-field to a coronagraph's stellar map supports a detector pixel only where both
-the coronagraph products and the field's grid cover it, so a field built on a
-grid narrower than the coronagraph's leaves the outer dark hole unsupported:
-zero in frames and without exposure times. To keep the dark hole supported,
-build the linearization on the grid of the coronagraph products, or wider.
+The path is a vortex coronagraph with a figure error on its pupil, 0.1 nm rms, which
+leaks some light that stays. The modes are waves across the pupil with 3 to 7 cycles.
+They wander by 0.15 nm in all, and forget where they were within an hour and a half.
 
 ```{code-cell} python
-N_PIX, PUPIL_PIX = 64, 32
-PIXSCALE_LOD = PUPIL_PIX / N_PIX  # lambda/D per focal-plane pixel
-u = np.arange(N_PIX) - N_PIX / 2.0
-uu, vv = np.meshgrid(u, u)
-pupil = (np.hypot(uu, vv) < PUPIL_PIX / 2.0).astype(float)
-cycles_u, cycles_v = uu / PUPIL_PIX, vv / PUPIL_PIX
-# Half a pixel of tilt puts the optical axis between the four central
-# pixels, where the prepared image extent places zero.
-half_pixel = np.exp(-1j * np.pi * (uu + vv) / N_PIX)
+NM, D = 550.0, 6.0  # wavelength in nm, diameter in m
+frame = Frame(NM, D, "circumscribed")
+pupil, focal = PixelGrid.pupil(48), PixelGrid.focal(80, 0.4, frame)
+x, y = map(np.asarray, pupil.coordinates())
+r = np.hypot(x, y)
 
+rng = np.random.default_rng(0)
+figure = sum(
+    np.cos(2 * np.pi * (a * x + b * y) + c) / np.hypot(a, b)
+    for a, b, c in rng.uniform((-11, -11, 0), (11, 11, 6.3), (200, 3))
+)
+figure *= 0.1 / figure[r < 0.5].std()
+disk = jax.nn.sigmoid(200 * (0.48 - r)) * (r < 0.5)
+entrance = Field(disk * np.exp(2j * np.pi * figure / NM), pupil, PlaneKind.PUPIL)
+stop = jax.nn.sigmoid(200 * (0.42 - r)) * (r < 0.5)
+stages = (
+    Stage("vortex", MultiScaleVortex.build(6, 48, q=16, window_size=8)),
+    Stage("stop", SampledOptic(stop, pupil, PlaneKind.PUPIL)),
+)
+path = OpticalPath((*stages, Stage("focus", Fraunhofer(pupil, focal))))
+modes = fourier_dm_basis(pupil, n_actuators=14, k_min=3.0, k_max=7.0, rms_nm=1.0)
 
-def focal(pupil_field):
-    """Far-field amplitude density of a pupil field on the native lod grid."""
-    shifted = np.fft.ifftshift(pupil_field * half_pixel)
-    return np.fft.fftshift(np.fft.fft2(shifted)) / (pupil.sum() * PIXSCALE_LOD)
-
-
-# The peak of the unocculted PSF on this grid, which references contrast.
-TELESCOPE_PEAK = float(np.max(np.abs(focal(pupil)) ** 2))
-
-
-class DriftingSpeckles:
-    """A synthetic speckle field that follows the speckle-field protocol."""
-
-    from optixstuff.grids import Frame, PixelGrid
-    grid = PixelGrid.focal(N_PIX, PIXSCALE_LOD, Frame(500.0, 1.0, "circumscribed"))
-
-    def __init__(self, n_ripples=12, seed=0):
-        rng = np.random.default_rng(seed)
-        # A static phase error whose amplitude falls as one over frequency.
-        white = np.fft.fft2(rng.normal(size=(N_PIX, N_PIX)))
-        k = np.hypot(*np.meshgrid(np.fft.fftfreq(N_PIX), np.fft.fftfreq(N_PIX)))
-        static = np.real(np.fft.ifft2(white / np.maximum(k, 1.0 / N_PIX)))
-        self.static_rad = 4e-4 * static / static[pupil > 0].std()
-        # Drifting ripples, 3 to 11 cycles across the pupil.
-        freq = rng.uniform(3.0, 11.0, n_ripples)
-        angle = rng.uniform(0.0, 2.0 * np.pi, n_ripples)
-        offset = rng.uniform(0.0, 2.0 * np.pi, n_ripples)
-        self.ripples = np.stack(
-            [
-                np.cos(
-                    2.0 * np.pi * f * (np.cos(a) * cycles_u + np.sin(a) * cycles_v) + o
-                )
-                for f, a, o in zip(freq, angle, offset)
-            ]
-        )
-        self.amplitude_rad = 1.5e-4 * rng.uniform(0.5, 1.0, n_ripples)
-        self.period_s = rng.uniform(1800.0, 7200.0, n_ripples)
-        self.phase_rad = rng.uniform(0.0, 2.0 * np.pi, n_ripples)
-        # Preparation only needs the nominal field and the clear-aperture flux.
-        self.response = FocalResponse(
-            self._field(self.static_rad)[None],
-            np.empty((1, 0, *self.grid.shape), dtype=complex),
-            self.grid,
-            np.array([N_PIX**2 / pupil.sum()]),
-            wavelengths_nm=np.array([self.grid.frame.reference_wavelength_nm]),
-            wavelength_law="opd",
-        )
-        self.calls = 0
-
-    def _field(self, phase_rad):
-        # An ideal coronagraph removes the unaberrated field exactly.
-        return focal(pupil * (np.exp(1j * phase_rad) - 1.0))
-
-    epoch_d = 0.0
-
-    def realize(self, *, wavelength_nm, elapsed_s=0.0):
-        self.calls += 1
-        drift = self.amplitude_rad * np.sin(
-            2.0 * np.pi * elapsed_s / self.period_s + self.phase_rad
-        )
-        phase = self.static_rad + np.tensordot(drift, self.ripples, axes=1)
-        total = np.abs(self._field(phase)) ** 2
-        from optixstuff.grids import Image, Measure
-        nominal = np.abs(np.asarray(self.response.e_nom[0])) ** 2
-        delta = (total - nominal) / self.response.input_energy[0]
-        image = Image(
-            delta, self.grid, (), Measure.density("grid"), "stellar_flux_fraction"
-        ).integrated()
-        return SpeckleRealization(image, 0)
-
-
-field = DriftingSpeckles()
+process = linearize(path, entrance, modes, wavelength_nm=NM).to_speckle_process(
+    decorr_hours=1.5, total_rms=0.15
+)
 ```
 
-## Preparing the sequence
-
-Thirty exposures arrive a few minutes apart, with one forty-minute pause in
-the middle. `prepare_speckles` evaluates the field once per epoch into one
-allocated cube, adds the floor reconstructed from the focal response
-(`include_floor=True` is the default), and divides by `telescope_peak`, the
-peak of the unocculted PSF, so the frames are contrast. `trace=(3.0, 11.0)`
-computes the mean over that annulus in $\lambda/D$ for every frame, from the
-valid finite pixels only.
+`star_of` makes the optic. It wants a second one for planets, dust and sky, which here is
+the same path, live. `reach_nm` says how far a mode may move before the line is no longer
+to be trusted, and an image beyond it is marked and not drawn. `process.draw` gives the
+history at the times that we ask for: thirty exposures a few minutes apart, with one
+forty-minute pause in the middle.
 
 ```{code-cell} python
+live = LiveOptics(entrance, OpticalPath(stages), Band(NM, NM), D)
+star = star_of(process.response, live, reach_nm=0.5)
+
 rng = np.random.default_rng(0)
 gaps_s = rng.uniform(150.0, 330.0, 29)
 gaps_s[17] = 2400.0  # a pause between exposures
 times_s = np.concatenate([[0.0], np.cumsum(gaps_s)])
+history = process.draw(jax.random.PRNGKey(0), times_s)
+print(f"{len(history.names)} modes at {len(history.times_s)} times: {history.nm.shape}")
+print(f"largest coefficient: {np.abs(history.nm).max():.3f} nm")
+```
 
+The view needs its pixels, in $\lambda/D$. They stay a few samples inside of the grid of
+the linearized path, because a pixel that needs a sample from beyond its edge is unknown.
+For contrast it also needs the peak of the star without the mask, as a share of the
+star's light in one pixel of the same grid.
+
+```{code-cell} python
+view = PixelGrid.focal(72, 0.4, frame)
+sky = view.to_arcsec(NM)
+bare = live.without_mask().columns(jnp.zeros(2), 0.0, jnp.array([NM]), sky)
+PEAK = float(bare.data.max() * sky.pixel_area)
+print(f"brightest pixel without the mask: {PEAK:.3f} of the light")
+```
+
+## Preparing the sequence
+
+`prepare_speckles` asks the star for all thirty instants in one program, and divides by
+`peak`, so the frames are contrast. `trace=(3.0, 7.0)`
+computes the mean over that annulus in $\lambda/D$ for every frame, from the
+valid finite pixels only.
+
+```{code-cell} python
 sequence = prepare_speckles(
-    field,
+    star,
+    history=history,
     times_s=times_s,
-    wavelength_nm=550.0,
-    telescope_peak=TELESCOPE_PEAK,
-    trace=(3.0, 11.0),
+    grid=view,
+    wavelength_nm=NM,
+    peak=PEAK,
+    trace=(3.0, 7.0),
     clock_fmt="t = {value:.2f} {unit}",
 )
 image = find_element(sequence.template, "image")
 print(f"{len(sequence.times)} epochs, times in {sequence.time_unit!r}")
 print(f"{image.scale.kind} scale from {image.scale.vmin:.2g} to {image.scale.vmax:.2g}")
-print("field evaluations:", field.calls)
 ```
 
 The prepared frames are a total intensity, so the scale is logarithmic. Its
@@ -268,20 +239,18 @@ movie.result.parts["series"].set(marker="o", markersize=2.5)
 html = movie.jshtml(dpi=100)
 plt.close(fig)
 print("output frames:", movie.n_frames)
-print("field evaluations:", field.calls)
 HTML(html)
 ```
 
-The field was evaluated thirty times, once per epoch, during preparation.
-The still, the strip, and the movie added no evaluations. `animate_speckles`
+The still, the strip and the movie did not ask the star again. `animate_speckles`
 wraps preparation and this call in one step, for a movie that needs no other
 output.
 
 ## A signed delta
 
 The quantity decides the scale, not the sign of the data. With
-`include_floor=False` the frames are the drift alone, a signed change in
-contrast, and the preparation gives them a symmetric scale about zero with
+`quantity="delta"` the frames are the change over the star without a history, a
+signed change in contrast, and the preparation gives them a symmetric scale about zero with
 the diverging residual colormap. Positive and negative excursions of equal
 size then read as equally strong.
 
@@ -293,13 +262,16 @@ A delta's bounds must be symmetric, and values beyond them are clipped to
 the ends of the colormap, not masked.
 
 ```{code-cell} python
+LIMIT = 1e-7
 delta = prepare_speckles(
-    field,
+    star,
+    history=history,
     times_s=times_s,
-    wavelength_nm=550.0,
-    telescope_peak=TELESCOPE_PEAK,
-    include_floor=False,
-    bounds=(-2e-9, 2e-9),
+    grid=view,
+    wavelength_nm=NM,
+    peak=PEAK,
+    quantity="delta",
+    bounds=(-LIMIT, LIMIT),
     clock_fmt="t = {value:.2f} {unit}",
 )
 frame = delta.frame(18)
@@ -326,8 +298,8 @@ disk, with the occulted core inside $2\,\lambda/D$ masked.
 frames = np.stack(
     [find_element(sequence.frame(i), "image").data for i in range(len(times_s))]
 )
-x_lod = (np.arange(N_PIX) - (N_PIX - 1) / 2.0) * PIXSCALE_LOD
-core = np.hypot(*np.meshgrid(x_lod, x_lod)) < 2.0
+radius = np.hypot(*map(np.asarray, view.coordinates()))
+core = radius < 2.0
 cube = np.ma.masked_array(frames, mask=np.broadcast_to(core, frames.shape))
 bare = prepare_speckles(
     cube, times_s=times_s, sample_kind="instantaneous", quantity="total"
@@ -344,32 +316,32 @@ except ValueError as err:
 
 The signed frames also say how fast the speckles change. The left three panels are the drift alone at the
 first epoch, at epoch 10 and at the last, on the same symmetric scale. The curve is the correlation, over the
-3 to 11 $\lambda/D$ annulus, between the first frame and each later one, against the time since the first.
-The drift has twelve ripples with periods between half an hour and two hours, so a frame should lose
-resemblance to the first on the scale of a quarter of a typical period, which the cell prints for comparison. The correlation drops to a low value within that time, then partly
-recovers as the slow ripples return toward their starting phases.
+3 to 7 $\lambda/D$ annulus, between the first frame and each later one, against the time since the first.
+The line is the autocorrelation that the process states for its modes. It is what the mean over many histories
+would follow. This is one history, and its curve wanders around the line.
 
 ```{code-cell} python
 drift_frames = np.stack(
     [find_element(delta.frame(i), "image").data for i in range(len(times_s))]
 )
-annulus = (np.hypot(*np.meshgrid(x_lod, x_lod)) > 3.0) & (np.hypot(*np.meshgrid(x_lod, x_lod)) < 11.0)
+annulus = (radius > 3.0) & (radius < 7.0)
 lag_h = (times_s - times_s[0]) / 3600.0
-corr = [np.corrcoef(drift_frames[0][annulus], drift_frames[i][annulus])[0, 1] for i in range(len(times_s))]
-print(f"typical quarter period: {np.median(field.period_s) / 4.0 / 3600.0:.2f} h")
-print(f"correlation with the first frame: {corr[10]:.2f} at {lag_h[10]:.2f} h, {corr[-1]:.2f} at {lag_h[-1]:.2f} h")
+corr = [np.corrcoef(drift_frames[0][annulus], f[annulus])[0, 1] for f in drift_frames]
+stated = process.autocorrelation(times_s)[0]
+print(f"with the first frame: {corr[10]:.2f} at {lag_h[10]:.2f} h, {corr[-1]:.2f} at {lag_h[-1]:.2f} h")
+print(f"stated for the modes: {stated[10]:.2f} and {stated[-1]:.2f}")
 
-half = N_PIX * PIXSCALE_LOD / 2.0
+x0, x1, y0, y1 = view.extent()
 fig = plt.figure(figsize=(7.6, 2.6), layout="constrained")
 grid = fig.add_gridspec(1, 4, width_ratios=[1, 1, 1, 1.6])
 for k, i in enumerate((0, 10, len(times_s) - 1)):
     ax = fig.add_subplot(grid[k])
-    im = ax.imshow(
-        drift_frames[i], origin="lower", cmap="RdBu_r", vmin=-6e-9, vmax=6e-9,
-        extent=[-half, half, -half, half],
+    ax.imshow(
+        drift_frames[i], origin="lower", cmap="RdBu_r", vmin=-LIMIT, vmax=LIMIT,
+        extent=[x0, x1, y0, y1],
     )
-    ax.set_xlim(-12, 12)
-    ax.set_ylim(-12, 12)
+    ax.set_xlim(-9, 9)
+    ax.set_ylim(-9, 9)
     ax.set_title(f"t = {lag_h[i]:.1f} h", fontsize=9)
     ax.set_xlabel(r"x ($\lambda/D$)")
     if k == 0:
@@ -377,6 +349,7 @@ for k, i in enumerate((0, 10, len(times_s) - 1)):
 ax = fig.add_subplot(grid[3])
 pause = int(np.argmax(np.diff(lag_h))) + 1  # break the line across the pause, which has no samples
 ax.plot(np.insert(lag_h, pause, np.nan), np.insert(corr, pause, np.nan), "o-", ms=3, color=hwostyle.roles.measured)
+ax.plot(lag_h, stated, "--", color=hwostyle.roles.model)
 ax.axhline(0.0, color="k", lw=0.6)
 ax.set_xlabel("time since first frame (h)")
 ax.set_ylabel("correlation")
@@ -385,7 +358,8 @@ plt.show()
 
 ## What you can do now, and the next page
 
-You can prepare a drifting speckle field once and draw it as a still, a strip of epochs, a movie or a signed
-delta, with one scale and one set of data behind all of them, and read how fast the speckles decorrelate from the same frames. The field itself comes from a linearized path,
-which [the speckle layer in code](../tutorials/speckle_layer_in_code) builds; the drift statistics behind it are in
+You can take the star of a linearized path and a history of its modes, and draw them as a still, a strip of
+epochs, a movie or a signed delta, with one scale and one set of data behind all of them. You can also read how
+fast the speckles decorrelate from the same frames. The linearized path is explained in
+[the speckle layer in code](../tutorials/speckle_layer_in_code); the drift statistics behind it are in
 [speckles from first principles](../tutorials/speckles_from_first_principles). The next page, [Draw a field along its path](draw_a_field_along_its_path), draws the stages of an optical train instead of the epochs of a sequence.

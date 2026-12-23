@@ -1,31 +1,27 @@
 """Speckle boiling in time: the epoch strip and the animation.
 
-Two views of one thing -- a dark hole whose speckles drift -- typed on the
-SPECKLE-FIELD PROTOCOL rather than on any concrete class. Anything with
-``realize(wavelength_nm=..., elapsed_s=...) -> SpeckleRealization`` drives
-both functions, which draw the realized image and do not read its status
-word: the analytic generator, a
-replayed testbed trajectory, a fitted reduced-order model, a maintained
-residual, or a ten-line fake in a test. A precomputed ``(n_t, y, x)`` cube
-enters through the same door, declaring ``sample_kind="instantaneous"`` and
-``quantity="total"`` or ``"delta"``.
+Two views of one thing -- a dark hole whose speckles drift. Both take an optic
+and the history of its wavefront, and ask for the star at an instant: the star
+of a linearized path (``optixstuff.delivered_star.star_of``), a delivered run, or
+a live optic, with a history that was drawn, replayed or held by a loop. A
+precomputed ``(n_t, y, x)`` cube enters through the same door, declaring
+``sample_kind="instantaneous"`` and ``quantity="total"`` or ``"delta"``.
 
 Both functions are conveniences over one pipeline: :func:`prepare_speckles`
-computes the frames, the floor, the shared display scale, and the trace
-once, and ``eyepiece.mpl`` draws the prepared sequence. Each call prepares
-its own raw input, so code that wants a strip AND a movie of one run should
+computes the frames, the shared display scale, and the trace once, and
+``eyepiece.mpl`` draws the prepared sequence. Each call prepares its own raw
+input, so code that wants a strip AND a movie of one run should
 call ``prepare_speckles`` once, then pass that sequence to
 ``boiling_strip(sequence, indices=...)`` and to
 ``eyepiece.mpl.animate(sequence, ...)``.
 
 **One scale across time, always.** The display scale is resolved once from
 the whole time series and held for every panel and every frame; see
-:mod:`physicaloptix.viz._prepare` for the floor and the bounds.
+:mod:`physicaloptix.viz._prepare` for the bounds.
 
 **The scale follows the declared quantity, not the data's sign.** A total
-intensity takes a log scale; a delta (a field with ``include_floor=False``,
-or a bare cube declared ``quantity="delta"``) takes a symmetric diverging
-scale about zero, whether or not its values happen to go negative.
+intensity takes a log scale; a delta (``quantity="delta"``) takes a symmetric
+diverging scale about zero, whether or not its values happen to go negative.
 """
 
 import matplotlib.pyplot as plt
@@ -65,24 +61,17 @@ def _pair_bounds(bounds, vmin, vmax):
 
 
 def boiling_strip(
-    field,
+    optic_or_cube,
     times_s=None,
     *,
     indices=None,
-    wavelength_nm=None,
-    telescope_peak=None,
-    include_floor=True,
-    floor=None,
-    pixscale_lod=None,
     bounds=None,
     vmin=None,
     vmax=None,
-    sample_kind=None,
-    quantity=None,
-    clock_fmt=None,
     axes=None,
     cast=None,
     profile=None,
+    **preparation,
 ):
     """Draw one dark-hole map per epoch, all on one shared scale.
 
@@ -92,7 +81,7 @@ def boiling_strip(
     Per-panel scales would make a stable dark hole and a degrading one look
     the same.
 
-    ``field`` is either raw input, prepared here by :func:`prepare_speckles`,
+    The first argument is either raw input, prepared here by :func:`prepare_speckles`,
     or an already prepared ``Sequence``, drawn as is. Passing the sequence
     is how one preparation serves both a movie and its strip. Either way
     the selected epochs' image panels (``sequence.strip``) are drawn through
@@ -103,32 +92,26 @@ def boiling_strip(
     axis.
 
     Args:
-        field: A prepared speckle ``Sequence`` (from
-            :func:`prepare_speckles`); a speckle field; or a precomputed
+        optic_or_cube: A prepared speckle ``Sequence`` (from
+            :func:`prepare_speckles`); an optic; or a precomputed
             ``(n_t, y, x)`` cube.
         times_s: Epoch times in seconds, one per frame of raw input. Not
             used with a prepared sequence, which carries its own.
         indices: Epochs to draw, one panel each, in order. None draws every
             epoch. On raw input the scale still comes from the whole series.
-        wavelength_nm: Wavelength passed to ``realize``.
-        telescope_peak: Peak-reference the maps; see
-            :func:`prepare_speckles`.
-        include_floor: Add the deterministic floor to a field's frames.
-        floor: Explicit floor map in flux-fraction units.
-        pixscale_lod: Pixel scale in lambda/D per pixel.
         bounds: Display ``(vmin, vmax)``; a delta needs symmetric bounds.
             Pin both ends to read strips of different runs against one
             absolute window.
         vmin: Older spelling of ``bounds[0]``; give it with ``vmax``.
         vmax: Older spelling of ``bounds[1]``; give it with ``vmin``.
-        sample_kind: Required ``"instantaneous"`` for a bare cube.
-        quantity: Required ``"total"`` or ``"delta"`` for a bare cube.
-        clock_fmt: Time-label format; see :func:`prepare_speckles`.
         axes: Axes to draw into, one per panel. None creates a figure sized
             for that many square panels.
         cast: ``eyepiece.style.SourceCast`` passed to the renderer.
         profile: ``eyepiece.style.RenderProfile`` passed to the renderer;
             None lets it snapshot the current style, sized from rcParams.
+        **preparation: What :func:`prepare_speckles` takes for raw input:
+            ``history``, ``grid`` and ``wavelength_nm`` for an optic,
+            ``sample_kind`` and ``quantity`` for a cube, ``peak``, ``clock_fmt``.
 
     Returns:
         An ``eyepiece.mpl.MplResult`` of the strip. Panel ``k``'s image is
@@ -143,35 +126,17 @@ def boiling_strip(
     import eyepiece.mpl as mpl
     from eyepiece.prepared import PanelGroup, Sequence, find_element
 
-    if isinstance(field, Sequence):
+    if isinstance(optic_or_cube, Sequence):
         _check_prepared_only(
-            times_s=times_s,
-            wavelength_nm=wavelength_nm,
-            telescope_peak=telescope_peak,
-            include_floor=None if include_floor is True else include_floor,
-            floor=floor,
-            pixscale_lod=pixscale_lod,
-            bounds=bounds,
-            vmin=vmin,
-            vmax=vmax,
-            sample_kind=sample_kind,
-            quantity=quantity,
-            clock_fmt=clock_fmt,
+            times_s=times_s, bounds=bounds, vmin=vmin, vmax=vmax, **preparation
         )
-        sequence = field
+        sequence = optic_or_cube
     else:
         sequence = prepare_speckles(
-            field,
+            optic_or_cube,
             times_s=times_s,
-            wavelength_nm=wavelength_nm,
-            telescope_peak=telescope_peak,
-            include_floor=include_floor,
-            floor=floor,
-            pixscale_lod=pixscale_lod,
             bounds=_pair_bounds(bounds, vmin, vmax),
-            sample_kind=sample_kind,
-            quantity=quantity,
-            clock_fmt=clock_fmt,
+            **preparation,
         )
     indices = range(len(sequence.times)) if indices is None else list(indices)
     n = len(indices)
@@ -223,24 +188,16 @@ def _check_prepared_only(**given):
 
 
 def animate_speckles(
-    field,
+    optic_or_cube,
     times_s,
     *,
-    wavelength_nm=None,
-    telescope_peak=None,
-    include_floor=True,
-    floor=None,
-    pixscale_lod=None,
     trace=None,
-    bounds=None,
-    sample_kind=None,
-    quantity=None,
-    clock_fmt=None,
     fps=10,
     run_time=None,
     fig=None,
     cast=None,
     profile=None,
+    **preparation,
 ):
     """Animate a dark hole boiling, optionally over a contrast trace.
 
@@ -249,7 +206,7 @@ def animate_speckles(
     caller asks for a sink (``.save("run.mp4", "run.gif")``, ``.jshtml()``,
     ``.video()``). Every frame shares one scale, built once from the whole
     sequence by :func:`prepare_speckles`, so each animation frame only
-    re-maps a prepared array and never re-evaluates the field.
+    re-maps a prepared array and never asks the optic again.
 
     **Playback follows physical time.** The movie runs ``run_time`` seconds
     at ``fps``, over ``ceil(run_time * fps)`` output frames spaced evenly in
@@ -262,22 +219,13 @@ def animate_speckles(
     every epoch getting one frame regardless of spacing.
 
     Args:
-        field: A speckle field, or a precomputed ``(n_t, y, x)`` cube; see
+        optic_or_cube: An optic, or a precomputed ``(n_t, y, x)`` cube; see
             :func:`prepare_speckles`.
         times_s: Frame times in seconds.
-        wavelength_nm: Wavelength passed to ``realize``.
-        telescope_peak: Peak-reference the maps.
-        include_floor: Add the deterministic floor to a field's frames.
-        floor: Explicit floor map in flux-fraction units.
-        pixscale_lod: Pixel scale in lambda/D per pixel.
         trace: Optional companion panel under the image: a TUPLE
             ``(iwa_lod, owa_lod)`` for the dark-zone mean per frame, or an
             already-computed ``(n_t,)`` series. A marker tracks the held
             epoch along it.
-        bounds: Display ``(vmin, vmax)``; see :func:`prepare_speckles`.
-        sample_kind: Required ``"instantaneous"`` for a bare cube.
-        quantity: Required ``"total"`` or ``"delta"`` for a bare cube.
-        clock_fmt: Time-label format; see :func:`prepare_speckles`.
         fps: Output frame rate.
         run_time: Presentation duration in seconds; None gives
             ``len(times_s) / fps``.
@@ -285,6 +233,7 @@ def animate_speckles(
             layout, which keeps the colorbar and its label on the canvas.
         cast: ``eyepiece.style.SourceCast`` passed to the renderer.
         profile: ``eyepiece.style.RenderProfile`` passed to the renderer.
+        **preparation: What else :func:`prepare_speckles` takes.
 
     Returns:
         An ``eyepiece.render.Animation``. Its ``.fig`` is the figure drawn into and
@@ -297,18 +246,7 @@ def animate_speckles(
     import eyepiece.mpl as mpl
 
     sequence = prepare_speckles(
-        field,
-        times_s=times_s,
-        wavelength_nm=wavelength_nm,
-        telescope_peak=telescope_peak,
-        include_floor=include_floor,
-        floor=floor,
-        pixscale_lod=pixscale_lod,
-        trace=trace,
-        bounds=bounds,
-        sample_kind=sample_kind,
-        quantity=quantity,
-        clock_fmt=clock_fmt,
+        optic_or_cube, times_s=times_s, trace=trace, **preparation
     )
     if run_time is None:
         run_time = len(sequence.times) / fps

@@ -1,25 +1,14 @@
 """Speckle boiling, prepared once: the science behind every boiling view.
 
 ``prepare_speckles`` does all of the scientific work a boiling dark hole
-needs -- evaluating a speckle field at each epoch, adding the deterministic
-floor, peak referencing, choosing the shared display bounds, and computing
-the dark-zone trace -- exactly once, and returns an ``eyepiece`` prepared
-``Sequence``. A still (``sequence.frame(i)``), a strip of epochs
-(``sequence.strip([...])``), and a Matplotlib movie (``eyepiece.mpl.animate``)
-are then all views of that one prepared storage; none of them evaluates the field again.
+needs -- the star of an optic at each instant of a history, peak referencing,
+choosing the shared display bounds, and computing the dark-zone trace --
+exactly once, and returns an ``eyepiece`` prepared ``Sequence``. A still
+(``sequence.frame(i)``), a strip of epochs (``sequence.strip([...])``), and a
+Matplotlib movie (``eyepiece.mpl.animate``) are then all views of that one
+prepared storage; none of them asks the optic again.
 
-This module imports NumPy, hwoutils, and ``eyepiece.prepared`` only. It
-never imports Matplotlib or a renderer.
-
-**What ``realize`` does and does not include.** The speckle-field protocol
-contract is that ``realize`` returns the wavefront-error-induced DELTA and
-never the deterministic coronagraphic floor ``|E_nom|^2``, so that a
-consumer adding the floor from its own throughput map cannot double count
-it. Displaying the boil normally wants the total, hence
-``include_floor=True`` by default -- but the floor is precisely what the
-protocol does not carry, so it is recovered from the concrete field's
-``FocalResponse`` when those exist, or supplied by the caller
-through ``floor=``. It is never guessed.
+This module never imports Matplotlib or a renderer.
 
 **One scale across time, always.** The display bounds are resolved once
 from the whole sequence (or taken from the caller) and held for every
@@ -29,6 +18,9 @@ quietly boiling and one that is degrading by an order of magnitude would
 render identically. The shared scale is the measurement.
 """
 
+import equinox as eqx
+import jax
+import jax.numpy as jnp
 import numpy as np
 from eyepiece.prepared import (
     ArrayChannel,
@@ -46,7 +38,9 @@ from eyepiece.prepared import (
     resolve_bounds,
 )
 from hwoutils.constants import d2s
+from hwoutils.status import is_unknown
 from optixstuff.grids import PixelGrid
+from optixstuff.optics import AbstractOptics
 
 # Stable element IDs of a prepared speckle view. The image, its acquisition
 # clock, and the dark-zone annulus always sit on one image panel; the trace
@@ -73,7 +67,7 @@ _LOD_LABELS = ("x [\u03bb/D]", "y [\u03bb/D]")
 # --- declared semantics -------------------------------------------------------
 
 
-def _check_sample_kind(sample_kind, *, is_field):
+def _check_sample_kind(sample_kind, *, is_optic):
     """Accept instantaneous samples only; a bare array must say so.
 
     Raises:
@@ -81,11 +75,11 @@ def _check_sample_kind(sample_kind, *, is_field):
             bare array leaves it undeclared.
     """
     if sample_kind is None:
-        if is_field:
+        if is_optic:
             return
         msg = (
             "prepare_speckles: a bare array must declare its samples, "
-            "sample_kind='instantaneous' (a speckle field declares this itself)"
+            "sample_kind='instantaneous' (an optic is asked for instants)"
         )
         raise ValueError(msg)
     if sample_kind != _INSTANTANEOUS:
@@ -97,169 +91,66 @@ def _check_sample_kind(sample_kind, *, is_field):
         raise ValueError(msg)
 
 
-def _output_quantity(is_field, *, include_floor, floor, quantity):
+def _output_quantity(quantity, *, is_optic):
     """Whether the prepared frames are a total intensity or a signed delta.
 
-    A field's frames are the ``realize`` delta, made total by the floor, so
-    the quantity follows ``include_floor`` and a conflicting declaration is
-    refused. A bare array states what it holds; adding ``floor=`` to it makes
-    the result a total.
-
     Raises:
-        ValueError: A bare array without a valid ``quantity``, or a field
-            whose declared ``quantity`` contradicts ``include_floor``.
+        ValueError: A quantity that is neither, or a bare array without one.
     """
-    if is_field:
-        derived = "total" if include_floor else "delta"
-        if quantity is not None and quantity != derived:
-            msg = (
-                f"prepare_speckles: quantity={quantity!r} contradicts "
-                f"include_floor={include_floor}, which makes a speckle field's "
-                f"frames a {derived}"
-            )
-            raise ValueError(msg)
-        return derived
+    if is_optic and quantity is None:
+        return "total"
     if quantity not in _QUANTITIES:
         msg = (
             "prepare_speckles: a bare array must declare quantity='total' or "
             f"quantity='delta', got {quantity!r}"
         )
         raise ValueError(msg)
-    return "total" if floor is not None else quantity
+    return quantity
 
 
-# --- the protocol branch: evaluate each epoch once ---------------------------
+# --- the optic: ask for its star at each instant -------------------------------
 
 
-def _scalar(value, name):
-    """A python float from a 0-d array, or a raise naming the channel axis.
+@eqx.filter_jit
+def _instants(optic, history, times_s, wavelength_nm, grid):
+    """Return the star per square arcsec at each time ``(t, y, x)``, and its marks."""
 
-    A chromatic field carries a leading channel axis on ``input_energy``
-    (and on ``e_nom``), and picking a channel is the library's job, not the
-    viz layer's guess -- so a chromatic input is rejected with the remedy
-    named rather than being silently reduced.
+    def at(time_s):
+        wavefront = None if history is None else history.over(time_s, time_s)
+        nodes = wavelength_nm[None]
+        star = optic.columns(jnp.zeros(2), jnp.zeros(()), nodes, grid, wavefront)
+        return star.data[0], star.status[0]
 
-    Raises:
-        ValueError: ``value`` is not scalar.
-    """
-    array = np.asarray(value, dtype=float)
-    if array.shape == (1,):
-        return float(array[0])
-    if array.ndim != 0:
-        msg = (
-            f"boiling: {name} has shape {array.shape}, not a scalar -- this "
-            "looks like a chromatic field. Select a channel first, or pass "
-            "precomputed frames."
-        )
-        raise ValueError(msg)
-    return float(array)
+    return jax.lax.map(at, times_s)
 
 
-def _floor_map(field, floor):
-    """The deterministic floor in ``realize``'s own flux-fraction units.
-
-    ``floor=`` wins when given. Otherwise the floor is reconstructed as
-    ``|E_nom|^2 / input_energy`` from a shared linear field. A pure halo
-    has e_nom=0; pass floor= to display a separate deterministic leakage map.
+def _optic_cube(optic, times_s, *, history, grid, wavelength_nm, quantity):
+    """The share of the star's light in each pixel at each time, and what is known.
 
     Raises:
-        ValueError: Neither ``floor=`` nor the ``FocalResponse``
-            pair is available, or the field is chromatic.
+        ValueError: No history, grid or wavelength, or a history that does not reach
+            all of the times.
     """
-    if floor is not None:
-        return np.asarray(floor, dtype=float)
-
-    response = getattr(field, "response", None)
-    if response is None:
+    given = {"history": history, "grid": grid, "wavelength_nm": wavelength_nm}
+    missing = [f"{name}=" for name, value in given.items() if value is None]
+    if missing:
         msg = (
-            "boiling: include_floor=True needs the deterministic floor, which "
-            "realize() deliberately excludes and the speckle-field protocol "
-            "does not carry. Pass floor= (the |E_nom|^2 / input_energy map, "
-            "in realize's flux-fraction units), or include_floor=False to "
-            "show the drift delta alone."
+            f"prepare_speckles: an optic needs {', '.join(missing)} too: what the "
+            "wavefront did, the pixels in lambda/D, and one wavelength"
         )
         raise ValueError(msg)
-
-    e = np.asarray(response.e_nom)
-    if e.ndim == 3 and len(e) == 1:
-        e = e[0]
-    if e.ndim != 2:
-        msg = (
-            f"boiling: e_nom has shape {e.shape}, not (y, x) -- this looks "
-            "like a chromatic field. Pass floor= for the channel you are "
-            "showing."
-        )
+    if grid.unit != "lod" or np.ndim(wavelength_nm):
+        msg = "prepare_speckles: expected a grid in lambda/D and one wavelength"
         raise ValueError(msg)
-    return (
-        np.abs(e) ** 2
-        * response.grid.pixel_area
-        / _scalar(response.input_energy, "input_energy")
-    )
-
-
-def _contrast_scale(field, telescope_peak):
-    """Convert flux fractions with input energy divided by peak-pixel energy.
-
-    Raises:
-        ValueError: The field carries no ``input_energy``.
-    """
-    response = getattr(field, "response", None)
-    if response is None:
-        msg = (
-            "boiling: telescope_peak= needs the field's input_energy to "
-            "convert flux fractions into peak-referenced contrast, and the "
-            "speckle-field protocol does not carry one. Pass precomputed "
-            "frames already in contrast units instead."
-        )
-        raise ValueError(msg)
-    return _scalar(response.input_energy, "input_energy") / (
-        float(telescope_peak) * field.grid.pixel_area
-    )
-
-
-def _protocol_cube(
-    field, times_s, *, wavelength_nm, telescope_peak, include_floor, floor
-):
-    """Evaluate Image.data once per epoch, retaining Image.grid coordinates.
-
-    The nominal floor and peak-pixel conversion use the interpolated node's
-    photometry for chromatic fields. All frames must use the same grid.
-    """
-    if wavelength_nm is None:
-        msg = (
-            "boiling: wavelength_nm= is required for a speckle field "
-            "(realize() takes it); precomputed frames do not need it"
-        )
-        raise ValueError(msg)
-
-    # A chromatic table supplies the nominal floor and energy at this node.
-    photometry = (
-        field.at_wavelength(wavelength_nm) if hasattr(field, "at_wavelength") else field
-    )
-    floor_map = _floor_map(photometry, floor) if include_floor else None
-    factor = (
-        _contrast_scale(photometry, telescope_peak)
-        if telescope_peak is not None
-        else 1.0
-    )
-
-    def evaluate(t):
-        image = field.realize(wavelength_nm=wavelength_nm, elapsed_s=float(t)).image
-        frame = np.asarray(image.data)
-        if floor_map is not None:
-            frame = frame + floor_map
-        return frame * factor, image.grid
-
-    first, grid = evaluate(times_s[0])
-    if first.ndim != 2:
-        raise ValueError("boiling: select a scalar wavelength for a 2D frame")
-    cube = np.empty((len(times_s), *first.shape), dtype=first.dtype)
-    cube[0] = first
-    for index in range(1, len(times_s)):
-        cube[index], frame_grid = evaluate(times_s[index])
-        if frame_grid != grid:
-            raise ValueError("boiling: all frames must share one grid")
-    return cube, grid
+    history.require_covers(times_s[0], times_s[-1], "the view")
+    seen_by = grid.to_arcsec(float(wavelength_nm))
+    nm = jnp.asarray(float(wavelength_nm))
+    data, words = _instants(optic, history, jnp.asarray(times_s), nm, seen_by)
+    if quantity == "delta":
+        still, marks = _instants(optic, None, jnp.zeros(1), nm, seen_by)
+        data, words = data - still, words | marks
+    valid = ~np.asarray(is_unknown(words))
+    return np.asarray(data) * seen_by.pixel_area, None if valid.all() else valid
 
 
 # --- the bare-array branch: borrow unless a transformation is asked for -----
@@ -273,15 +164,8 @@ def _split_mask(values):
     return data, valid
 
 
-def _bare_cube(data, n_times, *, floor, telescope_peak):
-    """A precomputed cube, borrowed as given or transformed into one buffer.
-
-    A precomputed cube is taken AS GIVEN: whoever built it chose its units
-    and whatever floor it has, so ``include_floor`` does not apply. An
-    explicit ``floor=`` is still added, and ``telescope_peak=`` still divides,
-    both being unambiguous on a raw cube. Without either, the caller's
-    storage is borrowed (no copy, no dtype promotion); with either, one
-    output buffer is allocated and filled frame by frame.
+def _bare_cube(data, n_times):
+    """Check a precomputed cube, whose units are those of whoever built it.
 
     Raises:
         ValueError: The cube is not a numeric ``(n_t, y, x)`` array, or its
@@ -296,20 +180,7 @@ def _bare_cube(data, n_times, *, floor, telescope_peak):
     if len(data) != n_times:
         msg = f"boiling: {len(data)} precomputed frames but {n_times} times_s"
         raise ValueError(msg)
-    if floor is None and telescope_peak is None:
-        return data
-
-    floor_map = None if floor is None else np.asarray(floor)
-    dtypes = [data.dtype] if floor_map is None else [data.dtype, floor_map.dtype]
-    out = np.empty(data.shape, dtype=np.result_type(*dtypes, 1.0))
-    for index in range(len(data)):
-        frame = out[index]
-        frame[...] = data[index]
-        if floor_map is not None:
-            frame += floor_map
-        if telescope_peak is not None:
-            frame /= float(telescope_peak)
-    return out
+    return data
 
 
 # --- display scale -------------------------------------------------------------
@@ -487,13 +358,13 @@ def _padded_limits(values):
 
 
 def prepare_speckles(
-    field_or_cube,
+    optic_or_cube,
     *,
     times_s,
+    history=None,
+    grid=None,
     wavelength_nm=None,
-    telescope_peak=None,
-    include_floor=True,
-    floor=None,
+    peak=None,
     pixscale_lod=None,
     trace=None,
     bounds=None,
@@ -503,37 +374,35 @@ def prepare_speckles(
 ):
     """Prepare a boiling dark hole once, as a replayable eyepiece ``Sequence``.
 
+    With an optic each frame is its star at an instant of the history, a point on the
+    axis, as the share of the star's light in each pixel::
+
+        history = process.draw(key, times_s)
+        star = star_of(process.response, rest, reach_nm=0.5)
+        sequence = prepare_speckles(
+            star, history=history, times_s=times_s, grid=grid, wavelength_nm=550.0
+        )
+
     Args:
-        field_or_cube: A speckle field implementing ``realize(wavelength_nm=,
-            elapsed_s=) -> SpeckleRealization`` with its own grid (the image is
-            drawn; its status word is not read); or a
+        optic_or_cube: An optic, such as a ``DeliveredStar`` or a ``LiveOptics``; or a
             precomputed ``(n_t, y, x)`` array (a ``numpy.ma.MaskedArray``'s
-            mask is captured as validity). A field is evaluated once per
-            epoch into one allocated cube; a bare array is borrowed as given
-            unless ``floor=`` or ``telescope_peak=`` transforms it.
+            mask is captured as validity). An optic is asked once per epoch. A bare
+            array is borrowed as given unless ``peak=`` divides it.
         times_s: Acquisition times in seconds, finite and strictly
             increasing, one per frame. The sequence holds them in the
             largest unit that keeps the numbers readable (``"d"``, ``"h"``,
             ``"min"``, or ``"s"``, named by ``sequence.time_unit``), which
             the clock label and the trace axis share.
-        wavelength_nm: Wavelength passed to ``realize``. Required for a
-            field, unused for a bare array.
-        telescope_peak: Peak intensity density of the unocculted telescope
-            PSF on this grid. Field Images are converted through peak-pixel
-            energy; a bare array is divided by the supplied value.
-            None leaves flux fractions.
-        include_floor: For a field, add the deterministic floor ``|E_nom|^2 /
-            input_energy`` that ``realize`` excludes by contract (True, the
-            default, prepares a total intensity; False the signed delta).
-            Does not apply to a bare array.
-        floor: The floor map in ``realize``'s flux-fraction units,
-            overriding the reconstruction from ``FocalResponse``;
-            on a bare array it is added as given and makes the frames a
-            total.
-        pixscale_lod: Pixel scale in lambda/D for a bare array. Fields use
-            Image.grid. With a pixel scale the image has
-            lambda/D pixel-edge extents centered on zero; without one it
-            keeps pixel-index edges with no tick labels.
+        history: What the wavefront did, a ``WavefrontHistory`` that reaches all of
+            the times. For an optic only, and required there, like the next two.
+        grid: Pixels of the frames, a ``PixelGrid`` in lambda/D at the wavelength.
+        wavelength_nm: Wavelength of the star.
+        peak: The frames are divided by it, which makes them contrast: the share of
+            the star's light in the brightest pixel of its image without the mask, on
+            the same grid. None leaves flux fractions.
+        pixscale_lod: Pixel scale in lambda/D for a bare array. With a pixel scale
+            the image has lambda/D pixel-edge extents centered on zero; without one
+            it keeps pixel-index edges with no tick labels.
         trace: Optional companion trace under the image. A TUPLE
             ``(iwa_lod, owa_lod)`` computes the dark-zone mean over that
             annulus per frame, from valid finite pixels only (a frame with
@@ -546,10 +415,10 @@ def prepare_speckles(
             finite samples for a total, the largest valid finite magnitude
             for a delta.
         sample_kind: What each frame samples. Only ``"instantaneous"`` is
-            supported. A field declares it itself; a bare array must.
-        quantity: ``"total"`` or ``"delta"``. A bare array must declare it;
-            a field derives it from ``include_floor`` (a conflicting value
-            is refused).
+            supported. A bare array must say so.
+        quantity: ``"total"`` or ``"delta"``. A bare array must declare it. An optic
+            gives the total by default, and the delta over its star without a
+            history on request.
         clock_fmt: ``str.format`` template for the acquisition-time label,
             using only ``{value}`` (the time, a float, in ``time_unit``)
             and ``{unit}``, e.g. ``"t = {value:.2f} {unit}"``. None uses
@@ -570,37 +439,32 @@ def prepare_speckles(
     Raises:
         ValueError: Missing, empty, nonfinite, or nonincreasing
             ``times_s`` (checked before any evaluation); undeclared or
-            unsupported sample semantics, a missing or
-            contradictory quantity, a missing ``wavelength_nm``, an
-            unavailable floor under ``include_floor=True``, a nonscalar
-            wavelength, a malformed cube or trace, invalid bounds, or a sequence
-            with no valid sample to scale.
+            unsupported sample semantics, a missing quantity, an optic without
+            its history, grid or wavelength, a history that ends too early, a
+            malformed cube or trace, invalid bounds, or a sequence with no valid
+            sample to scale.
     """
-    is_field = hasattr(field_or_cube, "realize")
-    _check_sample_kind(sample_kind, is_field=is_field)
-    quantity = _output_quantity(
-        is_field, include_floor=include_floor, floor=floor, quantity=quantity
-    )
+    is_optic = isinstance(optic_or_cube, AbstractOptics)
+    _check_sample_kind(sample_kind, is_optic=is_optic)
+    quantity = _output_quantity(quantity, is_optic=is_optic)
     # Validated before any evaluation, like every other argument.
     clock = Clock(CLOCK_ID) if clock_fmt is None else Clock(CLOCK_ID, fmt=clock_fmt)
     times_s = _check_times(times_s)
 
-    grid = None
-    if is_field:
-        cube, grid = _protocol_cube(
-            field_or_cube,
+    if is_optic:
+        cube, valid = _optic_cube(
+            optic_or_cube,
             times_s,
+            history=history,
+            grid=grid,
             wavelength_nm=wavelength_nm,
-            telescope_peak=telescope_peak,
-            include_floor=include_floor,
-            floor=floor,
+            quantity=quantity,
         )
-        valid = None
     else:
-        data, valid = _split_mask(field_or_cube)
-        cube = _bare_cube(
-            data, len(times_s), floor=floor, telescope_peak=telescope_peak
-        )
+        cube, valid = _split_mask(optic_or_cube)
+        cube, grid = _bare_cube(cube, len(times_s)), None
+    if peak is not None:
+        cube = cube / float(peak)
 
     calibrated = grid is not None or pixscale_lod is not None
     pixel_scale = 1.0
@@ -610,7 +474,7 @@ def prepare_speckles(
         grid = PixelGrid.regular(cube.shape[-2:], 1, "pixel", center=center)
     axes = _image_axes(grid, pixel_scale, calibrated)
     scale = _scale(cube, valid, quantity, bounds)
-    base_label = "contrast" if telescope_peak is not None else "flux fraction"
+    base_label = "contrast" if peak is not None else "flux fraction"
     label = base_label if quantity == "total" else f"{base_label} delta"
     unit, divisor = _time_unit(times_s)
     times = times_s / divisor

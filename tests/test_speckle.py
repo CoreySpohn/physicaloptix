@@ -1,27 +1,20 @@
-"""Tests for AnalyticSpeckleField (the linear generator as an optixstuff field)."""
+"""How the modes of a wavefront wander, and the closed forms of the light they make."""
 
 from dataclasses import replace
 from pathlib import Path
-from typing import ClassVar
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optixstuff as ox
 import pytest
-from conftest import EPOCH, TEST_FRAME, analytic_from_density, speckle_grid
-from hwoutils.constants import d2s, s2d
-from hwoutils.epoch import Epoch
+from conftest import TEST_FRAME, speckle_grid
 from hwoutils.numerics import roundoff
-from hwoutils.testing import PeakUlps, stored_reference, ulps
-from optixstuff import NO_LINEAR_BOUND, FocalResponse
-from optixstuff.grids import Measure
+from hwoutils.testing import ulps
+from optixstuff import FocalResponse
 from scipy.integrate import quad
 from scipy.stats import norm
 from test_error_budget_registry import register
 
-from physicaloptix import AnalyticSpeckleField
-from physicaloptix.core import Field
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.linearize import linearize
 from physicaloptix.speckle import (
@@ -29,11 +22,28 @@ from physicaloptix.speckle import (
     ou_exposure_neff,
 )
 
-# tol: algorithm, cross-platform libm round-off; 4x the Linux maximum (5.0 ulps, f32)
-_DRAW_BOUND = PeakUlps(21)
+float64_only = pytest.mark.float64_only(reason="a history is one of float64 times")
 
-_DIMS, _M, _F = 8, 3, 4
-_EPOCH_D = 0.0
+_DIMS, _M = 8, 3
+_PAIR_S = jnp.array([0.0, 1.0])
+
+
+def _halo(response):
+    """Leave out the still field, with which the drift interferes."""
+    return replace(response, e_nom=jnp.zeros_like(response.e_nom))
+
+
+def _delta(process, nm):
+    """Light of the star over that of the still optics, per pixel and wavelength.
+
+    It is worked out from the arrays, without the star of a camera, whose own test
+    says that it shows the same light.
+    """
+    still, response = process.response.e_nom, process.response
+    change = response.increment(nm)
+    light = 2 * jnp.real(jnp.conj(still) * change) + jnp.abs(change) ** 2
+    energy = response.input_energy[:, None, None]
+    return light * response.grid.pixel_area / energy
 
 
 def _e_in(norm, du=0.25):
@@ -41,83 +51,8 @@ def _e_in(norm, du=0.25):
     return norm * du * du
 
 
-class _MockCoronagraph(ox.AbstractCoronagraph):
-    """A monochromatic slot occupant with a frame."""
-
-    frame: object
-    bandpass: object = None
-    band_averaged: ClassVar[bool] = False
-
-
-def _mock_coro():
-    return _MockCoronagraph(frame=TEST_FRAME)
-
-
-def _field(coherent=False):
-    """A small synthetic speckle field with reproducible ingredients."""
-    k1, k2, k3, k4 = jax.random.split(jax.random.PRNGKey(0), 4)
-    e_nom = jax.random.normal(k1, (_DIMS, _DIMS)) + 1j * jax.random.normal(
-        k2, (_DIMS, _DIMS)
-    )
-    g = jax.random.normal(k3, (_M, _DIMS, _DIMS)) + 1j * jax.random.normal(
-        k4, (_M, _DIMS, _DIMS)
-    )
-    amplitudes = 0.1 * jnp.ones((_M, _F))
-    frequencies_hz = jnp.array([1e-3, 3e-3, 1e-2, 3e-2])
-    phases = jnp.linspace(0.0, 1.0, _M * _F).reshape(_M, _F)
-    return analytic_from_density(
-        e_nom,
-        g,
-        amplitudes,
-        frequencies_hz,
-        phases,
-        input_energy=_e_in(10.0),
-        grid=speckle_grid((e_nom).shape[-2:], 0.25, 1000.0),
-        reference_wavelength_nm=1000.0,
-        epoch_d=_EPOCH_D,
-        coherent=coherent,
-    )
-
-
-@pytest.mark.parametrize(
-    ("amp_shape", "phase_shape", "freq_shape", "message"),
-    [
-        ((3, 4), (3, 4), (4,), r"\(3, 4\).*2 modes"),
-        ((1, 4), (1, 4), (4,), r"\(1, 4\).*2 modes"),
-        ((2, 4), (1, 4), (4,), r"phases \(1, 4\).*2 modes"),
-        ((2,), (2,), (4,), r"amplitudes \(2,\).*2 modes"),
-        ((2, 4), (2, 4), (1, 4), r"frequencies_hz.*\(1, 4\).*\(2, 4\)"),
-        ((2, 4), (2, 4), (3,), r"frequencies_hz.*\(3,\).*\(4,\)"),
-    ],
-)
-def test_synthesis_requires_one_row_per_mode(
-    amp_shape, phase_shape, freq_shape, message
-):
-    """The mode-by-frequency layout is the truth (mutation, exact shapes).
-
-    Fails if malformed coefficient or frequency rows broadcast at realization.
-    """
-    grid = speckle_grid((1, 1))
-    response = FocalResponse(
-        jnp.zeros((1, 1))[None],
-        jnp.ones((2, 1, 1))[None],
-        grid,
-        jnp.asarray([1]),
-        wavelengths_nm=jnp.asarray([500]),
-        wavelength_law="opd",
-    )
-    with pytest.raises(ValueError, match=message):
-        AnalyticSpeckleField(
-            response=response,
-            amplitudes=jnp.ones(amp_shape),
-            frequencies_hz=jnp.zeros(freq_shape),
-            phases=jnp.zeros(phase_shape),
-            epoch=EPOCH,
-        )
-
-
 class TestSpeckleProcess:
-    """The parameter object (one parameter set) and its draw(key) view."""
+    """The parameter object, and the histories that it draws."""
 
     def _process(self, **kwargs):
         from physicaloptix import SpeckleProcess
@@ -137,78 +72,73 @@ class TestSpeckleProcess:
             wavelengths_nm=jnp.asarray([1000.0]),
             wavelength_law="opd",
         )
-        defaults = dict(
-            response=response, per_mode_rms=0.1, knee_hz=1e-4, epoch_d=_EPOCH_D
-        )
+        defaults = dict(response=response, per_mode_rms=0.1, knee_hz=1e-4)
         defaults.update(kwargs)
-        return SpeckleProcess(**defaults, epoch=EPOCH)
+        return SpeckleProcess(**defaults)
 
-    def test_draw_matches_stored_values(self, precision):
-        """A seeded draw reproduces its stored amplitudes and phases.
+    @float64_only
+    def test_a_draw_is_the_cosine_sum_of_its_lines(self):
+        """Fails if a line loses its phase, its mode or its frequency, or time shifts.
 
-        Both ``renormalize`` branches are stored. The PRNG draw is bitwise; the
-        bound of a few roundings covers the arithmetic after it (``abs``,
-        ``angle``, ``exp``) on another platform.
+        The amplitudes and phases of a seeded draw are stored, for both kinds of draw.
+        Their sum of cosines is worked out here at uneven times. Allow four roundings
+        of the largest phase, and that of a few hundred turns is 2e3.
         """
-        values = {}
-        for renormalize in (True, False):
-            field = self._process().draw(
-                jax.random.PRNGKey(11), renormalize=renormalize
-            )
-            for name in ("amplitudes", "phases"):
-                values[f"{name}_{renormalize}"] = np.asarray(getattr(field, name))
-        stored_reference(
-            Path(__file__).parent / "data" / "speckle_draw_reference.npz",
-            precision,
-            values,
-            _DRAW_BOUND,
-            "PHYSICALOPTIX_REGEN_GOLDEN",
-        )
+        path = Path(__file__).parent / "data" / "speckle_draw_reference.npz"
+        process, times = self._process(), np.array([-3e4, 0.0, 11.0, 4e4])
+        hertz = np.asarray(process.frequencies_hz())
+        with np.load(path) as stored:
+            for renormalize in (True, False):
+                size, phase = (
+                    stored[f"float64/{name}_{renormalize}"]
+                    for name in ("amplitudes", "phases")
+                )
+                turns = 2 * np.pi * hertz * times[:, None, None] + phase
+                history = process.draw(
+                    jax.random.PRNGKey(11), times, renormalize=renormalize
+                )
+                np.testing.assert_allclose(
+                    history.nm,
+                    np.sum(size * np.cos(turns), axis=-1),
+                    rtol=0,
+                    atol=np.sum(size, axis=-1).max() * 4 * np.spacing(2e3),
+                )
+        assert history.held == "linear" and history.names == process.response.names
 
-    def test_draw_returns_field_with_shared_parameters(self):
-        proc = self._process(coherent=True, epoch_d=2.0)
-        field = proc.draw(jax.random.PRNGKey(2))
-        assert isinstance(field, AnalyticSpeckleField)
-        assert field.response is proc.response
-        assert field.epoch_d == proc.epoch_d
-        time_d = field.epoch_d + 10.0 * s2d
-        elapsed = field.elapsed_s(time_d)
-        m = field.realize(wavelength_nm=1000.0, elapsed_s=elapsed).image.data
-        assert m.shape == (_DIMS, _DIMS)
-        # Day subtraction at epoch 2 has <4e-11 s roundoff; the phase
-        # error at this test's frequencies is below 1e-12 radians.
-        expected = jnp.sum(
-            field.amplitudes
-            * jnp.cos(2 * jnp.pi * field.frequencies_hz * 10.0 + field.phases),
-            axis=-1,
-        )
-        np.testing.assert_allclose(
-            field.coefficients(elapsed_s=elapsed), expected, rtol=0, atol=1e-12
-        )
+    @float64_only
+    def test_one_key_is_one_path(self):
+        """Fails if the times asked for change the path, or a key does not."""
+        process, key = self._process(), jax.random.PRNGKey(3)
+        coarse = process.draw(key, jnp.arange(0.0, 9e4, 3e3))
+        fine = process.draw(key, jnp.arange(0.0, 9e4, 1e3))
+        np.testing.assert_allclose(fine.nm[::3], coarse.nm, rtol=0, atol=1e-12)
+        other = process.draw(jax.random.PRNGKey(4), coarse.times_s)
+        assert np.abs(other.nm - coarse.nm).max() > 0.1 * process.per_mode_rms[0]
 
-    def test_draw_is_reproducible_and_key_dependent(self):
-        proc = self._process()
-        a = proc.draw(jax.random.PRNGKey(3))
-        b = proc.draw(jax.random.PRNGKey(3))
-        c = proc.draw(jax.random.PRNGKey(4))
-        assert jnp.array_equal(a.amplitudes, b.amplitudes)
-        assert jnp.array_equal(a.phases, b.phases)
-        assert not jnp.array_equal(a.amplitudes, c.amplitudes)
-        assert not jnp.array_equal(a.phases, c.phases)
+    @float64_only
+    @pytest.mark.parametrize("knee_hz", [1e-3, (1e-2, 1e-4, 1e-3)])
+    def test_the_rms_is_that_of_the_whole_path(self, knee_hz):
+        """Fails if a draw is scaled to the times that it is asked for.
 
-    def test_per_mode_rms_is_exact(self):
-        """Spectral synthesis: Var[eps_k] = 0.5 sum_j a_kj^2 = rms_k^2 exactly."""
-        proc = self._process(per_mode_rms=jnp.array([0.05, 0.1, 0.2]))
-        field = proc.draw(jax.random.PRNGKey(5))
-        var = 0.5 * jnp.sum(field.amplitudes**2, axis=1)
-        assert jnp.allclose(jnp.sqrt(var), jnp.array([0.05, 0.1, 0.2]))
+        Over 20000 random times in a hundred turns of the slowest line the mean square
+        of each mode is that of the budget, to 1 percent by chance (4 sigma allowed),
+        and in the Gaussian draws it scatters by 16 percent. A table that lasts one
+        memory has another rms in every draw.
+        """
+        rms = jnp.array([0.05, 0.1, 0.2])
+        process = _small_process(knee_hz=jnp.asarray(knee_hz), per_mode_rms=rms)
+        slowest = float(process.frequencies_hz().min())
+        times = np.sort(np.random.default_rng(0).uniform(0, 100 / slowest, 20000))
+        keys = jax.random.split(jax.random.PRNGKey(5), 6)
 
-    def test_scalar_rms_broadcasts(self):
-        proc = self._process(per_mode_rms=0.07)
-        assert proc.per_mode_rms.shape == (_M,)
-        field = proc.draw(jax.random.PRNGKey(6))
-        var = 0.5 * jnp.sum(field.amplitudes**2, axis=1)
-        assert jnp.allclose(jnp.sqrt(var), 0.07)
+        def powers(times, renormalize):
+            nm = [process.draw(k, times, renormalize=renormalize).nm for k in keys]
+            return np.mean(np.square(nm), axis=1) / np.square(rms)
+
+        np.testing.assert_allclose(powers(times, True), 1.0, atol=0.04)
+        assert powers(times, False).std() > 0.1
+        memory = 1 / (2 * np.pi * np.max(knee_hz))
+        assert powers(np.linspace(0, memory, 50), True).std() > 0.2
 
     def test_psd_shape(self):
         """PSD is flat below the knee and falls with the given slope above it."""
@@ -236,7 +166,6 @@ class TestSpeckleProcess:
             ),
             decorr_hours=10.0,
             total_rms=0.3,
-            epoch=EPOCH,
         )
         tau_s = 10.0 * 3600.0
         # knee_hz broadcasts to (m,) now (per-mode timescales are expressible).
@@ -249,36 +178,6 @@ class TestSpeckleProcess:
 
         with pytest.raises(ValueError):
             self._process(per_mode_rms=jnp.ones(_M + 1))
-
-
-class TestInterface:
-    """Conformance to optixstuff's AbstractSpeckleField / Instrument."""
-
-    def test_is_abstract_speckle_field(self):
-        assert isinstance(_field(), ox.AbstractSpeckleField)
-
-    def test_attaches_to_instrument(self):
-        sp = _field()
-        obs = ox.Observatory(
-            ox.Telescope(
-                ox.SimplePupil(
-                    circumscribed_diameter_m=TEST_FRAME.diameter_m,
-                    collecting_area_m2=28.0,
-                )
-            ),
-            (
-                ox.Instrument(
-                    "imager",
-                    coronagraph=_mock_coro(),
-                    detector=ox.IdealDetector(pixel_scale_arcsec=0.01, shape=(16, 16)),
-                    speckle=sp,
-                ),
-            ),
-        )
-        op = obs.select("imager")
-        assert op.speckle is sp
-        assert op.speckle.grid.step == 0.25
-        assert op.speckle.epoch_d == _EPOCH_D
 
 
 def _small_process(m=_M, dims=_DIMS, **kwargs):
@@ -302,7 +201,7 @@ def _small_process(m=_M, dims=_DIMS, **kwargs):
     )
     defaults = dict(per_mode_rms=0.1, knee_hz=1e-4)
     defaults.update(kwargs)
-    return SpeckleProcess(response, **defaults, epoch=EPOCH)
+    return SpeckleProcess(response, **defaults)
 
 
 class TestPerModePSD:
@@ -310,18 +209,14 @@ class TestPerModePSD:
 
     def test_scalar_knee_equals_equal_array_knees(self):
         """A scalar knee and an (m,) array of that same knee are the SAME
-        process: one shared 1D grid and a bit-identical draw for one key."""
+        process: one shared 1D grid with the same weights."""
         scalar = _small_process(knee_hz=1e-4)
         array = _small_process(knee_hz=jnp.full(_M, 1e-4))
         assert scalar.per_mode_freq is False
         assert array.per_mode_freq is False
         assert scalar.frequencies_hz().shape == (scalar.n_freq,)
         assert jnp.array_equal(scalar.frequencies_hz(), array.frequencies_hz())
-        a = scalar.draw(jax.random.PRNGKey(0))
-        b = array.draw(jax.random.PRNGKey(0))
-        assert jnp.array_equal(a.amplitudes, b.amplitudes)
-        assert jnp.array_equal(a.phases, b.phases)
-        assert jnp.array_equal(a.frequencies_hz, b.frequencies_hz)
+        assert jnp.array_equal(scalar.line_weights(), array.line_weights())
 
     def test_distinct_knees_give_per_mode_grids(self):
         """Distinct per-mode knees -> an (m, f) grid, one straddling each knee."""
@@ -333,6 +228,7 @@ class TestPerModePSD:
         for k, knee in enumerate(knees):
             assert float(f[k].min()) < knee < float(f[k].max())
 
+    @float64_only
     def test_fast_knee_decorrelates_before_slow_knee(self):
         """The fast-knee mode loses correlation at a lag where the slow-knee
         mode is still correlated -- each mode drifts on its own timescale."""
@@ -342,24 +238,13 @@ class TestPerModePSD:
         lag = 200.0
         keys = jax.random.split(jax.random.PRNGKey(0), 4000)
 
-        def two_times(key):
-            field = proc.draw(key)
-            return field.coefficients(elapsed_s=0.0), field.coefficients(elapsed_s=lag)
-
-        e0, elag = jax.vmap(two_times)(keys)  # (N, 2)
+        times = jnp.array([0.0, lag])
+        eps = jax.vmap(lambda key: proc.draw(key, times).nm)(keys)  # (N, 2, 2)
+        e0, elag = eps[:, 0], eps[:, 1]
         autocorr = jnp.mean(e0 * elag, axis=0) / proc.per_mode_rms**2
         assert abs(float(autocorr[0])) < 0.4  # fast: decorrelated (measured -0.18)
         assert float(autocorr[1]) > 0.85  # slow: still correlated (measured 0.98)
         assert float(autocorr[1]) > float(autocorr[0])
-
-    def test_per_mode_rms_exact_with_distinct_knees(self):
-        """renormalize=True keeps each mode's per-draw rms exact on the
-        per-mode grid path (Var[eps_k] = 0.5 sum_j a_kj^2 = rms_k^2)."""
-        rms = jnp.array([0.05, 0.1, 0.2])
-        proc = _small_process(knee_hz=jnp.array([1e-2, 1e-4, 1e-3]), per_mode_rms=rms)
-        field = proc.draw(jax.random.PRNGKey(0))
-        var = 0.5 * jnp.sum(field.amplitudes**2, axis=1)
-        assert jnp.allclose(jnp.sqrt(var), rms)
 
 
 class TestTemporalKernel:
@@ -389,6 +274,7 @@ class TestTemporalKernel:
         rho = np.asarray(proc.autocorrelation(lags))[0]
         assert np.allclose(rho, self._lorentzian(lags), atol=0.015)
 
+    @float64_only
     def test_autocorrelation_predicts_the_drawn_ensemble(self):
         """The closed-form rho is the kernel the DRAWS actually realize, not
         an independent formula: an ensemble two-time correlation matches it."""
@@ -396,13 +282,8 @@ class TestTemporalKernel:
         lags = jnp.array([0.25, 1.0]) * self.TAU_C
         keys = jax.random.split(jax.random.PRNGKey(0), 4000)
 
-        def two_times(key):
-            field = proc.draw(key)
-            return jnp.stack(
-                [field.coefficients(elapsed_s=float(t)) for t in [0.0, *lags.tolist()]]
-            )
-
-        eps = jax.vmap(two_times)(keys)  # (N, 1 + n_lags, m)
+        times = jnp.array([0.0, *lags.tolist()])
+        eps = jax.vmap(lambda key: proc.draw(key, times).nm)(keys)  # (N, 1 + n_lags, m)
         measured = jnp.mean(eps[:, :1] * eps[:, 1:], axis=0) / proc.per_mode_rms**2
         predicted = proc.autocorrelation(lags)  # (m, n_lags)
         # Unit-variance Gaussian modes: the product of two samples with
@@ -419,10 +300,6 @@ class TestTemporalKernel:
         quantity -- the moments self-oracle is untouched by this fix."""
         fixed = _small_process(knee_hz=self.KNEE)
         other_grid = _small_process(knee_hz=self.KNEE, decades_below=0.7)
-        for proc in (fixed, other_grid):
-            field = proc.draw(jax.random.PRNGKey(0))
-            var = 0.5 * jnp.sum(field.amplitudes**2, axis=1)
-            assert jnp.allclose(jnp.sqrt(var), proc.per_mode_rms)
         a, b = fixed.moments(), other_grid.moments()
         assert jnp.allclose(a.mean_map, b.mean_map)
         assert jnp.allclose(a.var_map, b.var_map)
@@ -490,20 +367,16 @@ def _oracle_process(coherent, m=6, dims=8):
         rng.standard_normal((m, dims, dims)) + 1j * rng.standard_normal((m, dims, dims))
     )
     rms = jnp.asarray(np.linspace(0.02, 0.08, m))
-    return SpeckleProcess(
-        FocalResponse(
-            e_nom[None],
-            g[None],
-            speckle_grid((e_nom).shape[-2:], 0.25, 1000.0),
-            jnp.asarray([_e_in(5.0)]),
-            wavelengths_nm=jnp.asarray([1000.0]),
-            wavelength_law="opd",
-        ),
-        per_mode_rms=rms,
-        knee_hz=1e-3,
-        coherent=coherent,
-        epoch=EPOCH,
+    response = FocalResponse(
+        e_nom[None],
+        g[None],
+        speckle_grid((e_nom).shape[-2:], 0.25, 1000.0),
+        jnp.asarray([_e_in(5.0)]),
+        wavelengths_nm=jnp.asarray([1000.0]),
+        wavelength_law="opd",
     )
+    response = response if coherent else _halo(response)
+    return SpeckleProcess(response, per_mode_rms=rms, knee_hz=1e-3)
 
 
 class TestMoments:
@@ -515,6 +388,7 @@ class TestMoments:
     5x the standard error; at N = 20000 the measured worst-case z-scores are ~2.7.
     """
 
+    @float64_only
     @pytest.mark.parametrize("coherent", [False, True])
     def test_moments_ensemble_self_oracle(self, coherent):
         """renormalize=False ensemble mean/variance == the closed-form
@@ -526,13 +400,8 @@ class TestMoments:
 
         @jax.jit
         def deltas_of(keys):
-            return jax.vmap(
-                lambda k: (
-                    proc.draw(k, renormalize=False)
-                    .realize(wavelength_nm=1000.0, elapsed_s=0.0)
-                    .image.data
-                )
-            )(keys)
+            nm = jax.vmap(lambda k: proc.draw(k, _PAIR_S, renormalize=False).nm[0])
+            return _delta(proc, nm(keys))[:, 0]
 
         deltas = deltas_of(keys)  # (n, 8, 8)
         mean_meas = deltas.mean(0)
@@ -543,31 +412,26 @@ class TestMoments:
         assert jnp.all(jnp.abs(mean_meas - mom.mean_map) < 5.0 * se_mean)
         assert jnp.all(jnp.abs(var_meas - mom.var_map) < 5.0 * se_var)
 
+    @float64_only
     def test_renormalize_true_kurtosis_deficit_closes(self):
         """renormalize=True is sub-Gaussian: the ensemble speckle-speckle
         variance falls short of the Gaussian moments() by the measured per-mode
         excess kurtosis, and the kappa-corrected form closes the gap.
 
-        coherent=False isolates the speckle-speckle term (the heterodyne term
-        needs only second moments and takes no correction). The measured kappa
-        matches the participation-ratio scaling -3/(2 N_eff) with N_eff from the
-        realized amplitudes.
+        No still field isolates the speckle-speckle term (the heterodyne term
+        needs only second moments and takes no correction).
         """
         proc = _oracle_process(coherent=False)
-        mom = proc.moments()  # coherent=False -> (Gamma^2 + |P|^2) / norm^2
+        mom = proc.moments()  # (Gamma^2 + |P|^2) / norm^2
         n = 20000
         keys = jax.random.split(jax.random.PRNGKey(0), n)
 
         @jax.jit
         def ensemble(keys):
-            def one(key):
-                field = proc.draw(key, renormalize=True)
-                delta = field.realize(wavelength_nm=1000.0, elapsed_s=0.0).image.data
-                return delta, field.coefficients(elapsed_s=0.0), field.amplitudes
+            eps = jax.vmap(lambda key: proc.draw(key, _PAIR_S).nm[0])(keys)
+            return _delta(proc, eps)[:, 0], eps
 
-            return jax.vmap(one)(keys)
-
-        deltas, eps, amps = ensemble(keys)  # (n, 8, 8), (n, m), (n, m, f)
+        deltas, eps = ensemble(keys)  # (n, 8, 8), (n, m)
         var_meas = deltas.var(0)
 
         ek = eps - eps.mean(0)
@@ -589,12 +453,6 @@ class TestMoments:
         m4 = jnp.mean((deltas - deltas.mean(0)) ** 4, axis=0)
         se_var = jnp.sqrt((m4 - (n - 3) / (n - 1) * var_meas**2) / n)
         assert jnp.all(jnp.abs(var_meas - corrected) < 6.0 * se_var)
-
-        # participation-ratio cross-check: N_eff from the realized amplitudes
-        a2 = amps**2
-        n_eff = jnp.mean(jnp.sum(a2, axis=2) ** 2 / jnp.sum(a2**2, axis=2), axis=0)
-        kappa_pred = -1.5 / n_eff
-        assert abs(float(jnp.mean(kappa) / jnp.mean(kappa_pred)) - 1.0) < 0.2
 
     def test_renormalization_kurtosis_equal_weights_law(self):
         """Equal line weights give the uniform-sphere renormalization
@@ -628,12 +486,12 @@ class TestMoments:
             knee_hz=1e-3,
             slope=0.0,
             n_freq=2,
-            epoch=EPOCH,
         )
         kappa = flat.renormalization_kurtosis()
         assert kappa.shape == (3,)
         assert jnp.allclose(kappa, -9.0 / (2.0 * (2 + 2)), rtol=1e-3)
 
+    @float64_only
     def test_renormalization_kurtosis_matches_ensemble(self):
         """The closed-form kappa matches the measured renormalize=True modal
         kurtosis, and moments(renormalized=True) closes the variance gap the
@@ -645,12 +503,8 @@ class TestMoments:
 
         @jax.jit
         def ensemble(keys):
-            def one(key):
-                field = proc.draw(key, renormalize=True)
-                delta = field.realize(wavelength_nm=1000.0, elapsed_s=0.0).image.data
-                return delta, field.coefficients(elapsed_s=0.0)
-
-            return jax.vmap(one)(keys)
+            eps = jax.vmap(lambda key: proc.draw(key, _PAIR_S).nm[0])(keys)
+            return _delta(proc, eps)[:, 0], eps
 
         deltas, eps = ensemble(keys)
         ek = eps - eps.mean(0)
@@ -698,7 +552,7 @@ class TestExposureNeff:
 
     def test_a_short_exposure_freezes_the_field(self):
         """Far inside the decorrelation time an exposure averages over ONE
-        realization, so an instantaneous realize IS the exposure."""
+        realization, so an instant IS the exposure."""
         proc = _small_process(knee_hz=self.KNEE)
         neff = np.asarray(proc.exposure_neff(1e-3 * self.TAU_C))
         np.testing.assert_allclose(neff, 1.0, rtol=1e-3)
@@ -725,6 +579,7 @@ class TestExposureNeff:
             closed = 1.0 / float(np.asarray(proc.exposure_neff(exposure))[0])
             assert closed == pytest.approx(reduction, rel=2e-4)
 
+    @float64_only
     def test_matches_the_drawn_ensemble(self):
         """The predicted variance suppression is what sub-stepped averaging
         of actual draws delivers."""
@@ -735,8 +590,7 @@ class TestExposureNeff:
         keys = jax.random.split(jax.random.PRNGKey(3), 3000)
 
         def trajectory(key):
-            field = proc.draw(key, renormalize=False)
-            return jax.vmap(lambda t: field.coefficients(elapsed_s=t))(times)
+            return proc.draw(key, times, renormalize=False).nm
 
         # Bound the temporary (draw, time, mode, frequency) phase array.
         eps = jax.lax.map(trajectory, keys, batch_size=100)  # (n, t, m)
@@ -824,9 +678,7 @@ class TestRealizedSpectrum:
         times = jnp.arange(self.N_T) * self.DT
         cumulative = []
         for key in jax.random.split(jax.random.PRNGKey(0), self.N_DRAWS):
-            field = proc.draw(key, renormalize=False)
-            eps = jax.vmap(lambda t, f=field: f.coefficients(elapsed_s=t))(times)
-            series = np.array(eps)[:, 0]
+            series = np.array(proc.draw(key, times, renormalize=False).nm)[:, 0]
             power = np.abs(np.fft.rfft(series - series.mean())) ** 2
             cumulative.append(np.cumsum(power) / power.sum())
         return np.mean(cumulative, axis=0)
@@ -843,6 +695,7 @@ class TestRealizedSpectrum:
             right=1.0,
         )
 
+    @float64_only
     def test_periodogram_follows_the_specified_spectrum(self):
         proc = _small_process(knee_hz=self.KNEE)
         deviation = np.abs(self._realized_csdf(proc) - self._intended_csdf(proc)).max()
@@ -850,6 +703,7 @@ class TestRealizedSpectrum:
         # coarser than the lowest lines) plus spectral leakage, not an error.
         assert deviation < 0.10
 
+    @float64_only
     def test_it_separates_the_density_weighting_from_its_absence(self, monkeypatch):
         """Fails if the spectral check accepts a bare-PSD weighting mutant.
 
@@ -860,60 +714,6 @@ class TestRealizedSpectrum:
         spec = self._intended_csdf(proc)
         monkeypatch.setattr("physicaloptix.speckle.trapezoid_weights", jnp.ones_like)
         assert np.abs(self._realized_csdf(proc) - spec).max() > 0.30
-
-
-class TestFluxFractionNormalization:
-    """The seam contract: primitives in, per-pixel flux fraction out."""
-
-    def test_removed_kwarg_breaks_loudly(self):
-        """The legacy peak-referenced kwarg must raise, never mis-scale."""
-        from physicaloptix import SpeckleProcess
-
-        sp = _field()
-        with pytest.raises(TypeError):
-            AnalyticSpeckleField(
-                response=sp.response,
-                amplitudes=sp.amplitudes,
-                frequencies_hz=sp.frequencies_hz,
-                phases=sp.phases,
-                normalization=10.0,
-                epoch=EPOCH,
-            )
-        with pytest.raises(TypeError):
-            SpeckleProcess(sp.response, 0.1, 1e-4, normalization=10.0, epoch=EPOCH)
-
-    def test_realize_is_flux_fraction_of_primitives(self):
-        """realize == raw intensity delta * du^2 / E_in, from primitives."""
-        sp = _field()
-        t = 10.0
-        g_eps = jnp.tensordot(sp.coefficients(elapsed_s=t), sp.response.G[0], axes=1)
-        expected = jnp.abs(g_eps) ** 2 * sp.grid.pixel_area / sp.response.input_energy
-        got = sp.realize(wavelength_nm=1000.0, elapsed_s=t).image.data
-        np.testing.assert_allclose(
-            np.asarray(got), np.asarray(expected), rtol=0, atol=1e-15
-        )
-
-    def test_peak_contrast_is_the_rescaled_view(self):
-        """Fails if the contrast map drops the realization's word or rescales wrongly.
-
-        A response with no remainder record is unbounded: its word is
-        NO_LINEAR_BOUND, and without the word every sample is NaN.
-        """
-        sp = _field(coherent=True)
-        frac = sp.realize(wavelength_nm=1000.0, elapsed_s=5.0).image.data
-        peak = 0.7  # any caller-supplied telescope peak intensity density
-        contrast, status = sp.peak_contrast(
-            telescope_peak=peak, wavelength_nm=1000.0, elapsed_s=5.0, return_status=True
-        )
-        assert status == NO_LINEAR_BOUND
-        masked = sp.peak_contrast(telescope_peak=peak, wavelength_nm=1000.0)
-        assert jnp.all(jnp.isnan(masked))
-        np.testing.assert_allclose(
-            np.asarray(contrast),
-            np.asarray(frac * sp.response.input_energy / (sp.grid.pixel_area * peak)),
-            rtol=0,
-            atol=1e-15,
-        )
 
 
 class TestTelescopePeak:
@@ -959,122 +759,6 @@ _UNIT_E_IN = 0.25**2
 
 
 class TestChromaticProcess:
-    def test_interpolated_sensitivity_is_used_as_given(self):
-        """Linear interpolation gives G=3 (exact-algebra halo of 9).
-
-        Floating-point: eight roundings for interpolation, amplitude
-        conversion, multiplication, squared norm and division.
-
-        Fails if a frozen node carries an OPD law or precompensates G.
-        """
-        grid = speckle_grid((1, 1))
-        process = SpeckleProcess(
-            FocalResponse(
-                jnp.zeros((2, 1, 1)),
-                jnp.array([2.0, 4.0]).reshape(2, 1, 1, 1),
-                grid,
-                jnp.full((2,), grid.pixel_area),
-                wavelengths_nm=jnp.array([500.0, 1500.0]),
-                wavelength_law=None,
-            ),
-            1.0,
-            1e-3,
-            n_freq=2,
-            epoch=EPOCH,
-        )
-        node = process.draw(jax.random.PRNGKey(0)).at_wavelength(1000.0)
-        coeff = node.coefficients(elapsed_s=0.0)[0]
-        halo = (
-            node.realize(wavelength_nm=jnp.array([500.0, 1000.0])).image.data / coeff**2
-        )
-        np.testing.assert_allclose(halo, 9.0, rtol=0, atol=ulps(8, halo.dtype.type(9)))
-
-    def test_draw_interpolates_complex_amplitudes(self):
-        """Chromatic draw passes wavelengths through, and realize uses the
-        interpolated complex amplitudes, pinned at value level."""
-        w, m, n = 3, 4, 16
-        key = jax.random.PRNGKey(0)
-        e_nom = jnp.zeros((w, n, n), dtype=complex)
-        g = jax.random.normal(key, (w, m, n, n, 2)) @ jnp.array([1.0, 1j])
-        wavelengths = jnp.array([500.0, 550.0, 600.0])
-        process = SpeckleProcess(
-            FocalResponse(
-                e_nom,
-                g,
-                speckle_grid((e_nom).shape[-2:], 0.25, 1000.0),
-                jnp.full((e_nom.shape[0],), _UNIT_E_IN),
-                wavelengths_nm=wavelengths,
-                wavelength_law=None,
-            ),
-            100.0,
-            1e-4,
-            epoch=EPOCH,
-        )
-        field = process.draw(jax.random.PRNGKey(1))
-        assert field.wavelengths_nm is not None
-        eps = field.coefficients(elapsed_s=0.0)
-        expected0 = jnp.abs(jnp.tensordot(eps, g[0], axes=1)) ** 2
-        np.testing.assert_allclose(
-            field.realize(wavelength_nm=500.0).image.data, expected0, rtol=0, atol=1e-12
-        )
-        # Test-only copy of the former weighted sum. The shared interpolator
-        # adds a difference to the nearer endpoint. Allow for cancellation
-        # before the mode sum and the final square at the working precision.
-        expected510 = jnp.abs(jnp.tensordot(eps, 0.8 * g[0] + 0.2 * g[1], axes=1)) ** 2
-        actual510 = field.realize(wavelength_nm=510.0).image.data
-        np.testing.assert_allclose(
-            actual510,
-            expected510,
-            rtol=32 * np.finfo(expected510.dtype).eps,
-            atol=0,
-        )
-        assert not jnp.allclose(
-            field.realize(wavelength_nm=600.0).image.data, expected0
-        )
-
-    def test_per_channel_input_energy(self):
-        """A (w,) input_energy derives per-channel normalizations."""
-        w, m, n = 3, 4, 16
-        key = jax.random.PRNGKey(0)
-        e_nom = jnp.zeros((w, n, n), dtype=complex)
-        g = jax.random.normal(key, (w, m, n, n, 2)) @ jnp.array([1.0, 1j])
-        wavelengths = jnp.array([500.0, 550.0, 600.0])
-        energies = _UNIT_E_IN * jnp.array([1.0, 2.0, 4.0])
-        scalar = SpeckleProcess(
-            FocalResponse(
-                e_nom,
-                g,
-                speckle_grid((e_nom).shape[-2:], 0.25, 1000.0),
-                jnp.full((e_nom.shape[0],), _UNIT_E_IN),
-                wavelengths_nm=wavelengths,
-                wavelength_law=None,
-            ),
-            100.0,
-            1e-4,
-            epoch=EPOCH,
-        )
-        vector = SpeckleProcess(
-            FocalResponse(
-                e_nom,
-                g,
-                speckle_grid((e_nom).shape[-2:], 0.25, 1000.0),
-                energies,
-                wavelengths_nm=wavelengths,
-                wavelength_law=None,
-            ),
-            100.0,
-            1e-4,
-            epoch=EPOCH,
-        )
-        f_s = scalar.draw(jax.random.PRNGKey(1))
-        f_v = vector.draw(jax.random.PRNGKey(1))
-        np.testing.assert_allclose(
-            f_v.realize(wavelength_nm=600.0).image.data,
-            f_s.realize(wavelength_nm=600.0).image.data / 4.0,
-            rtol=0,
-            atol=1e-12,
-        )
-
     def test_from_decorrelation_chromatic_mode_count(self):
         """The budget split must divide by sqrt(m), not sqrt(w)."""
         w, m, n = 3, 4, 16
@@ -1092,11 +776,9 @@ class TestChromaticProcess:
             ),
             decorr_hours=10.0,
             total_rms=0.3,
-            epoch=EPOCH,
         )
         assert proc.per_mode_rms.shape == (m,)
         np.testing.assert_allclose(proc.per_mode_rms, 0.3 / jnp.sqrt(m))
-        assert proc.draw(jax.random.PRNGKey(1)).wavelengths_nm is not None
 
     def test_moments_raises_on_chromatic(self):
         w, m, n = 3, 4, 16
@@ -1114,7 +796,6 @@ class TestChromaticProcess:
             ),
             100.0,
             1e-4,
-            epoch=EPOCH,
         )
         with pytest.raises(NotImplementedError, match="monochromatic"):
             proc.moments()
@@ -1137,28 +818,7 @@ class TestChromaticProcess:
                 100.0,
                 1e-4,
                 wavelengths_nm=jnp.array([500.0, 550.0]),
-                epoch=EPOCH,
             )
-
-    def test_mono_process_unchanged(self):
-        m, n = 4, 16
-        key = jax.random.PRNGKey(0)
-        e_nom = jnp.zeros((n, n), dtype=complex)
-        g = jax.random.normal(key, (m, n, n, 2)) @ jnp.array([1.0, 1j])
-        process = SpeckleProcess(
-            FocalResponse(
-                e_nom[None],
-                g[None],
-                speckle_grid((e_nom).shape[-2:], 0.25, 1000.0),
-                jnp.asarray([_UNIT_E_IN]),
-                wavelengths_nm=jnp.asarray([1000.0]),
-                wavelength_law="opd",
-            ),
-            100.0,
-            1e-4,
-            epoch=EPOCH,
-        )
-        assert type(process.draw(jax.random.PRNGKey(1))) is AnalyticSpeckleField
 
     def test_linearization_forwards_wavelengths_and_energies(
         self, small_path, chromatic_field, opd_basis
@@ -1169,84 +829,13 @@ class TestChromaticProcess:
         lin = linearize(
             small_path, chromatic_field, opd_basis, wavelengths_nm=wavelengths
         )
-        process = lin.to_speckle_process(per_mode_rms=100.0, knee_hz=1e-4, epoch=EPOCH)
+        process = lin.to_speckle_process(per_mode_rms=100.0, knee_hz=1e-4)
         assert process.wavelengths_nm is not None
         np.testing.assert_allclose(
             np.asarray(process.response.input_energy),
             np.asarray(chromatic_field.energy()),
             rtol=1e-12,
         )
-
-
-class TestSeamIdentity:
-    def test_realize_matches_direct_propagation_per_band(
-        self, small_path, chromatic_field, opd_basis
-    ):
-        """End-to-end: the generator's ``realize()`` delta equals direct
-        nonlinear propagation per band, both in flux-fraction units through
-        the recorded photometric primitives (``input_energy``,
-        ``pixel_scale_lod``).
-
-        The coherent cross term's second-order correction scales with the
-        field's own intensity ``|E_nom|^2`` near the PSF core rather than
-        with the delta itself, so the residual between the linear ``delta``
-        and the exact nonlinear response is second order in ``eps`` while
-        the signal is first order: the residual falls off as ``eps^2``
-        against a signal that only falls off as ``eps``. At
-        eps = 0.002 nm/mode over 4 unit-normal modes at ~500 nm (worst-case
-        grid phase ~2e-4 rad), this keeps the residual well under the atol
-        of ``5e-3 * max|direct|`` (the conftest ``opd_basis`` pins the unit
-        normalization this relies on).
-        """
-        wavelengths = chromatic_field.spectrum.nodes_nm[0]
-        lin = linearize(
-            small_path, chromatic_field, opd_basis, wavelengths_nm=wavelengths
-        )
-        eps = 0.002 * jnp.ones(opd_basis.n_modes)
-        field = analytic_from_density(
-            lin.response.e_nom,
-            lin.response.G,
-            amplitudes=eps[:, None],
-            frequencies_hz=jnp.zeros(1),
-            phases=jnp.zeros((opd_basis.n_modes, 1)),
-            input_energy=jnp.asarray(lin.response.input_energy),
-            grid=speckle_grid(
-                (lin.response.e_nom).shape[-2:], lin.response.grid.step, 1000.0
-            ),
-            reference_wavelength_nm=1000.0,
-            coherent=True,
-            wavelengths_nm=wavelengths,
-        )
-        # A linear path propagates the nonlinear pupil increment by itself.
-        # expm1 retains the small signal before it meets the nominal field.
-        opd = jnp.einsum("m,myx->yx", eps, opd_basis.B)
-        phase = 2j * jnp.pi * opd / wavelengths[:, None, None]
-        increment, _ = small_path.propagate(
-            Field(
-                chromatic_field.data * jnp.expm1(phase),
-                chromatic_field.grid,
-                chromatic_field.plane,
-                chromatic_field.spectrum,
-            )
-        )
-        nominal, _ = small_path.propagate(chromatic_field)
-        du2 = lin.response.grid.step**2
-        e_in = np.asarray(
-            jnp.broadcast_to(jnp.asarray(lin.response.input_energy), wavelengths.shape)
-        )
-        for w, wl in enumerate(wavelengths):
-            delta = field.realize(wavelength_nm=float(wl), elapsed_s=0.0).image.data
-            direct = (
-                (
-                    2 * jnp.real(jnp.conj(nominal.data[w]) * increment.data[w])
-                    + jnp.abs(increment.data[w]) ** 2
-                )
-                * du2
-                / e_in[w]
-            )
-            np.testing.assert_allclose(
-                delta, direct, atol=5e-3 * float(jnp.max(jnp.abs(direct)))
-            )
 
 
 _CROSS_WLS = (500.0, 550.0, 600.0)
@@ -1258,20 +847,15 @@ def _chromatic_process(coherent, e_scale=0.5, seed=0):
     k1, k2 = jax.random.split(jax.random.PRNGKey(seed))
     g = jax.random.normal(k1, (w, m, ny, nx, 2)) @ jnp.array([1.0, 1j])
     e = e_scale * (jax.random.normal(k2, (w, ny, nx, 2)) @ jnp.array([1.0, 1j]))
-    return SpeckleProcess(
-        FocalResponse(
-            e,
-            g,
-            speckle_grid((e).shape[-2:], 0.25, 1000.0),
-            jnp.full((e.shape[0],), _e_in(1.0)),
-            wavelengths_nm=jnp.array(_CROSS_WLS),
-            wavelength_law=None,
-        ),
-        1.0,
-        1e-3,
-        coherent=coherent,
-        epoch=EPOCH,
+    response = FocalResponse(
+        e,
+        g,
+        speckle_grid((e).shape[-2:], 0.25, 1000.0),
+        jnp.full((e.shape[0],), _e_in(1.0)),
+        wavelengths_nm=jnp.array(_CROSS_WLS),
+        wavelength_law=None,
     )
+    return SpeckleProcess(response if coherent else _halo(response), 1.0, 1e-3)
 
 
 def _cross_band_covariance_scale(proc, equal_time):
@@ -1316,8 +900,6 @@ class TestCrossBandMoments:
                 ),
                 proc.per_mode_rms,
                 proc.knee_hz,
-                coherent=coherent,
-                epoch=EPOCH,
             ).moments(renormalized=renormalized)
             gamma = mono.gamma_pixel_map
             e_pixel, g_pixel = proc.response.per_pixel()
@@ -1341,8 +923,9 @@ class TestCrossBandMoments:
             ):
                 assert np.all(np.abs(actual - expected) <= tolerance)
 
+    @float64_only
     def test_covariance_matches_monte_carlo(self):
-        """Genuine ensemble test through the shipped draw/realize path,
+        """Genuine ensemble test of drawn histories,
         equal-time AND two-time, all band pairs at every pixel."""
         proc = _chromatic_process(coherent=True)
         tau = 110.0  # rho(tau) ~ 0.5 at the 1e-3 Hz knee
@@ -1351,20 +934,9 @@ class TestCrossBandMoments:
         pred_mean = np.asarray(proc.cross_band_moments().mean_map)
 
         def sample(key):
-            f = proc.draw(key, renormalize=False)
-            d0 = jnp.stack(
-                [
-                    f.realize(wavelength_nm=v, elapsed_s=0.0).image.data
-                    for v in self._WLS
-                ]
-            )
-            d1 = jnp.stack(
-                [
-                    f.realize(wavelength_nm=v, elapsed_s=tau).image.data
-                    for v in self._WLS
-                ]
-            )
-            return d0, d1
+            times = jnp.array([0.0, tau])
+            now, later = proc.draw(key, times, renormalize=False).nm
+            return _delta(proc, now), _delta(proc, later)
 
         batched = jax.jit(jax.vmap(sample))
         n_batch, batch = 12, 4000
@@ -1429,8 +1001,6 @@ class TestCrossBandMoments:
             ),
             1.0,
             1e-3,
-            coherent=False,
-            epoch=EPOCH,
         )
         cov = proc.cross_band_moments().cov_map
         d = jnp.sqrt(jnp.einsum("iiyx->iyx", cov))
@@ -1509,7 +1079,6 @@ class TestCrossBandMoments:
             ),
             1.0,
             1e-3,
-            epoch=EPOCH,
         )
         with pytest.raises(ValueError, match="chromatic"):
             mono.cross_band_moments()
@@ -1554,8 +1123,6 @@ class TestCrossBandViews:
             ),
             1.0,
             1e-3,
-            coherent=False,
-            epoch=EPOCH,
         )
         n_eff = np.asarray(proc.cross_band_moments().n_eff())
         n_ops = 4 * m + 2 * len(self._WLS) ** 2 + 8
@@ -1647,6 +1214,7 @@ class TestCrossBandViews:
                     <= tolerance[:, :, 0, pix]
                 )
 
+    @float64_only
     def test_joint_covariance_cross_pixel_matches_monte_carlo(self):
         """One genuine cross-pixel cross-band MC anchor (the map route cannot
         see r != r' terms)."""
@@ -1655,14 +1223,8 @@ class TestCrossBandViews:
         pred = np.asarray(proc.joint_covariance(mask))  # (3, 2, 3, 2)
 
         def sample(key):
-            f = proc.draw(key, renormalize=False)
-            d = jnp.stack(
-                [
-                    f.realize(wavelength_nm=v, elapsed_s=0.0).image.data
-                    for v in self._WLS
-                ]
-            )
-            return d[:, 0, jnp.array([3, 9])]  # (w, 2)
+            nm = proc.draw(key, _PAIR_S, renormalize=False).nm[0]
+            return _delta(proc, nm)[:, 0, jnp.array([3, 9])]  # (w, 2)
 
         batched = jax.jit(jax.vmap(sample))
         n_batch, batch = 10, 4800
@@ -1694,7 +1256,6 @@ class TestCrossBandViews:
             ),
             proc.per_mode_rms,
             proc.knee_hz,
-            epoch=EPOCH,
         )
         with pytest.raises(ValueError, match="chromatic"):
             mono.joint_covariance(jnp.ones((1, 12), dtype=bool))
@@ -1728,7 +1289,6 @@ class TestSingleBandImpropriety:
             ),
             rms,
             1e-3,
-            epoch=EPOCH,
         )
 
     def test_matches_kernels(self):
@@ -1822,7 +1382,6 @@ class TestPhotometryReport:
             ),
             1.0,
             1e-3,
-            epoch=EPOCH,
         )
 
     def test_reports_the_primitives_and_the_derived_divisor(self):
@@ -1883,355 +1442,10 @@ class TestPhotometryReport:
             ),
             1.0,
             1e-3,
-            epoch=EPOCH,
         )
         rep = proc.photometry()
         assert np.asarray(rep.input_energy).shape == (2,)
         assert np.asarray(rep.e_nom_flux_fraction).shape == (2,)
-
-
-def test_shared_law_matches_density_parent_formula(record_property):
-    """Fails if density amplitudes are converted twice or coherent signs change.
-
-    Basis: documented density law at the reference wavelength, evaluated
-    independently from input arrays. 32 eps times peak accommodates two
-    complex contractions and amplitude conversion, including dark pixels.
-    For the summed value and its analytic time derivative, 40 roundings at
-    the sum of absolute pixel contributions cover the phase products,
-    two-line/two-mode contractions and the three-level pixel reduction.
-
-    Args:
-        record_property: Pytest recorder for representative pixel errors.
-    """
-    grid = speckle_grid((2, 3), 0.3, 500.0)
-    e = jnp.array([[1 + 2j, 0.2 - 0.3j, -0.7j], [0.4, -1j, 2 - 0.1j]])
-    g = jnp.stack([e * (0.03 + 0.02j), jnp.conj(e) * (0.01 - 0.04j)])
-    amplitudes = jnp.array([[0.1, 0.2], [0.3, -0.1]])
-    frequencies = jnp.array([[0.01, 0.03], [0.02, 0.04]])
-    phases = jnp.array([[0.2, 0.4], [0.3, 0.7]])
-    field = analytic_from_density(
-        e,
-        g,
-        amplitudes,
-        frequencies,
-        phases,
-        input_energy=4.0,
-        grid=grid,
-        reference_wavelength_nm=500.0,
-        coherent=True,
-    )
-    seconds = 12.0
-    eps = np.sum(
-        np.asarray(amplitudes)
-        * np.cos(2 * np.pi * np.asarray(frequencies) * seconds + np.asarray(phases)),
-        axis=-1,
-    )
-    increment = np.einsum("m,myx->yx", eps, np.asarray(g))
-    parent = (
-        (2 * np.real(np.conj(e) * increment) + np.abs(increment) ** 2) * 0.3**2 / 4.0
-    )
-    image = field.realize(wavelength_nm=500.0, elapsed_s=seconds)
-    assert isinstance(field, ox.LinearSpeckleField)
-    shared = ox.LinearSpeckleField.realize(
-        field, wavelength_nm=500.0, elapsed_s=seconds
-    )
-    np.testing.assert_array_equal(image.image.data, shared.image.data)
-    np.testing.assert_allclose(
-        image.image.data,
-        parent,
-        rtol=0,
-        atol=ulps(32, jnp.max(jnp.abs(parent))),
-    )
-    assert image.image.grid == grid
-    assert image.image.measure == Measure.integral()
-    assert image.image.quantity == "stellar_flux_fraction"
-    np.testing.assert_array_equal(field.response.G[0], g)
-    record_property("parent_pixel", float(parent[0, 0]))
-    record_property("shared_pixel", float(image.image.data[0, 0]))
-    record_property(
-        "max_abs_difference", float(np.max(np.abs(image.image.data - parent)))
-    )
-    # The inherited law stays traceable and differentiable through this synthesis.
-    fn = jax.jit(
-        lambda t: field.realize(wavelength_nm=500.0, elapsed_s=t).image.data.sum()
-    )
-    np.testing.assert_allclose(
-        fn(seconds), np.sum(parent), rtol=0, atol=ulps(40, jnp.sum(jnp.abs(parent)))
-    )
-    omega = 2 * np.pi * np.asarray(frequencies, dtype=np.float64)
-    slopes = -np.sum(
-        np.asarray(amplitudes) * omega * np.sin(omega * seconds + np.asarray(phases)),
-        axis=-1,
-    )
-    dfield = np.einsum("m,myx->yx", slopes, np.asarray(g))
-    terms = (
-        2 * np.real(np.conj(np.asarray(e) + increment) * dfield) * grid.pixel_area / 4
-    )
-    np.testing.assert_allclose(
-        jax.grad(fn)(seconds),
-        terms.sum(),
-        rtol=0,
-        atol=ulps(40, e.real.dtype.type(np.sum(np.abs(terms)))),
-    )
-
-
-def test_synthesis_clock_origin_and_time_axes():
-    """Fails if scene days reach the Hz synthesis or time axes pair modes.
-
-    The reference subtracts the binary64 days before evaluating the
-    sinusoidal series in NumPy float64. The floating-point budget covers
-    eight operations for the phase, cosine, product and four-term reduction
-    at the amplitude-weighted phase scale.
-    """
-    field = _field(coherent=True)
-    epoch = 60000.125
-    shifted = replace(field, epoch_d=epoch)
-    offsets = np.array([0.1, 2.5, 17.0])
-    scene_days = epoch + offsets * s2d
-    assert np.unique(scene_days.astype(np.float32)).size == 1
-    seconds = (scene_days - epoch) * d2s
-    elapsed = shifted.elapsed_s(scene_days)
-    np.testing.assert_array_equal(elapsed, seconds.astype(elapsed.dtype))
-    phase = 2 * np.pi * np.asarray(field.frequencies_hz, dtype=np.float64) * seconds[
-        :, None, None
-    ] + np.asarray(field.phases)
-    amplitudes = np.asarray(field.amplitudes, dtype=np.float64)
-    expected = np.sum(amplitudes * np.cos(phase), axis=-1)
-    scale = np.sum(np.abs(amplitudes) * (1 + np.abs(phase)), axis=-1)
-
-    def coefficients(t):
-        return shifted.coefficients(elapsed_s=t)
-
-    for evaluate in (coefficients, jax.jit(coefficients)):
-        actual = evaluate(elapsed)
-        np.testing.assert_array_less(
-            np.abs(np.asarray(actual) - expected), ulps(8, scale.astype(actual.dtype))
-        )
-    image = shifted.realize(wavelength_nm=jnp.array([500.0, 1000.0]), elapsed_s=offsets)
-    assert image.image.data.shape == (2, 3, _DIMS, _DIMS)
-    assert image.image.leading_axes == ("wavelength", "time_0")
-
-
-@pytest.mark.parametrize("chromatic", [False, True], ids=["analytic", "chromatic"])
-@pytest.mark.parametrize(
-    ("bad", "error"),
-    [
-        (None, TypeError),
-        (2451545.0, TypeError),
-        ("J2000", TypeError),
-    ],
-    ids=["none", "float", "string"],
-)
-def test_fields_refuse_a_bad_epoch_through_the_base_check(chromatic, bad, error):
-    """Fails if a speckle field accepts an epoch that is not an ``Epoch``.
-
-    Exact: the check lives in ``optixstuff.AbstractSpeckleField``; rebuilding
-    each physicaloptix field with ``None``, a float or a string as the epoch
-    raises ``TypeError``, a non-finite ``epoch_d`` raises ``ValueError``, and
-    an ``Epoch`` with a finite origin is kept as given.
-    """
-    if chromatic:
-        field = _chromatic_process(coherent=True).draw(jax.random.PRNGKey(0))
-    else:
-        field = _field(coherent=True)
-    other = Epoch(2460000.5)
-    assert replace(field, epoch=other, epoch_d=1.5).epoch is other
-    with pytest.raises(error, match="epoch must be an Epoch"):
-        replace(field, epoch=bad)
-    for origin in (np.nan, np.inf):
-        with pytest.raises(ValueError, match="epoch_d must be finite"):
-            replace(field, epoch_d=origin)
-
-
-@pytest.mark.parametrize("chromatic", [False, True], ids=["analytic", "chromatic"])
-def test_fields_run_on_their_own_clock(chromatic, precision):
-    """Fails if a field reads ``epoch_d``, overrides the kernel or takes days.
-
-    Truth: the same field anchored at zero. Two fields that differ only in
-    ``epoch_d`` (0 and 60000.123) give bitwise equal coefficients and images
-    at each elapsed second, eagerly and compiled, for a Python list, a NumPy
-    array and a JAX array on both sides, and ``peak_contrast``
-    agrees. The kernel is the interface's own, and a positional time or a
-    ``time_d`` keyword raises. Eager against ``eqx.filter_jit``: tolerance
-    basis floating-point, 8 eps of the sum over frequencies of amplitude
-    times (1 + cosine argument) for the coefficients, and 64 eps of the
-    largest pixel for the images, because the compiled program contracts
-    multiply-adds (one rounding fewer); an error only one execution mode
-    makes (a traced-only image scaling) fails it. The times are off the
-    float32 grid, so a branch that casts a JAX array through float32 fails
-    the x64 comparison.
-    """
-
-    import equinox as eqx
-    from optixstuff.speckle import AbstractSpeckleField
-
-    if chromatic:
-        zero = _chromatic_process(True).draw(jax.random.PRNGKey(0))
-        wavelength_nm = _CROSS_WLS[1]
-    else:
-        zero = _field(coherent=True)
-        wavelength_nm = 1000.0
-    anchored = replace(zero, epoch_d=60000.123)
-    assert anchored.epoch_d == 60000.123
-    assert type(anchored).elapsed_s is AbstractSpeckleField.elapsed_s
-    coefficients = eqx.filter_jit(lambda f, t: f.coefficients(elapsed_s=t))
-    realize = eqx.filter_jit(
-        lambda f, t: f.realize(wavelength_nm=wavelength_nm, elapsed_s=t).image.data
-    )
-    eps = float(np.finfo(precision).eps)
-    times = np.array([0.0, 7.1, 130.3])
-    argument = 2 * np.pi * np.asarray(zero.frequencies_hz) * times[
-        :, None, None
-    ] + np.asarray(zero.phases)
-    scale = np.sum(np.abs(np.asarray(zero.amplitudes)) * (1 + np.abs(argument)), -1)
-    reference = zero.coefficients(elapsed_s=times)
-    for t in (times.tolist(), times, jnp.asarray(times)):
-        eager = zero.coefficients(elapsed_s=t)
-        np.testing.assert_array_equal(eager, reference)
-        np.testing.assert_array_equal(anchored.coefficients(elapsed_s=t), eager)
-        compiled = coefficients(zero, t)
-        np.testing.assert_array_equal(coefficients(anchored, t), compiled)
-        np.testing.assert_array_less(np.abs(compiled - eager), 8 * eps * scale)
-        image = zero.realize(wavelength_nm=wavelength_nm, elapsed_s=t).image.data
-        np.testing.assert_array_equal(
-            anchored.realize(wavelength_nm=wavelength_nm, elapsed_s=t).image.data, image
-        )
-        compiled_image = realize(zero, t)
-        np.testing.assert_array_equal(realize(anchored, t), compiled_image)
-        floor = 64 * eps * np.max(np.abs(image))
-        np.testing.assert_allclose(compiled_image, image, rtol=0, atol=floor)
-    peak = dict(
-        telescope_peak=2.0,
-        wavelength_nm=wavelength_nm,
-        elapsed_s=7.0,
-        return_status=True,
-    )
-    anchored_map, anchored_word = anchored.peak_contrast(**peak)
-    zero_map, zero_word = zero.peak_contrast(**peak)
-    assert np.all(np.isfinite(zero_map)) and np.ptp(np.asarray(zero_map)) > 0
-    np.testing.assert_array_equal(anchored_map, zero_map)
-    np.testing.assert_array_equal(anchored_word, zero_word)
-    with pytest.raises(TypeError):
-        anchored.coefficients(1.0)
-    with pytest.raises(TypeError):
-        anchored.realize(wavelength_nm=wavelength_nm, time_d=1.0)
-
-
-def _realization_roundoff_scale(field, node, times):
-    """Absolute error scale in intensity units per epsilon at one node."""
-    response = field.response
-    c, gains = (
-        np.abs(np.asarray(x, dtype=np.complex128)) for x in (response.e_nom, response.G)
-    )
-    scale = 1.0
-    if getattr(field, "wavelengths_nm", None) is not None:
-        nodes = np.asarray(field.wavelengths_nm)
-        end = np.clip(nodes.searchsorted(node), 1, len(nodes) - 1)
-        c, gains = c[end - 1 : end + 1].max(0), gains[end - 1 : end + 1].max(0)
-        norm = np.interp(
-            node, nodes, np.broadcast_to(response.input_energy, nodes.shape)
-        )
-        interpolate_ops = 6
-    else:
-        c, gains = c[0], gains[0]
-        norm = float(response.input_energy[0])
-        interpolate_ops = 0
-        if response.wavelength_law == "opd":
-            scale = response.wavelengths_nm[0] / node
-
-    amplitudes = np.abs(np.asarray(field.amplitudes, dtype=np.float64))
-    phase_scale = 2 * np.pi * np.abs(
-        np.asarray(times)[..., None, None]
-        * np.asarray(field.frequencies_hz, dtype=np.float64)
-    ) + np.abs(np.asarray(field.phases, dtype=np.float64))
-    depth = (amplitudes.shape[-1] - 1).bit_length()
-    coeff_scale = amplitudes.sum(-1)
-    coeff_error = (amplitudes * (4 * phase_scale + 2 + depth)).sum(-1)
-    gains *= scale
-    delta = np.einsum("m,myx->yx", coeff_scale, gains)
-    delta_error = np.einsum("...m,myx->...yx", coeff_error, gains)
-    delta_error += (2 * gains.shape[0] + 5 + interpolate_ops) * delta
-    intensity = 2 * c * delta + delta**2
-    return (
-        response.grid.pixel_area
-        / norm
-        * (
-            2 * (c + delta) * delta_error
-            + 2 * delta * (2 + interpolate_ops) * c
-            + (8 + interpolate_ops) * intensity
-        )
-    )
-
-
-def test_broadened_equals_explicit_node_sum():
-    """Check the incoherent weighted intensity sum and midpoint average.
-
-    Four phase operations contribute at the absolute argument, cosine and
-    amplitude multiply at the absolute line weight, and the line sum at its
-    binary reduction depth. The complex field dot uses two real operations
-    per mode plus five for wavelength and pixel scaling. Chromatic linear
-    interpolation adds six operations at the larger neighbor amplitude.
-    Propagate these errors through 2 Re(conj(C) dE) + |dE|**2 at the
-    absolute fields, with eight more roundings for intensity and energy
-    normalization. Both paths incur the node error. Each weighted reduction
-    adds one term per node plus three for weight, sum and normalization.
-    The two exact midpoints use the same node bound and one add and divide.
-    """
-    import equinox as eqx
-    from optixstuff.spectral import Band, Quadrature
-
-    fields = (
-        _field(coherent=True),
-        _chromatic_process(True).draw(jax.random.PRNGKey(0)),
-    )
-    times = jnp.array([0.0, 13.0])
-    for field in fields:
-        # Retain a faint pixel so a global peak cannot mask a local error.
-        field = eqx.tree_at(
-            lambda f: f.response.G,
-            field,
-            field.response.G.at[..., 0, 0].multiply(0.001),
-        )
-        expected_breaks = getattr(field, "wavelengths_nm", ())
-        np.testing.assert_array_equal(field.spectral_breaks_nm(), expected_breaks)
-        quadrature = Quadrature.build((Band(500, 550), Band(550, 600)), field, order=3)
-        image = field.broadened(quadrature=quadrature, elapsed_s=times)
-        for actual, nodes, weights in zip(
-            image.image.data, quadrature.nodes_nm, quadrature.weights(), strict=True
-        ):
-            slices = [
-                field.realize(wavelength_nm=node, elapsed_s=times).image.data
-                for node in nodes
-            ]
-            expected = (
-                sum(w * v for w, v in zip(weights, slices, strict=True)) / weights.sum()
-            )
-            scales = [
-                _realization_roundoff_scale(field, float(node), times) for node in nodes
-            ]
-            node_scale = np.average(scales, axis=0, weights=np.asarray(weights))
-            reduction_scale = np.average(
-                np.abs(slices), axis=0, weights=np.asarray(weights)
-            )
-            budget = 2 * (node_scale + (nodes.size + 3) * reduction_scale)
-            assert np.all(
-                np.abs(actual - expected) <= ulps(1, budget.astype(actual.dtype))
-            )
-        assert image.image.grid == field.grid
-        assert image.image.leading_axes == ("band", "time_0")
-        average = field.realize_average(wavelength_nm=550.0, exposure_s=4.0, n_sub=2)
-        midpoints = np.array([1.0, 3.0])
-        slices = [
-            field.realize(wavelength_nm=550.0, elapsed_s=t).image.data
-            for t in midpoints
-        ]
-        expected = sum(slices) / 2
-        node_scale = _realization_roundoff_scale(field, 550.0, midpoints).mean(0)
-        budget = 2 * (node_scale + 2 * np.mean(np.abs(slices), axis=0))
-        assert np.all(
-            np.abs(average.image.data - expected)
-            <= ulps(1, budget.astype(average.image.data.dtype))
-        )
 
 
 def test_ou_exposure_neff_at_storage_limits():
@@ -2341,55 +1555,3 @@ def test_ou_exposure_neff_integrates_the_exponential_kernel():
     np.testing.assert_allclose(derivative, 1 / 6, rtol=0, atol=ulps(2, derivative))
     with pytest.raises(ValueError, match="positive"):
         ou_exposure_neff(0.0, 1.0)
-
-
-@pytest.mark.parametrize("chromatic", [False, True])
-def test_data_mask_contract(chromatic):
-    """Fails if a field's data mask disagrees with the data it realizes.
-
-    Contract over the physicaloptix implementations (``AnalyticSpeckleField`` and
-    the ``ChromaticAnalyticSpeckleField`` a chromatic process draws):
-    ``data_mask()`` is None, or a boolean of ``grid.shape`` with ``realize``
-    exactly 0.0 wherever it is False. A linearization holds data on its whole
-    model grid, so both return None today. Truth: the contract; exact.
-    """
-    if chromatic:
-        field = _chromatic_process(coherent=True).draw(jax.random.PRNGKey(0))
-        wavelength_nm = _CROSS_WLS[1]
-    else:
-        field = _field(coherent=True)
-        wavelength_nm = 1000.0
-    assert type(field).__name__ == (
-        "ChromaticAnalyticSpeckleField" if chromatic else "AnalyticSpeckleField"
-    )
-    mask = field.data_mask()
-    if mask is None:
-        return
-    mask = np.asarray(mask)
-    assert mask.dtype == bool and mask.shape == field.grid.shape
-    data = np.asarray(
-        field.realize(wavelength_nm=wavelength_nm, elapsed_s=3.0).image.data
-    )
-    assert np.all(data[..., ~mask] == 0.0)
-
-
-@pytest.mark.float64_only(reason="scene days need binary64")
-def test_one_instant_on_two_epochs_realizes_equally():
-    """Fails if the field ignores the epoch that its origin is counted from.
-
-    A field whose origin sits 2 days after epoch E and one counted from an
-    epoch 10 days later with an origin at -8 days are the same clock. The same
-    instant, stated on each epoch, gives bitwise equal realizations. The days
-    are dyadic, so the binary64 subtraction is exact.
-    """
-    shift = 10.0
-    field = replace(_field(coherent=True), epoch_d=2.0)
-    other = replace(
-        field, epoch=Epoch(EPOCH.jd1 + shift, EPOCH.jd2), epoch_d=field.epoch_d - shift
-    )
-    assert other.epoch != field.epoch
-    days = np.array([3.25, 4.5, 17.0])
-    first = field.realize(wavelength_nm=500.0, elapsed_s=field.elapsed_s(days))
-    second = other.realize(wavelength_nm=500.0, elapsed_s=other.elapsed_s(days - shift))
-    assert np.ptp(np.asarray(first.image.data)) > 0
-    np.testing.assert_array_equal(first.image.data, second.image.data)

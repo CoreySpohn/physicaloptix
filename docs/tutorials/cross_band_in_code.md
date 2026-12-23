@@ -28,13 +28,13 @@ matplotlib.rcParams["font.sans-serif"] += ["DejaVu Sans"]
 ```
 
 ```{code-cell} ipython3
+import equinox as eqx
 import eyepiece as ep
 import hwostyle
 import jax
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
-from hwoutils.epoch import Epoch
 from optixstuff import FocalResponse, SimplePupil
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
@@ -86,16 +86,20 @@ stack in one call: `e_nom` becomes `(w, y, x)` and `G` becomes `(w, m, y, x)`,
 with the default per-mode dispersion `i 2 pi / lambda` (the OPD law) at every
 wavelength. Because the telescope here is achromatic and the focal grid stays
 in native $\lambda/D$ units, this is exactly the achromatic limit the theory
-page anchors on: incoherent statistics should give $\rho_{ij} \equiv 1$ and
+page anchors on: the speckles alone, without a still field, should give $\rho_{ij} \equiv 1$ and
 $N_\mathrm{eff} \equiv 1$ everywhere, in any basis.
 
 ```{code-cell} ipython3
 lin = linearize(path, chromatic_field, basis, wavelengths_nm=WLS)
 print(f"e_nom {lin.response.e_nom.shape}, G {lin.response.G.shape}")
 
-proc = lin.to_speckle_process(
-    decorr_hours=2.0, total_rms=5.0, coherent=False, epoch=Epoch()
-)
+def halo_of(process):
+    """The speckles alone, without the still light that they interfere with."""
+    still = process.response.e_nom
+    return eqx.tree_at(lambda p: p.response.e_nom, process, jnp.zeros_like(still))
+
+
+proc = halo_of(lin.to_speckle_process(decorr_hours=2.0, total_rms=5.0))
 cbm = proc.cross_band_moments()
 rho = np.asarray(cbm.correlation())
 n_eff = np.asarray(cbm.n_eff())
@@ -162,9 +166,7 @@ plt.show()
 lin2 = linearize(
     path, chromatic_field, basis, wavelengths_nm=WLS, dispersion=dispersion
 )
-proc2 = lin2.to_speckle_process(
-    decorr_hours=2.0, total_rms=5.0, coherent=False, epoch=Epoch()
-)
+proc2 = halo_of(lin2.to_speckle_process(decorr_hours=2.0, total_rms=5.0))
 cbm2 = proc2.cross_band_moments()
 rho2 = np.asarray(cbm2.correlation())
 
@@ -279,7 +281,7 @@ for k, (yy, xx) in enumerate(zip(*np.nonzero(small_mask))):
 
 [The theory page](../explanation/cross-band-statistics) derives that the
 illustrative frozen-field construction, which holds `E_nom` fixed across
-channels, strictly decorrelates bands under coherent statistics:
+channels, strictly decorrelates bands where the speckles interfere with it:
 with $c_i = \lambda_0/\lambda_i$, a heterodyne weight $K_1$, and a
 speckle-only weight $K_2$ at the reference band,
 
@@ -309,15 +311,12 @@ scaled = FocalResponse(
     e_scaled, g_stack, lin0.response.grid, jnp.broadcast_to(lin0.response.input_energy, WLS.shape),
     wavelengths_nm=WLS, wavelength_law=None
 )
-kwargs = dict(coherent=True, epoch=Epoch())
-proc_frozen = SpeckleProcess(frozen, per_mode_rms, 1e-3, **kwargs)
-proc_scaled = SpeckleProcess(scaled, per_mode_rms, 1e-3, **kwargs)
+proc_frozen = SpeckleProcess(frozen, per_mode_rms, 1e-3)
+proc_scaled = SpeckleProcess(scaled, per_mode_rms, 1e-3)
 rho_f = np.asarray(proc_frozen.cross_band_moments().correlation())
 rho_s = np.asarray(proc_scaled.cross_band_moments().correlation())
 
-mono = lin0.to_speckle_process(
-    per_mode_rms=per_mode_rms, knee_hz=1e-3, coherent=True, epoch=Epoch()
-)
+mono = lin0.to_speckle_process(per_mode_rms=per_mode_rms, knee_hz=1e-3)
 mm = mono.moments()
 e_pixel, _ = mono.response.per_pixel()
 K1 = 4.0 * np.abs(np.asarray(e_pixel)[0]) ** 2 * np.asarray(mm.var_x_pixel_map)
@@ -361,7 +360,7 @@ not just qualitative.
 - `joint_covariance` and `cross_band_moments` are two views of the same
   object, verified to agree on their shared coincident-pixel diagonal.
 - The frozen-`E_nom` lambda-scaling shortcut measurably decorrelates bands
-  under coherent statistics, exactly as the closed form predicts, and
+  where the speckles interfere with it, exactly as the closed form predicts, and
   `scaled E_nom` removes the artifact.
 
 You can now build a chromatic speckle process, read its correlation,

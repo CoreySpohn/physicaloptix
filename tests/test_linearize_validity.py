@@ -11,7 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from conftest import EPOCH, TEST_FRAME
+from conftest import TEST_FRAME
 from hwoutils.constants import two_pi
 from hwoutils.provenance import StampMismatchError
 from hwoutils.testing import ulps
@@ -730,20 +730,13 @@ def test_tiny_field_referenced_to_its_incident_energy():
         per_mode_rms=1,
         knee_hz=1,
         n_freq=1,
-        coherent=True,
         tolerance=0,
-        epoch=EPOCH,
-    )
-    frozen = replace(
-        process.draw(jax.random.key(0)),
-        amplitudes=jnp.array([[25.0]]),
-        phases=jnp.zeros((1, 1)),
-        frequencies_hz=jnp.zeros(1),
     )
     phase = 2 * np.pi * 25 / 500
     error = abs(np.expm1(1j * phase) - 1j * phase)
     assert process.remainder.bound(jnp.array([25.0])) >= error
-    assert frozen.realize(wavelength_nm=500).status == OUT_OF_LINEAR_RANGE
+    _, status = process.response.field(jnp.array([25.0], jnp.float32))
+    assert status[0] == OUT_OF_LINEAR_RANGE
     assert model.response.input_energy[0] == energy
     assert process.remainder.path_gain == 1
 
@@ -764,9 +757,7 @@ def test_referenced_gain_survives_underflowing_power_ratio():
     field = Field(jnp.full(grid.shape, 2.0**-301), grid, PlaneKind.FOCAL)
     basis = ModeBasis(jnp.ones((1, *grid.shape)), jnp.zeros(1))
     model = linearize(OpticalPath(()), field, basis, wavelength_nm=500)
-    process = model.to_speckle_process(
-        input_energy=2.0**600, per_mode_rms=1, knee_hz=1, epoch=EPOCH
-    )
+    process = model.to_speckle_process(input_energy=2.0**600, per_mode_rms=1, knee_hz=1)
     assert model.response.input_energy[0] == 2.0**-600
     assert process.remainder.path_gain == 2.0**-600
 

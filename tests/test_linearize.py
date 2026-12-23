@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from conftest import EPOCH, TEST_FRAME
+from conftest import TEST_FRAME
 from hwoutils.provenance import StampMismatchError, UnverifiedWarning, stamp_value
 from hwoutils.testbudget.compiles import compile_count, install
 from hwoutils.testing import ulps
@@ -30,7 +30,7 @@ from physicaloptix.elements import (
 from physicaloptix.linearize import linearity_residual, linearize, linearize_stages
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.sources import broadcast_to_spectrum
-from physicaloptix.speckle import AnalyticSpeckleField, SpeckleProcess
+from physicaloptix.speckle import SpeckleProcess
 from physicaloptix.trains import MirrorSpec, build_mirror_train, synthesize_psd_surface
 from physicaloptix.transforms import Fraunhofer
 
@@ -176,12 +176,10 @@ class TestLinearizationProduct:
         lin = path.linearize(field, basis, wavelength_nm=WL_NM)
         assert lin.response.grid.step == 0.5  # the focal grid's dx
         assert lin.response.input_energy[0] == pytest.approx(float(field.energy()))
-        proc = lin.to_speckle_process(per_mode_rms=1.0, knee_hz=1e-3, epoch=EPOCH)
+        proc = lin.to_speckle_process(per_mode_rms=1.0, knee_hz=1e-3)
         assert proc.response.grid.step == 0.5
         assert proc.response.grid == lin.response.grid
-        np.testing.assert_allclose(
-            proc.draw(jax.random.PRNGKey(0)).response.G, lin.response.G, rtol=0, atol=0
-        )
+        np.testing.assert_array_equal(proc.response.G, lin.response.G)
 
     def test_auto_resolves_by_memory_budget(self, setup):
         path, field, basis = setup
@@ -344,14 +342,12 @@ class TestSpeckleBridge:
     def test_to_speckle_process_round_trip(self, setup):
         path, field, basis = setup
         lin = path.linearize(field, basis, wavelength_nm=WL_NM)
-        process = lin.to_speckle_process(decorr_hours=1.0, total_rms=0.01, epoch=EPOCH)
+        process = lin.to_speckle_process(decorr_hours=1.0, total_rms=0.01)
         assert isinstance(process, SpeckleProcess)
         np.testing.assert_array_equal(
             np.asarray(process.response.G), np.asarray(lin.response.G)
         )
-        speckle_field = process.draw(jax.random.PRNGKey(0))
-        delta = speckle_field.realize(wavelength_nm=WL_NM, elapsed_s=0.0).image.data
-        assert delta.shape == lin.response.e_nom[0].shape
+        assert process.response.names == lin.response.names
 
 
 class TestAmplitudeKind:
@@ -398,26 +394,6 @@ class TestAmplitudeKind:
         )
 
 
-def test_realize_is_flux_fraction_end_to_end(setup):
-    """The absolute-scale anchor at the linearize -> speckle -> consumer
-    seam: a drawn field's realize() equals the flux fraction computed
-    independently from the primitives (input energy, pixel area), with no
-    stored ratio anywhere. Scale- and convention-visible by construction."""
-    path, field, basis = setup
-    lin = path.linearize(field, basis, wavelength_nm=WL_NM)
-    process = lin.to_speckle_process(per_mode_rms=0.01, knee_hz=1e-3, epoch=EPOCH)
-    drawn = process.draw(jax.random.PRNGKey(0))
-    t = 30.0
-    got = drawn.realize(wavelength_nm=WL_NM, elapsed_s=t).image.data
-    g_eps = jnp.tensordot(drawn.coefficients(elapsed_s=t), lin.response.G[0], axes=1)
-    du2 = 0.5**2  # the focal grid's cell area, from the fixture
-    e_in = float(field.energy())
-    expected = jnp.abs(g_eps) ** 2 * du2 / e_in
-    np.testing.assert_allclose(
-        np.asarray(got), np.asarray(expected), rtol=0, atol=1e-15
-    )
-
-
 @vv.seam("physicaloptix.linearize", "optixstuff.FocalResponse")
 @pytest.mark.parametrize("kind", ["amplitude", "opd"])
 def test_mono_response_matches_perturbed_pupil_at_1000_nm(setup, kind, record_property):
@@ -450,19 +426,12 @@ def test_mono_response_matches_perturbed_pupil_at_1000_nm(setup, kind, record_pr
         pupil_increment = jnp.expm1(1j * opd_phase * mode)
     basis = ModeBasis(B=mode[None], coeffs=jnp.zeros(1), kind=kind)
     lin = path.linearize(field, basis, wavelength_nm=500.0)
-    process = lin.to_speckle_process(
-        per_mode_rms=1.0, knee_hz=1e-3, coherent=True, epoch=EPOCH
-    )
-    frozen = AnalyticSpeckleField(
-        response=process.response,
-        amplitudes=jnp.ones((1, 1)),
-        frequencies_hz=jnp.zeros(1),
-        phases=jnp.zeros((1, 1)),
-        epoch=EPOCH,
-    )
-    image = frozen.realize(wavelength_nm=1000.0)
-    assert image.status == OUT_OF_LINEAR_RANGE
-    got = image.image.data
+    response = lin.to_speckle_process(per_mode_rms=1.0, knee_hz=1e-3).response
+    moved, status = response.field(jnp.ones(1), wavelength_nm=1000.0)
+    assert status[0] == OUT_OF_LINEAR_RANGE
+    change = moved[0] - response.e_nom[0]
+    got = 2 * jnp.real(response.e_nom[0].conj() * change) + jnp.abs(change) ** 2
+    got = got * response.grid.pixel_area / response.input_energy[0]
 
     # The fixture's Fraunhofer has no fixed angular reference: its kernel
     # samples the same native lambda/D coordinates for both wavelengths.
@@ -492,7 +461,7 @@ def test_unknown_basis_kind_stays_a_node_table(setup):
     path, field, basis = setup
     lin = path.linearize(field, basis, wavelength_nm=500.0)
     table = replace(lin, response=replace(lin.response, wavelength_law=None))
-    process = table.to_speckle_process(per_mode_rms=1.0, knee_hz=1e-3, epoch=EPOCH)
+    process = table.to_speckle_process(per_mode_rms=1.0, knee_hz=1e-3)
     assert process.response.wavelength_law is None
     assert process.response.wavelength_status(1000) != 0
 
@@ -637,42 +606,20 @@ class TestChromaticLinearize:
             )
 
         # Propagated chromaticity is retained, rather than a reference/lambda model.
-        field = lin.to_speckle_process(
-            per_mode_rms=0.2, knee_hz=1e-3, coherent=True, epoch=EPOCH
-        ).draw(jax.random.PRNGKey(0))
-        eps = field.coefficients(elapsed_s=0.0)
-        exact_node = field.realize(wavelength_nm=wavelengths[-1]).image.data
-        increment = jnp.einsum("m,myx->yx", eps, lin.response.G[-1])
-        parent = (
-            2 * jnp.real(jnp.conj(lin.response.e_nom[-1]) * increment)
-            + jnp.abs(increment) ** 2
+        eps, still = 0.2 * jnp.ones(opd_basis.n_modes), lin.response.e_nom[-1]
+        change = lin.response.field(eps, wavelength_nm=wavelengths[-1])[0][0] - still
+        middle = lin.response.at_wavelength(
+            lin.response.grid.frame.reference_wavelength_nm
         )
-        parent = parent * lin.response.grid.pixel_area / lin.response.input_energy[-1]
-        np.testing.assert_allclose(
-            exact_node,
-            parent,
-            rtol=0,
-            atol=float(ulps(64, abs(parent).max())),
+        reference = replace(middle, wavelength_law="opd", source_nodes_nm=None)
+        scaled = (
+            reference.field(eps, wavelength_nm=wavelengths[-1])[0][0] - middle.e_nom[0]
         )
-        reference = field.at_wavelength(
-            field.response.grid.frame.reference_wavelength_nm
-        )
-        reference = replace(
-            reference, response=replace(reference.response, wavelength_law="opd")
-        )
-        scaled = reference.realize(wavelength_nm=wavelengths[-1]).image.data
-        relative = float(
-            jnp.linalg.norm(exact_node - scaled) / jnp.linalg.norm(exact_node)
-        )
+        relative = float(jnp.linalg.norm(change - scaled) / jnp.linalg.norm(change))
         # Mutation bound: discarding propagated chromaticity must be detectable.
         assert relative > 1e-3
         record_property("chromatic_relative_l2", relative)
-        record_property(
-            "chromatic_max_abs", float(jnp.max(jnp.abs(exact_node - scaled)))
-        )
-        record_property(
-            "retained_parent_max_abs", float(jnp.max(jnp.abs(exact_node - parent)))
-        )
+        record_property("chromatic_max_abs", float(jnp.max(jnp.abs(change - scaled))))
 
     def test_kernel_feeds_dispersion_for_input_plane_screen(
         self, small_path, chromatic_field
@@ -691,7 +638,7 @@ class TestChromaticLinearize:
             wavelengths_nm=wavelengths,
             dispersion=screen.kernel_at(wavelengths),
         )
-        process = lin.to_speckle_process(per_mode_rms=1.0, knee_hz=1e-3, epoch=EPOCH)
+        process = lin.to_speckle_process(per_mode_rms=1.0, knee_hz=1e-3)
         assert process.response.wavelength_law is None
 
         def run(coeffs):
@@ -727,7 +674,7 @@ class TestChromaticLinearize:
             perturbation_stage="coating",
         )
         assert mono.response.wavelength_law is None
-        single = mono.to_speckle_process(per_mode_rms=1.0, knee_hz=1e-3, epoch=EPOCH)
+        single = mono.to_speckle_process(per_mode_rms=1.0, knee_hz=1e-3)
         assert single.response.wavelength_law is None
         np.testing.assert_array_equal(single.response.wavelengths_nm, [500.0])
 
@@ -739,7 +686,7 @@ class TestChromaticLinearize:
             mixed, chromatic_field, ("coating", "drift"), wavelengths_nm=wavelengths
         )
         assert merged.response.wavelength_law is None
-        process = merged.to_speckle_process(per_mode_rms=1.0, knee_hz=1e-3, epoch=EPOCH)
+        process = merged.to_speckle_process(per_mode_rms=1.0, knee_hz=1e-3)
         assert process.response.wavelength_law is None
 
     def test_dispersion_table_matches_jacfwd(

@@ -3,23 +3,26 @@
 import importlib.util
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils import set_platform
-from hwoutils.epoch import Epoch
 from hypothesis import settings
 from optixstuff import FocalResponse
+from optixstuff.delivered_star import star_of
 from optixstuff.grids import Frame, PixelGrid
 from optixstuff.spectral import Band, Quadrature
+from optixstuff.toy_optics import ToyCoronagraph
 
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.core.stage import apply, inner
 from physicaloptix.elements import ModeBasis, SampledOptic
 from physicaloptix.path import OpticalPath, Stage
+from physicaloptix.speckle import SpeckleProcess
 from physicaloptix.transforms import Fraunhofer
 
 # Released hwoutils versions may not include the optional budget plugin yet.
@@ -52,7 +55,6 @@ if _cache_root and os.environ.get("PYTEST_XDIST_WORKER"):
 set_platform("cpu")
 
 TEST_FRAME = Frame(500.0, 1.0, "circumscribed")
-EPOCH = Epoch(2451545.0)
 
 EAC1_CACHE_ENV = "PHYSICALOPTIX_EAC1_CACHE"
 _DATA_DIRS = (Path(__file__).parent / "data",)
@@ -149,77 +151,45 @@ def chromatic_field():
     return Field(data=data, grid=grid, plane=PlaneKind.PUPIL, spectrum=spectrum)
 
 
-# --- speckle-field protocol fixtures (viz preparation and boiling tests) ----
-
-SPECKLE_NPIX = 16
+# --- a dark hole that boils (viz preparation and boiling tests) -------------
 
 
-class ProtocolFake:
-    """The whole speckle-field protocol and nothing else.
+@pytest.fixture(scope="session")
+def boiling_hole():
+    """A star in three modes with its history, and what the viewer takes beside it.
 
-    If the viz layer needs more than ``realize`` and ``pixel_scale_lod``, it
-    is typed on a class rather than on the protocol, and a replayed cube or a
-    maintained residual would need an adapter. ``calls`` counts evaluations,
-    so a test can pin that preparation evaluates each epoch exactly once.
+    The pixels lie on samples of the field, three from its edge, so the light of each
+    is known in closed form.
     """
+    rng = np.random.default_rng(0)
 
-    grid = PixelGrid.focal(SPECKLE_NPIX, 0.25, TEST_FRAME)
-
-    def __init__(self):
-        self.calls = 0
-
-    def realize(self, *, wavelength_nm, elapsed_s=0.0):
-        # Asymmetric in x/y AND time-varying: a uniform or static fixture
-        # cannot tell a shared norm from a per-panel one, nor an x/y
-        # conflation from a correct one.
-        self.calls += 1
-        y, x = np.ogrid[:SPECKLE_NPIX, :SPECKLE_NPIX]
-        from optixstuff import SpeckleRealization
-        from optixstuff.grids import Image, Measure
-
-        image = Image(
-            jnp.asarray(1e-9 * (1.0 + 0.5 * np.sin(elapsed_s)) * (1.0 + x + 3.0 * y)),
-            self.grid,
-            (),
-            Measure.integral(),
-            "stellar_flux_fraction",
-        )
-        return SpeckleRealization(image, 0)
-
-
-@pytest.fixture
-def protocol_fake():
-    """A fresh ProtocolFake with its evaluation counter at zero."""
-    return ProtocolFake()
-
-
-@pytest.fixture
-def analytic_speckle_field():
-    """Factory for a small real AnalyticSpeckleField (the concrete protocol end)."""
-
-    def build(*, coherent=False, seed=0):
-        rng = np.random.default_rng(seed)
-        shape = (SPECKLE_NPIX, SPECKLE_NPIX)
-        e_nom = jnp.asarray(
-            rng.normal(size=shape) + 1j * rng.normal(size=shape), dtype=complex
-        )
-        g = jnp.asarray(
-            rng.normal(size=(3, *shape)) + 1j * rng.normal(size=(3, *shape)),
-            dtype=complex,
-        )
-        return analytic_from_density(
-            e_nom * 1e-4,
-            g * 1e-5,
-            amplitudes=jnp.asarray(rng.random((3, 2))),
-            frequencies_hz=jnp.asarray([1e-3, 3e-3]),
-            phases=jnp.asarray(rng.random((3, 2)) * 2.0 * np.pi),
-            input_energy=1.0,
-            grid=speckle_grid((e_nom * 0.0001).shape[-2:], 0.25, 500.0),
-            reference_wavelength_nm=500.0,
-            coherent=coherent,
+    def noise(*shape):
+        return rng.normal(size=(*shape, 22, 22)) + 1j * rng.normal(
+            size=(*shape, 22, 22)
         )
 
-    return build
+    response = FocalResponse(
+        1e-4 * noise(1),
+        1e-5 * noise(1, 3),
+        PixelGrid.focal(22, 0.25, TEST_FRAME),
+        [2.0],
+        wavelengths_nm=[TEST_FRAME.reference_wavelength_nm],
+        wavelength_law="opd",
+    )
+    rest = ToyCoronagraph(Band(450.0, 550.0), TEST_FRAME.diameter_m, 2.0)
+    history = SpeckleProcess(response, 1.0, 0.1).draw(
+        jax.random.PRNGKey(0), np.linspace(0.0, 1.0, 21) * 10 * 86400.0
+    )
+    return SimpleNamespace(
+        star=star_of(response, rest, reach_nm=10.0),
+        response=response,
+        history=history,
+        view=dict(
+            history=history,
+            grid=PixelGrid.focal(16, 0.25, TEST_FRAME),
+            wavelength_nm=float(TEST_FRAME.reference_wavelength_nm),
+        ),
+    )
 
 
 def as_image(data):
@@ -240,52 +210,6 @@ def speckle_grid(shape, step=0.25, reference=500.0):
     """Declared geometry for synthetic density-amplitude fixtures."""
     return PixelGrid.regular(
         shape, step, "lod", frame=Frame(reference, 1.0, "circumscribed")
-    )
-
-
-def analytic_from_density(
-    e_nom,
-    G,
-    amplitudes,
-    frequencies_hz,
-    phases,
-    *,
-    input_energy,
-    grid,
-    reference_wavelength_nm,
-    epoch_d=0.0,
-    coherent=False,
-    wavelengths_nm=None,
-):
-    """Construct a deterministic synthesis through the density producer boundary."""
-    import equinox as eqx
-    import jax
-
-    from physicaloptix.speckle import SpeckleProcess
-
-    mono = wavelengths_nm is None
-    nodes = jnp.asarray([reference_wavelength_nm]) if mono else wavelengths_nm
-    process = SpeckleProcess(
-        FocalResponse(
-            e_nom[None] if mono else e_nom,
-            G[None] if mono else G,
-            grid,
-            jnp.broadcast_to(input_energy, nodes.shape),
-            wavelengths_nm=nodes,
-            wavelength_law="opd" if mono else None,
-        ),
-        1.0,
-        1e-3,
-        epoch_d=epoch_d,
-        coherent=coherent,
-        n_freq=max(2, amplitudes.shape[-1]),
-        epoch=EPOCH,
-    )
-    field = process.draw(jax.random.PRNGKey(0))
-    return eqx.tree_at(
-        lambda f: (f.amplitudes, f.frequencies_hz, f.phases),
-        field,
-        (amplitudes, frequencies_hz, phases),
     )
 
 
