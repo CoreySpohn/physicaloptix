@@ -75,55 +75,56 @@ def weighted_sum(image, points, weights, batch=1):
     return block(total, [leaf[full:] for leaf in parts])[0] if full < count else total
 
 
-def extended_image(optic, light, nodes_nm, grid, wavefront, pose, cells, invariant):
+def extended_image(optic, light, nodes_nm, grid, wavefront, pose, points, invariant):
     """Image a map of light or an even sky, one node at a time.
 
     Args:
         optic: The ``LiveOptics``.
-        light: Light in each cell, shape (Q, y, x), or per steradian, shape (Q,).
+        light: Light on each point, shape (Q, y, x), or per steradian, shape (Q,).
         nodes_nm: Wavelengths in nm, shape (Q,).
         grid: Points on which to sample the image.
         wavefront: Wavefront to add, or None. An even sky sees only what lies behind
             the entrance.
         pose: Displacement of the detector, or None.
-        cells: The cells of the light, on the axes of the grid, or None for an even sky.
+        points: The points of the light, on the clocked axes, or None for an even sky.
         invariant: Whether the common path is shift invariant.
 
     Returns:
         The density per square arcsec. A sample is unknown where the average over the
-        spread makes the image of a cell, or of an even sky, negative. If the relay is
-        shift invariant, one such value of the image of a point marks every sample.
+        spread makes the image of a point of light, or of an even sky, negative. If
+        the relay is shift invariant, one such value of the image of a point marks
+        every sample.
     """
     light, nodes = as_float_leaf(light), as_float_leaf(nodes_nm)
     require_float64("extended light", optic, light, nodes, wavefront, pose)
-    shape = nodes.shape if cells is None else (*nodes.shape, *cells.shape)
+    shape = nodes.shape if points is None else (*nodes.shape, *points.shape)
     if nodes.ndim != 1 or not nodes.size or light.shape != shape:
         raise ValueError(f"light must have shape {shape}, got {light.shape}")
     shift = None if pose is None else pose.shift_arcsec
     optic, steps, weights = optic._drift(wavefront)
     modes = optic.modes
     # An even sky sees no modes of the entrance. Behind them its spread moves the path.
-    inside = cells is None and optic._varies_inside(wavefront)
-    if cells is None:
+    inside = points is None and optic._varies_inside(wavefront)
+    if points is None:
         modes = None
-    # Under cells only modes of the entrance have a spread, and they come first.
+    # Under light on points only entrance modes have a spread, and they come first.
     drift = None
-    if steps is not None and cells is not None:
+    if steps is not None and points is not None:
         drift = jnp.tensordot(steps[:, : modes.n_modes], modes.B, axes=1)
     entrance = optic._incident()
     pupil = entrance.grid
     sources, lost = np.zeros((1, 2)), np.zeros((0, 2))
-    if cells is not None:
-        frame = AffineFraunhofer(pupil, cells, optic.diameter_m, clock=optic.clock_rad)
-        ny, nx = cells.shape
+    if points is not None:
+        frame = AffineFraunhofer(pupil, points, optic.diameter_m, clock=optic.clock_rad)
+        ny, nx = points.shape
         columns_rows = np.meshgrid(
-            np.arange(nx) - cells.center_x, np.arange(ny) - cells.center_y
+            np.arange(nx) - points.center_x, np.arange(ny) - points.center_y
         )
-        xy = np.stack(columns_rows, axis=-1) @ np.asarray(cells.basis).T
+        xy = np.stack(columns_rows, axis=-1) @ np.asarray(points.basis).T
         placed = np.hypot(xy[..., 0], xy[..., 1]) <= optic.reach_arcsec
         light, lost = light * placed, xy[~placed]
         if placed.any():
-            # The farthest cells along the clocked axes decide about copies.
+            # The farthest points along the clocked axes decide about copies.
             seen = np.stack(frame._clocked_xy(xy[placed]), axis=-1)
             sources = np.stack([seen.min(axis=0), seen.max(axis=0)])
 
@@ -135,9 +136,9 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, cells, invaria
             lambda opd_nm: square(field * opd_phasor(opd_nm, nm)), drift, weights
         )
 
-    def fourier(data, plane, points, nm, displacement=(0.0, 0.0)):
+    def fourier(data, plane, at, nm, displacement=(0.0, 0.0)):
         focus = AffineFraunhofer(
-            plane, points, optic.diameter_m, displacement, clock=optic.clock_rad
+            plane, at, optic.diameter_m, displacement, clock=optic.clock_rad
         )
         return focus.evaluate(Field(data, plane, PlaneKind.PUPIL), nm).data
 
@@ -148,10 +149,10 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, cells, invaria
         point = average(lambda f: power(jnp.fft.fft2(f, s=wide)), exit_field, nm)
         overlap = jnp.fft.fftshift(jnp.fft.ifft2(point))[1:, 1:]
         apart = PixelGrid.regular(overlap.shape, pupil.step, "pupil_diameter")
-        to_cells = jax.linear_transpose(
-            lambda data: fourier(data, apart, cells, nm), overlap
+        to_points = jax.linear_transpose(
+            lambda data: fourier(data, apart, points, nm), overlap
         )
-        (sky,) = to_cells(values.astype(overlap.dtype))
+        (sky,) = to_points(values.astype(overlap.dtype))
         moved = (0.0, 0.0) if shift is None else shift
         image = fourier(overlap * sky.conj(), apart, grid, nm, moved).real
         # The point is known at steps of half lambda/D, and may dip between them.
@@ -170,30 +171,30 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, cells, invaria
         exit_field, pull, (science, nm) = jax.vjp(relay, entrance.data, has_aux=True)
         even = arcsec_to_rad(1.0) ** 2 * pupil.pixel_area
         if invariant:
-            if cells is None:
+            if points is None:
                 passed = values * even * jnp.sum(power(exit_field))
                 return jnp.broadcast_to(passed, grid.shape), False
             return invariant_disk(exit_field.astype(entrance.data.dtype), nm, values)
 
         xy = pupil.coordinates()
         lod = lambda_d_to_arcsec(1.0, nm, optic.diameter_m)
-        points = jnp.stack(grid.coordinates(), axis=-1).reshape(-1, 2)
-        points = science.to_clocked(points if shift is None else points - shift)
+        samples = jnp.stack(grid.coordinates(), axis=-1).reshape(-1, 2)
+        samples = science.to_clocked(samples if shift is None else samples - shift)
         flip_x, flip_y = path._parity
 
         def sample(point):
             wave = tilt_phasor(xy, -point / lod).astype(exit_field.dtype)
             row = (pull(wave)[0] * entrance.data)[::flip_y, ::flip_x]
-            if cells is None:
+            if points is None:
                 return values * even * jnp.sum(power(row)), False
             # The conjugate turns the forward transform into the one of a source.
             response = average(
-                lambda f: power(fourier(f, pupil, cells, nm)), row.conj(), nm
+                lambda f: power(fourier(f, pupil, points, nm)), row.conj(), nm
             )
             return jnp.sum(response * values), jnp.any(response < 0)
 
         batch = optic.batch_size if optic.batch_size > 1 else None
-        data, bad = jax.lax.map(jax.checkpoint(sample), points, batch_size=batch)
+        data, bad = jax.lax.map(jax.checkpoint(sample), samples, batch_size=batch)
         return data.reshape(grid.shape), bad.reshape(grid.shape)
 
     def add_node(total, item):

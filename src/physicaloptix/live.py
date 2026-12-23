@@ -13,7 +13,7 @@ from hwoutils.leaves import as_float_leaf, is_concrete
 from hwoutils.precision import like, require_float64
 from jaxtyping import Array, ArrayLike
 from optixstuff.grids import PixelGrid
-from optixstuff.light import PIXEL_UNKNOWN, Image, Pose, Wavefront
+from optixstuff.light import PIXEL_UNKNOWN, Image, Lattice, Pose, Wavefront
 from optixstuff.optics import AbstractOptics, Support
 from optixstuff.spectral import Band
 
@@ -49,13 +49,16 @@ from physicaloptix.transforms import AffineFraunhofer
 # even for an eager call to columns.
 _mark_source = eqx.filter_jit(AbstractOptics.mark_source)
 
-# The time of one read of the cells over that of one propagation, for 146 by 146 cells
-# and 128 or 256 pupil samples on one CPU thread. It was 0.4 to 1.2 behind an occulter
-# and 0.04 to 0.13 for a vortex.
+# The time of one read of 146 by 146 points of light over that of one propagation, for
+# 128 or 256 pupil samples on one CPU thread. It was 0.4 to 1.2 behind an occulter and
+# 0.04 to 0.13 for a vortex.
 _READ = 0.5  # tol: algorithm, propagations
 
-# Width of the optic's own cells in lambda/D at the blue edge.
-_CELL_LOD = 0.45  # tol: algorithm, lambda/D
+# The lattice of extended light: points a quarter of the shortest lambda/D apart, and a
+# read from 10 of them on each side of a place, which is right to 2e-7 for any wave that
+# the pupil passes.
+_STEP_LOD = 0.25  # tol: algorithm, lambda/D
+_HALF = 10  # tol: algorithm, points
 
 
 # Points on a star of unit diameter, and their weights. A central one and six on a ring
@@ -299,31 +302,34 @@ class LiveOptics(AbstractOptics):
             ),
         )
 
-    def cells(self, grid: PixelGrid) -> PixelGrid:
-        """Return the cells of light that apply sums, on the clocked axes.
+    def lattice(self, grid: PixelGrid) -> Lattice:
+        """Return the points on which apply takes extended light, on the clocked axes.
 
-        They are 0.45 lambda/D wide at the blue edge. They cover the grid and the wings
-        around it, up to the square inside the reach. They do not follow a pose, and
-        whether they hold all of the light is for the caller to check.
+        They are a quarter of a lambda/D apart at the blue edge. Their room is a square
+        that covers the grid and the wings around it, and 9 more points lie on each
+        side of it. All points lie inside the reach, so the room is smaller where the
+        pupil has few samples. They do not follow a pose, and whether the room holds
+        all of the light is for the caller to check.
         """
         if grid.unit != "arcsec":
             raise ValueError("expected a grid in arcsec")
-        pitch = _CELL_LOD * self._lod_arcsec(self.band.low_nm)
+        step = _STEP_LOD * self._lod_arcsec(self.band.low_nm)
         science = self._focus(grid)
-        half = np.max(np.abs(science.clocked_corners())) + self._radius_arcsec
-        extent = min(
-            math.ceil(half / pitch),
-            math.floor(self.reach_arcsec / (math.sqrt(2) * pitch)),
+        square = np.max(np.abs(science.clocked_corners())) + self._radius_arcsec
+        room = min(
+            math.ceil(square / step),
+            math.floor(self.reach_arcsec / (math.sqrt(2) * step)) - (_HALF - 1),
         )
-        c, s = pitch * math.cos(self.clock_rad), pitch * math.sin(self.clock_rad)
-        return PixelGrid(
-            (2 * extent + 1,) * 2,
-            extent,
-            extent,
-            ((c, -s), (s, c)),
-            "arcsec",
-            orientation=grid.orientation,
+        if room < 1:
+            raise ValueError(
+                "the reach of this optic holds no lattice: sample the pupil finer"
+            )
+        extent = room + _HALF - 1
+        c, s = step * math.cos(self.clock_rad), step * math.sin(self.clock_rad)
+        points = PixelGrid(
+            (2 * extent + 1,) * 2, extent, extent, ((c, -s), (s, c)), "arcsec"
         )
+        return Lattice(points, self._cutoff, _HALF)
 
     def _exit_field(self, path, entrance, offset, nm, grid, modes, shift):
         # A traced surface can change after construction. Never let its
@@ -409,22 +415,22 @@ class LiveOptics(AbstractOptics):
         grid: PixelGrid,
         wavefront: Wavefront | None = None,
         pose: Pose | None = None,
-        cells: PixelGrid | None = None,
+        lattice: Lattice | None = None,
     ) -> Image:
-        """Image the light in each cell, shape (Q, y, x), summed over the nodes.
+        """Image the light on a lattice, shape (Q, y, x), summed over the nodes.
 
-        It is the sum of columns over the cells, to 1e-12 of its peak, or 1e-5 with the
-        single option. The peak may lie off the grid, where the light is. The cells may
-        be any in arcsec on the axes of the grid, and are the optic's own by default.
-        Every cell counts as a point at its center. Light outside the cells is not in
-        the image, and no sample is marked for that.
+        It is the sum of columns over the points, to 1e-12 of its peak, or 1e-5 with the
+        single option. The peak may lie off the grid, where the light is. The lattice
+        may be any on the clocked axes with a cutoff no lower than that of the optic,
+        and is the one of :meth:`lattice` by default. Light on a point can be negative.
+        Light outside the points is not in the image, and no sample is marked for that.
 
-        For C cells, P samples and R columns of spread, a node costs
+        For C points, P samples and R columns of spread, a node costs
 
         - one propagation and 1 + 2R transforms, if the path only multiplies and
           reflects the pupil,
-        - otherwise the lower count of C(1 + 2R) propagations, one per cell, and P
-          propagations with P(1 + 2R) reads of the cells,
+        - otherwise the lower count of C(1 + 2R) propagations, one per point, and P
+          propagations with P(1 + 2R) reads of the points,
         - and C(1 + 2R) propagations for any path if the spread reaches a mode behind
           the entrance.
 
@@ -434,20 +440,21 @@ class LiveOptics(AbstractOptics):
         """
         spread = None if wavefront is None else wavefront.spread_nm
         draws = 1 if spread is None else 1 + 2 * spread.shape[1]
-        cells = self.cells(grid) if cells is None else cells
-        turned = self._focus(cells).clock_rad
+        lattice = self.accept_lattice(grid, lattice)
+        points = lattice.grid
+        turned = self._focus(points).clock_rad
         if not math.isclose(
             turned, self.clock_rad, rel_tol=0, abs_tol=_CLOCK_MATCH_ATOL
         ):
-            raise ValueError("expected cells on the axes of the grid")
-        forward = draws * math.prod(cells.shape)
+            raise ValueError("expected a lattice on the clocked axes")
+        forward = draws * math.prod(points.shape)
         backward = (1 + _READ * draws) * math.prod(grid.shape)
         invariant = is_shift_invariant(self.path)
         inside = self._varies_inside(wavefront)
         if inside or (forward <= backward and not invariant):
-            return super().apply(light, nodes_nm, grid, wavefront, pose, cells)
+            return super().apply(light, nodes_nm, grid, wavefront, pose, lattice)
         return extended_image(
-            self, light, nodes_nm, grid, wavefront, pose, cells, invariant
+            self, light, nodes_nm, grid, wavefront, pose, points, invariant
         )
 
     def uniform(
@@ -461,7 +468,7 @@ class LiveOptics(AbstractOptics):
         """Image an even sky, of light per steradian and shape (Q,), without an edge.
 
         The sky fills the angular band of the sampled pupil, so it includes light from
-        outside the cells, except what the taper of a vortex dims. A wavefront at the
+        beyond the lattice, except what the taper of a vortex dims. A wavefront at the
         entrance changes nothing, and neither does its spread. A node costs one
         propagation if the path only multiplies and reflects the pupil, and otherwise
         one per sample, 1 + 2R times if the spread reaches a mode behind the entrance.
