@@ -152,7 +152,7 @@ def test_dark_output_stage_order_and_intensity(optics, record_property):
     assert model[0, 1] == 0
     delta = remainder_bound(lin, path, field, None, step)
     intensity = abs(exact[0, 1]) ** 2 / jnp.sum(abs(field.data) ** 2)
-    intensity_bound = lin.response.remainder.intensity_error_bound(0, delta)
+    intensity_bound = delta**2  # The reference pixel is dark.
     record_property("dark_pixel_intensity", float(intensity))
     record_property("intensity_bound", float(intensity_bound))
     assert 0 < intensity <= intensity_bound
