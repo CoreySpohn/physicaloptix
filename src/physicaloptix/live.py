@@ -292,30 +292,10 @@ class LiveOptics(AbstractOptics):
 
     @property
     def support(self) -> Support:
-        """Estimate the wings from one blue-edge propagation of the current path."""
-        n = self.entrance.grid.shape[0]
-        step = 0.4 * self._lod_arcsec(self.band.low_nm)
-        c, s = math.cos(self.clock_rad), math.sin(self.clock_rad)
-        basis = ((step * c, -step * s), (step * s, step * c))
-        grid = PixelGrid((2 * n, 2 * n), n - 0.5, n - 0.5, basis, "arcsec")
-        at = 0.9 * self.reach_arcsec * jnp.array([c, s])
-        nm = jnp.asarray(self.band.low_nm)
-        entrance = self._incident()
-        data = self._share * sum(
-            self._point(path, entrance, at, nm, grid, self.modes, None)
-            for path in self._paths
-        )
-        x, y = grid.coordinates()
-        far = jnp.hypot(x - at[0], y - at[1]) > self._radius_arcsec
+        """Four lambda/D at the red edge, or half the reach if that is nearer."""
         return Support(
-            radius_arcsec=self._radius_arcsec,
-            leak_estimate_per_arcsec2=4 * jnp.max(jnp.where(far, data, 0.0)),
-            basis=(
-                "Four times the peak density sampled outside the radius for a "
-                "point at 90 percent of the reach along clocked +x, at the blue "
-                "band edge with the current pupil and mode coefficients. Check "
-                "other directions, wavelengths and wavefronts separately."
-            ),
+            self._radius_arcsec,
+            "four lambda/D, or half the distance to which a source can be placed",
         )
 
     def lattice(self, grid: PixelGrid) -> Lattice:
