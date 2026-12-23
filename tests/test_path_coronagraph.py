@@ -1210,6 +1210,7 @@ def test_local_zodi_rate_reads_the_record_sky(vortex_coronagraph):
                     jnp.array([300.0, 900.0]),
                     jnp.array([0.0, 180.0]),
                     jnp.full((1, 2, 2), 1e-10),
+                    held="linear",
                 ),
             ),
         ),
