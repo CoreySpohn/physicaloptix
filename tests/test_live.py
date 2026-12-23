@@ -11,10 +11,13 @@ import pytest
 from hwoutils.conversions import arcsec_to_rad, lambda_d_to_arcsec
 from hwoutils.testing import ulps
 from optixstuff.grids import Frame, PixelGrid
-from optixstuff.light import PIXEL_UNKNOWN, BandRule, Pose, Wavefront
+from optixstuff.light import PIXEL_UNKNOWN, BandRule, Lattice, Pose, Wavefront
 from optixstuff.optics import AbstractOptics
 from optixstuff.spectral import Band
 from optixstuff.testing_optics import check_optics
+from scipy.integrate import quad
+from scipy.signal import fftconvolve
+from scipy.special import j0
 
 from physicaloptix import live
 from physicaloptix.core import Field, PlaneKind
@@ -89,8 +92,8 @@ def test_live_optics(kind, clock, single):
     """Fails if position, pose, spread, energy or status changes across reads.
 
     The energy reference stops in the pupil. Allow 10 percent for the
-    wings beyond the small grid. With 32 pupil samples the sky cells
-    extend past the rolled corners.
+    wings beyond the small grid. With 32 pupil samples the room of the lattice
+    ends at 6.5 lambda/D.
     """
     optic = replace(_optic(kind, clock, n=32), single=single)
     optic = eqx.tree_at(lambda o: o.modes.coeffs, optic, jnp.array([4.0, -9.0]))
@@ -124,7 +127,7 @@ def test_live_optics(kind, clock, single):
     pose = Pose(np.array([0.5, -0.3]) * LOD)
     # On a clocked diagonal the grid stays within half the angular band.
     edge = clock + 3 * np.pi / 4
-    # Beyond the reach on the side of the corner that the cells miss.
+    # Beyond the reach on the side of the corner that the points miss.
     corner = jnp.array(grid.pixel_to_unit(0, 24)) - pose.shift_arcsec
     check_optics(
         optic,
@@ -522,7 +525,7 @@ def test_negative_spread_pixels():
     pupil. Only the center contributes, with weight -1/3, to 64 ULPs of the peak. With
     three columns no weight is negative, so no sample is marked, dark ones included.
     """
-    pupil = PixelGrid.pupil(8)
+    pupil = PixelGrid.pupil(12)
     x, _ = pupil.coordinates()
     modes = ModeBasis(x[None], jnp.zeros(1), names=("tip",))
     entrance = Field(jnp.ones(pupil.shape), pupil, PlaneKind.PUPIL)
@@ -540,8 +543,8 @@ def test_negative_spread_pixels():
         image.data, -peak / 3, rtol=0, atol=float(ulps(64, peak))
     )
     np.testing.assert_array_equal(image.status, PIXEL_UNKNOWN)
-    # A dark cell still contributes its status to the whole map.
-    light = jnp.zeros((1, *optic.cells(grid).shape))
+    # A dark point still contributes its status to the whole map.
+    light = jnp.zeros((1, *optic.lattice(grid).grid.shape))
     disk = optic.apply(light, node, grid, drift(4))
     np.testing.assert_array_equal(disk.status, PIXEL_UNKNOWN)
     np.testing.assert_array_equal(disk.data, 0)
@@ -560,8 +563,9 @@ def test_negative_spread_pixels():
 
     # A point that is positive at every half lambda/D from zero, and not at a quarter.
     fine = PixelGrid.regular((1, 9), 0.25 * LOD, "arcsec")
-    middle = optic.cells(fine).shape[0] // 2
-    light = jnp.zeros((1, *optic.cells(fine).shape)).at[0, middle, middle].set(1)
+    points = optic.lattice(fine).grid
+    middle = points.shape[0] // 2
+    light = jnp.zeros((1, *points.shape)).at[0, middle, middle].set(1)
     disk = optic.apply(light, node, fine, drift(4, mean=125.0, step=0.65))
     assert disk.data.min() < -0.05 * peak
     np.testing.assert_array_equal(disk.status, np.where(disk.data < 0, 512, 0))
@@ -584,17 +588,18 @@ def test_negative_spread_pixels():
         np.testing.assert_array_equal(sky.status, status)
 
 
-@pytest.mark.medium(reason="columns, two fast disks and their sums over cells")
+@pytest.mark.medium(reason="columns, two fast disks and their sums over points")
 @pytest.mark.parametrize("kind", ("open", "lyot"))
 @vv.case("airy-fraunhofer", "code-verification", basis="exact-algebra")
-def test_given_cells(kind):
-    """Fails if light on given cells, or its marks, differ from the sum over them.
+def test_given_lattice(kind):
+    """Fails if light on a given lattice, or its marks, differ from the sum over it.
 
     Half the angular band is 12 lambda/D for 24 samples, so 12 at the blue edge and
     13.44 blue lambda/D at the red one. Light from farther away is a copy. Some of the
-    cells lie beyond the reach of 9 lambda/D, and their light is left out. The cells
-    are sheared, off center and not the optic's own. Allow 1e-12 of the peak that one
-    cell has behind an open pupil, because the light lies off the grid.
+    points lie beyond the reach of 9 lambda/D, and their light is left out. The points
+    are sheared, off center and not the optic's own, and their light has both signs.
+    Allow 1e-12 of the peak that one point has behind an open pupil, because the light
+    lies off the grid.
     """
     optic = _optic(kind)
     grid = PixelGrid((1, 9), -7, 0, ((0.4 * LOD, 0.0), (0.0, 0.4 * LOD)), "arcsec")
@@ -604,23 +609,25 @@ def test_given_cells(kind):
     expected = [x + 7.7 > 12, x + 7.7 > 13.44]
     np.testing.assert_array_equal(image.status[:, 0] != 0, expected)
 
-    basis = ((0.7 * LOD, 0.1 * LOD), (0.0, 0.6 * LOD))
+    basis = ((0.45 * LOD, 0.1 * LOD), (0.0, 0.4 * LOD))
     rng = np.random.default_rng(0)
-    near = PixelGrid((3, 5), 9.6, 1.2, basis, "arcsec")
-    beyond = PixelGrid((3, 5), 14.6, 1.2, basis, "arcsec")
-    for cells in (near, beyond):
-        light = jnp.asarray(rng.uniform(0.1, 1.0, (2, *cells.shape)))
+    near = PixelGrid((3, 5), 14.9, 1.8, basis, "arcsec")
+    beyond = PixelGrid((3, 5), 22.7, 1.8, basis, "arcsec")
+    for points in (near, beyond):
+        light = jnp.asarray(rng.uniform(-0.3, 1.0, (2, *points.shape)))
         rest = [500.0, 560.0], grid
-        disk = optic.apply(light, *rest, cells=cells)
-        plain = AbstractOptics.apply(optic, light, *rest, cells=cells)
+        lattice = Lattice(points, 1 / LOD, half=None)
+        disk = optic.apply(light, *rest, lattice=lattice)
+        plain = AbstractOptics.apply(optic, light, *rest, lattice=lattice)
         np.testing.assert_array_equal(disk.status, plain.status)
         atol = 1e-12 * light.max() / LOD**2
         np.testing.assert_allclose(disk.data, plain.data, rtol=0, atol=atol)
     assert np.unique(plain.status).size > 1
 
-    turned = PixelGrid((3, 3), 1, 1, ((0.0, -LOD), (LOD, 0.0)), "arcsec")
-    with pytest.raises(ValueError, match="axes of the grid"):
-        optic.apply(jnp.ones((1, 3, 3)), [500.0], grid, cells=turned)
+    turned = PixelGrid((3, 3), 1, 1, ((0.0, -0.4 * LOD), (0.4 * LOD, 0.0)), "arcsec")
+    with pytest.raises(ValueError, match="clocked axes"):
+        lattice = Lattice(turned, 1 / LOD, half=None)
+        optic.apply(jnp.ones((1, 3, 3)), [500.0], grid, lattice=lattice)
 
 
 @vv.case("linearization", "code-verification", basis="mutation")
@@ -648,14 +655,14 @@ def test_slopes_at_zero():
     )
 
 
-@pytest.mark.medium(reason="each relay against independent sums over cells and sky")
+@pytest.mark.medium(reason="each relay against independent sums over points and sky")
 @pytest.mark.parametrize("kind", ("open", "lyot", "vortex"))
 @pytest.mark.parametrize("single", (False, True), ids=("double", "single"))
 @vv.case("airy-fraunhofer", "code-verification", basis="spike")
 def test_extended_light(kind, single):
     """Fails if a sample misses light of the sky, or gets it from the wrong side.
 
-    The disk is compared with the sum over its cells, with signed light and a drift.
+    The disk is compared with the sum over its points, with signed light and a drift.
     The even sky is compared with all tilts of one angular period of the pupil. The
     detector is rolled, sheared, off center and displaced, and the optic holds a
     wavefront of its own. The tolerances are the ones that apply states.
@@ -669,16 +676,17 @@ def test_extended_light(kind, single):
     pose = Pose(np.array([0.5, -0.3]) * LOD)
     rest = nodes, grid, wave, pose
     rng = np.random.default_rng(0)
-    a, b = 0.9 * LOD * np.cos(0.3), 0.9 * LOD * np.sin(0.3)
-    coarse = PixelGrid((13, 13), 6, 6, ((a, -b), (b, a)), "arcsec")
-    light = jnp.asarray(rng.uniform(-0.3, 1.0, (2, *coarse.shape)))
+    a, b = 0.45 * LOD * np.cos(0.3), 0.45 * LOD * np.sin(0.3)
+    points = PixelGrid((13, 13), 6, 6, ((a, -b), (b, a)), "arcsec")
+    coarse = Lattice(points, 1 / LOD, half=None)
+    light = jnp.asarray(rng.uniform(-0.3, 1.0, (2, *points.shape)))
     disk = eqx.filter_jit(LiveOptics.apply)(optic, light, *rest, coarse)
     double = replace(optic, single=False)
-    cells = AbstractOptics.apply(double, light, *rest, coarse)
-    np.testing.assert_array_equal(disk.status, cells.status)
+    summed = AbstractOptics.apply(double, light, *rest, coarse)
+    np.testing.assert_array_equal(disk.status, summed.status)
     rtol = 1e-5 if single else 1e-12
     np.testing.assert_allclose(
-        disk.data, cells.data, rtol=0, atol=rtol * abs(cells.data).max()
+        disk.data, summed.data, rtol=0, atol=rtol * abs(summed.data).max()
     )
     radiance = jnp.array([1.0, 0.7])
     sky = eqx.filter_jit(LiveOptics.uniform)(optic, radiance, *rest)
@@ -706,7 +714,7 @@ def test_extended_slopes(masked):
     x, _ = optic.entrance.grid.coordinates()
     stop = optic.path.stage("stop").transmission
     rng = np.random.default_rng(0)
-    light = jnp.asarray(rng.uniform(0.1, 1.0, (2, *optic.cells(grid).shape)))
+    light = jnp.asarray(rng.uniform(0.1, 1.0, (2, *optic.lattice(grid).grid.shape)))
 
     def images(z):
         trial = eqx.tree_at(
@@ -736,8 +744,9 @@ def test_extended_slopes(masked):
 def test_cheapest_sum(monkeypatch):
     """Fails if a disk behind a mask is summed the way that needs more propagations.
 
-    There are 441 cells for the small grid of 25 samples, and 841 for the large one of
-    961. Three columns of drift take seven propagations per cell and no more per sample.
+    The lattice has 2601 points for the small grid of 25 samples and for the large one
+    of 2025. Three columns of drift take seven propagations per point and no more per
+    sample.
     """
     optic = _optic("lyot")
     backward = []
@@ -752,16 +761,16 @@ def test_cheapest_sum(monkeypatch):
     def runs_backward(optic, size, wavefront=None):
         backward.clear()
         grid = PixelGrid.regular((size, size), 0.2 * LOD, "arcsec")
-        light = jnp.zeros((1, *optic.cells(grid).shape))
+        light = jnp.zeros((1, *optic.lattice(grid).grid.shape))
         node = jnp.array([530.0])
         eqx.filter_eval_shape(optic.apply, light, node, grid, wavefront)
         return bool(backward)
 
     drift = Wavefront(("tip", "focus"), [0.0, 0.0], jnp.ones((2, 3)))
     assert runs_backward(optic, 5)
-    assert not runs_backward(optic, 31)
-    assert runs_backward(optic, 31, drift)
-    assert runs_backward(_optic("open"), 31)
+    assert not runs_backward(optic, 45)
+    assert runs_backward(optic, 45, drift)
+    assert runs_backward(_optic("open"), 45)
 
 
 @vv.case("airy-fraunhofer", "code-verification", basis="floating-point")
@@ -821,7 +830,7 @@ def test_polarizations():
     nodes = jnp.array([503.0, 559.0])
     wave = Wavefront(("focus", "tip"), [3.0, -8.0], [[0.5], [2.0]])
     rest = nodes, grid, wave, Pose([0.1 * LOD, 0.2 * LOD])
-    light = jnp.zeros((2, *optic.cells(grid).shape)).at[:, 12, 15].set(1)
+    light = jnp.zeros((2, *optic.lattice(grid).grid.shape)).at[:, 12, 15].set(1)
     radiance = jnp.array([0.6, 1.3])
     actual = (
         pair.columns(AT, 0.001, *rest),
@@ -932,3 +941,185 @@ def test_the_square_of_the_fields_is_the_image_of_a_source():
     assert 0 < jnp.mean(marked) < 1
     with pytest.raises(RuntimeError, match="too far from the source"):
         eqx.filter_jit(pair.fields)(*aside, pose)
+
+
+def test_a_lattice_of_a_smaller_mirror_is_refused():
+    """Fails if light on points too coarse for the mirror is taken.
+
+    At 8 m the response to the sky holds finer detail than the points of 6.5 m do. The
+    other way round they hold it, and the image is that of the sum over them.
+    """
+    small = replace(_optic("open"), diameter_m=6.5)
+    large = replace(small, diameter_m=8.0)
+    grid = PixelGrid.regular((3, 3), 0.4 * LOD, "arcsec")
+    coarse, fine = small.lattice(grid), large.lattice(grid)
+    with pytest.raises(ValueError, match="cycles per arcsec"):
+        large.apply(jnp.zeros((1, *coarse.grid.shape)), [530.0], grid, lattice=coarse)
+    light = jnp.zeros((1, *fine.grid.shape)).at[0, 20, 24].set(1.0)
+    x, y = (axis[20, 24] for axis in fine.grid.coordinates())
+    image = small.apply(light, [530.0], grid, lattice=fine)
+    expected = small.columns(jnp.array([x, y]), None, [530.0], grid).data[0]
+    np.testing.assert_allclose(
+        image.data, expected, rtol=0, atol=1e-12 * float(expected.max())
+    )
+
+
+def _shares(n):
+    """The share of each of n by n samples that lies inside a circle of diameter 1."""
+    fine = (np.arange(16 * n) - (16 * n - 1) / 2) / (16 * n)
+    inside = np.hypot(*np.meshgrid(fine, fine)) <= 0.5
+    return inside.reshape(n, 16, n, 16).mean((1, 3))
+
+
+def _blob_image(width, r):
+    """A Gaussian blob of light 1 seen through a clear round pupil, per (lambda/D)^2.
+
+    The transform of the image is that of the blob times the overlap of two round
+    pupils, and the image is its Hankel transform.
+    """
+
+    def part(f):
+        overlap = 2 / np.pi * (np.arccos(f) - f * np.sqrt(1 - f**2))
+        blob = np.exp(-2 * (np.pi * width * f) ** 2)
+        return 2 * np.pi * f * j0(2 * np.pi * f * r) * overlap * blob
+
+    return quad(part, 0, 1, epsabs=1e-12)[0]
+
+
+def _drawn_image(share, width, r):
+    """The same through a pupil that is drawn on samples, without optics code.
+
+    The overlap of the two pupils is then the correlation of the samples, at steps of
+    one sample.
+    """
+    n = len(share)
+    both = fftconvolve(share, share[::-1, ::-1]) / (share**2).sum()
+    lag = (np.arange(2 * n - 1) - (n - 1)) / n
+    across, up = np.meshgrid(lag, lag)
+    blob = np.exp(-2 * (np.pi * width) ** 2 * (across**2 + up**2))
+    return (both * blob * np.cos(2 * np.pi * across * r)).sum() / n**2
+
+
+@vv.case("airy-fraunhofer", "code-verification", basis="exact-algebra")
+def test_a_blob_behind_a_round_pupil():
+    """Fails if light on the lattice gives another image than the sky that it holds.
+
+    The blob is integrated in cells of 0.125 lambda/D and put on the lattice of the
+    optic. The closed form holds for a round pupil. One that is drawn on n samples
+    across is off by a part that halves as n doubles, so the image of the optic is
+    compared with that of its own drawing.
+    """
+    widths, places = (0.3, 0.6), (0, 1, 2)
+    known = np.array(
+        [[0.53418207, 0.07285736, 0.00498185], [0.26199111, 0.10204675, 0.00913572]]
+    )
+    closed = [[_blob_image(width, r) for r in places] for width in widths]
+    np.testing.assert_allclose(closed, known, rtol=0, atol=5e-9)
+    for n, most in ((128, 5e-3), (256, 2.6e-3)):
+        drawn = [[_drawn_image(_shares(n), w, r) for r in places] for w in widths]
+        np.testing.assert_allclose(drawn, known, rtol=most, atol=0)
+
+    share = _shares(64)
+    pupil = PixelGrid.pupil(64)
+    entrance = Field(jnp.asarray(share), pupil, PlaneKind.PUPIL)
+    optic = LiveOptics(entrance, OpticalPath(()), BAND, D)
+    grid = PixelGrid.regular((1, 17), 0.25 * LOD, "arcsec")
+    lattice = optic.lattice(grid)
+    count = int(2 * lattice.room_arcsec / (0.125 * LOD))
+    cells = PixelGrid.regular((count, count), 0.125 * LOD, "arcsec")
+    x, y = (np.asarray(axis) / LOD for axis in cells.coordinates())
+    apply = eqx.filter_jit(LiveOptics.apply)
+    for width in widths:
+        blob = np.exp(-(x**2 + y**2) / (2 * width**2)) * 0.125**2
+        light = lattice.deposit_cells(blob[None] / (2 * np.pi * width**2), cells)
+        image = apply(optic, light, jnp.array([BAND.low_nm]), grid)
+        drawn = [_drawn_image(share, width, r) for r in places]
+        np.testing.assert_allclose(
+            image.data[0, 8::4] * LOD**2, drawn, rtol=1e-6, atol=0
+        )
+
+
+class _Disk(eqx.Module):
+    """An opaque disk with a hard edge, as an angular mask reads it."""
+
+    radius_arcsec: float = eqx.field(static=True)
+
+    def transmission(self, x_arcsec, y_arcsec):
+        inside = jnp.hypot(x_arcsec, y_arcsec) < self.radius_arcsec
+        return jnp.where(inside, 0.0, 1.0).astype(x_arcsec.dtype)
+
+
+def _obscured(kind, n):
+    """A pupil with struts and gaps, behind a vortex or an opaque disk, and a stop."""
+    pupil = PixelGrid.pupil(n)
+    x, y = (np.asarray(axis) for axis in pupil.coordinates())
+    r = np.hypot(x, y)
+
+    def soft(d):
+        return 1 / (1 + np.exp(-np.clip(d * 4 * n, -50, 50)))
+
+    struts, gaps = np.ones_like(x), np.ones_like(x)
+    for turn in np.radians((90, 210, 330)):
+        along = x * np.cos(turn) + y * np.sin(turn)
+        across = np.abs(-x * np.sin(turn) + y * np.cos(turn))
+        struts = np.minimum(struts, np.where(along > 0, across, 1.0))
+    for turn in np.radians((0, 60, 120)):
+        along = x * np.cos(turn) + y * np.sin(turn)
+        gaps = np.minimum(gaps, np.abs((along + 0.09) % 0.18 - 0.09))
+    primary = soft(0.497 - r) * soft(r - 0.09) * soft(struts - 0.006)
+    primary = primary * soft(gaps - 0.0015)
+    stop = soft(0.43 - r) * soft(r - 0.14) * soft(struts - 0.012)
+    if kind == "vortex":
+        mask = MultiScaleVortex.build(6, n)
+    else:
+        frame = Frame(BAND.low_nm, D, "circumscribed")
+        mask = AngularMask(_Disk(3 * LOD), FullBandFraunhofer(pupil, frame, 4))
+    stop = SampledOptic(jnp.asarray(stop), pupil, PlaneKind.PUPIL)
+    stages = Stage("mask", mask), Stage("stop", stop)
+    entrance = Field(jnp.asarray(primary, complex), pupil, PlaneKind.PUPIL)
+    return LiveOptics(entrance, OpticalPath(stages), BAND, D)
+
+
+@pytest.mark.parametrize(
+    "n",
+    [
+        pytest.param(64, marks=pytest.mark.medium(reason="24 sources behind a mask")),
+        pytest.param(512, marks=pytest.mark.slow(reason="a pupil of full size")),
+    ],
+)
+@pytest.mark.parametrize("kind", ("vortex", "opaque"))
+@vv.case("airy-fraunhofer", "code-verification", basis="exact-algebra")
+def test_a_source_on_the_lattice(kind, n):
+    """Fails if a source that is put on the lattice gives another image than its own.
+
+    The sources lie at random places, some close to the mask. Errors are shares of the
+    peak of a source that no mask blocks.
+    """
+    optic = _obscured(kind, n)
+    centers = np.array([[2.4, 0.8], [4.6, 1.3], [8.5, -4.2]]) * LOD
+    # Three patches of 2 by 2 samples, 0.45 lambda/D apart.
+    grids = [
+        PixelGrid.regular(
+            (2, 2), 0.45 * LOD, "arcsec", center=tuple(0.5 - at / (0.45 * LOD))
+        )
+        for at in centers
+    ]
+    opened = replace(optic, path=OpticalPath(optic.path.stages[1:]))
+    node = jnp.array([500.0])
+    peak = opened.columns(jnp.asarray(centers[1]), None, node, grids[1]).data.max()
+    rng = np.random.default_rng(11)
+    columns = eqx.filter_jit(LiveOptics.columns)
+    apply = eqx.filter_jit(LiveOptics.apply)
+    for which, grid in enumerate(grids):
+        lattice = optic.lattice(grid)
+        # Near the image, where most of its light falls, and anywhere near the star.
+        near = centers[which] + rng.normal(0, 0.6 * LOD, (4, 2))
+        radius = 9 * LOD * np.sqrt(rng.random(4))
+        angle = 2 * np.pi * rng.random(4)
+        far = radius[:, None] * np.stack([np.cos(angle), np.sin(angle)], axis=1)
+        for at in np.concatenate([near, far]):
+            light, word = lattice.deposit(jnp.ones((1, 1)), at[None])
+            assert not word.any()
+            read = apply(optic, light, node, grid).data
+            truth = columns(optic, jnp.asarray(at), None, node, grid).data[0]
+            np.testing.assert_allclose(read, truth, rtol=0, atol=1e-6 * float(peak))
