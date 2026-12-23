@@ -58,8 +58,6 @@ test = [
     # The EAC-1 pupil validation reads FITS files.
     "astropy>=6.1",
     "hcipy>=0.7.0",
-    # The jaxedith rate cross-check in test_path_coronagraph.
-    "jaxedith>=5.0.0",
     # test_path_coronagraph builds scenes and a zodi model directly.
     "skyscapes>=7.0.0",
 ]
