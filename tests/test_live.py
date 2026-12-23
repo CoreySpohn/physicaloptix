@@ -943,6 +943,77 @@ def test_the_square_of_the_fields_is_the_image_of_a_source():
         eqx.filter_jit(pair.fields)(*aside, pose)
 
 
+@vv.case("airy-fraunhofer", "code-verification", basis="exact-algebra")
+def test_modes_of_the_amplitude():
+    """Fails if a relative amplitude is scaled, reflected or differentiated wrongly.
+
+    A mode that is the same everywhere scales the whole field, and an image by the
+    square. Another one is the entrance field times one plus the mode as the detector
+    sees it, here upside down, and the power it takes away or adds stays visible.
+    """
+    optic = _optic("lyot")
+    pupil = optic.entrance.grid
+    x, y = pupil.coordinates()
+    flip = Stage("flip", CoordinateInversion(pupil, "y"))
+    relay = replace(optic, path=OpticalPath((flip, *optic.path.stages)))
+    maps = jnp.stack([jnp.ones(pupil.shape), y, x])
+    names = ("even", "up", "across")
+    basis = ModeBasis(maps, jnp.zeros(3), "amplitude", names=names)
+    seen = replace(relay, amplitude_modes=basis)
+    grid = PixelGrid.regular((5, 6), 0.4 * LOD, "arcsec")
+    node = jnp.array([BAND.low_nm])
+
+    def having(coeffs):
+        return eqx.tree_at(lambda o: o.amplitude_modes.coeffs, seen, coeffs)
+
+    def reads(one):
+        return (
+            one.columns(AT, None, node, grid).data,
+            one.uniform(jnp.ones(1), node, grid).data,
+        )
+
+    gain = 1.03
+    for found, base in zip(
+        reads(having(jnp.array([0.03, 0.0, 0.0]))), reads(relay), strict=True
+    ):
+        np.testing.assert_allclose(found, gain**2 * base, rtol=1e-11)
+    np.testing.assert_allclose(
+        having(jnp.array([0.03, 0.0, 0.0])).fields(AT, None, node, grid),
+        gain * relay.fields(AT, None, node, grid),
+        rtol=1e-11,
+    )
+
+    scaled = relay.entrance.data * (1 - 0.2 * y)
+    by_hand = replace(
+        relay, entrance=eqx.tree_at(lambda f: f.data, relay.entrance, scaled)
+    )
+    power = jnp.sum(jnp.abs(scaled) ** 2) / jnp.sum(jnp.abs(relay.entrance.data) ** 2)
+    np.testing.assert_allclose(
+        having(jnp.array([0.0, 0.2, 0.0])).fields(AT, None, node, grid),
+        jnp.sqrt(power) * by_hand.fields(AT, None, node, grid),
+        rtol=1e-11,
+    )
+
+    at = jnp.array([0.01, -0.02, 0.015])
+    step = jnp.array([0.3, -0.5, 0.8])
+    image = eqx.filter_jit(lambda c: having(c).columns(AT, None, node, grid).data)
+    _, slope = jax.jvp(image, (at,), (step,))
+    h = 1e-5
+    numeric = (image(at + h * step) - image(at - h * step)) / (2 * h)
+    atol = 1e-8 * float(abs(slope).max())
+    np.testing.assert_allclose(slope, numeric, rtol=0, atol=atol)
+
+    with pytest.raises(ValueError, match="amplitude modes on the entrance"):
+        replace(relay, amplitude_modes=ModeBasis(maps, jnp.zeros(3), names=names))
+    with pytest.raises(ValueError, match="repeat"):
+        replace(
+            relay,
+            amplitude_modes=ModeBasis(
+                maps[:1], jnp.zeros(1), "amplitude", names=("tip",)
+            ),
+        )
+
+
 def test_a_lattice_of_a_smaller_mirror_is_refused():
     """Fails if light on points too coarse for the mirror is taken.
 

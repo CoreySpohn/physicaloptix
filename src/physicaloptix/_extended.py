@@ -22,7 +22,6 @@ from hwoutils.precision import float_dtype, require_float64
 from optixstuff.grids import PixelGrid
 from optixstuff.light import PIXEL_UNKNOWN, Image
 
-from physicaloptix._sky import unit_energy
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.elements import CoordinateInversion
 from physicaloptix.phasors import opd_phasor, tilt_phasor
@@ -112,11 +111,11 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, points, invari
     drift = None
     if steps is not None and points is not None:
         drift = jnp.tensordot(steps[:, : modes.n_modes], modes.B, axes=1)
-    entrance = unit_energy(optic.entrance)
+    entrance = optic._incident()
     pupil = entrance.grid
     sources, lost = np.zeros((1, 2)), np.zeros((0, 2))
     if points is not None:
-        frame = AffineFraunhofer(pupil, points, optic.diameter_m)
+        frame = AffineFraunhofer(pupil, points, optic.diameter_m, clock=optic.clock_rad)
         ny, nx = points.shape
         columns_rows = np.meshgrid(
             np.arange(nx) - points.center_x, np.arange(ny) - points.center_y
@@ -138,7 +137,9 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, points, invari
         )
 
     def fourier(data, plane, at, nm, displacement=(0.0, 0.0)):
-        focus = AffineFraunhofer(plane, at, optic.diameter_m, displacement)
+        focus = AffineFraunhofer(
+            plane, at, optic.diameter_m, displacement, clock=optic.clock_rad
+        )
         return focus.evaluate(Field(data, plane, PlaneKind.PUPIL), nm).data
 
     def invariant_disk(exit_field, nm, values):

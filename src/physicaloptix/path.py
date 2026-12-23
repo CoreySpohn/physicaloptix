@@ -436,7 +436,9 @@ class OpticalPath(eqx.Module):
 
         frame = Frame(band.low_nm, diameter_m, "circumscribed")
         shift = (0.0, 0.0) if shift_arcsec is None else shift_arcsec
-        science = AffineFraunhofer(pupil, grid, frame.diameter_m, shift)
+        science = AffineFraunhofer(
+            pupil, grid, frame.diameter_m, shift, clock=clock_rad
+        )
         if not math.isclose(
             science.clock_rad, clock_rad, rel_tol=0, abs_tol=_CLOCK_MATCH_ATOL
         ):
