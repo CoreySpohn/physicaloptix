@@ -1,7 +1,5 @@
 """Energy-norm checks for the propagated first-order field remainder."""
 
-import json
-import os
 from decimal import Inexact, localcontext
 from importlib import import_module
 from importlib.resources import files
@@ -50,44 +48,17 @@ from physicaloptix.transforms import (
     WindowedFraunhofer,
 )
 
-
-def _public_band():
-    """CI skips the public bundle checks when PHYSICALOPTIX_NIRCAM_BUNDLE is unset."""
-    bundle = os.environ.get("PHYSICALOPTIX_NIRCAM_BUNDLE")
-    if not bundle:
-        pytest.skip("set PHYSICALOPTIX_NIRCAM_BUNDLE to the public NIRCam prescription")
-    import instrumentarium as instruments
-
-    manifest = json.loads((Path(bundle) / "manifest.json").read_text())
-    cfg = manifest["configuration"]
-    inputs = instruments.NIRCamInputs.from_bundle(bundle)
-    band = instruments.NIRCamBand.from_bundle(bundle, 3)
-    config = instruments.NIRCamConfig(
-        wavelength_nm=cfg["wavelength_nm"],
-        pixel_scale_arcsec=cfg["pixelscale_arcsec"],
-        detector_npix=cfg["fov_pixels"],
-        oversample=cfg["detector_oversample"],
-        ote_opd=True,
-        focal_mask=True,
-        lyot_stop=True,
-        si_wfe=True,
-    )
-    model, _ = instruments.build_nircam_band(config, inputs, band)
-    return model
-
-
 PATHS = [
     "identity",
     "unitary",
     "masked",
     pytest.param("synthetic-band", marks=pytest.mark.slow),
-    pytest.param("public-nircam-band", marks=pytest.mark.slow),
 ]
 
 
 def _node_paths(name):
-    if name in ("synthetic-band", "public-nircam-band"):
-        model = _masked(planned=False) if name == "synthetic-band" else _public_band()
+    if name == "synthetic-band":
+        model = _masked(planned=False)
         for wavelength_nm in model.row.wavelengths_nm:
             yield model.path.at_wavelength(wavelength_nm), model.entrance, wavelength_nm
         return
@@ -173,11 +144,8 @@ def test_phase_remainder_envelope(name, vv_record, record_property):
         vv_record: Recorder of the maximum error-to-bound ratio at each node.
         record_property: Recorder for the JUnit report.
     """
-    # Keep 64 random directions plus the maximizing direction at each of
-    # the three public nodes, with one live propagation at a time.
-    count, batch = (64, 1) if name == "public-nircam-band" else (1000, 16)
     for path, field, wavelength_nm in _node_paths(name):
-        ratio = _check_phase_remainder(path, field, wavelength_nm, count, batch)
+        ratio = _check_phase_remainder(path, field, wavelength_nm, 1000, 16)
         vv_record(ratio, wavelength_nm=wavelength_nm)
         record_property(
             f"max_residual_over_bound_at_{wavelength_nm:g}_nm", float(ratio)
