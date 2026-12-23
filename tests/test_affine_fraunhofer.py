@@ -16,6 +16,8 @@ comparison on a deliberately broken evaluator input must miss by more than
 ten times the tolerance.
 """
 
+import math
+
 import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
@@ -151,6 +153,33 @@ def test_signed_two_axis_displacement_matches_direct_sum(name, roll, record_prop
     error, tol = _error(out, expected), _tol(expected)
     record_property("error", error)
     assert error < tol
+
+
+@vv.case("affine-direct-sum", "code-verification", basis="floating-point")
+@pytest.mark.parametrize("name", [*TRIANGLES, "lower"])
+def test_the_pupil_can_follow_the_second_pixel_axis(name):
+    """Fails if a pupil turned like the rows of slanted pixels is imaged elsewhere.
+
+    ``clock`` asks for the angle of the second pixel axis from +y, which is
+    ``atan2(-B01, B11)``. The sum is then that over pupil samples turned by it.
+    """
+    lower = np.array([[0.062016, 0.0], [-0.000303, 0.062832]])
+    basis = _rot(0.3) @ lower if name == "lower" else _basis(name)
+    grid, pupil = _grid_out(basis), PixelGrid.pupil(NP)
+    clock = math.atan2(-basis[0, 1], basis[1, 1])
+    if np.linalg.det(basis) < 0:
+        clock = math.atan2(basis[0, 1], -basis[1, 1])
+    values, sky = _clocked_samples(clock)
+    op = AffineFraunhofer(
+        pupil, grid, DIAMETER_M, jnp.asarray(DISPLACEMENT), clock=clock
+    ).at_wavelength(WAVELENGTH_NM)
+    out = np.asarray(op(Field(jnp.asarray(values), pupil, PlaneKind.PUPIL)).data)
+    expected = _direct_sum(values, sky, grid, DISPLACEMENT)
+    np.testing.assert_allclose(op.clock_rad, clock, atol=1e-12)
+    assert _error(out, expected) < _tol(expected)
+    # The first axis, which is the default, has another angle on these pixels.
+    usual = AffineFraunhofer(pupil, grid, DIAMETER_M).clock_rad
+    assert abs(usual - clock) > 1e-3
 
 
 MUTANTS = ("swapped_displacement_axes", "swapped_pupil_axes", "registration_sign")

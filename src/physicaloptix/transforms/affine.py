@@ -9,11 +9,15 @@ no interpolation:
   ``d`` a traced displacement of the image in arcsec.
 - A positive ``d`` moves the image toward higher indices (the sign of
   ``optixstuff`` detector registration): the field is sampled at ``-d``.
-- ``B`` is factored on the host as a rotation ``Q`` times an upper-triangular
-  ``T``. ``Q`` is a static clock of the whole computational frame: the input
-  field must be sampled on the clocked frame, whose coordinates are the sky
+- ``B`` is factored on the host as a rotation ``Q`` times a triangular ``T``.
+  ``Q`` is a static clock of the whole computational frame: the input field
+  must be sampled on the clocked frame, whose coordinates are the sky
   coordinates rotated by ``Q^T``. ``T`` is exact in two matrix products with
   one elementwise phase in between for its shear term.
+- On slanted pixels the two pixel axes turn differently. ``Q`` follows the
+  first one (``T`` upper triangular), unless ``clock`` asks for the second
+  (``T`` lower triangular). The pupil of an instrument is turned by one angle,
+  and which axis has that angle is a fact of the instrument.
 - The returned field has intensity in energy per square arcsecond, so the
   sum of ``|E|^2 |det B|`` over a complete grid equals the energy that left
   the last lossy element upstream of the pupil field.
@@ -39,6 +43,8 @@ from physicaloptix._sky import optical_cutoff_cycles_per_sample
 from physicaloptix.core import AbstractChromaticOp, Field, PlaneKind, validate_field
 from physicaloptix.core.grid import grid_axis
 
+_SAME_CLOCK = 1e-9  # tol: floating-point, rad, one angle computed two ways
+
 
 def _factor_basis(basis):
     """Split a nonsingular 2 by 2 basis into a proper rotation and an upper triangle.
@@ -59,6 +65,31 @@ def _factor_basis(basis):
     return math.atan2(q[1, 0], q[0, 0]), r
 
 
+def _clocked_basis(basis, clock):
+    """Factor a basis with the rotation of one of its two pixel axes.
+
+    Args:
+        basis: Static matrix mapping pixel offsets ``(dx, dy)`` to ``(x, y)``.
+        clock: The rotation asked for in radians, or None for that of the first axis.
+
+    Returns:
+        ``(clock_rad, triangle, second)``. If ``second``, the rotation is that of the
+        second axis and ``triangle`` is upper triangular for the basis with both
+        its rows and its columns exchanged.
+    """
+    first, tri = _factor_basis(basis)
+    if clock is None or math.isclose(first, clock, rel_tol=0, abs_tol=_SAME_CLOCK):
+        return first, tri, False
+    exchanged = np.asarray(basis, dtype=np.float64)[::-1, ::-1]
+    mirrored, swapped = _factor_basis(exchanged)
+    if np.linalg.det(exchanged) < 0:
+        # The second axis of a reflected grid points the other way: half a turn.
+        mirrored, swapped = mirrored - math.copysign(math.pi, mirrored), -swapped
+    if math.isclose(-mirrored, clock, rel_tol=0, abs_tol=_SAME_CLOCK):
+        return -mirrored, swapped, True
+    return first, tri, False
+
+
 class AffineFraunhofer(AbstractChromaticOp):
     """Pupil field to an affine arcsec grid, with a traced image displacement.
 
@@ -76,6 +107,9 @@ class AffineFraunhofer(AbstractChromaticOp):
         wavelength_nm: Bound wavelength in nanometers, or None while unbound.
         plane_in: Plane the input field must be in.
         plane_out: Plane the output field is tagged with.
+        clock: Rotation of the frame of the pupil in radians, that of the first or
+            of the second pixel axis. None, or another angle, gives that of the
+            first: compare ``clock_rad`` with what was asked for.
     """
 
     field_linear = True
@@ -86,6 +120,7 @@ class AffineFraunhofer(AbstractChromaticOp):
     wavelength_nm: float | None = eqx.field(static=True, default=None)
     plane_in: PlaneKind = eqx.field(static=True, default=PlaneKind.PUPIL)
     plane_out: PlaneKind = eqx.field(static=True, default=PlaneKind.FOCAL)
+    clock: float | None = eqx.field(static=True, default=None)
 
     def __check_init__(self):
         """Validate the units, the pupil grid and the displacement shape."""
@@ -112,7 +147,7 @@ class AffineFraunhofer(AbstractChromaticOp):
             The pupil field must be sampled on coordinates ``Q^T`` times the
             sky coordinates.
         """
-        return _factor_basis(self.grid_out.basis)[0]
+        return _clocked_basis(self.grid_out.basis, self.clock)[0]
 
     def to_clocked(self, vectors):
         """Express sky-frame ``(x, y)`` vectors in the clocked frame: ``Q^T v``.
@@ -218,7 +253,7 @@ class AffineFraunhofer(AbstractChromaticOp):
             field, plane=self.plane_in, grid=self.grid_in, context="AffineFraunhofer"
         )
         data = field.data
-        _, tri = _factor_basis(self.grid_out.basis)
+        _, tri, second = _clocked_basis(self.grid_out.basis, self.clock)
         tri = like(tri, data)
         lod = lambda_d_to_arcsec(1.0, wavelength_nm, self.pupil_diameter_m)
         ny, nx = self.grid_out.shape
@@ -227,6 +262,9 @@ class AffineFraunhofer(AbstractChromaticOp):
         drow = like(np.arange(ny) - self.grid_out.center_y, data)
         disp = like(self.displacement_arcsec, data)
         dx_c, dy_c = self.to_clocked(disp)  # displacement in the clocked frame
+        if second:
+            # With x and y, and rows and columns, exchanged the triangle is upper.
+            data, dcol, drow, dx_c, dy_c = data.T, drow, dcol, dy_c, dx_c
         u_y = (tri[1, 1] * drow - dy_c) / lod  # row frequency (lambda/D)
         shear = (tri[0, 1] * drow - dx_c) / lod  # row-dependent column frequency
         u_x = tri[0, 0] * dcol / lod
@@ -235,6 +273,7 @@ class AffineFraunhofer(AbstractChromaticOp):
         stage_one = ky @ data  # (ny, npup columns)
         stage_one = stage_one * jnp.exp(-2j * jnp.pi * shear[:, None] * x[None, :])
         out = (self.grid_in.pixel_area / lod) * (stage_one @ kx.T)
+        out = out.T if second else out
         return Field(data=out, grid=self.grid_out, plane=self.plane_out)
 
     def prepare(self, name=None):

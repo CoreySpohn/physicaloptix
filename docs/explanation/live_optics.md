@@ -128,6 +128,29 @@ modes = segment_ptt_basis(pupil, entrance)
 assert modes.n_modes == 3 * pupil.n_segments
 ```
 
+### Modes of the amplitude
+
+`LiveOptics.amplitude_modes` takes maps without unit on the entrance pupil, with names, in a
+{class}`~physicaloptix.ModeBasis` of kind `"amplitude"`. The field is that of the entrance at unit power,
+times one plus their sum: a coefficient of 0.01 of a map that is 1 everywhere brightens the image by
+2 percent. Give maps as the detector sees the pupil, like those of `modes`. A wavefront is in nm and does
+not reach them. A fit names their coefficients, `optic.amplitude_modes.coeffs`, and the width of their
+prior is one number for each mode.
+
+Modes of single segments are named modes like any other: append their maps to the `B` of `modes`, or of
+`amplitude_modes`, with a name for each. `segment_ptt_basis` draws them for an entrance that comes from
+a segmented outline, and a pupil that is a raster needs its maps from whoever made the raster.
+
+### Size of the image
+
+A camera can magnify the image by more than diffraction does, differently from one wavelength to the next.
+`LiveOptics.size` holds that growth as coefficients about `size_reference_nm`: at the wavelength `nm` the
+image is magnified about the optical axis by `1 + size[0] + size[1] * (nm - size_reference_nm) / 1000 + ...`.
+The light stays the same, so a factor of 1.01 lowers the surface brightness by 2 percent, an even sky
+included. A source at an angle appears at that angle times the factor. The checks of sampling and reach
+use lambda/D without it. A magnification is close to degenerate with the width of the pupil and with a
+constant growth of the mask, so give it a prior.
+
 ### Coefficients stored with earlier versions
 
 Before version 5 a mode was divided by the rms of its own samples inside the rim. **Multiply a stored

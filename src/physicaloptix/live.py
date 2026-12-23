@@ -36,6 +36,7 @@ from physicaloptix.elements import (
     MultiScaleVortex,
     PhaseScreen,
     TabulatedPhaseScreen,
+    optional_float_leaf,
 )
 from physicaloptix.path import (
     _CLOCK_MATCH_ATOL,
@@ -94,7 +95,9 @@ class LiveOptics(AbstractOptics):
         modes: Named OPD maps at the entrance, with the handedness of the detector and
             coefficients in nm. A wavefront adds to the ones that it names, here and
             in the screens of the path.
-        clock_rad: Rotation of the axes of all maps, from +x toward +y.
+        clock_rad: Rotation of the axes of all maps, from +x toward +y. On slanted
+            pixels it is that of the first or of the second pixel axis of the grids
+            that are read, as the instrument has it.
         single: Propagate in 32 bits. Squares, sums and results keep 64 bits. Errors
             grow in deep nulls, and marks of values near zero can differ.
         batch_size: Most propagations to hold at a time: first the points of a star
@@ -103,6 +106,18 @@ class LiveOptics(AbstractOptics):
             pupil in front of path: the two on the diagonal, or all four. The image of
             unpolarized light is half the sum of theirs. Polarized sources are left
             out, and so are masks, stops and detectors that act on polarization.
+        amplitude_modes: Named maps of the relative amplitude at the entrance, with
+            the handedness of the detector like modes, and coefficients without unit:
+            the field is that of the entrance at unit power times one plus their sum,
+            so 0.01 is 1 percent and a mode that changes the power changes the image.
+            A wavefront does not reach them; a prior names their coefficients.
+        size: Growth of the image beyond diffraction, shape (K,), or None. At the
+            wavelength nm the image is magnified about the optical axis by
+            ``1 + sum_k size[k] ((nm - size_reference_nm) / 1000)**k``, at constant
+            total light: size[0] is the relative growth at the reference and size[1]
+            its slope per micrometer. The lambda/D checks of the sampling and of the
+            reach are those without it.
+        size_reference_nm: Wavelength in nm about which size is written.
     """
 
     entrance: Field
@@ -114,6 +129,9 @@ class LiveOptics(AbstractOptics):
     single: bool = eqx.field(static=True, default=False)
     batch_size: int = eqx.field(static=True, default=1)
     polarizations: tuple[OpticalPath, ...] | None = None
+    amplitude_modes: ModeBasis | None = None
+    size: jax.Array | None = eqx.field(default=None, converter=optional_float_leaf)
+    size_reference_nm: float | None = eqx.field(static=True, default=None)
 
     def __check_init__(self):
         """Reject incompatible pupils, OPD bases and fixed-node stages."""
@@ -122,6 +140,12 @@ class LiveOptics(AbstractOptics):
             raise ValueError("batch_size must be a positive integer")
         if not 0 < self.diameter_m < math.inf or not math.isfinite(self.clock_rad):
             raise ValueError("expected a finite positive diameter and a finite clock")
+        if self.size is not None:
+            if self.size.ndim != 1 or not self.size.size:
+                raise ValueError("size is a vector of coefficients")
+            reference = self.size_reference_nm
+            if reference is None or not math.isfinite(reference):
+                raise ValueError("size needs size_reference_nm")
         _check_entrance(self.entrance)
         pupil = self.entrance.grid
         if self.modes is not None and self.modes.names is None:
@@ -131,6 +155,13 @@ class LiveOptics(AbstractOptics):
         ):
             raise ValueError("expected OPD modes on the entrance pupil")
         names = self._mode_names
+        if self.amplitude_modes is not None:
+            amplitude = self.amplitude_modes
+            if amplitude.names is None:
+                raise ValueError("the amplitude modes require names on the basis")
+            if amplitude.grid_shape != pupil.shape or amplitude.kind != "amplitude":
+                raise ValueError("expected amplitude modes on the entrance pupil")
+            names = names + amplitude.names
         if len(set(names)) != len(names):
             raise ValueError(f"the mode names {names} repeat")
         ops = [stage.op for stage in self.path.stages]
@@ -207,6 +238,22 @@ class LiveOptics(AbstractOptics):
         new = [a + b for a, b in zip(old, jnp.split(step_nm, ends), strict=True)]
         return eqx.tree_at(coefficients, self, new)
 
+    def _incident(self) -> Field:
+        """Return the field on the entrance pupil: unit power, then its modes."""
+        field = unit_energy(self.entrance)
+        if self.amplitude_modes is None:
+            return field
+        modes = self.amplitude_modes
+        x, y = self.path._parity
+        gain = 1 + jnp.tensordot(modes.coeffs, modes.B, axes=1)[::y, ::x]
+        return eqx.tree_at(lambda f: f.data, field, field.data * gain)
+
+    def _focus(self, grid: PixelGrid) -> AffineFraunhofer:
+        """Return the transform from the pupil to a grid, on the axes of the maps."""
+        return AffineFraunhofer(
+            self.entrance.grid, grid, self.diameter_m, clock=self.clock_rad
+        )
+
     @property
     def _share(self) -> float:
         """The weight of the image of each path, one half for a Jones element."""
@@ -253,7 +300,7 @@ class LiveOptics(AbstractOptics):
         grid = PixelGrid((2 * n, 2 * n), n - 0.5, n - 0.5, basis, "arcsec")
         at = 0.9 * self.reach_arcsec * jnp.array([c, s])
         nm = jnp.asarray(self.band.low_nm)
-        entrance = unit_energy(self.entrance)
+        entrance = self._incident()
         data = self._share * sum(
             self._point(path, entrance, at, nm, grid, self.modes, None)
             for path in self._paths
@@ -283,7 +330,7 @@ class LiveOptics(AbstractOptics):
         if grid.unit != "arcsec":
             raise ValueError("expected a grid in arcsec")
         step = _STEP_LOD * self._lod_arcsec(self.band.low_nm)
-        science = AffineFraunhofer(self.entrance.grid, grid, self.diameter_m)
+        science = self._focus(grid)
         square = np.max(np.abs(science.clocked_corners())) + self._radius_arcsec
         room = min(
             math.ceil(square / step),
@@ -330,7 +377,15 @@ class LiveOptics(AbstractOptics):
         field, science, nm = self._exit_field(
             path, entrance, offset, nm, grid, modes, shift
         )
-        return science.evaluate(field, like(nm, field.data)).data
+        seen = nm * self._magnification(nm)
+        return science.evaluate(field, like(seen, field.data)).data
+
+    def _magnification(self, nm):
+        """Return the factor of size on the image at a wavelength, 1 without it."""
+        if self.size is None:
+            return 1.0
+        past = (nm - self.size_reference_nm) / 1000
+        return 1 + jnp.polyval(self.size[::-1], past)
 
     def _point(self, *args) -> Array:
         return power(self._wave(*args))
@@ -368,10 +423,13 @@ class LiveOptics(AbstractOptics):
         angular band of the pupil from one, along either axis, holds a copy of its
         image from the other side.
         """
-        science = AffineFraunhofer(self.entrance.grid, grid, self.diameter_m)
+        science = self._focus(grid)
         xy = jnp.stack(grid.coordinates(), axis=-1)
         seen = science.to_clocked(xy if shift is None else xy - shift)[..., None, :]
-        lod = lambda_d_to_arcsec(1.0, nodes, self.diameter_m)[:, None, None]
+        # The magnification moves the images of the sources and widens the pattern.
+        grown = jnp.broadcast_to(self._magnification(nodes), nodes.shape)
+        lod = lambda_d_to_arcsec(1.0, nodes * grown, self.diameter_m)[:, None, None]
+        sources = grown[:, None, None, None, None] * sources
         copied = (
             jnp.abs(seen - sources).max((-2, -1)) > 0.5 / self.entrance.grid.step * lod
         )
@@ -411,7 +469,7 @@ class LiveOptics(AbstractOptics):
         draws = 1 if spread is None else 1 + 2 * spread.shape[1]
         lattice = self.accept_lattice(grid, lattice)
         points = lattice.grid
-        turned = AffineFraunhofer(self.entrance.grid, points, self.diameter_m).clock_rad
+        turned = self._focus(points).clock_rad
         if not math.isclose(
             turned, self.clock_rad, rel_tol=0, abs_tol=_CLOCK_MATCH_ATOL
         ):
@@ -497,7 +555,7 @@ class LiveOptics(AbstractOptics):
         placed = jnp.hypot(*place) + width / 2 <= self.reach_arcsec
         at = jnp.where(placed, offset, 0.0)
         shift = None if pose is None else pose.shift_arcsec
-        entrance = unit_energy(self.entrance)
+        entrance = self._incident()
         optic, steps, weights = self._drift(wavefront)
 
         positions = at[None]
@@ -542,7 +600,7 @@ class LiveOptics(AbstractOptics):
                 batch_size=node_batch if node_batch > 1 else None,
             )
         data = jnp.where(placed, data, 0.0)
-        source = AffineFraunhofer(entrance.grid, grid, self.diameter_m).to_clocked(at)
+        source = self._focus(grid).to_clocked(at)
         unknown = negative | self._unknown(grid, shift, nodes, source)
         status = _mark_source(self, placed, place, diameter_arcsec, grid, pose)
         status = status | jnp.where(placed & unknown, PIXEL_UNKNOWN, 0)
@@ -580,8 +638,8 @@ class LiveOptics(AbstractOptics):
         )
         optic, _, _ = self._drift(wavefront)
         shift = None if pose is None else pose.shift_arcsec
-        entrance = unit_energy(self.entrance)
-        source = AffineFraunhofer(entrance.grid, grid, self.diameter_m)
+        entrance = self._incident()
+        source = self._focus(grid)
         offset = eqx.error_if(
             offset,
             jnp.any(self._unknown(grid, shift, nodes, source.to_clocked(offset))),
@@ -629,8 +687,10 @@ class LiveOptics(AbstractOptics):
         require_float64("LiveOptics.pupil_response", self, nodes, wavefront, pose)
         optic, _, _ = self._drift(wavefront)
         shift = None if pose is None else pose.shift_arcsec
-        entrance = unit_energy(self.entrance)
-        share = power(entrance.data) / jnp.sum(power(entrance.data))
+        entrance = self._incident()
+        # The power is that of the entrance without its amplitude modes.
+        share = power(unit_energy(self.entrance).data)
+        share = share / jnp.sum(share)
         rows, columns = jnp.asarray(rows), jnp.asarray(columns)
 
         def backward(path, nm):

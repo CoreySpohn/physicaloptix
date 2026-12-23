@@ -943,6 +943,156 @@ def test_the_square_of_the_fields_is_the_image_of_a_source():
         eqx.filter_jit(pair.fields)(*aside, pose)
 
 
+@vv.case("airy-fraunhofer", "code-verification", basis="exact-algebra")
+def test_modes_of_the_amplitude():
+    """Fails if a relative amplitude is scaled, reflected or differentiated wrongly.
+
+    A mode that is the same everywhere scales the whole field, and an image by the
+    square. Another one is the entrance field times one plus the mode as the detector
+    sees it, here upside down, and the power it takes away or adds stays visible.
+    """
+    optic = _optic("lyot")
+    pupil = optic.entrance.grid
+    x, y = pupil.coordinates()
+    flip = Stage("flip", CoordinateInversion(pupil, "y"))
+    relay = replace(optic, path=OpticalPath((flip, *optic.path.stages)))
+    maps = jnp.stack([jnp.ones(pupil.shape), y, x])
+    names = ("even", "up", "across")
+    basis = ModeBasis(maps, jnp.zeros(3), "amplitude", names=names)
+    seen = replace(relay, amplitude_modes=basis)
+    grid = PixelGrid.regular((5, 6), 0.4 * LOD, "arcsec")
+    node = jnp.array([BAND.low_nm])
+
+    def having(coeffs):
+        return eqx.tree_at(lambda o: o.amplitude_modes.coeffs, seen, coeffs)
+
+    def reads(one):
+        return (
+            one.columns(AT, None, node, grid).data,
+            one.uniform(jnp.ones(1), node, grid).data,
+        )
+
+    gain = 1.03
+    for found, base in zip(
+        reads(having(jnp.array([0.03, 0.0, 0.0]))), reads(relay), strict=True
+    ):
+        np.testing.assert_allclose(found, gain**2 * base, rtol=1e-11)
+    np.testing.assert_allclose(
+        having(jnp.array([0.03, 0.0, 0.0])).fields(AT, None, node, grid),
+        gain * relay.fields(AT, None, node, grid),
+        rtol=1e-11,
+    )
+
+    scaled = relay.entrance.data * (1 - 0.2 * y)
+    by_hand = replace(
+        relay, entrance=eqx.tree_at(lambda f: f.data, relay.entrance, scaled)
+    )
+    power = jnp.sum(jnp.abs(scaled) ** 2) / jnp.sum(jnp.abs(relay.entrance.data) ** 2)
+    np.testing.assert_allclose(
+        having(jnp.array([0.0, 0.2, 0.0])).fields(AT, None, node, grid),
+        jnp.sqrt(power) * by_hand.fields(AT, None, node, grid),
+        rtol=1e-11,
+    )
+
+    at = jnp.array([0.01, -0.02, 0.015])
+    step = jnp.array([0.3, -0.5, 0.8])
+    image = eqx.filter_jit(lambda c: having(c).columns(AT, None, node, grid).data)
+    _, slope = jax.jvp(image, (at,), (step,))
+    h = 1e-5
+    numeric = (image(at + h * step) - image(at - h * step)) / (2 * h)
+    atol = 1e-8 * float(abs(slope).max())
+    np.testing.assert_allclose(slope, numeric, rtol=0, atol=atol)
+
+    with pytest.raises(ValueError, match="amplitude modes on the entrance"):
+        replace(relay, amplitude_modes=ModeBasis(maps, jnp.zeros(3), names=names))
+    with pytest.raises(ValueError, match="repeat"):
+        replace(
+            relay,
+            amplitude_modes=ModeBasis(
+                maps[:1], jnp.zeros(1), "amplitude", names=("tip",)
+            ),
+        )
+
+
+@pytest.mark.medium(reason="columns, sums over points and derivatives of two relays")
+@pytest.mark.parametrize("kind", ("open", "lyot"))
+@vv.case("airy-fraunhofer", "code-verification", basis="exact-algebra")
+def test_the_size_of_the_image(kind):
+    """Fails if a sample is not the light of the angle that the magnification names.
+
+    Magnified by s, a sample at x shows what a sample at x / s showed, divided by s**2.
+    A disk and an even sky follow their points, the factor is a line in the wavelength,
+    and a size of zero changes no bit. Behind an open pupil, where nothing else depends
+    on the wavelength, the image at nm is that of the wavelength nm * s.
+    """
+    optic = _optic(kind, 0.3)
+    c, s = 0.44 * LOD * np.cos(0.3), 0.44 * LOD * np.sin(0.3)
+    basis = np.array([[c, -s], [s, c]])
+
+    def on(steps):
+        return PixelGrid((5, 6), 2.7, 1.8, tuple(map(tuple, steps)), "arcsec")
+
+    grid, node = on(basis), jnp.array([530.0])
+
+    def sized(size):
+        return replace(optic, size=size, size_reference_nm=510.0)
+
+    zero = sized(jnp.zeros(2))
+    np.testing.assert_array_equal(
+        zero.columns(AT, None, node, grid).data,
+        optic.columns(AT, None, node, grid).data,
+    )
+
+    grown = sized(jnp.array([0.02, 0.5]))
+    factor = 1 + 0.02 + 0.5 * 0.02
+    np.testing.assert_allclose(
+        grown.columns(AT, None, node, grid).data,
+        optic.columns(AT, None, node, on(basis / factor)).data / factor**2,
+        rtol=1e-11,
+    )
+    if kind == "open":
+        np.testing.assert_allclose(
+            grown.columns(AT, None, node, grid).data,
+            optic.columns(AT * factor, None, node * factor, grid).data,
+            rtol=1e-11,
+        )
+
+    rng = np.random.default_rng(0)
+    a, b = 0.45 * LOD * np.cos(0.3), 0.45 * LOD * np.sin(0.3)
+    points = PixelGrid((13, 13), 6, 6, ((a, -b), (b, a)), "arcsec")
+    given = Lattice(points, 1 / LOD, half=None)
+    light = jnp.asarray(rng.uniform(0.1, 1.0, (1, *points.shape)))
+    pose = Pose(np.array([0.5, -0.3]) * LOD)
+    rest = node, grid, None, pose
+    disk = grown.apply(light, *rest, given).data
+    summed = AbstractOptics.apply(grown, light, *rest, given).data
+    np.testing.assert_allclose(disk, summed, rtol=0, atol=1e-11 * summed.max())
+    radiance = jnp.ones(1)
+    nearer = Pose(pose.shift_arcsec / factor)
+    np.testing.assert_allclose(
+        grown.uniform(radiance, *rest).data,
+        optic.uniform(radiance, node, on(basis / factor), None, nearer).data
+        / factor**2,
+        rtol=1e-11,
+    )
+
+    def reads(size):
+        one = sized(size)
+        return jnp.stack(
+            [
+                one.columns(AT, None, node, grid).data[0],
+                one.apply(light, *rest, given).data,
+            ]
+        )
+
+    at, along = jnp.array([0.02, 0.5]), jnp.array([1.0, -3.0])
+    _, slope = jax.jvp(reads, (at,), (along,))
+    step = 1e-6
+    ends = [reads(at + sign * step * along) for sign in (1, -1)]
+    for found, target in zip(slope, (ends[0] - ends[1]) / (2 * step), strict=True):
+        assert jnp.linalg.norm(found - target) < 1e-7 * jnp.linalg.norm(target)
+
+
 def test_a_lattice_of_a_smaller_mirror_is_refused():
     """Fails if light on points too coarse for the mirror is taken.
 

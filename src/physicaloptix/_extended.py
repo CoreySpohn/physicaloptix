@@ -22,7 +22,6 @@ from hwoutils.precision import float_dtype, require_float64
 from optixstuff.grids import PixelGrid
 from optixstuff.light import PIXEL_UNKNOWN, Image
 
-from physicaloptix._sky import unit_energy
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.elements import CoordinateInversion
 from physicaloptix.phasors import opd_phasor, tilt_phasor
@@ -112,11 +111,11 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, points, invari
     drift = None
     if steps is not None and points is not None:
         drift = jnp.tensordot(steps[:, : modes.n_modes], modes.B, axes=1)
-    entrance = unit_energy(optic.entrance)
+    entrance = optic._incident()
     pupil = entrance.grid
     sources, lost = np.zeros((1, 2)), np.zeros((0, 2))
     if points is not None:
-        frame = AffineFraunhofer(pupil, points, optic.diameter_m)
+        frame = AffineFraunhofer(pupil, points, optic.diameter_m, clock=optic.clock_rad)
         ny, nx = points.shape
         columns_rows = np.meshgrid(
             np.arange(nx) - points.center_x, np.arange(ny) - points.center_y
@@ -138,7 +137,9 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, points, invari
         )
 
     def fourier(data, plane, at, nm, displacement=(0.0, 0.0)):
-        focus = AffineFraunhofer(plane, at, optic.diameter_m, displacement)
+        focus = AffineFraunhofer(
+            plane, at, optic.diameter_m, displacement, clock=optic.clock_rad
+        )
         return focus.evaluate(Field(data, plane, PlaneKind.PUPIL), nm).data
 
     def invariant_disk(exit_field, nm, values):
@@ -153,7 +154,10 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, points, invari
         )
         (sky,) = to_points(values.astype(overlap.dtype))
         moved = (0.0, 0.0) if shift is None else shift
-        image = fourier(overlap * sky.conj(), apart, grid, nm, moved).real
+        # The light stays on its points; the detector sees their image magnified.
+        grown = optic._magnification(nm)
+        image = fourier(overlap * sky.conj(), apart, grid, nm * grown, moved).real
+        image = image / grown
         # The point is known at steps of half lambda/D, and may dip between them.
         dips = weights[0] < 0 and jnp.all(values >= 0) & (image < 0)
         return image, jnp.any(point < 0) | dips
@@ -168,7 +172,8 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, points, invari
             return out.data, (science, checked)
 
         exit_field, pull, (science, nm) = jax.vjp(relay, entrance.data, has_aux=True)
-        even = arcsec_to_rad(1.0) ** 2 * pupil.pixel_area
+        grown = optic._magnification(nm)
+        even = arcsec_to_rad(1.0) ** 2 * pupil.pixel_area / grown**2
         if invariant:
             if points is None:
                 passed = values * even * jnp.sum(power(exit_field))
@@ -176,7 +181,7 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, points, invari
             return invariant_disk(exit_field.astype(entrance.data.dtype), nm, values)
 
         xy = pupil.coordinates()
-        lod = lambda_d_to_arcsec(1.0, nm, optic.diameter_m)
+        lod = lambda_d_to_arcsec(1.0, nm * grown, optic.diameter_m)
         samples = jnp.stack(grid.coordinates(), axis=-1).reshape(-1, 2)
         samples = science.to_clocked(samples if shift is None else samples - shift)
         flip_x, flip_y = path._parity
@@ -190,7 +195,7 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, points, invari
             response = average(
                 lambda f: power(fourier(f, pupil, points, nm)), row.conj(), nm
             )
-            return jnp.sum(response * values), jnp.any(response < 0)
+            return jnp.sum(response * values) / grown**2, jnp.any(response < 0)
 
         batch = optic.batch_size if optic.batch_size > 1 else None
         data, bad = jax.lax.map(jax.checkpoint(sample), samples, batch_size=batch)
