@@ -100,6 +100,11 @@ class LiveOptics(AbstractOptics):
             pupil in front of path: the two on the diagonal, or all four. The image of
             unpolarized light is half the sum of theirs. Polarized sources are left
             out, and so are masks, stops and detectors that act on polarization.
+        amplitude_modes: Named maps of the relative amplitude at the entrance, with
+            the handedness of the detector like modes, and coefficients without unit:
+            the field is that of the entrance at unit power times one plus their sum,
+            so 0.01 is 1 percent and a mode that changes the power changes the image.
+            A wavefront does not reach them; a prior names their coefficients.
     """
 
     entrance: Field
@@ -111,6 +116,7 @@ class LiveOptics(AbstractOptics):
     single: bool = eqx.field(static=True, default=False)
     batch_size: int = eqx.field(static=True, default=1)
     polarizations: tuple[OpticalPath, ...] | None = None
+    amplitude_modes: ModeBasis | None = None
 
     def __check_init__(self):
         """Reject incompatible pupils, OPD bases and fixed-node stages."""
@@ -128,6 +134,13 @@ class LiveOptics(AbstractOptics):
         ):
             raise ValueError("expected OPD modes on the entrance pupil")
         names = self._mode_names
+        if self.amplitude_modes is not None:
+            amplitude = self.amplitude_modes
+            if amplitude.names is None:
+                raise ValueError("the amplitude modes require names on the basis")
+            if amplitude.grid_shape != pupil.shape or amplitude.kind != "amplitude":
+                raise ValueError("expected amplitude modes on the entrance pupil")
+            names = names + amplitude.names
         if len(set(names)) != len(names):
             raise ValueError(f"the mode names {names} repeat")
         ops = [stage.op for stage in self.path.stages]
@@ -204,6 +217,16 @@ class LiveOptics(AbstractOptics):
         new = [a + b for a, b in zip(old, jnp.split(step_nm, ends), strict=True)]
         return eqx.tree_at(coefficients, self, new)
 
+    def _incident(self) -> Field:
+        """Return the field on the entrance pupil: unit power, then its modes."""
+        field = unit_energy(self.entrance)
+        if self.amplitude_modes is None:
+            return field
+        modes = self.amplitude_modes
+        x, y = self.path._parity
+        gain = 1 + jnp.tensordot(modes.coeffs, modes.B, axes=1)[::y, ::x]
+        return eqx.tree_at(lambda f: f.data, field, field.data * gain)
+
     @property
     def _share(self) -> float:
         """The weight of the image of each path, one half for a Jones element."""
@@ -250,7 +273,7 @@ class LiveOptics(AbstractOptics):
         grid = PixelGrid((2 * n, 2 * n), n - 0.5, n - 0.5, basis, "arcsec")
         at = 0.9 * self.reach_arcsec * jnp.array([c, s])
         nm = jnp.asarray(self.band.low_nm)
-        entrance = unit_energy(self.entrance)
+        entrance = self._incident()
         data = self._share * sum(
             self._point(path, entrance, at, nm, grid, self.modes, None)
             for path in self._paths
@@ -490,7 +513,7 @@ class LiveOptics(AbstractOptics):
         placed = jnp.hypot(*place) + width / 2 <= self.reach_arcsec
         at = jnp.where(placed, offset, 0.0)
         shift = None if pose is None else pose.shift_arcsec
-        entrance = unit_energy(self.entrance)
+        entrance = self._incident()
         optic, steps, weights = self._drift(wavefront)
 
         positions = at[None]
@@ -573,7 +596,7 @@ class LiveOptics(AbstractOptics):
         )
         optic, _, _ = self._drift(wavefront)
         shift = None if pose is None else pose.shift_arcsec
-        entrance = unit_energy(self.entrance)
+        entrance = self._incident()
         source = AffineFraunhofer(entrance.grid, grid, self.diameter_m)
         offset = eqx.error_if(
             offset,
@@ -622,8 +645,10 @@ class LiveOptics(AbstractOptics):
         require_float64("LiveOptics.pupil_response", self, nodes, wavefront, pose)
         optic, _, _ = self._drift(wavefront)
         shift = None if pose is None else pose.shift_arcsec
-        entrance = unit_energy(self.entrance)
-        share = power(entrance.data) / jnp.sum(power(entrance.data))
+        entrance = self._incident()
+        # The power is that of the entrance without its amplitude modes.
+        share = power(unit_energy(self.entrance).data)
+        share = share / jnp.sum(share)
         rows, columns = jnp.asarray(rows), jnp.asarray(columns)
 
         def backward(path, nm):

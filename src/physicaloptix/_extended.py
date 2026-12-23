@@ -22,7 +22,6 @@ from hwoutils.precision import float_dtype, require_float64
 from optixstuff.grids import PixelGrid
 from optixstuff.light import PIXEL_UNKNOWN, Image
 
-from physicaloptix._sky import unit_energy
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.elements import CoordinateInversion
 from physicaloptix.phasors import opd_phasor, tilt_phasor
@@ -111,7 +110,7 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, cells, invaria
     drift = None
     if steps is not None and cells is not None:
         drift = jnp.tensordot(steps[:, : modes.n_modes], modes.B, axes=1)
-    entrance = unit_energy(optic.entrance)
+    entrance = optic._incident()
     pupil = entrance.grid
     sources, lost = np.zeros((1, 2)), np.zeros((0, 2))
     if cells is not None:
