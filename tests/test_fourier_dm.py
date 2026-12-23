@@ -4,8 +4,9 @@ import numpy as np
 import pytest
 from optixstuff.grids import PixelGrid
 
-from physicaloptix.core.grid import grid_axis
+from physicaloptix.design import circular_outline
 from physicaloptix.elements.modes import fourier_dm_basis
+from physicaloptix.elements.stop_renderer import outline_coverage
 
 
 def _fft_peak_radius(mode):
@@ -53,17 +54,21 @@ class TestFourierDmBasis:
         radii = np.array([_fft_peak_radius(m) for m in np.asarray(basis.B)])
         assert radii.max() <= 8.0 + 0.5
 
-    def test_modes_are_rms_normalized_over_the_aperture(self):
-        grid = PixelGrid.pupil(48)
+    @pytest.mark.parametrize(("npix", "tolerance"), [(48, 8e-4), (96, 2e-4)])
+    def test_a_coefficient_is_the_rms_over_the_full_disk(self, npix, tolerance):
+        """Fails if the factor is the rms of the samples or that of a whole period.
+
+        The samples count with the share of their cell inside of the disk. Measured
+        worst error of the rms: 6.4e-4 and 1.2e-4 at 48 and 96 samples. A factor from
+        the samples gives 2.3e-3 and 8.1e-4, and sqrt(2) in its place 3.5e-2.
+        """
+        grid = PixelGrid.pupil(npix)
         basis = fourier_dm_basis(
-            grid, n_actuators=24, k_min=3.0, k_max=10.0, rms_nm=2.5
+            grid, n_actuators=24, k_min=1.0, k_max=10.0, rms_nm=2.5
         )
-        coords = np.asarray(grid_axis(grid))
-        xg, yg = np.meshgrid(coords, coords)
-        aperture = (xg**2 + yg**2) <= 0.25
-        for mode in np.asarray(basis.B):
-            rms = np.sqrt((mode[aperture] ** 2).mean())
-            np.testing.assert_allclose(rms, 2.5, rtol=1e-6)
+        cover = outline_coverage(circular_outline(0.5), grid, 1.0)
+        rms = np.sqrt(np.einsum("iyx,yx->i", np.asarray(basis.B) ** 2, cover))
+        np.testing.assert_allclose(rms / np.sqrt(cover.sum()), 2.5, rtol=tolerance)
 
     def test_empty_band_raises(self):
         grid = PixelGrid.pupil(32)

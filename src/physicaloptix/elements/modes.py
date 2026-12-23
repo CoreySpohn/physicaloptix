@@ -1,24 +1,36 @@
 """Mode-basis constructors: physically meaningful ``ModeBasis`` stacks.
 
 These build the ``B`` stack that ``linearize`` propagates into the sensitivity
-``G``. Two contracts they all honor, both easy to get silently wrong:
+``G``. Three contracts they all honor, all easy to get silently wrong:
 
 - **Units.** ``linearize`` reads an OPD basis in the SAME length unit as the
   wavelength (nanometers), so every constructor returns ``B`` already scaled to
-  nanometers. A coefficient of 1 on a mode produces that mode's ``*_nm``
-  amount of wavefront error, not a dimensionless shape.
-- **PixelGrid.** The modes live on the dimensionless pupil ``PixelGrid`` the field uses
-  (coordinates in pupil diameters), not on a meter grid.
+  nanometers.
+- **Size.** A coefficient of 1 is ``rms_nm`` or ``ptt_nm`` nm rms over the full disk or
+  the full segment, without the obstructions of the pupil. The factor is a closed form
+  and not the rms of the samples, so a coefficient means the same on every grid.
+- **No edge.** The pupil ends the light, and a mode does not. A mode that stopped at the
+  rim would put a step into the cells there, another one on every grid, and an optimizer
+  would use it. Take the rms of a map under the light, and not over the whole grid.
 """
 
 import math
 
 import jax.numpy as jnp
 import numpy as np
-from scipy.special import eval_jacobi
+from hwoutils.leaves import is_concrete
+from scipy.special import eval_jacobi, j1
 
-from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements.basis import ModeBasis
+from physicaloptix.elements.stop_renderer import meters_per_unit, outline_coverage
+
+# A part of a cell below this can be the rounding of its area. It counts as none, even
+# where nothing else opens the cell, and holds no more light than this.
+_DUST = 1e-9  # tol: algorithm, of a cell
+
+# Light above the open share of a cell that is taken for the same drawing. An edge that
+# is off by this much of a cell errs by far less than the samples do.
+_SAME_DRAWING = 1e-4  # tol: algorithm, of the brightest cell
 
 _ZERNIKE_NAMES = {
     1: "piston",
@@ -119,9 +131,9 @@ def _zernike(n, m, rho, theta):
 def noll_zernike(j, rho, theta):
     """Noll Zernike ``Z_j`` evaluated analytically on polar coordinates.
 
-    This is the coordinate-level counterpart of ``zernike_basis``: no grid, no
-    aperture mask, no discrete normalization. It is defined for any ``rho``,
-    including ``rho > 1`` (the polynomial continues past the unit circle). It is
+    ``zernike_basis`` is this function at the centers of the cells that a disk can
+    light. It is defined for any ``rho``, including ``rho > 1`` (the polynomial
+    continues past the unit circle). It is
     NumPy-only and runs on the host: the arguments are converted with
     ``np.asarray``, so a traced ``rho`` or ``theta`` fails under ``jax.jit``.
     ``proper.ops.noll_z6`` stays a separate traced implementation in the running
@@ -154,45 +166,82 @@ def noll_zernike(j, rho, theta):
     return scale * _zernike(n, m, rho, theta)
 
 
-def segment_ptt_basis(pupil, grid, *, ptt_nm=1.0, subpixels=1):
-    """Per-segment piston, tip, and tilt modes as an OPD ``ModeBasis``.
+def _coordinates(grid):
+    """Host x and y of the center of every cell, on a turned or shifted grid too."""
+    return np.tensordot(grid.basis, np.meshgrid(*grid.centered_axes()), axes=1)
 
-    Three modes per segment (piston, then the x- and y-tilts), ordered by
-    ``pupil.segment_centers_m`` (center segment first). Each mode is confined
-    to its own segment and normalized so a coefficient of 1 gives ``ptt_nm`` of
-    area-weighted RMS wavefront error over that segment. This is the dominant
-    segment-phasing basis for a segmented aperture (the PASTIS control set).
+
+def segment_ptt_basis(pupil, entrance, *, ptt_nm=1.0):
+    """Piston, tip and tilt of each segment as an OPD ``ModeBasis``.
+
+    A coefficient of 1 is ``ptt_nm`` nm rms over the full segment, without the
+    obstructions of the pupil, on every grid.
+
+    In a cell that a segment shares with another one, its modes are multiplied by its
+    share of what is open there. Then the light times the path is right to first order
+    in the path, if the light is the open share too. So the entrance and the modes have
+    to come from one outline, ``pupil.outline``. This function compares them, and
+    nothing does so later: do not use the modes under another entrance.
+
+    The next order is half the product of the two shares times the square of the phase
+    step between the segments: 5 percent of the field in an evenly shared cell for a
+    step of 100 nm at 1000 nm, because one path cannot dim the cell. Where a strut
+    covers a part of a shared cell, the shares are those without the strut.
 
     Args:
-        pupil: A ``SegmentedPupil`` with an exact segment size.
-        grid: The pupil ``PixelGrid`` the field is sampled on (sets ``npix`` and the
-            dimensionless tilt coordinates).
+        pupil: A ``SegmentedPupil``.
+        entrance: Field that the modes act on, from ``pupil.outline``: the ``entrance``
+            that ``Prescription.draw`` returns, or ``outline_coverage`` in a ``Field``.
+            It may have less light than the segments let through, for example behind
+            struts. With a gray mask in the entrance, make the modes from the entrance
+            without the mask. Its grid, in meters or circumscribed diameters, is that
+            of the modes.
         ptt_nm: Per-mode RMS amplitude in nanometers for a unit coefficient.
-        subpixels: Midpoints per axis, matching the entrance pupil sampling.
 
     Returns:
-        A ``ModeBasis`` with ``B`` of shape ``(3 * n_segments, npix, npix)`` in
-        nanometers, zero coefficients, and ``kind="opd"``.
+        A ``ModeBasis`` with ``B`` of shape ``(3 * n_segments, ny, nx)`` in nanometers
+        and zero coefficients: piston and the tilts along x and y of each segment, in
+        the order of ``pupil.segment_centers_m``.
+
+    Raises:
+        ValueError: The entrance has light where the segments leave no opening for it,
+            no light at all, or a value that is not finite. A traced entrance is not
+            checked.
     """
-    masks = np.asarray(
-        pupil.sample(grid, subpixels=subpixels, per_segment=True), dtype=float
-    )
-    coords = np.asarray(grid_axis(grid))
-    x_grid, y_grid = np.meshgrid(coords, coords)
-    centers = np.asarray(pupil.segment_centers_m, dtype=float)
-    if grid.unit == "pupil_diameter":
-        centers = centers / float(pupil.diameter("circumscribed"))
-
-    modes = []
-    for mask, (cx, cy) in zip(masks, centers, strict=True):
-        area = mask.sum()
-        for ramp in (np.ones_like(mask), x_grid - cx, y_grid - cy):
-            shape = mask * ramp
-            rms = np.sqrt((shape**2).sum() / area)
-            modes.append(ptt_nm * shape / rms)
-
-    stack = jnp.asarray(np.stack(modes))
+    grid, diameter_m = entrance.grid, pupil.diameter("circumscribed")
+    modes = np.zeros((pupil.n_segments, 3, *grid.shape))
+    for maps, edge in zip(modes, pupil.segment_outlines, strict=True):
+        maps[0] = outline_coverage(edge, grid, diameter_m)
+    opening = modes[:, 0].sum(axis=0)
+    if is_concrete(entrance.data):
+        _check_entrance(np.abs(np.asarray(entrance.data, dtype=complex)), opening)
+    x_m, y_m = meters_per_unit(grid, diameter_m) * _coordinates(grid)
+    # The mean of x**2 over a hexagon is 5/24 of its squared radius to a corner.
+    rms_m = math.sqrt(5 / 24) * pupil.segment_point_to_point_m / 2
+    for maps, center_m in zip(modes, pupil.segment_centers_m, strict=True):
+        inside = maps[0] > _DUST
+        share = ptt_nm * maps[0, inside] / opening[inside]
+        maps[0] = 0
+        maps[0, inside] = share
+        maps[1, inside] = share * (x_m[inside] - center_m[0]) / rms_m
+        maps[2, inside] = share * (y_m[inside] - center_m[1]) / rms_m
+    stack = jnp.asarray(modes.reshape(-1, *grid.shape))
     return ModeBasis(B=stack, coeffs=jnp.zeros(stack.shape[0]))
+
+
+def _check_entrance(light, opening):
+    """Refuse light that cannot come through the open share of each cell."""
+    brightest = light.max(axis=(-2, -1), keepdims=True)
+    if not np.all(np.isfinite(light)) or not np.all(brightest > 0):
+        raise ValueError("the entrance needs finite light, and some of it")
+    if np.any(light * opening.max() > brightest * (opening + _SAME_DRAWING)):
+        raise ValueError(
+            "the entrance has light where the segments leave no opening for it, so it "
+            "is another pupil or another drawing of this one; draw it from "
+            "pupil.outline, not with SegmentedPupil.sample or amplitude. If it holds a "
+            "gray mask, make the modes from the entrance without the mask, and put the "
+            "mask on afterwards"
+        )
 
 
 def fourier_dm_basis(grid, *, n_actuators, k_min=1.0, k_max=None, rms_nm=1.0):
@@ -205,11 +254,13 @@ def fourier_dm_basis(grid, *, n_actuators, k_min=1.0, k_max=None, rms_nm=1.0):
     ``k_min <= |k| <= k_max`` is therefore exactly the control basis that carves
     a dark hole over that annulus. Each half-plane integer frequency
     ``(kx, ky)`` contributes a cosine and a sine mode (the two focal
-    quadratures a two-sided or broadband hole needs), each normalized so a unit
-    coefficient gives ``rms_nm`` of RMS wavefront error over the aperture.
+    quadratures a two-sided or broadband hole needs).
+
+    A coefficient of 1 is ``rms_nm`` nm rms over the full disk of diameter 1, without
+    the obstructions of the pupil, on every grid.
 
     Args:
-        grid: The pupil ``PixelGrid`` the field is sampled on.
+        grid: The pupil ``PixelGrid`` the field is sampled on, in pupil diameters.
         n_actuators: Actuators across the pupil; sets the Nyquist frequency cap
             ``n_actuators / 2`` on the controllable region.
         k_min: Smallest controlled frequency (inner working angle in lambda/D).
@@ -218,17 +269,18 @@ def fourier_dm_basis(grid, *, n_actuators, k_min=1.0, k_max=None, rms_nm=1.0):
         rms_nm: Per-mode RMS amplitude in nanometers for a unit coefficient.
 
     Returns:
-        A ``ModeBasis`` with ``B`` of shape ``(n_modes, npix, npix)`` in
+        A ``ModeBasis`` with ``B`` of shape ``(n_modes, ny, nx)`` in
         nanometers and zero coefficients, ``n_modes`` even (cosine/sine pairs).
 
     Raises:
-        ValueError: If the band selects no frequencies.
+        ValueError: If the band selects no frequencies, or the grid is not in pupil
+            diameters.
     """
+    if grid.unit != "pupil_diameter":
+        raise ValueError(f"cycles per aperture need pupil diameters, not {grid.unit}")
     nyquist = n_actuators / 2.0
     upper = nyquist if k_max is None else min(k_max, nyquist)
-    coords = np.asarray(grid_axis(grid))
-    x_grid, y_grid = np.meshgrid(coords, coords)
-    aperture = (x_grid**2 + y_grid**2) <= 0.25
+    x_grid, y_grid = _coordinates(grid)
 
     modes = []
     kcap = int(np.floor(upper))
@@ -239,9 +291,12 @@ def fourier_dm_basis(grid, *, n_actuators, k_min=1.0, k_max=None, rms_nm=1.0):
             if not (k_min <= math.hypot(kx, ky) <= upper):
                 continue
             arg = 2.0 * np.pi * (kx * x_grid + ky * y_grid)
-            for shape in (np.cos(arg), np.sin(arg)):
-                rms = np.sqrt((shape[aperture] ** 2).mean())
-                modes.append(rms_nm * shape / rms)
+            # cos(arg)**2 is (1 + cos(2 * arg)) / 2, and a wave of 2 k cycles has the
+            # mean 2 J1(2 pi k) / (2 pi k) over the disk.
+            edge = 2.0 * np.pi * math.hypot(kx, ky)
+            mean = 2.0 * j1(edge) / edge
+            modes.append(rms_nm * np.cos(arg) / math.sqrt((1.0 + mean) / 2.0))
+            modes.append(rms_nm * np.sin(arg) / math.sqrt((1.0 - mean) / 2.0))
 
     if not modes:
         raise ValueError(f"no modes in band [{k_min}, {upper}] cycles per aperture")
@@ -250,39 +305,39 @@ def fourier_dm_basis(grid, *, n_actuators, k_min=1.0, k_max=None, rms_nm=1.0):
 
 
 def zernike_basis(grid, n_modes, *, rms_nm=1.0, diameter=1.0):
-    """Noll-ordered Zernike modes over a circular pupil as an OPD ``ModeBasis``.
+    """Noll-ordered Zernike modes as an OPD ``ModeBasis``.
 
-    Mode ``j`` (1-based Noll) is evaluated on the aperture disk, zeroed
-    outside it, and normalized so a coefficient of 1 gives ``rms_nm`` of RMS
-    wavefront error over the aperture. Modes are mutually orthogonal over the
-    aperture to the discretization limit.
+    Mode ``j`` (1-based Noll) is ``noll_zernike`` at the center of every cell. A
+    coefficient of 1 is ``rms_nm`` nm rms over the full disk of ``diameter``, without
+    the obstructions of the pupil, on every grid.
+
+    The polynomial goes on to the last cell that the disk can light, and beyond it a
+    mode holds the value that it has there, along each direction from the center. So
+    nothing grows in the dark corners of the grid, and there is no step at the rim. A
+    pupil that is wider than ``diameter`` gets the value of the rim in its outer part,
+    where tip and tilt are no planes then.
 
     Args:
         grid: The pupil ``PixelGrid`` the field is sampled on.
         n_modes: Number of Noll modes, starting from piston (j = 1).
         rms_nm: Per-mode RMS amplitude in nanometers for a unit coefficient.
-        diameter: Aperture diameter in grid units (1.0 fills the pupil grid,
+        diameter: Diameter of the disk in grid units (1.0 fills the pupil grid,
             whose coordinates span one diameter).
 
     Returns:
-        A ``ModeBasis`` with ``B`` of shape ``(n_modes, npix, npix)`` in
+        A ``ModeBasis`` with ``B`` of shape ``(n_modes, ny, nx)`` in
         nanometers, zero coefficients, and ``kind="opd"``.
+
+    Raises:
+        ValueError: The diameter is not positive.
     """
-    coords = np.asarray(grid_axis(grid))
-    x_grid, y_grid = np.meshgrid(coords, coords)
-    radius = diameter / 2.0
-    r = np.sqrt(x_grid**2 + y_grid**2)
-    aperture = r <= radius
-    rho = np.where(aperture, r / radius, 0.0)
+    if not diameter > 0:
+        raise ValueError(f"the disk needs a positive diameter, got {diameter}")
+    x_grid, y_grid = _coordinates(grid)
+    # A cell that the disk touches has its center within half a diagonal of the rim.
+    diagonals = np.asarray(grid.basis) @ [[1, 1], [1, -1]]
+    hold = 1.0 + np.hypot(*diagonals).max() / diameter
+    rho = np.minimum(np.hypot(x_grid, y_grid) / (diameter / 2.0), hold)
     theta = np.arctan2(y_grid, x_grid)
-    npupil = aperture.sum()
-
-    modes = []
-    for j in range(1, n_modes + 1):
-        n, m = noll_to_nm(j)
-        z = _zernike(n, m, rho, theta) * aperture
-        rms = np.sqrt((z**2).sum() / npupil)
-        modes.append(rms_nm * z / rms)
-
-    stack = jnp.asarray(np.stack(modes))
-    return ModeBasis(B=stack, coeffs=jnp.zeros(n_modes))
+    modes = [rms_nm * noll_zernike(j, rho, theta) for j in range(1, n_modes + 1)]
+    return ModeBasis(B=jnp.asarray(np.stack(modes)), coeffs=jnp.zeros(n_modes))

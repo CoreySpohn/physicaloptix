@@ -19,6 +19,7 @@ from optixstuff import (
     l2_norm,
 )
 from optixstuff.grids import PixelGrid
+from optixstuff.linear_remainder import peak_row_norm
 
 from physicaloptix.core.field import _field_power
 from physicaloptix.core.stage import (
@@ -169,31 +170,6 @@ def _center(path, field, command):
     return stamp_words((("center", fact),))[0]
 
 
-@jax.jit
-def _row_gain(modes, factors, scale):
-    # Accumulate row norms one mode at a time without an (m,w,y,x) stack.
-    def add_mode(i, state):
-        row, phase_only = state
-        column = factors[i, ..., None, None] * modes[i]
-        return jnp.hypot(row, abs(column * scale[i])), phase_only & jnp.all(
-            column.real == 0
-        )
-
-    shape = (*factors.shape[1:], *modes.shape[1:])
-    if modes.shape[0] == 0:
-        return jnp.zeros((), scale.dtype), jnp.array(True)
-    row, phase_only = jax.lax.fori_loop(
-        0,
-        modes.shape[0],
-        add_mode,
-        (
-            jnp.zeros(shape, jnp.result_type(modes.real, factors.real, scale)),
-            jnp.array(True),
-        ),
-    )
-    return jnp.max(row), phase_only
-
-
 def _record(
     law,
     bounded,
@@ -205,12 +181,13 @@ def _record(
     modes,
     factors,
     *,
+    light,
     linear_path=False,
 ):
-    if modes is None:
-        row, pure_phase = inf, False
-    else:
-        row, pure_phase = _row_gain(modes, factors, scale)
+    row, pure_phase = inf, False
+    if modes is not None:
+        row = peak_row_norm(modes, factors, scale, light)
+        pure_phase = jnp.isrealobj(modes) and jnp.all(factors.real == 0)
     # Each node can become the sole photometric reference of a product.
     peak = jnp.max(jnp.abs(field.data), axis=(-2, -1))
     valid_reference = bool(jnp.all((peak > 0) & jnp.isfinite(peak)))
@@ -260,6 +237,7 @@ def _input_record(path, field, basis, plan):
         jnp.ones(basis.n_modes, field.data.real.dtype),
         basis.B,
         plan.factors,
+        light=field.data,
         linear_path=known_basis and _field_linear(path) and _preserves_spectrum(path),
     )
 
@@ -328,6 +306,7 @@ def _stage_record(path, field, response, wavelength_nm, wavelengths_nm=None):
         jnp.ones(element.command.size, field.data.real.dtype),
         None if factors is None else element.basis.B,
         factors,
+        light=response.field.data,
     )
 
 
@@ -398,6 +377,7 @@ def _unverified_record(linearization, path, field, basis):
         jnp.ones(linearization.n_modes, field.data.real.dtype),
         modes,
         factors,
+        light=field.data,
     )
 
 
