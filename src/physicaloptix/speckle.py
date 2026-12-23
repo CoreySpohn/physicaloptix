@@ -633,7 +633,9 @@ class SpeckleProcess(eqx.Module):
     ``decades_below=1.7``, ``decades_above=2.3``) the exposure-averaged
     variance at ``T = 100 tau`` is understated by about 55 to 57 percent;
     ``decades_below=9`` brings that to 1.3 to 1.6 percent, while raising
-    ``n_freq`` alone does not help.
+    ``n_freq`` alone does not help. A
+    ``priorities.Process`` has no such limit: its histories cover all
+    frequencies.
 
     Attributes:
         response: Complex density amplitudes and their photometric reference.
