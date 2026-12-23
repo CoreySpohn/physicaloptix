@@ -91,7 +91,9 @@ class LiveOptics(AbstractOptics):
         modes: Named OPD maps at the entrance, with the handedness of the detector and
             coefficients in nm. A wavefront adds to the ones that it names, here and
             in the screens of the path.
-        clock_rad: Rotation of the axes of all maps, from +x toward +y.
+        clock_rad: Rotation of the axes of all maps, from +x toward +y. On slanted
+            pixels it is that of the first or of the second pixel axis of the grids
+            that are read, as the instrument has it.
         single: Propagate in 32 bits. Squares, sums and results keep 64 bits. Errors
             grow in deep nulls, and marks of values near zero can differ.
         batch_size: Most propagations to hold at a time: first the points of a star
@@ -227,6 +229,12 @@ class LiveOptics(AbstractOptics):
         gain = 1 + jnp.tensordot(modes.coeffs, modes.B, axes=1)[::y, ::x]
         return eqx.tree_at(lambda f: f.data, field, field.data * gain)
 
+    def _focus(self, grid: PixelGrid) -> AffineFraunhofer:
+        """Return the transform from the pupil to a grid, on the axes of the maps."""
+        return AffineFraunhofer(
+            self.entrance.grid, grid, self.diameter_m, clock=self.clock_rad
+        )
+
     @property
     def _share(self) -> float:
         """The weight of the image of each path, one half for a Jones element."""
@@ -301,7 +309,7 @@ class LiveOptics(AbstractOptics):
         if grid.unit != "arcsec":
             raise ValueError("expected a grid in arcsec")
         pitch = _CELL_LOD * self._lod_arcsec(self.band.low_nm)
-        science = AffineFraunhofer(self.entrance.grid, grid, self.diameter_m)
+        science = self._focus(grid)
         half = np.max(np.abs(science.clocked_corners())) + self._radius_arcsec
         extent = min(
             math.ceil(half / pitch),
@@ -385,7 +393,7 @@ class LiveOptics(AbstractOptics):
         angular band of the pupil from one, along either axis, holds a copy of its
         image from the other side.
         """
-        science = AffineFraunhofer(self.entrance.grid, grid, self.diameter_m)
+        science = self._focus(grid)
         xy = jnp.stack(grid.coordinates(), axis=-1)
         seen = science.to_clocked(xy if shift is None else xy - shift)[..., None, :]
         lod = lambda_d_to_arcsec(1.0, nodes, self.diameter_m)[:, None, None]
@@ -427,7 +435,7 @@ class LiveOptics(AbstractOptics):
         spread = None if wavefront is None else wavefront.spread_nm
         draws = 1 if spread is None else 1 + 2 * spread.shape[1]
         cells = self.cells(grid) if cells is None else cells
-        turned = AffineFraunhofer(self.entrance.grid, cells, self.diameter_m).clock_rad
+        turned = self._focus(cells).clock_rad
         if not math.isclose(
             turned, self.clock_rad, rel_tol=0, abs_tol=_CLOCK_MATCH_ATOL
         ):
@@ -558,7 +566,7 @@ class LiveOptics(AbstractOptics):
                 batch_size=node_batch if node_batch > 1 else None,
             )
         data = jnp.where(placed, data, 0.0)
-        source = AffineFraunhofer(entrance.grid, grid, self.diameter_m).to_clocked(at)
+        source = self._focus(grid).to_clocked(at)
         unknown = negative | self._unknown(grid, shift, nodes, source)
         status = _mark_source(self, placed, place, diameter_arcsec, grid, pose)
         status = status | jnp.where(placed & unknown, PIXEL_UNKNOWN, 0)
@@ -597,7 +605,7 @@ class LiveOptics(AbstractOptics):
         optic, _, _ = self._drift(wavefront)
         shift = None if pose is None else pose.shift_arcsec
         entrance = self._incident()
-        source = AffineFraunhofer(entrance.grid, grid, self.diameter_m)
+        source = self._focus(grid)
         offset = eqx.error_if(
             offset,
             jnp.any(self._unknown(grid, shift, nodes, source.to_clocked(offset))),

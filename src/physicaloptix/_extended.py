@@ -114,7 +114,7 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, cells, invaria
     pupil = entrance.grid
     sources, lost = np.zeros((1, 2)), np.zeros((0, 2))
     if cells is not None:
-        frame = AffineFraunhofer(pupil, cells, optic.diameter_m)
+        frame = AffineFraunhofer(pupil, cells, optic.diameter_m, clock=optic.clock_rad)
         ny, nx = cells.shape
         columns_rows = np.meshgrid(
             np.arange(nx) - cells.center_x, np.arange(ny) - cells.center_y
@@ -136,7 +136,9 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, cells, invaria
         )
 
     def fourier(data, plane, points, nm, displacement=(0.0, 0.0)):
-        focus = AffineFraunhofer(plane, points, optic.diameter_m, displacement)
+        focus = AffineFraunhofer(
+            plane, points, optic.diameter_m, displacement, clock=optic.clock_rad
+        )
         return focus.evaluate(Field(data, plane, PlaneKind.PUPIL), nm).data
 
     def invariant_disk(exit_field, nm, values):
