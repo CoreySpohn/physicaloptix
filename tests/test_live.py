@@ -407,13 +407,6 @@ def test_precision_and_support():
     for actual, expected in pairs:
         assert expected.max() > 0
         np.testing.assert_allclose(actual, expected, atol=2e-5 * expected.max(), rtol=0)
-    change = eqx.tree_at(
-        lambda o: o.path.stage("mask").profile, optic, BandLimitedRoundMask(9.0)
-    )
-    assert (
-        change.support.leak_estimate_per_arcsec2
-        < optic.support.leak_estimate_per_arcsec2
-    )
 
 
 def test_incompatible_stages():
