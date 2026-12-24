@@ -538,11 +538,15 @@ def test_blocked_pupil_and_boxes():
     """Fails if a blocked path needs a grid or admits invalid geometry."""
     pupil = synthetic_pupil(np.zeros((16, 16)), 1 / 16)
     policy = CameraPolicy(retained_degrees=(), padded_lengths=())
-    for region in (RectangleRegion(0, 1, -1, 0), AnnulusRegion(0.25, 0.5, 0.5, -0.5)):
+    # The middle of a ring is outside of it, so its witness is a point of the rim.
+    for region, witness in (
+        (RectangleRegion(0, 1, -1, 0), (0.5, -0.5)),
+        (AnnulusRegion(0.25, 0.5, 0.5, -0.5), (1.0, -0.5)),
+    ):
         pair = build_interpolants(pupil, region.bounding_box_lod(), 1, policy)
         result = region_maximum(pair, region, allowance=0.1, policy=policy)
         assert result.interval == result.camera.second_interval == Interval(0, 0)
-        assert result.witness_lod == result.camera.second_witness == (0.5, -0.5)
+        assert result.witness_lod == result.camera.second_witness == witness
         assert result.camera.retained_degree is result.camera.padded_length is None
         assert result.camera.dropped_field is None
         with pytest.raises(ValueError, match="outside"):
