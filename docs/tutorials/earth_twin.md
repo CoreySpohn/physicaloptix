@@ -391,7 +391,7 @@ pupil_s = PixelGrid.pupil(NS)
 xs = np.asarray(pupil_s.coordinates().x[0])
 xsg, ysg = np.meshgrid(xs, xs)
 segmented = Field(
-    data=eac1.sample(pupil_s, subpixels=16),
+    data=eac1.amplitude(pupil_s),
     grid=pupil_s,
     plane=PlaneKind.PUPIL,
 )

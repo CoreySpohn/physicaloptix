@@ -106,7 +106,7 @@ def _check_entrance(entrance):
     """Refuse an entrance that is not one wavelength on the centered square pupil."""
     n = entrance.grid.shape[0]
     if (
-        entrance.spectrum is not None
+        getattr(entrance, "spectrum", None) is not None
         or entrance.plane != PlaneKind.PUPIL
         or n < 2
         or entrance.grid != PixelGrid.pupil(n)

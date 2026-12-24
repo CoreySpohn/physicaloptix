@@ -15,6 +15,7 @@ from optixstuff.grids import PixelGrid
 from scipy.special import j0, j1
 
 import physicaloptix.design as design_api
+from physicaloptix._moments import outline_moments
 from physicaloptix.core import Field, PlaneKind, inner
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.core.stage import (
@@ -43,7 +44,6 @@ from physicaloptix.design import (
 from physicaloptix.design._failure import MeasurementError
 from physicaloptix.design.pupil import entrance_peak
 from physicaloptix.elements import Element
-from physicaloptix.elements.stop_renderer import outline_coverage, outline_moments
 from physicaloptix.transforms import cmft_fwd
 
 WAVELENGTH_NM = 500.0
@@ -300,7 +300,7 @@ def test_circular_outline_area(inner_radius_m, width_m):
     else:
         area_m2 += width_m**2
     outline = circular_outline(outer_m, inner_radius_m, width_m)
-    coverage = outline_coverage(outline, PixelGrid.pupil(64), DIAMETER_M)
+    coverage = outline_moments(outline, PixelGrid.pupil(64), DIAMETER_M)[0]
     np.testing.assert_array_max_ulp(
         coverage.sum() * (DIAMETER_M / 64) ** 2, area_m2, maxulp=32
     )
@@ -313,9 +313,9 @@ def test_square_outline_area():
     Allow eight ULPs for coordinate conversion and summing the cut pixels.
     """
     half_width_m = 2.4
-    coverage = outline_coverage(
+    coverage = outline_moments(
         square_outline(half_width_m), PixelGrid.pupil(64), DIAMETER_M
-    )
+    )[0]
     np.testing.assert_array_max_ulp(
         coverage.sum() * (DIAMETER_M / 64) ** 2, (2 * half_width_m) ** 2, maxulp=8
     )

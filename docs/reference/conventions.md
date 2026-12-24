@@ -107,9 +107,8 @@ plt.show()
 ## What a raster value holds
 
 An amplitude raster built from geometry holds **pixel means**: the fraction of each
-pixel's area that the aperture or stop leaves open (`outline_coverage` computes it
-exactly from the outline, which is `SegmentedPupil.outline` for segments;
-`SegmentedPupil.sample` estimates it by counting a lattice of points in each pixel).
+pixel's area that the aperture or stop leaves open (`Outline.shares` of optixstuff
+computes it exactly from the outline, which is `SegmentedPupil.outline` for segments).
 Phases, mode bases and source tilts hold the value of the function at the **pixel
 center**. The modes of a segment also count with its share of what is open in the pixel.
 A `SampledOptic` holds the array it was given, and a delivered design is
@@ -508,8 +507,8 @@ a frozen stage raises with the name to declare. Unknown names raise `ValueError`
 
 Replanning derives support from the current leaves. A newly free stage
 loses its row plan and support box. To move a sampled stop, apply
-`hwoutils.transforms.shift_image` before constructing the optic. To fit a
-smooth edge use `GeometricStop.rendered`.
+`hwoutils.transforms.shift_image` before constructing the optic. To fit the place or
+the edge of a stop, make an outline of it (`Outline.from_sampled`) and use `PlacedStop`.
 
 Planning inside `jit` sees no concrete values for a mask or stop, so it sets no row plan,
 box or window (the path runs the unplanned sums), while the fixed kernels of an achromatic

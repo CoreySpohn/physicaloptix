@@ -28,7 +28,7 @@ from jax.test_util import check_grads
 from optixstuff import Placement
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
-from test_support_stop_renderers import FRAME, D, N, SoftEdgeStopRenderer, demo_outline
+from test_support_outline import FRAME, D, N, demo_outline
 
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.chromatic import ChromaticTable
@@ -81,10 +81,13 @@ def _placement(state):
     return Placement(shift_m=shift, clock_rad=clock, frame=FRAME)
 
 
+def _stop(parts, placement):
+    return PlacedStop(demo_outline(), placement, parts["pupil"], pupil_diameter_m=D)
+
+
 def _relay(
     parts, placement, nodes=NODES, with_mask=True, transparent=False, flip=False
 ):
-    renderer = SoftEdgeStopRenderer(width_m=PITCH, pupil_diameter_m=D)
     stages = []
     if with_mask:
         axis = np.asarray(grid_axis(parts["focal"]))
@@ -115,11 +118,7 @@ def _relay(
             stages.append(
                 Stage(f"flip_{axis}", CoordinateInversion(parts["pupil"], axis=axis))
             )
-    stages.append(
-        Stage(
-            "lyot_stop", PlacedStop(renderer, demo_outline(), placement, parts["pupil"])
-        )
-    )
+    stages.append(Stage("lyot_stop", _stop(parts, placement)))
     stages.append(Stage("si_support", ChromaticTable(parts["supports"], nodes)))
     return OpticalPath(tuple(stages))
 
@@ -143,8 +142,7 @@ def _fractions(parts, state, entrance_scale=1.0, **kwargs):
 def _oracle(parts, state, apply_support=True):
     """Focal energy on the complete conjugate grid over the entrance energy, by hand."""
     placement = _placement(state)
-    renderer = SoftEdgeStopRenderer(width_m=PITCH, pupil_diameter_m=D)
-    t = renderer.transmission(parts["pupil"], demo_outline(), placement)
+    t = _stop(parts, placement).transmission()
     detector = Fraunhofer(parts["pupil"], parts["focal"], on_undersampled="record")
     entrance = parts["entrance"].data
     dx2 = parts["pupil"].pixel_area
@@ -329,15 +327,7 @@ def test_a_quadrature_gives_the_fractions_on_its_node_table(parts):
     nodes = tuple(float(w) for w in np.asarray(quad.nodes_nm).ravel())
     relay = OpticalPath(
         (
-            Stage(
-                "lyot_stop",
-                PlacedStop(
-                    SoftEdgeStopRenderer(width_m=PITCH, pupil_diameter_m=D),
-                    demo_outline(),
-                    _placement(SCIENCE),
-                    parts["pupil"],
-                ),
-            ),
+            Stage("lyot_stop", _stop(parts, _placement(SCIENCE))),
             Stage(
                 "si_support",
                 ChromaticTable(tuple(parts["supports"][0] for _ in nodes), nodes),
@@ -457,16 +447,12 @@ def test_the_fraction_is_relative_to_the_illuminated_pupil(parts, record_propert
     misses by over ten times ``TOL``."""
     disk = jnp.asarray(parts["entrance"].data)
     rectangle = Field(jnp.ones_like(disk), parts["pupil"], PlaneKind.PUPIL)
-    renderer = SoftEdgeStopRenderer(width_m=PITCH, pupil_diameter_m=D)
-    placement = _placement(SCIENCE)
+    stop = _stop(parts, _placement(SCIENCE))
     stages = (
         Stage("entrance_pupil", SampledOptic(disk, parts["pupil"], PlaneKind.PUPIL)),
-        Stage(
-            "lyot_stop",
-            PlacedStop(renderer, demo_outline(), placement, parts["pupil"]),
-        ),
+        Stage("lyot_stop", stop),
     )
-    t = renderer.transmission(parts["pupil"], demo_outline(), placement)
+    t = stop.transmission()
     fill = float(jnp.sum(jnp.abs(disk) ** 2) / disk.size)
     assert fill < 0.9
     want = float(jnp.sum(jnp.abs(disk * t) ** 2) / jnp.sum(jnp.abs(disk) ** 2))

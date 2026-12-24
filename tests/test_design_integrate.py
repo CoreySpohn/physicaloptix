@@ -12,6 +12,7 @@ from hwoutils.testing import ulps
 from optixstuff.grids import PixelGrid
 from scipy.special import j0, j1
 
+from physicaloptix._moments import outline_moments
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.design.camera import (
     CameraPolicy,
@@ -22,7 +23,6 @@ from physicaloptix.design.drawings import circular_outline
 from physicaloptix.design.integrate import core_throughput, region_mean
 from physicaloptix.design.judgment import Interval
 from physicaloptix.design.problem import AnnulusRegion, RectangleRegion
-from physicaloptix.elements.stop_renderer import outline_coverage
 
 POLICY = CameraPolicy()
 RECTANGLE = RectangleRegion(1.97, 2.8, -0.15, 0.15)
@@ -58,7 +58,7 @@ def _circle(n, separation_lod):
         Unit-diameter circular pupil with exact fractional pixel coverage.
     """
     grid = PixelGrid.pupil(n)
-    coverage = outline_coverage(circular_outline(0.5), grid, pupil_diameter_m=1.0)
+    coverage = outline_moments(circular_outline(0.5), grid, pupil_diameter_m=1.0)[0]
     tilt = np.exp(1j * math.tau * separation_lod * grid_axis(grid))
     return _pupil(coverage * tilt, coverage.mean())
 

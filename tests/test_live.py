@@ -14,6 +14,7 @@ from optixstuff.grids import Frame, PixelGrid
 from optixstuff.light import PIXEL_UNKNOWN, BandRule, Lattice, Pose, Wavefront
 from optixstuff.optics import AbstractOptics
 from optixstuff.placement import Outline, Placement, Segment
+from optixstuff.pupil import SegmentedPupil
 from optixstuff.spectral import Band
 from optixstuff.starlight import turned_grid
 from optixstuff.testing_optics import check_optics
@@ -34,7 +35,6 @@ from physicaloptix.elements import (
     BandLimitedRoundMask,
     CoordinateInversion,
     DispersiveScreen,
-    GeometricStopRenderer,
     MaskRegion,
     ModeBasis,
     MultiScaleVortex,
@@ -991,20 +991,20 @@ def test_the_share_that_passes_a_stop_follows_the_mirror():
 
     The light is summed by hand in the pupil: that of the mirror behind the stop, where
     the calibration had it, over that of the entrance. The stop of the optic stands
-    elsewhere and does not count, and neither does the mask.
+    elsewhere and does not count, and neither does the mask. A sample on the edge of
+    the stop passes its share, so an even pupil passes the area of the rectangle.
     """
     optic = _optic("lyot", n=32)
     pupil = optic.entrance.grid
     corners = [(-2.0, -1.4), (1.0, -1.4), (1.0, 1.7), (-2.0, 1.7)]
     ends = zip(corners, corners[1:] + corners[:1], strict=True)
     outline = Outline.from_loops([[Segment(*e) for e in ends]], unit="m", frame="exit")
-    renderer = GeometricStopRenderer.from_outline(outline, pupil, pupil_diameter_m=D)
     then = Placement(shift_m=(0.1, 0.0), clock_rad=0.05, frame="exit")
     now = Placement(shift_m=(-0.4, 0.3), frame="exit")
     x, y = pupil.coordinates()
     maps = jnp.stack([x, x * y])
     uneven = ModeBasis(maps, jnp.array([0.3, -0.8]), kind="amplitude", names=("a", "b"))
-    stop = Stage("placed", PlacedStop(renderer, outline, now, pupil))
+    stop = Stage("placed", PlacedStop(outline, now, pupil, pupil_diameter_m=D))
     glass = [
         SampledOptic(jnp.full(pupil.shape, t), pupil, PlaneKind.PUPIL)
         for t in (1.0, 0.5)
@@ -1018,13 +1018,47 @@ def test_the_share_that_passes_a_stop_follows_the_mirror():
     entrance = np.abs(np.asarray(optic.entrance.data)) ** 2
     light = entrance * (1 + 0.3 * np.asarray(x) - 0.8 * np.asarray(x * y)) ** 2
     fixed = np.asarray(optic.path.stage("stop").transmission)
-    behind = np.asarray(renderer.transmission(pupil, outline, then)) * fixed
-    share = np.sum(light * behind**2) / entrance.sum() * (1 + 0.5**2) / 2
+    held = PlacedStop(outline, then, pupil, pupil_diameter_m=D)
+    behind = np.asarray(held.transmission()) * fixed**2
+    share = np.sum(light * behind) / entrance.sum() * (1 + 0.5**2) / 2
     np.testing.assert_allclose(optic.passed_share(then), share, rtol=1e-12)
+    even = Field(jnp.ones(pupil.shape), pupil, PlaneKind.PUPIL)
+    clear = LiveOptics(even, OpticalPath((stop,)), BAND, D)
+    np.testing.assert_allclose(clear.passed_share(then), 3 * 3.1 / D**2, rtol=1e-12)
     with pytest.raises(ValueError, match="0 stops with a placement"):
         _optic("lyot", n=16).passed_share(then)
     with pytest.raises(ValueError, match="frame"):
         optic.passed_share(Placement())
+
+
+def test_the_entrance_may_be_a_mirror_whose_gaps_move():
+    """Fails if a mirror given as an outline is not the field that it lets through.
+
+    The image is that of the field drawn from the same outline with the same gaps, which
+    are darker on each side by 0.5 mm. Its slope in that offset is that of
+    differences. A mirror on a pupil of another width is refused.
+    """
+    optic = _optic("lyot", n=32)
+    pupil = optic.entrance.grid
+    mirror = SegmentedPupil(n_rings=1, segment_point_to_point_m=0.36 * D)
+    outline, here = mirror.outline, Placement(frame="pupil")
+    nodes = jnp.array([BAND.center_nm])
+    grid = PixelGrid.regular((9, 9), 0.45 * LOD, "arcsec")
+
+    def image(offset, drawn=False):
+        gaps = PlacedStop(outline, here, pupil, {"gap": offset}, pupil_diameter_m=D)
+        own = replace(optic, entrance=gaps.lit() if drawn else gaps)
+        return own.columns(jnp.zeros(2), None, nodes, grid).data
+
+    offset = jnp.asarray(-5e-4)
+    seen, slope = jax.jvp(image, (offset,), (jnp.asarray(1.0),))
+    np.testing.assert_allclose(seen, image(offset, drawn=True), rtol=1e-12)
+    want = (image(offset + 1e-5) - image(offset - 1e-5)) / 2e-5
+    size = float(jnp.max(jnp.abs(want)))
+    np.testing.assert_allclose(slope, want, atol=1e-6 * size)
+    other = PlacedStop(outline, here, pupil, pupil_diameter_m=2 * D)
+    with pytest.raises(ValueError, match="diameter_m"):
+        replace(optic, entrance=other)
 
 
 @vv.case("airy-fraunhofer", "code-verification", basis="exact-algebra")

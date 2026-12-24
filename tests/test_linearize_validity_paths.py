@@ -18,8 +18,8 @@ from optixstuff import Placement
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 from test_polychromatic import _masked
-from test_support_stop_renderers import D as STOP_D
-from test_support_stop_renderers import SoftEdgeStopRenderer, demo_outline
+from test_support_outline import D as STOP_D
+from test_support_outline import demo_outline
 
 from physicaloptix import remainder_bound
 from physicaloptix.core import Field, PlaneKind
@@ -31,7 +31,6 @@ from physicaloptix.elements import (
     CoordinateInversion,
     DispersiveScreen,
     FocalPlaneMask,
-    GeometricStop,
     ModeBasis,
     MultiScaleVortex,
     PhaseScreen,
@@ -318,15 +317,12 @@ def _norm_cases(grid):
         CentroidStop: lambda: (
             CentroidStop((1 + xx + yy) / 7, (xx - 1.5) / 4, (1.5 - yy) / 4),
         ),
-        GeometricStop: lambda: (
-            GeometricStop.from_sampled(np.asarray(xx >= 2, dtype=float), grid, plane),
-        ),
         PlacedStop: lambda: (
             PlacedStop(
-                SoftEdgeStopRenderer(width_m=STOP_D / n, pupil_diameter_m=STOP_D),
                 demo_outline(),
                 Placement(shift_m=(0.4, -0.3), frame="pupil", clock_rad=0.1),
                 grid,
+                pupil_diameter_m=STOP_D,
             ),
         ),
         PhaseScreen: lambda: (PhaseScreen(mode, grid, wavelength_nm=500.0),),

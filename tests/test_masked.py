@@ -12,7 +12,7 @@ from hwoutils.testing import ulps
 from optixstuff import Placement
 from optixstuff.grids import Frame, PixelGrid
 from optixstuff.spectral import Band
-from test_support_stop_renderers import SoftEdgeStopRenderer, demo_outline
+from test_support_outline import demo_outline
 
 from physicaloptix.core import ChromaticTable, Field, PlaneKind
 from physicaloptix.elements import (
@@ -293,10 +293,7 @@ def test_incompatible_stage_sampling(case, message, mapped):
         outline = demo_outline()
         stops = tuple(
             PlacedStop(
-                SoftEdgeStopRenderer(0.1, pupil_diameter_m=d),
-                outline,
-                Placement(frame=outline.frame),
-                pupil,
+                outline, Placement(frame=outline.frame), pupil, pupil_diameter_m=d
             )
             for d in (DIAMETER_M, 6.0)
         )

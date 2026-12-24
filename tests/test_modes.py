@@ -14,6 +14,7 @@ from optixstuff import SegmentedPupil
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 
+from physicaloptix._moments import outline_moments
 from physicaloptix.apertures import eac1_pupil
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.design import (
@@ -30,7 +31,6 @@ from physicaloptix.elements.modes import (
     segment_ptt_basis,
     zernike_basis,
 )
-from physicaloptix.elements.stop_renderer import outline_coverage
 from physicaloptix.linearize import linearity_residual, linearize, perturbed_map
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.sources import broadcast_to_spectrum
@@ -49,7 +49,7 @@ def primary():
 def _entrance(pupil, npix):
     """The exact drawing of a segmented pupil."""
     grid = PixelGrid.pupil(npix)
-    opening = outline_coverage(pupil.outline, grid, pupil.circumscribed_diameter_m)
+    opening = pupil.amplitude(grid)
     return Field(opening, grid, PlaneKind.PUPIL)
 
 
@@ -86,7 +86,7 @@ def test_wave_of_a_noll_mode(npix, tolerance):
     """
     known = {4: -0.01672251, 8: -0.04161413j, 11: -0.04225546, 27: 0.08016338}
     grid = PixelGrid.pupil(npix)
-    cover = outline_coverage(DISK, grid, 1.0)
+    cover = outline_moments(DISK, grid, 1.0)[0]
     modes = np.asarray(zernike_basis(grid, 27).B)[[j - 1 for j in known]]
     place = 5.3 * np.array([[np.cos(0.7), np.sin(0.7)]])
     waves = _waves(cover * modes, grid, place)[:, 0] / (np.pi / 4)
@@ -153,7 +153,7 @@ def test_segments_share_the_light_of_a_cell(gap_m):
     np.testing.assert_allclose(together, lit, atol=float(ulps(4096, 1.0)), rtol=0)
     d_m = pupil.circumscribed_diameter_m
     for edge, part in zip(pupil.segment_outlines, share, strict=True):
-        own = outline_coverage(edge, entrance.grid, d_m)
+        own = outline_moments(edge, entrance.grid, d_m)[0]
         # The areas of a cell are differences of sums along its row.
         np.testing.assert_allclose(
             part * opening, own, atol=float(ulps(4096, 1.0)), rtol=0
@@ -166,9 +166,8 @@ def test_segments_share_the_light_of_a_cell(gap_m):
     [
         (lambda grid, opening: 0.3 * opening, True),
         (lambda grid, opening: opening * (abs(grid.coordinates().x) > 0.02), True),
-        (lambda grid, opening: SEGMENTED.sample(grid), False),
-        (lambda grid, opening: SEGMENTED.sample(grid, subpixels=16), False),
-        (lambda grid, opening: outline_coverage(DISK, grid, 1.0), False),
+        (lambda grid, opening: jnp.round(SEGMENTED.amplitude(grid)), False),
+        (lambda grid, opening: outline_moments(DISK, grid, 1.0)[0], False),
         (lambda grid, opening: 0 * opening, False),
         (lambda grid, opening: opening.at[0, 0].set(jnp.nan), False),
         (lambda grid, opening: opening * jnp.minimum(4 * grid.radius() ** 2, 1), False),
@@ -182,7 +181,7 @@ def test_segments_share_the_light_of_a_cell(gap_m):
         ),
     ],
     ids=[
-        *("scaled", "strut", "points", "more points", "round"),
+        *("scaled", "strut", "points", "round"),
         *("dark", "not a number", "gray mask", "no gaps"),
     ],
 )
@@ -247,7 +246,7 @@ def test_modes_are_orthonormal_over_the_exact_disk():
     worst = []
     for npix in (64, 128, 256):
         grid = PixelGrid.pupil(npix)
-        cover = outline_coverage(DISK, grid, 1.0)
+        cover = outline_moments(DISK, grid, 1.0)[0]
         modes = np.asarray(zernike_basis(grid, 11, rms_nm=3.0).B) / 3.0
         gram = np.einsum("iyx,jyx,yx->ij", modes, modes, cover) / cover.sum()
         worst.append(np.abs(gram - np.eye(11)).max())
@@ -267,7 +266,7 @@ def test_a_mode_is_held_beyond_the_last_lit_cell(diameter):
     grid = PixelGrid.regular((96, 96), 1 / 64, "pupil_diameter")
     x, y = np.meshgrid(*grid.regular_axes())
     rho, theta = np.hypot(x, y) / (diameter / 2), np.arctan2(y, x)
-    lit = outline_coverage(circular_outline(diameter / 2), grid, 1.0) > 0
+    lit = outline_moments(circular_outline(diameter / 2), grid, 1.0)[0] > 0
     modes = np.asarray(zernike_basis(grid, 37, diameter=diameter).B)
     plain = np.stack([noll_zernike(j, rho, theta) for j in range(1, 38)])
     np.testing.assert_array_equal(modes[:, lit], plain.astype(modes.dtype)[:, lit])
@@ -286,7 +285,7 @@ def test_no_light_and_no_slope_from_beyond_the_rim(nm):
     bit: as a path, and as a mode of the amplitude over a band.
     """
     grid = PixelGrid.regular((96, 96), 1.5 / 96, "pupil_diameter")
-    light = jnp.asarray(outline_coverage(DISK, grid, 1.0))
+    light = jnp.asarray(outline_moments(DISK, grid, 1.0)[0])
     mode = zernike_basis(grid, 37).B[36]
     cut = jnp.where(light > 0, mode, 0.0)
     x, y = grid.coordinates()
@@ -325,9 +324,9 @@ def test_modes_follow_a_turned_grid(turn):
     grid = PixelGrid((48, 48), 23.5, 23.5, basis, "pupil_diameter")
 
     def maps(grid):
-        cover = outline_coverage(
+        cover = outline_moments(
             SEGMENTED.outline, grid, SEGMENTED.circumscribed_diameter_m
-        )
+        )[0]
         entrance = Field(cover, grid, PlaneKind.PUPIL)
         return (
             zernike_basis(grid, 11).B,
@@ -487,7 +486,7 @@ class TestLinearizeIntegration:
         """
         pupil = PixelGrid.pupil(48)
         path = _science_path(pupil)
-        field = Field(outline_coverage(DISK, pupil, 1.0), pupil, PlaneKind.PUPIL)
+        field = Field(outline_moments(DISK, pupil, 1.0)[0], pupil, PlaneKind.PUPIL)
         basis = zernike_basis(pupil, 6, rms_nm=1.0)
         lin = linearize(path, field, basis, wavelength_nm=500.0)
         assert lin.response.G[0].shape == (6, 32, 32)
