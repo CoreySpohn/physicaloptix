@@ -1087,8 +1087,15 @@ def test_the_light_of_a_mirror_is_its_open_area():
     peak = optic.columns(jnp.zeros(2), None, [BAND.low_nm], middle).data.item()
     area = mirror.collecting_area_m2 / D**2
     np.testing.assert_allclose(peak, area / LOD**2, rtol=1e-12)
-    np.testing.assert_allclose(optic.open_area_m2(), mirror.collecting_area_m2)
     np.testing.assert_allclose(optic.passed_share(here), 1.0, rtol=1e-12)
+    # The corners of this one lie on the edge of the grid.
+    wide = SegmentedPupil(n_rings=1, segment_point_to_point_m=2.0, segment_gap_m=0.02)
+    width = wide.circumscribed_diameter_m
+    drawn = PlacedStop(wide.outline, here, pupil, pupil_diameter_m=width)
+    optic = LiveOptics(drawn, OpticalPath(()), BAND, width)
+    np.testing.assert_allclose(
+        optic.open_area_m2(), wide.collecting_area_m2, rtol=1e-12
+    )
 
 
 @vv.case("airy-fraunhofer", "code-verification", basis="exact-algebra")
