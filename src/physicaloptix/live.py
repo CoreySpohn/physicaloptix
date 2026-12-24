@@ -906,23 +906,26 @@ class LiveOptics(AbstractOptics):
         This is for a simulation that knows the errors. Nothing is linearized, and the
         errors pass the mask and the stops as those of a telescope do.
 
+        A sample of a map is one of the entrance, as in :meth:`pupil_response`. Behind
+        a reflection the maps of ``modes`` lie the other way up.
+
         Args:
-            path_nm: Optical path to add at each sample of the pupil, in nm. A slope
-                moves the image like that of a mode.
+            path_nm: Optical path to add at each sample of the pupil, in nm.
             log_amplitude: Logarithm of the factor on the amplitude there. It moves
                 light on the pupil and adds none.
         """
-        maps, coeffs = as_float_leaf(path_nm)[None], jnp.ones(1)
+        # The maps of modes are drawn as the detector sees the pupil.
+        x, y = self.path._parity
+        maps, coeffs = as_float_leaf(path_nm)[None, ::y, ::x], jnp.ones(1)
         names = ("error that nobody names",)
         if self.modes is not None:
             maps = jnp.concatenate((self.modes.B, maps))
             coeffs = jnp.concatenate((self.modes.coeffs, coeffs))
             names = self.modes.names + names
-        x, y = self.path._parity
         lit, whole = self._lit
-        light = _light(whole, lit)[::y, ::x] * lit.grid.pixel_area
         gain = jnp.exp(as_float_leaf(log_amplitude))
-        gain = gain / jnp.sqrt(jnp.sum(light * gain**2))
+        light = jnp.sum(_light(whole, lit) * gain**2) * lit.grid.pixel_area
+        gain = (gain / jnp.sqrt(light))[::y, ::x]
         if self.amplitude_modes is not None:
             own = self.amplitude_modes
             gain = gain * (1 + jnp.tensordot(own.coeffs, own.B, axes=1))
