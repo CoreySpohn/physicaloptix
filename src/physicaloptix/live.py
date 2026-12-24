@@ -8,8 +8,9 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.conversions import lambda_d_to_arcsec
-from hwoutils.leaves import as_float_leaf, is_concrete
+from hwoutils.constants import um2nm
+from hwoutils.conversions import arcsec_to_mas, lambda_d_to_arcsec
+from hwoutils.leaves import as_float_leaf, is_concrete, optional
 from hwoutils.precision import like, require_float64
 from hwoutils.status import is_unknown
 from jaxtyping import Array, ArrayLike
@@ -40,16 +41,11 @@ from physicaloptix.elements import (
     PhaseScreen,
     PlacedStop,
     TabulatedPhaseScreen,
-    optional_float_leaf,
 )
 from physicaloptix.elements.base import Element
-from physicaloptix.path import (
-    _CLOCK_MATCH_ATOL,
-    OpticalPath,
-    _check_entrance,
-    _planes,
-)
+from physicaloptix.path import OpticalPath, _check_entrance, _planes
 from physicaloptix.transforms import AffineFraunhofer
+from physicaloptix.transforms.affine import SAME_CLOCK
 
 # Marking needs only the radius. Let JAX discard the edge propagation
 # even for an eager call to columns.
@@ -167,7 +163,7 @@ class LiveOptics(AbstractOptics):
     batch_size: int = eqx.field(static=True, default=1)
     polarizations: tuple[OpticalPath, ...] | None = None
     amplitude_modes: ModeBasis | None = None
-    size: jax.Array | None = eqx.field(default=None, converter=optional_float_leaf)
+    size: jax.Array | None = eqx.field(default=None, converter=optional(as_float_leaf))
     size_reference_nm: float | None = eqx.field(static=True, default=None)
     point_star_arcsec: float | None = eqx.field(static=True, default=None)
 
@@ -315,9 +311,6 @@ class LiveOptics(AbstractOptics):
     def _covers(self, knots):
         return (knots[0] <= self.band.low_nm) & (knots[-1] >= self.band.high_nm)
 
-    def _lod_arcsec(self, nm: float) -> float:
-        return float(lambda_d_to_arcsec(1.0, nm, self.diameter_m))
-
     @property
     def _vortex_limit_lod(self) -> float:
         return min(
@@ -333,15 +326,15 @@ class LiveOptics(AbstractOptics):
     def reach_arcsec(self) -> float:
         """Source radius inside the blue Fourier band and every vortex taper."""
         radius = min(0.375 / self.entrance.grid.step, self._vortex_limit_lod)
-        return radius * self._lod_arcsec(self.band.low_nm)
+        return radius * self.lod_arcsec(self.band.low_nm)
 
     @property
     def _cutoff(self) -> float:
-        return 1 / self._lod_arcsec(self.band.low_nm)
+        return 1 / self.lod_arcsec(self.band.low_nm)
 
     @property
     def _radius_arcsec(self) -> float:
-        return min(4 * self._lod_arcsec(self.band.high_nm), self.reach_arcsec / 2)
+        return min(4 * self.lod_arcsec(self.band.high_nm), self.reach_arcsec / 2)
 
     @property
     def support(self) -> Support:
@@ -363,10 +356,10 @@ class LiveOptics(AbstractOptics):
         """
         if grid.unit != "arcsec":
             raise ValueError("expected a grid in arcsec")
-        step = _STEP_LOD * self._lod_arcsec(self.band.low_nm)
+        step = _STEP_LOD * self.lod_arcsec(self.band.low_nm)
         science = self._focus(grid)
         farthest = np.max(np.abs(science.clocked_corners()))
-        square = Lattice.room_for(farthest, self._lod_arcsec(self.band.high_nm))
+        square = Lattice.room_for(farthest, self.lod_arcsec(self.band.high_nm))
         room = min(
             math.ceil(square / step),
             math.floor(self.reach_arcsec / (math.sqrt(2) * step)) - (_HALF - 1),
@@ -419,7 +412,7 @@ class LiveOptics(AbstractOptics):
         """Return the factor of size on the image at a wavelength, 1 without it."""
         if self.size is None:
             return 1.0
-        past = (nm - self.size_reference_nm) / 1000
+        past = (nm - self.size_reference_nm) / um2nm
         return 1 + jnp.polyval(self.size[::-1], past)
 
     def _point(self, *args) -> Array:
@@ -444,8 +437,8 @@ class LiveOptics(AbstractOptics):
             diameter = eqx.error_if(
                 _without_slope(diameter),
                 diameter > largest,
-                f"these optics draw a star of up to {1e3 * largest:g} mas as one "
-                "point, and this one is larger. Take "
+                f"these optics draw a star of up to {arcsec_to_mas(largest):g} mas as "
+                "one point, and this one is larger. Take "
                 "dataclasses.replace(optics, point_star_arcsec=None) to draw its disk",
             )
         diameter = eqx.error_if(
@@ -537,7 +530,7 @@ class LiveOptics(AbstractOptics):
         lattice = self.accept_lattice(grid, lattice)
         points = lattice.grid
         turned = self._focus(points).clock_rad
-        if abs(math.remainder(turned - self.clock_rad, math.tau)) > _CLOCK_MATCH_ATOL:
+        if abs(math.remainder(turned - self.clock_rad, math.tau)) > SAME_CLOCK:
             raise ValueError("expected a lattice on the clocked axes")
         forward = draws * math.prod(points.shape)
         backward = (1 + _READ * draws) * math.prod(grid.shape)
@@ -717,10 +710,8 @@ class LiveOptics(AbstractOptics):
 
     def pupil_axes_m(self) -> tuple[np.ndarray, np.ndarray]:
         """Return the places in meters of the columns and rows of the entrance pupil."""
-        grid = self.entrance.grid
-        step_m = grid.step * self.diameter_m
-        (ny, nx), x, y = grid.shape, grid.center_x, grid.center_y
-        return step_m * (np.arange(nx) - x), step_m * (np.arange(ny) - y)
+        x, y = self.entrance.grid.regular_axes()
+        return self.diameter_m * x, self.diameter_m * y
 
     def pupil_response(
         self,
@@ -863,8 +854,8 @@ class LiveOptics(AbstractOptics):
             )
         nm = self.band.center_nm
         lod_arcsec, step = (
-            self._lod_arcsec(nm),
-            0.4 * self._lod_arcsec(self.band.low_nm),
+            self.lod_arcsec(nm),
+            0.4 * self.lod_arcsec(self.band.low_nm),
         )
         half = math.ceil(to_lod * lod_arcsec / step)
         grid = turned_grid((2 * half + 1,) * 2, (half, half), step, self.clock_rad)

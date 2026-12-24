@@ -39,8 +39,7 @@ from physicaloptix.elements.inversion import CoordinateInversion
 from physicaloptix.elements.phase_screen import SampledPhaseScreen
 from physicaloptix.sources import PointSource
 from physicaloptix.transforms import AffineFraunhofer
-
-_CLOCK_MATCH_ATOL = 1e-9  # tol: algorithm, radians, two factorizations of one basis
+from physicaloptix.transforms.affine import SAME_CLOCK
 
 
 def _named(field, name):
@@ -439,10 +438,7 @@ class OpticalPath(eqx.Module):
         science = AffineFraunhofer(
             pupil, grid, frame.diameter_m, shift, clock=clock_rad
         )
-        if (
-            abs(math.remainder(science.clock_rad - clock_rad, math.tau))
-            > _CLOCK_MATCH_ATOL
-        ):
+        if abs(math.remainder(science.clock_rad - clock_rad, math.tau)) > SAME_CLOCK:
             raise ValueError(
                 f"science grid has clock {science.clock_rad} rad but the optics "
                 f"were sampled at clock_rad={clock_rad}"

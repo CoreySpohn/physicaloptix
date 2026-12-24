@@ -25,6 +25,23 @@ from physicaloptix.elements.basis import ModeBasis
 from physicaloptix.phasors import opd_phasor
 
 
+def _delayed(screen, field, opd_nm):
+    """The field behind a screen of path differences, each wavelength at its own."""
+    context = type(screen).__name__
+    validate_field(field, plane=screen.plane, grid=screen.grid, context=context)
+    if field.spectrum is not None:
+        wavelengths = field.spectrum.nodes_nm[0, :, None, None]
+    elif screen.wavelength_nm is None:
+        raise ValueError(
+            f"{context} has no wavelength; bind it with at_wavelength() or "
+            "propagate a chromatic field"
+        )
+    else:
+        wavelengths = screen.wavelength_nm
+    phasor = opd_phasor(opd_nm, like(wavelengths, opd_nm))
+    return Field(field.data * phasor, field.grid, field.plane, field.spectrum)
+
+
 class PhaseScreen(AbstractCommandableElement, AbstractChromaticOp):
     """A pupil-plane phasor ``exp(i 2 pi (coeffs . B) / lambda)`` from a mode basis.
 
@@ -125,19 +142,7 @@ class PhaseScreen(AbstractCommandableElement, AbstractChromaticOp):
         Returns:
             Field with the same grid, plane and spectrum, multiplied by the OPD phasor.
         """
-        validate_field(field, plane=self.plane, grid=self.grid, context="PhaseScreen")
-        opd = like(self.opd(), field.data)
-        if field.spectrum is None:
-            wavelengths = self.wavelength_nm
-        else:
-            wavelengths = field.spectrum.nodes_nm[0, :, None, None]
-        phasor = opd_phasor(opd, like(wavelengths, field.data))
-        return Field(
-            data=field.data * phasor,
-            grid=field.grid,
-            plane=field.plane,
-            spectrum=field.spectrum,
-        )
+        return _delayed(self, field, like(self.opd(), field.data))
 
     def spectral_breaks_nm(self) -> np.ndarray:
         """The OPD phase varies smoothly with wavelength.
@@ -240,22 +245,4 @@ class SampledPhaseScreen(Element, AbstractChromaticOp):
             ValueError: A monochromatic field arrives while the wavelength is
                 unbound.
         """
-        validate_field(
-            field, plane=self.plane, grid=self.grid, context="SampledPhaseScreen"
-        )
-        if field.spectrum is None:
-            if self.wavelength_nm is None:
-                raise ValueError(
-                    "SampledPhaseScreen has no wavelength; bind it with "
-                    "at_wavelength() or propagate a chromatic field"
-                )
-            wavelengths = self.wavelength_nm
-        else:
-            wavelengths = field.spectrum.nodes_nm[0, :, None, None]
-        phasor = opd_phasor(self.opd_nm, like(wavelengths, self.opd_nm))
-        return Field(
-            data=field.data * phasor,
-            grid=field.grid,
-            plane=field.plane,
-            spectrum=field.spectrum,
-        )
+        return _delayed(self, field, self.opd_nm)
