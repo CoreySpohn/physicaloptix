@@ -14,13 +14,20 @@ from optixstuff.grids import Frame, PixelGrid
 from optixstuff.light import PIXEL_UNKNOWN, BandRule, Lattice, Pose, Wavefront
 from optixstuff.optics import AbstractOptics
 from optixstuff.spectral import Band
+from optixstuff.starlight import turned_grid
 from optixstuff.testing_optics import check_optics
 from scipy.integrate import quad
 from scipy.signal import fftconvolve
 from scipy.special import j0
 
-from physicaloptix import live
+from physicaloptix import live, zernike_basis
 from physicaloptix.core import Field, PlaneKind
+from physicaloptix.design import (
+    Prescription,
+    SamplingPlan,
+    VortexMask,
+    circular_outline,
+)
 from physicaloptix.elements import (
     AngularMask,
     BandLimitedRoundMask,
@@ -1266,3 +1273,55 @@ def test_a_source_on_the_lattice(kind, n):
             read = apply(optic, light, node, grid).data
             truth = columns(optic, jnp.asarray(at), None, node, grid).data[0]
             np.testing.assert_allclose(read, truth, rtol=0, atol=1e-6 * float(peak))
+
+
+@vv.case("vortex-null", "code-verification", basis="spike")
+@pytest.mark.parametrize("clock", (0.0, 0.3))
+def test_starlight_of_the_samples_is_told_from_real_starlight(clock):
+    """Fails if the light of a drawing passes for that of a telescope, or the reverse.
+
+    A clear round pupil and a vortex of charge four null a point completely, so with 32
+    samples all starlight comes from them. It is over the peak that a clear stop has in
+    closed form, the area of the stop squared over that of the pupil and the square of
+    the wavelength. With 64 samples a thirtieth of it is left, which the difference
+    misses. With 20 nm of a wavefront error most light is real, and both drawings have
+    it.
+    """
+    stages = (("mask", VortexMask(4)), ("stop", circular_outline(2.4)))
+    design = Prescription(circular_outline(2.9), stages, 500.0, D)
+    band = Band(495.0, 505.0)
+
+    def draw(n, error_nm=0.0):
+        drawn = design.draw(SamplingPlan(n))
+        modes = zernike_basis(drawn.entrance.grid, 12)
+        coeffs = jnp.zeros(12).at[11].set(error_nm)
+        modes = ModeBasis(modes.B, coeffs, names=tuple(f"z{i}" for i in range(12)))
+        return LiveOptics(drawn.entrance, drawn.path, band, D, modes, clock)
+
+    lod = float(lambda_d_to_arcsec(1.0, 500.0, D))
+    grid = turned_grid((51, 51), (25, 25), 0.4 * lod, clock)
+    radius = np.hypot(*grid.coordinates()) / lod
+    ring = (radius >= 2) & (radius <= 10)
+    area, open_area = (np.pi * r**2 for r in (2.4, 2.9))
+    peak = area**2 / open_area / 500e-9**2 * arcsec_to_rad(1.0) ** 2
+
+    def contrast(optic):
+        light = optic.columns(jnp.zeros(2), None, jnp.array([500.0]), grid)
+        assert not light.status.any()
+        return np.sqrt(np.mean(np.asarray(light.data[0])[ring] ** 2)) / peak
+
+    ideal, finer = draw(32), draw(64)
+    found = ideal.grid_contrast(finer)
+    np.testing.assert_allclose(found, contrast(ideal), rtol=0.06)
+    assert 1e-8 < found < 1e-6
+    real = draw(32, 20.0)
+    found = real.grid_contrast(draw(64, 20.0))
+    assert found < 0.1 * contrast(real)
+    for other, why in (
+        (ideal, "more than 32"),
+        (replace(finer, diameter_m=7.0), "one diameter"),
+    ):
+        with pytest.raises(ValueError, match=why):
+            ideal.grid_contrast(other)
+    with pytest.raises(RuntimeError, match="smaller to_lod"):
+        ideal.grid_contrast(finer, to_lod=15.0)

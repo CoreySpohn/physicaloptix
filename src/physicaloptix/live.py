@@ -11,11 +11,13 @@ import numpy as np
 from hwoutils.conversions import lambda_d_to_arcsec
 from hwoutils.leaves import as_float_leaf, is_concrete
 from hwoutils.precision import like, require_float64
+from hwoutils.status import is_unknown
 from jaxtyping import Array, ArrayLike
 from optixstuff.grids import PixelGrid
 from optixstuff.light import PIXEL_UNKNOWN, Image, Lattice, Pose, Wavefront
 from optixstuff.optics import AbstractOptics, Support
 from optixstuff.spectral import Band
+from optixstuff.starlight import turned_grid
 
 from physicaloptix._extended import (
     bound_stages,
@@ -38,6 +40,7 @@ from physicaloptix.elements import (
     TabulatedPhaseScreen,
     optional_float_leaf,
 )
+from physicaloptix.elements.base import Element
 from physicaloptix.path import (
     _CLOCK_MATCH_ATOL,
     OpticalPath,
@@ -700,9 +703,76 @@ class LiveOptics(AbstractOptics):
             for stage, bound in zip(
                 self.path.stages, bound_stages(self.path), strict=True
             )
-            if is_pointwise(bound.op) or isinstance(bound.op, CoordinateInversion)
+            # An element acts in one plane, and a mask is a way to the focus and back.
+            if is_pointwise(bound.op) or isinstance(bound.op, Element)
         )
         return replace(self, path=OpticalPath(stages))
+
+    def grid_contrast(
+        self, finer: "LiveOptics", *, from_lod: float = 2.0, to_lod: float = 10.0
+    ) -> Array:
+        """Return the starlight that comes from the samples of the pupil alone.
+
+        A vortex behind a clear round pupil nulls a point on its axis. Drawn on samples,
+        whose edges are a staircase in gray, the same design lets light through that no
+        telescope has, and nothing in an image tells it from real light: its status is
+        0. Another drawing of the design does. This is the rms difference of the two
+        images of a star on the axis, a point without size, in a ring at the middle of
+        the band, over the brightest point of its image without the focal masks::
+
+            drawn = design_at(128)  # your own function of the number of samples
+            assert drawn.grid_contrast(design_at(256)) < 0.1 * planet_contrast
+
+        A planet like Earth has 1e-10 to 3e-10 of the light of its star.
+
+        Args:
+            finer: The same design with more samples across the pupil. Twice as many
+                leak so much less that the difference is what this optic leaks, to a
+                few percent. Where a real error of the wavefront leaks as well, the
+                difference holds its product with that of the samples too.
+            from_lod: Inner radius of the ring, in lambda/D.
+            to_lod: Outer radius of the ring.
+
+        Returns:
+            The contrast, a scalar.
+
+        Raises:
+            ValueError: If the other optic is not of this mirror and band, or has no
+                more samples.
+            RuntimeError: If the ring holds a pixel that one of the two cannot draw.
+        """
+        if (finer.diameter_m, finer.band) != (self.diameter_m, self.band):
+            raise ValueError("expected the same design, with one diameter and one band")
+        if not finer.entrance.grid.step < self.entrance.grid.step:
+            raise ValueError(
+                f"the other drawing has {finer.entrance.grid.shape[0]} samples across "
+                f"the pupil, and has to have more than {self.entrance.grid.shape[0]}"
+            )
+        nm = self.band.center_nm
+        lod_arcsec, step = (
+            self._lod_arcsec(nm),
+            0.4 * self._lod_arcsec(self.band.low_nm),
+        )
+        half = math.ceil(to_lod * lod_arcsec / step)
+        grid = turned_grid((2 * half + 1,) * 2, (half, half), step, self.clock_rad)
+        radius = np.hypot(*grid.coordinates()) / lod_arcsec
+        ring = (radius >= from_lod) & (radius <= to_lod)
+        if not ring.any():
+            raise ValueError("the ring from from_lod to to_lod is empty")
+
+        def star(optic):
+            image = optic.columns(jnp.zeros(2), None, jnp.array([nm]), grid)
+            return image.data[0], jnp.any(is_unknown(image.status[0]) & ring)
+
+        (light, lost), (other, gone) = star(self), star(finer)
+        light = eqx.error_if(
+            light,
+            lost | gone,
+            "a pixel of the ring is unknown: it ends beyond what the samples of the "
+            "pupil can show, so take a smaller to_lod",
+        )
+        peak = jnp.max(star(self.without_mask())[0])
+        return jnp.sqrt(jnp.mean((light - other)[ring] ** 2)) / peak
 
     def with_errors(self, path_nm: ArrayLike, log_amplitude: ArrayLike) -> "LiveOptics":
         """Return the optic with errors of the field on its entrance pupil.
