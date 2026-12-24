@@ -291,6 +291,26 @@ class LiveOptics(AbstractOptics):
         entrance = self.entrance
         return entrance.lit() if isinstance(entrance, PlacedStop) else entrance
 
+    @property
+    def open_share(self) -> Array | float | None:
+        """Open area of the pupil over that of a full disk of ``diameter_m``.
+
+        That of an outline is exact, and changes with the offset of its edges. A field
+        gives its light over that of its brightest sample.
+        """
+        if not isinstance(self.entrance, PlacedStop):
+            return super().open_share
+        cells = jnp.sum(self.entrance.transmission())
+        return cells * self.entrance.grid.step**2 / (np.pi / 4)
+
+    def open_area_m2(self) -> float | None:
+        """Return the open area of the pupil in m^2, or None where it is traced."""
+        if not isinstance(self.entrance, PlacedStop):
+            return super().open_area_m2()
+        share = self.open_share
+        full_m2 = np.pi / 4 * self.diameter_m**2
+        return float(share) * full_m2 if is_concrete(share) else None
+
     def _incident(self) -> Field:
         """Return the field on the entrance pupil: unit power, then its modes."""
         field = unit_energy(self._lit)

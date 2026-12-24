@@ -1036,7 +1036,9 @@ def test_the_entrance_may_be_a_mirror_whose_gaps_move():
 
     The image is that of the field drawn from the same outline with the same gaps, which
     are darker on each side by 0.5 mm. Its slope in that offset is that of
-    differences. A mirror on a pupil of another width is refused.
+    differences. The area that collects light is that of seven hexagons, and its slope
+    the length of the edges on the gaps, 24 sides. A mirror on a pupil of another width
+    is refused.
     """
     optic = _optic("lyot", n=32)
     pupil = optic.entrance.grid
@@ -1045,10 +1047,17 @@ def test_the_entrance_may_be_a_mirror_whose_gaps_move():
     nodes = jnp.array([BAND.center_nm])
     grid = PixelGrid.regular((9, 9), 0.45 * LOD, "arcsec")
 
-    def image(offset, drawn=False):
+    def camera(offset, drawn=False):
         gaps = PlacedStop(outline, here, pupil, {"gap": offset}, pupil_diameter_m=D)
-        own = replace(optic, entrance=gaps.lit() if drawn else gaps)
-        return own.columns(jnp.zeros(2), None, nodes, grid).data
+        return replace(optic, entrance=gaps.lit() if drawn else gaps)
+
+    def image(offset, drawn=False):
+        return camera(offset, drawn).columns(jnp.zeros(2), None, nodes, grid).data
+
+    area_m2 = float(mirror.collecting_area_m2)
+    np.testing.assert_allclose(camera(0.0).open_area_m2(), area_m2, rtol=1e-12)
+    slope = jax.grad(lambda d: camera(d).open_share)(0.0) * np.pi / 4 * D**2
+    np.testing.assert_allclose(slope, 24 * 0.18 * D, rtol=1e-12)
 
     offset = jnp.asarray(-5e-4)
     seen, slope = jax.jvp(image, (offset,), (jnp.asarray(1.0),))
