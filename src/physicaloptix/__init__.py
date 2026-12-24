@@ -97,7 +97,6 @@ from physicaloptix.speckle import (
     Photometry,
     SpeckleMoments,
     SpeckleProcess,
-    ou_exposure_neff,
     telescope_peak,
 )
 from physicaloptix.system import BeamSplitter, Branch, OpticalSystem, SplitterPort
@@ -187,7 +186,6 @@ __all__ = [
     "noll_to_nm",
     "noll_zernike",
     "opd_phasor",
-    "ou_exposure_neff",
     "phase_slope_per_nm",
     "point_source",
     "psflet_pack",

@@ -26,6 +26,7 @@ dependencies = [
     "jaxtyping>=0.3.3",
     "numpy>=2.2",
     "optixstuff>=8.0.0",
+    "priorities>=0.3.0",
     "scipy>=1.15",
 ]
 

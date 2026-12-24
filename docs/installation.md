@@ -7,7 +7,7 @@ pip install physicaloptix
 ```
 
 This pulls in physicaloptix and its JAX-CPU dependencies (JAX, Equinox,
-optixstuff, hwoutils). For most analysis tasks, building a coronagraph
+optixstuff, priorities, hwoutils). For most analysis tasks, building a coronagraph
 path, propagating PSFs, running sampling gates, the CPU build is fine.
 
 ## GPU install

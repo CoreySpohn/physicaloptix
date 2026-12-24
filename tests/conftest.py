@@ -16,6 +16,7 @@ from optixstuff.delivered_star import star_of
 from optixstuff.grids import Frame, PixelGrid
 from optixstuff.spectral import Band, Quadrature
 from optixstuff.toy_optics import ToyCoronagraph
+from priorities import Process
 
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
@@ -177,7 +178,8 @@ def boiling_hole():
         wavelength_law="opd",
     )
     rest = ToyCoronagraph(Band(450.0, 550.0), TEST_FRAME.diameter_m, 2.0)
-    history = SpeckleProcess(response, 1.0, 0.1).draw(
+    drift = Process.from_knee(response.names, 1.0, 0.1)
+    history = SpeckleProcess(response, drift).draw(
         jax.random.PRNGKey(0), np.linspace(0.0, 1.0, 21) * 10 * 86400.0
     )
     return SimpleNamespace(
