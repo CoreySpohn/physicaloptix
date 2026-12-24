@@ -19,10 +19,59 @@ a leak of sixth order. The error is in contrast, the largest at 2 to 5 $\lambda/
 
 ## The number of pupil samples
 
-A drawing turns the edges of the pupil into a staircase, which scatters light into a deep null. This is
-the leakage of an on-axis point at eight places from 3 to 7.6 $\lambda/D$, behind a clear round pupil and a
-vortex of charge four, where the true value is zero. The unit is arbitrary. The second mask has a gray
-apodizer that was changed by at most 0.05, so that the field at those places vanishes at 32 samples.
+**With few samples across the pupil the starlight behind a vortex is that of the samples and not of the
+design.** A drawing turns the edges of the pupil into a staircase, in gray where an edge crosses a cell,
+and that scatters light into a deep null. Nothing in the image tells it from real starlight: every
+status is 0. An exposure time or a noise floor then measures the grid.
+
+A clear round pupil and a vortex null a point on the axis completely, so all of its light is false. This
+is its rms contrast from 2 to 10 $\lambda/D$, over the peak of the star without the mask, with a stop of
+nine tenths of the pupil and cells that hold their open area:
+
+| Pupil samples | Charge four | Charge six |
+|---:|---:|---:|
+| 32 | 1.5e-7 | 2.4e-7 |
+| 64 | 5e-9 | 9e-9 |
+| 128 | 1.3e-10 | 1.9e-10 |
+| 256 | 8e-12 | 9e-12 |
+
+A planet like Earth has 1e-10 to 3e-10 of the light of its star. So 64 samples bury it, 128 make a second
+one, and 256 are enough. Another pupil or stop moves these numbers by a factor of three. Ask for your own
+design. {meth}`~physicaloptix.live.LiveOptics.grid_contrast` draws the star with your optic and with a
+finer drawing of the same design, and gives the rms difference as a contrast:
+
+```python
+import jax
+
+jax.config.update("jax_enable_x64", True)
+
+from optixstuff.spectral import Band
+from physicaloptix.design import Prescription, SamplingPlan, VortexMask, circular_outline
+from physicaloptix.live import LiveOptics
+
+
+def optic_with(n_samples, charge=6):
+    """The same coronagraph on any number of samples."""
+    stages = (("mask", VortexMask(charge)), ("stop", circular_outline(2.6)))
+    design = Prescription(circular_outline(2.9), stages, 500.0, 6.0)
+    drawn = design.draw(SamplingPlan(n_samples))
+    return LiveOptics(drawn.entrance, drawn.path, Band(495.0, 505.0), 6.0)
+
+
+coarse, finer = optic_with(64), optic_with(128)
+assert 3e-9 < coarse.grid_contrast(finer) < 1e-8  # not for an Earth twin
+```
+
+The difference is what the coarser of the two leaks, to a few percent. Where the wavefront has a real error,
+that light is in both drawings and drops out, but not its product with the false wave. An error of 5 nm rms gave
+2e-5 of real starlight, and 64 samples changed it by 1e-7 rms, half a percent, against 1.4e-9 for the same
+design without an error.
+
+### A mask that fits the grid
+
+This is the leakage of the same kind of design at eight places from 3 to 7.6 $\lambda/D$, in an arbitrary
+unit. The second mask has a gray apodizer that was changed by at most 0.05, so that the field at those places
+vanishes at 32 samples.
 
 | Pupil samples | Uniform mask | Mask fitted at 32 samples |
 |---:|---:|---:|
