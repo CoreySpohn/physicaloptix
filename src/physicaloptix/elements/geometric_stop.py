@@ -279,6 +279,10 @@ class GeometricStop(Element):
       a straight edge does not ripple with the sub-sample phase; curved edges and
       features a few samples wide ripple slightly (about 1e-4 of the total on a
       64-sample stop with a strut, where edges are a large share of the area).
+    - The B-spline smooths the field a little, and does not pass through its samples. It
+      takes a third of a sample off each sharp corner, wherever the stop is placed. One
+      that passed through them would keep the corners, and ripple by 3e-4 with the phase
+      in place of 1e-4, which a fit of the placement would follow.
     - An integer shift is an exact roll of the zero-shift render (the same weights
       on rolled taps), as long as the edge lies more than the shift plus about 4.5
       samples (the reach of the taps and the profile) inside the array border.

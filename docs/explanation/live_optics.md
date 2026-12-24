@@ -17,6 +17,38 @@ a leak of sixth order. The error is in contrast, the largest at 2 to 5 $\lambda/
 | 1 mas | 6 | 7.6e-12 | 5e-14 |
 | 2 mas | 6 | 1.1e-11 | 3e-12 |
 
+### A star that is small enough to be a point
+
+Seven points are seven propagations. A star that the coronagraph cannot tell from a point needs one, and the
+optic says up to which diameter that is so:
+
+```python
+import dataclasses
+
+optic = dataclasses.replace(optic, point_star_arcsec=1e-3)
+```
+
+The number is fixed, so the cost of an image is known before anything is compiled. The star keeps its real
+diameter in the scene. The optic compares the two at each image. A larger star is an error that says how to
+draw its disk, and so is a derivative in the diameter: one point does not change with it, and a fit that frees
+the diameter would learn nothing about it without a word. The default is None, the disk of every star.
+
+What one point leaves out is $d^2/32$ times the Laplacian of the image in the place of the star, for a
+diameter $d$. It depends on the mask far more than on the star. This is the largest change of a pixel from 2 to
+10 $\lambda/D$, in contrast, at 500 nm on a 6 m pupil whose wavefront errors of 12 to 13 pm rms leave a hole of 1e-10:
+
+| Diameter | Charge four | Charge four, star 0.3 mas off | Charge six | Charge six, star 0.3 mas off |
+|---:|---:|---:|---:|---:|
+| 0.1 mas | 1.6e-13 | 3.6e-11 | 7e-15 | 2.4e-14 |
+| 0.5 mas | 1.0e-10 | 1.0e-9 | 1.7e-13 | 7e-13 |
+| 1 mas | 1.6e-9 | 5e-9 | 7e-13 | 5e-12 |
+
+So behind a vortex of charge four a star of 0.5 mas is no point: its mean light in the hole is 6 percent more
+than that of a point, and 43 percent more if it stands 0.3 mas off. A star of 1 mas doubles it.
+
+An image took 2.0 s with seven points and 0.32 s with one, and an image with its derivative 6.5 and 0.93 s, for
+256 samples and five wavelengths.
+
 ## The number of pupil samples
 
 **With few samples across the pupil the starlight behind a vortex is that of the samples and not of the
