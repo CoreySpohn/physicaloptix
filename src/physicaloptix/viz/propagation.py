@@ -253,7 +253,12 @@ def _draw_elements(ax, elements, x_edges, z_edges, z_scale, rasterized):
         if kind == "screen" and len(element) == 3:
             _, z0, openings = element
             za, zb = _strip_edges(float(z0), z_edges, z_scale)
-            cuts = [e for pair in sorted(openings) for e in sorted(pair)]
+            cuts = []
+            for left, right in sorted(map(sorted, openings)):
+                if cuts and left <= cuts[-1]:
+                    cuts[-1] = max(right, cuts[-1])
+                else:
+                    cuts.extend((left, right))
             stops = [bar_lo, *cuts, bar_hi]
             for lo, hi in zip(stops[0::2], stops[1::2], strict=True):
                 if hi <= lo:
@@ -473,7 +478,7 @@ def plot_propagation(
     values = _quantity(data, kind)
     vmin, vmax = _limits(values, kind, norm, vlim)
     if kind == "phase" and phase_floor is None:
-        peak = float(np.max(np.abs(data)))
+        peak = float(np.max(np.abs(data), where=np.isfinite(data), initial=0.0))
         phase_floor = _PHASE_FLOOR_REL * peak
 
     if cmap is not None:
@@ -499,7 +504,11 @@ def plot_propagation(
 
     def drawn(vals, raw):
         if kind == "phase":
-            vals = np.where(np.abs(raw) >= phase_floor, vals, np.nan)
+            vals = np.where(
+                np.isfinite(raw) & (np.abs(raw) > 0) & (np.abs(raw) >= phase_floor),
+                vals,
+                np.nan,
+            )
             return np.ma.masked_invalid(vals.T)
         if norm == "log":
             return np.clip(vals, vmin, None).T

@@ -360,7 +360,7 @@ def _hit(point, direction, mirror, t_max, steps):
     ts = np.linspace(_T_MIN, t_max, steps)
     vals = np.asarray(mirror.g(p[0] + ts * d[0], p[1] + ts * d[1]), dtype=float)
     sign = np.sign(vals)
-    for i in np.flatnonzero(sign[:-1] * sign[1:] < 0):
+    for i in np.flatnonzero(sign[:-1] * sign[1:] <= 0):
         t = brentq(
             lambda t: float(mirror.g(*(p + t * d))), ts[i], ts[i + 1], xtol=_XTOL
         )
@@ -438,7 +438,8 @@ def ray_crossing(a, b):
 
     Solves ``p_a + s d_a = p_b + t d_b``. With the last segments of two
     traced chief rays this locates an image of the pupil; with two rays
-    from one object point, the image of that point.
+    from one object point, the image of that point. The supporting lines
+    can meet behind their origins, giving a virtual image.
 
     Returns:
         The crossing ``(z, y)`` as an array.

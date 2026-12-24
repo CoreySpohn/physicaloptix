@@ -40,7 +40,7 @@ _NF_TICKS = (20.0, 10.0, 3.0, 1.0, 0.3, 0.1)
 _NF_LABEL = r"Fresnel number $N_F=(b/2)^2/(\lambda z)$, farther right"
 _X_LABELS = {
     "position": "position across the slit, $x/b$",
-    "angle": r"angle, $\sin\theta=X/z$ ($\lambda/b$)",
+    "angle": r"angle, $\sin\theta=X/\sqrt{X^2+z^2}$ ($\lambda/b$)",
 }
 # Slit edges: dotted lines in a bright neutral, this fraction of the base width.
 _EDGE_LEVEL, _EDGE_LW = 0.85, 0.8
@@ -147,7 +147,7 @@ def prepare_near_to_far(
 
     Raises:
         ValueError: Non-positive Fresnel numbers, a slit narrower than two
-            samples, a padding below 1, or an unknown ``normalize``.
+            samples, angles off the grid, bad padding or unknown ``normalize``.
     """
     nf = np.asarray(nf, dtype=float).ravel()
     if nf.size == 0 or np.any(nf <= 0):
@@ -163,6 +163,7 @@ def prepare_near_to_far(
     if pad < 1:
         msg = f"prepare_near_to_far: pad must be at least 1, not {pad!r}"
         raise ValueError(msg)
+    pitch = width / n  # keep the specified opening after rounding the sample count
     slit = np.ones(n, dtype=complex)
     theta = None if angles is None else np.asarray(angles, dtype=float).ravel()
     keep = None
@@ -175,7 +176,13 @@ def prepare_near_to_far(
                 keep = np.abs(x) <= x_half * width
             row = np.abs(out[keep]) ** 2
         else:
-            row = np.interp(theta * z / width, x, np.abs(out) ** 2)
+            sine = theta / width
+            if not np.all(np.abs(sine) < 1):
+                raise ValueError("angles must have absolute sine below one")
+            at = z * sine / np.sqrt(1 - sine**2)
+            if np.any((at < x[0]) | (at > x[-1])):
+                raise ValueError("angles outside the padded grid, increase pad")
+            row = np.interp(at, x, np.abs(out) ** 2)
         rows.append(row / row.max() if normalize == "row" else row)
     if theta is None:
         return NearToFar(np.array(rows), x[keep] / width, nf, "position")
@@ -278,7 +285,9 @@ def plot_near_to_far(
         vlim=vlim,
         cmap=cmap,
         z_scale="log",
-        z_label=_NF_LABEL if z_label is None else z_label,
+        z_label=(_NF_LABEL if nf[0] > nf[-1] else _NF_LABEL.replace("right", "left"))
+        if z_label is None
+        else z_label,
         x_label=_X_LABELS[axis] if x_label is None else x_label,
         elements=elements,
         colorbar=colorbar,
@@ -315,14 +324,14 @@ def plot_near_to_far(
 
 def _zone_radii(z, radius):
     """Radii (wavelengths) inside ``radius`` where the path grows by m half waves."""
-    m_max = (np.hypot(z, radius) - z) / 0.5
+    m_max = 2 * radius**2 / (np.hypot(z, radius) + z)
     m = np.arange(1, int(m_max) + 1)
-    return np.sqrt((z + 0.5 * m) ** 2 - z**2)
+    return np.sqrt(m * z + m**2 / 4)
 
 
 def _bowl_phase(rho, z, radius):
     """The path's phase ``2 pi (R - z)`` across the opening, masked outside it."""
-    phase = np.angle(np.exp(2j * np.pi * (np.hypot(z, rho) - z)))
+    phase = np.angle(np.exp(2j * np.pi * (rho**2 / (np.hypot(z, rho) + z))))
     return np.ma.masked_where(rho > radius, phase)
 
 
@@ -568,9 +577,7 @@ def plot_cornu(
         if v0 == v1:
             msg = f"plot_cornu: the window {win!r} is empty"
             raise ValueError(msg)
-        lo, hi = np.clip(sorted((v0, v1)), -v_max, v_max)
-        if v0 > v1:
-            lo, hi = hi, lo
+        lo, hi = (v if np.isfinite(v) else np.copysign(v_max, v) for v in (v0, v1))
         stretch = _cornu(np.linspace(lo, hi, _WINDOW_SAMPLES))
         return stretch, complex(_cornu(v0)), complex(_cornu(v1))
 

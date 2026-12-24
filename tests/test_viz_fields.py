@@ -17,7 +17,15 @@ from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 
 from physicaloptix import Field, PlaneKind
-from physicaloptix.viz import plot_field
+from physicaloptix.viz import (
+    columns,
+    fields,
+    plot_field,
+    profiles,
+    propagation,
+    raytrace,
+    speckle,
+)
 
 
 def _mono(npix=16):
@@ -470,3 +478,94 @@ def test_draw_dark_zone_resolves_under_every_hwostyle_family():
                 plt.close(fig)
         finally:
             hwostyle.use(prev_mode or "dark")
+
+
+def test_update_by_plane_name():
+    """Reordered input preserves the identity of each plane."""
+    a = np.ones((4, 4), complex)
+    view = columns.field_columns({"pupil": a, "focus": a * 0.1})
+    view.update({"focus": a * 0.1, "pupil": a})
+    assert view.artists["image"][0].get_array().max() == 1.0
+
+
+def test_bare_channel():
+    """The second requested plane has intensity two."""
+    cube = np.arange(1.0, 4.0)[:, None, None] * np.ones((3, 5, 5))
+    assert plot_field(cube, channel=1).artists["image"].get_array().max() == 2
+
+
+def test_phase_hole():
+    """Only the missing phase is hidden."""
+    data = np.ones((5, 5), complex)
+    data[0, 0] = np.nan
+    assert np.isfinite(fields._masked_phase(data)).sum() == 24
+
+
+def test_upper_origin_cut():
+    """Row zero lies half a pixel below the upper extent."""
+    data = 10.0 ** (np.indices((6, 6))[0] + 1)
+    view = plot_field(
+        data, extent=(-3, 3, -3, 3), cut="y", imshow_kw={"origin": "upper"}
+    )
+    assert view.artists["line"].get_ydata()[0] == 2.5
+
+
+def test_mixed_extents():
+    """A bare map has no physical extent to share."""
+    field = Field(
+        np.ones((8, 8), complex), PixelGrid.focal(8, 0.5, TEST_FRAME), PlaneKind.FOCAL
+    )
+    with pytest.raises(ValueError, match="pixel indices"):
+        fields.contrast_row([field, np.ones((20, 20))])
+
+
+def test_iterable_floor():
+    """One reference curve survives validation."""
+    r = np.linspace(1, 3, 5)
+    view = profiles.plot_contrast_profile(
+        np.ones((16, 16)), pixscale_lod=0.5, floors=iter([(r, r, "a")])
+    )
+    assert len(view.artists["lines"]) == 1
+
+
+def test_nested_openings():
+    """The inner interval cannot block the outer opening."""
+    view = propagation.plot_propagation(
+        np.ones((4, 5)),
+        np.arange(5.0),
+        np.arange(4.0),
+        kind="intensity",
+        elements=[("screen", 1.0, [(0.5, 3.5), (1.5, 2.0)])],
+    )
+    assert view.artists["fill"][-1].get_y() == 3.5
+
+
+def test_phase_darkness():
+    """Zero intensity has no phase."""
+    view = propagation.plot_propagation(
+        np.zeros((4, 5), complex), np.arange(5.0), np.arange(4.0), kind="phase"
+    )
+    assert np.ma.count(view.artists["image"].get_array()) == 0
+
+
+def test_endpoint_hit():
+    """A plane at the last sample is still intersected."""
+    wall = raytrace.Mirror(lambda z, y: z - 40.0, lambda lo, hi, n=2: np.zeros((n, 2)))
+    assert raytrace._hit((0.0, 0.0), (1.0, 0.0), wall, 40.0, 4000) == 40.0
+
+
+def test_partial_histogram_mass():
+    """A window containing half the draws carries half the probability."""
+    view = speckle.plot_speckle_ensemble(
+        np.arange(10.0),
+        hist_kw={"range": (0.0, 4.5)},
+        i_c=0.0,
+        gamma=1.0,
+        p=0.0,
+        phi_c=0.0,
+        normalization=1.0,
+        laws=lambda x, _: np.exp(-x),
+    )
+    assert sum(
+        b.get_height() * b.get_width() for b in view.artists["hist"]
+    ) == pytest.approx(0.5)

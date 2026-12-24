@@ -259,6 +259,14 @@ def plot_speckle_ensemble(
 
     hkw = {"bins": 60, "density": True, "alpha": 0.55, **(hist_kw or {})}
     _, edges, patches = ax.hist(samples, **hkw)
+    if hkw["density"]:
+        weights = hkw.get("weights")
+        counts, _ = np.histogram(samples, bins=edges, weights=weights)
+        total = len(samples) if weights is None else np.sum(weights)
+        for bar, height in zip(patches, counts / total / np.diff(edges), strict=True):
+            bar.set_height(height)
+        ax.relim()
+        ax.autoscale_view()
 
     # The laws are evaluated over exactly the histogram's own span, so "the
     # histogram and the law integrate to the same total over the plotted

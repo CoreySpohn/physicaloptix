@@ -65,7 +65,12 @@ def _resolve(field_or_map, channel, kind):
             given no ``channel`` -- there is no single 2D array to draw.
     """
     if not isinstance(field_or_map, (Field, Image)):
-        return np.asarray(field_or_map), None, None
+        data = np.asarray(field_or_map)
+        if data.ndim == 3 and channel is not None:
+            data = data[channel]
+        if data.ndim != 2:
+            raise ValueError("expected a plane or a cube with channel=")
+        return data, None, None
 
     grid = field_or_map.grid
     data = field_or_map.data
@@ -113,6 +118,7 @@ def _intensity_from(data):
 def _masked_phase(data):
     """NaN-masked phase: undefined below ``_PHASE_ZERO_RATIO`` of peak intensity."""
     intensity = _intensity_from(data)
+    intensity = np.where(np.isfinite(intensity), intensity, 0.0)
     peak = float(intensity.max())
     return np.where(intensity > peak * _PHASE_ZERO_RATIO, np.angle(data), np.nan)
 
@@ -653,6 +659,8 @@ def plot_field(
     if owned:
         cut_ax = _owned_cut_axes(result.ax, cut)
 
+    if extent is not None and result.artists["image"].origin == "upper":
+        extent = (*extent[:2], extent[3], extent[2])
     coords, profile, mark = _cut_profile(image_data, cut, extent)
     mark_line = _draw_mark(result.ax, cut, mark)
     line = _draw_cut_curve(cut_ax, coords, profile, cut, floor, semilog)
@@ -846,6 +854,10 @@ def contrast_row(
             f"{mismatch_idx} has extent {item_extents[mismatch_idx]}"
         )
         raise ValueError(msg)
+    if baseline_extent is not None and None in item_extents:
+        raise ValueError(
+            "contrast_row cannot mix pixel indices and physical coordinates"
+        )
     extent = baseline_extent
 
     n = len(maps)
