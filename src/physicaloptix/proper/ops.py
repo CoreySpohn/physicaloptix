@@ -35,7 +35,7 @@ def shift_center(a):
         The array rolled by half its size along each of the last two axes.
     """
     s = a.shape
-    return jnp.roll(a, (-(s[-2] // 2), -(s[-1] // 2)), axis=(-2, -1))
+    return jnp.roll(a, (s[-2] // 2, s[-1] // 2), axis=(-2, -1))
 
 
 def fft_forward(a, n=1):

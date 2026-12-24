@@ -337,7 +337,7 @@ class Fresnel(LinearStage):
             )
             transfers = eqx.error_if(
                 transfers,
-                jnp.any(nodes != jnp.asarray(host_nodes, nodes.dtype)),
+                jnp.any(nodes.astype(COARSEST) != jnp.asarray(host_nodes, COARSEST)),
                 "spectral_nodes_nm must match the field's stored wavelength nodes",
             )
         if conjugate:

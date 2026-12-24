@@ -440,8 +440,9 @@ Two draw statistics exist, and the defaults straddle them:
 exactly per draw and is mildly sub-Gaussian, while `moments()` defaults to
 describing the exact-Gaussian ensemble (`renormalize=False` draws); so
 with both defaults a Monte-Carlo ensemble undershoots the predicted variance
-by the closed-form kurtosis correction. Match the flags when comparing
-drawn ensembles against closed-form moments.
+by the closed-form kurtosis correction. `autocorrelation()` and
+`exposure_neff()` default to the Gaussian ensemble as `moments()` does. Match
+the flags when comparing drawn ensembles against closed-form statistics.
 
 ## Precision
 

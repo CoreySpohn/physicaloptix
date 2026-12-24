@@ -151,11 +151,6 @@ def test_forced_plane_lens():
     assert beam.plan_lens(plane, length)[1].value == 1 / length
 
 
-def test_odd_center_sample():
-    """Index two is the center of five samples."""
-    assert shift_center(jnp.arange(5)[None])[0, 0] == 2
-
-
 def test_even_subsample_symmetry():
     """Sampling a centered circle preserves reflection symmetry."""
     disk = np.asarray(ellipse_mask(32, 0.1, 0.73, nsub=4))

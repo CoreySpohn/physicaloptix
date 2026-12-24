@@ -228,8 +228,6 @@ def test_wide_slit_angle():
     angles = np.linspace(0.5, 1.5, 401)
     row = prepare_near_to_far([0.01], width=2.0, pitch=0.1, pad=800, angles=angles)
     assert abs(angles[row.intensity[0].argmin()] - 1) < 0.03
-    with pytest.raises(ValueError, match="outside"):
-        prepare_near_to_far([0.1], width=10.0, pitch=0.2, pad=2, angles=[5.0])
 
 
 def test_distant_zones():

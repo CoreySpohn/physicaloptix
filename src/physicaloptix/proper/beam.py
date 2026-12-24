@@ -248,19 +248,12 @@ def plan_lens(beam, lens_fl):
         new, r_new = "INSIDE_", 0.0
     else:
         new, r_new = "OUTSIDE", beam.z - z_w0
-    ptype = beam.beam_type_old + "_to_" + new
-    if r_old == 0 and r_new == 0:
-        phase = 1.0 / lens_fl
-    elif ptype == "INSIDE__to_OUTSIDE":
-        phase = 1.0 / lens_fl + 1.0 / r_new
-    elif ptype == "OUTSIDE_to_INSIDE_":
-        phase = 1.0 / lens_fl - 1.0 / r_old
-    elif r_old == 0.0:
-        phase = 1.0 / lens_fl + 1.0 / r_new
-    elif r_new == 0.0:
-        phase = 1.0 / lens_fl - 1.0 / r_old
-    else:
-        phase = 1.0 / lens_fl - 1.0 / r_old + 1.0 / r_new
+    # A radius of zero stands for a plane reference, which adds no curvature.
+    phase = 1.0 / lens_fl
+    if r_old != 0.0:
+        phase -= 1.0 / r_old
+    if r_new != 0.0:
+        phase += 1.0 / r_new
     beam = dataclasses.replace(
         beam,
         z_w0=z_w0,

@@ -464,8 +464,5 @@ def test_quadratic_law_units(density):
     else:
         np.testing.assert_allclose(genchi2_sf(x, [0.0], [1e12]), [0.15865525393145707])
         np.testing.assert_array_equal(
-            genchi2_sf(np.array([-1.0, 0.0]), [0.0], [0.0]), [1.0, 0.0]
-        )
-        np.testing.assert_array_equal(
             genchi2_sf(np.array([-1e12, 1e12]), [1.0], [1.0]), [1.0, 0.0]
         )

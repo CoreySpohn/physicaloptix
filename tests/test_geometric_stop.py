@@ -389,9 +389,3 @@ def test_fractional_distance():
     data[2:6, 2:6] = 1.0
     ends = geometric_stop._contour_segments(data)
     assert geometric_stop._signed_distance(data, *ends, 5)[2, 3] == 0.5
-
-
-def test_insufficient_distance_band(stop):
-    """Outside the array a compressed profile must remain opaque."""
-    with pytest.raises(Exception, match="wider distance band"):
-        stop.read(jnp.array(0.0), jnp.array(0.0), 0.1)

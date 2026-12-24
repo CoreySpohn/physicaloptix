@@ -473,15 +473,17 @@ class LiveOptics(AbstractOptics):
         """
         science = self._focus(grid)
         xy = jnp.stack(grid.coordinates(), axis=-1)
-        seen = science.to_clocked(xy if shift is None else xy - shift)[..., None, :]
+        seen = science.to_clocked(xy if shift is None else xy - shift)
         # The magnification moves the images of the sources and widens the pattern.
         grown = jnp.broadcast_to(self._magnification(nodes), nodes.shape)
         lod = lambda_d_to_arcsec(1.0, nodes * grown, self.diameter_m)[:, None, None]
-        sources = grown[:, None, None, None, None] * sources
-        copied = (
-            jnp.abs(seen - sources).max((-2, -1)) > 0.5 / self.entrance.grid.step * lod
+        # Along an axis the farthest source is the first or the last one.
+        first, last = (
+            grown[:, None, None, None] * end for end in (sources.min(0), sources.max(0))
         )
-        return copied | (jnp.abs(seen).max((-2, -1)) > self._vortex_limit_lod * lod)
+        far = jnp.maximum(seen - first, last - seen).max(-1)
+        copied = far > 0.5 / self.entrance.grid.step * lod
+        return copied | (jnp.abs(seen).max(-1) > self._vortex_limit_lod * lod)
 
     def apply(
         self,

@@ -379,7 +379,7 @@ for seed in range(6):
     maps = np.asarray(change(jax.random.PRNGKey(100 + seed)))[:, mask]
     corr.append([np.corrcoef(maps[0], m)[0, 1] for m in maps])
 corr = np.array(corr)
-rho = np.asarray(proc.autocorrelation(jnp.asarray(lags_h * 3600.0))).mean(axis=0)
+rho = np.asarray(proc.autocorrelation(lags_s, renormalized=True)).mean(axis=0)
 print("lag (h)         ", np.round(lags_h[::6], 1).tolist())
 print("map correlation ", np.round(corr.mean(axis=0)[::6], 2).tolist())
 print("mean mode rho   ", np.round(rho[::6], 2).tolist())

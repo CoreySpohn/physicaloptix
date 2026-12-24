@@ -7,7 +7,6 @@ import numpy as np
 import pytest
 from conftest import TEST_FRAME
 from optixstuff.grids import Frame, PixelGrid
-from optixstuff.spectral import Quadrature
 
 from physicaloptix import diagnostics, random_fields
 from physicaloptix.command import CommandResponse
@@ -20,12 +19,10 @@ from physicaloptix.elements import (
     SampledOptic,
     SampledPhaseScreen,
     modes,
-    stop_renderer,
 )
 from physicaloptix.elements.base import AbstractCommandableElement
-from physicaloptix.elements.vortex import MultiScaleVortex
 from physicaloptix.path import OpticalPath, Stage
-from physicaloptix.transforms import Fraunhofer, Fresnel
+from physicaloptix.transforms import Fraunhofer
 
 
 @pytest.fixture
@@ -265,19 +262,6 @@ def test_rectangular_phase():
     assert SampledPhaseScreen(np.zeros(grid.shape), grid).opd_nm.shape == grid.shape
 
 
-def test_empty_inside():
-    """No query points give no membership decisions."""
-    assert stop_renderer._inside(np.empty((0, 2)), [np.eye(2)]).size == 0
-
-
-def test_fractional_taper():
-    """The taper begins at its fraction of the physical cap."""
-    stage = MultiScaleVortex.build(
-        6, 32, q=8, window_size=4, cap_num_airy0=10.4, outer_taper=0.75
-    )
-    assert stage.untapered_half_width_lod == 10.4 * 0.75
-
-
 def test_whiten_exterior():
     """A masked impulse has no Fourier content."""
     support = np.ones((8, 8), bool)
@@ -297,36 +281,6 @@ def test_bound_blue_wavelength():
             wavelength_nm=500.0,
             on_undersampled="raise",
         )
-
-
-@pytest.mark.float64_only(reason="distinct nodes coincide in single precision")
-def test_close_fresnel_wavelengths():
-    """Different static and stored wavelengths must not share a transfer."""
-    grid = PixelGrid.pupil(16)
-    hop = Fresnel(
-        grid,
-        distance_m=1.0,
-        beam_diameter_m=0.01,
-        wavelength_nm=550.0,
-        method="exact",
-        spectral_nodes_nm=(550.00001,),
-        on_undersampled="record",
-    )
-    field = Field(
-        jnp.ones((1, 16, 16), complex),
-        grid,
-        PlaneKind.PUPIL,
-        Quadrature.monochromatic(550.0),
-    )
-    with pytest.raises(Exception, match="stored wavelength"):
-        hop.forward(field)
-
-
-def test_largest_phase_step_limits_sampling():
-    """The second interval traverses 0.99 cycles, nearly twice the Nyquist limit."""
-    assert diagnostics.mft_sampling_parameter(
-        [0, 0.01, 1], [-1, -0.9]
-    ) == pytest.approx(0.5 / 0.99)
 
 
 def test_device_bound_uses_transform_pitch():

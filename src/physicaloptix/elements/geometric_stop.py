@@ -104,22 +104,15 @@ def _contour_segments(transmission, level=LEVEL):
     start = np.concatenate([edges[p][0][m] for p, _, m in pairs])
     end = np.concatenate([edges[q][0][m] for _, q, m in pairs])
     # Orient every segment with the inside end of its first crossing edge on the left.
-    inside_end = np.concatenate(
-        [
-            np.where(
-                edges[p][2][..., None],
-                edges[p][3] - edges[p][4],
-                edges[p][4] - edges[p][3],
-            )[m]
-            for p, _, m in pairs
-        ]
-    )
-    along, toward = end - start, inside_end
+    ends = [(edges[p][3] - edges[p][4], edges[p][2], m) for p, _, m in pairs]
+    toward = np.concatenate([np.where(s[..., None], d, -d)[m] for d, s, m in ends])
+    along = end - start
     flip = along[:, 0] * toward[:, 1] - along[:, 1] * toward[:, 0] < 0.0
     start, end = (
         np.where(flip[:, None], end, start),
         np.where(flip[:, None], start, end),
     )
+    # A contour through a sample leaves segments of no length in the cells around it.
     distinct = np.any(start != end, axis=1)
     return start[distinct], end[distinct]
 
@@ -438,11 +431,7 @@ class GeometricStop(Element):
         Returns:
             Real array of that shape in ``[0, 1]``.
         """
-        distance = eqx.error_if(
-            self.signed_distance_px,
-            magnification * self.band_px < 1.5,
-            "magnification requires a wider distance band",
-        )
+        distance = self.signed_distance_px
         rows, columns = (
             jnp.asarray(at).astype(distance.dtype) for at in (rows, columns)
         )

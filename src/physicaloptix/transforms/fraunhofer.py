@@ -154,7 +154,8 @@ class Fraunhofer(LinearStage):
                 propagate with scaled coordinates too. Needs the reference.
             low_nm: Optional blue end of the band for the
                 construction-time sampling gate (the scaled kernel is
-                densest there); defaults to the reference wavelength.
+                densest there); defaults to ``wavelength_nm``, and to the reference
+                where that is missing or traced.
             matmul_precision: Optional ``jax.lax.Precision`` for the matrix products
                 (default None: the backend's).
         """
@@ -174,8 +175,8 @@ class Fraunhofer(LinearStage):
             raise ValueError("wavelength_nm needs a reference_wavelength_nm")
         self.wavelength_nm = optional(as_float_leaf)(wavelength_nm)
         self.matmul_precision = matmul_precision
-        if wavelength_nm is not None and not isinstance(wavelength_nm, jax.core.Tracer):
-            low_nm = min(float(wavelength_nm), low_nm or self.reference_wavelength_nm)
+        if low_nm is None and not isinstance(wavelength_nm, jax.core.Tracer):
+            low_nm = wavelength_nm
         gate_coords = grid_axis(grid_out)
         if self.reference_wavelength_nm is not None and low_nm:
             gate_coords = gate_coords * (self.reference_wavelength_nm / float(low_nm))

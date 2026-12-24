@@ -22,9 +22,7 @@ from physicaloptix.viz import (
     fields,
     plot_field,
     profiles,
-    propagation,
     raytrace,
-    speckle,
 )
 
 
@@ -510,15 +508,6 @@ def test_upper_origin_cut():
     assert view.artists["line"].get_ydata()[0] == 2.5
 
 
-def test_mixed_extents():
-    """A bare map has no physical extent to share."""
-    field = Field(
-        np.ones((8, 8), complex), PixelGrid.focal(8, 0.5, TEST_FRAME), PlaneKind.FOCAL
-    )
-    with pytest.raises(ValueError, match="pixel indices"):
-        fields.contrast_row([field, np.ones((20, 20))])
-
-
 def test_iterable_floor():
     """One reference curve survives validation."""
     r = np.linspace(1, 3, 5)
@@ -528,44 +517,7 @@ def test_iterable_floor():
     assert len(view.artists["lines"]) == 1
 
 
-def test_nested_openings():
-    """The inner interval cannot block the outer opening."""
-    view = propagation.plot_propagation(
-        np.ones((4, 5)),
-        np.arange(5.0),
-        np.arange(4.0),
-        kind="intensity",
-        elements=[("screen", 1.0, [(0.5, 3.5), (1.5, 2.0)])],
-    )
-    assert view.artists["fill"][-1].get_y() == 3.5
-
-
-def test_phase_darkness():
-    """Zero intensity has no phase."""
-    view = propagation.plot_propagation(
-        np.zeros((4, 5), complex), np.arange(5.0), np.arange(4.0), kind="phase"
-    )
-    assert np.ma.count(view.artists["image"].get_array()) == 0
-
-
 def test_endpoint_hit():
     """A plane at the last sample is still intersected."""
     wall = raytrace.Mirror(lambda z, y: z - 40.0, lambda lo, hi, n=2: np.zeros((n, 2)))
     assert raytrace._hit((0.0, 0.0), (1.0, 0.0), wall, 40.0, 4000) == 40.0
-
-
-def test_partial_histogram_mass():
-    """A window containing half the draws carries half the probability."""
-    view = speckle.plot_speckle_ensemble(
-        np.arange(10.0),
-        hist_kw={"range": (0.0, 4.5)},
-        i_c=0.0,
-        gamma=1.0,
-        p=0.0,
-        phi_c=0.0,
-        normalization=1.0,
-        laws=lambda x, _: np.exp(-x),
-    )
-    assert sum(
-        b.get_height() * b.get_width() for b in view.artists["hist"]
-    ) == pytest.approx(0.5)

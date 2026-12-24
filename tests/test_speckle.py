@@ -286,7 +286,7 @@ class TestTemporalKernel:
         times = jnp.array([0.0, *lags.tolist()])
         eps = jax.vmap(lambda key: proc.draw(key, times).nm)(keys)  # (N, 1 + n_lags, m)
         measured = jnp.mean(eps[:, :1] * eps[:, 1:], axis=0) / proc.per_mode_rms**2
-        predicted = proc.autocorrelation(lags)  # (m, n_lags)
+        predicted = proc.autocorrelation(lags, renormalized=True)  # (m, n_lags)
         # Unit-variance Gaussian modes: the product of two samples with
         # correlation rho has variance 1 + rho^2. The level is shared by cells.
         decision = register("speckle autocorrelation", tails=2, level=1e-4)
@@ -596,7 +596,7 @@ class TestExposureNeff:
         # Bound the temporary (draw, time, mode, frequency) phase array.
         eps = jax.lax.map(trajectory, keys, batch_size=100)  # (n, t, m)
         measured = np.asarray(eps.mean(axis=1).var(axis=0) / eps[:, 0, :].var(axis=0))
-        predicted = 1.0 / np.asarray(proc.exposure_neff(exposure, renormalized=False))
+        predicted = 1.0 / np.asarray(proc.exposure_neff(exposure))
         np.testing.assert_allclose(measured, predicted, rtol=0.12)
 
     def test_per_mode_timescales_give_per_mode_neff(self):
@@ -1019,7 +1019,7 @@ class TestCrossBandMoments:
         """
         proc = _chromatic_process(coherent=True)
         tau = 300.0
-        r = float(np.asarray(proc.autocorrelation(tau, renormalized=False))[0])
+        r = float(np.asarray(proc.autocorrelation(tau))[0])
         cbm_0 = proc.cross_band_moments()
         cbm_t = proc.cross_band_moments(tau_s=tau)
         diag = np.real(np.einsum("iiyx->iyx", np.asarray(cbm_0.gamma_pixel_map)))
@@ -1585,7 +1585,10 @@ def test_fixed_rms_line_shares(exposure):
     root = np.sqrt(np.asarray(proc.line_weights()[0]))
     time = 400.0
     kernel = np.sinc(f * time) ** 2 if exposure else np.cos(2 * np.pi * f * time)
-    got = 1 / proc.exposure_neff(time) if exposure else proc.autocorrelation(time)
+    if exposure:
+        got = 1 / proc.exposure_neff(time, renormalized=True)
+    else:
+        got = proc.autocorrelation(time, renormalized=True)
     np.testing.assert_allclose(got, kernel @ root / root.sum(), atol=1e-6)
 
 

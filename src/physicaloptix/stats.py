@@ -162,8 +162,6 @@ def genchi2_pdf(x_grid, lam, beta, n_u=4000, u_max_sigmas=60.0):
     require_float64("physicaloptix.stats.genchi2_pdf", x_grid, lam, beta)
     x_grid, lam, beta = (np.asarray(a, dtype=np.float64) for a in (x_grid, lam, beta))
     scale = np.sqrt(np.sum(2.0 * lam**2 + beta**2))
-    if scale == 0:
-        raise ValueError("a point mass has no density")
     u = np.linspace(0.0, u_max_sigmas / scale, n_u)
     denom = 1.0 - 2j * lam[:, None] * u[None, :]
     log_phi = (-0.5 * np.log(denom)).sum(axis=0) - 0.5 * np.sum(
@@ -213,8 +211,7 @@ def genchi2_sf(x_grid, lam, beta, n_u=100000, u_max_sigmas=20000.0, chunk=8):
     The accuracy is absolute, about 1e-6 or better at the defaults, not
     relative: it degrades in the deep tail once ``sf`` nears that floor. Raise
     ``n_u`` and ``u_max_sigmas`` together, keeping their ratio, for a deeper
-    tail. The frequency grid is refined for distant thresholds up to
-    64 standard deviations, beyond which the smaller tail is below 2e-16.
+    tail. Thresholds beyond 13 standard deviations raise ``n_u``, fourfold at 64.
     Peak memory scales as ``max(chunk, len(lam)) * n_u`` complex128
     elements, so ``chunk`` alone does not bound it at a large mode count.
 
@@ -243,12 +240,9 @@ def genchi2_sf(x_grid, lam, beta, n_u=100000, u_max_sigmas=20000.0, chunk=8):
     scalar_input = x_grid.ndim == 0
     x_grid = np.atleast_1d(x_grid)
     scale = np.sqrt(np.sum(2.0 * lam**2 + beta**2))
-    if scale == 0:
-        result = (x_grid < 0).astype(float)
-        return result[0] if scalar_input else result
-    # The Gaussian quadratic form has one-sided tails <= exp(-t) beyond
-    # sqrt(2*t) * scale + 2*t * max(abs(lam)). At t=38 this is <64 sigma.
-    # Avoid allocating a frequency grid proportional to a remote threshold.
+    # The sum repeats with the period 2 pi / du in x, so far thresholds need a finer
+    # step. Beyond sqrt(2 t) * scale + 2 t * max(|lam|), at most 64 scale for t = 38,
+    # either tail holds less than exp(-t), and the answer is 0 or 1.
     z = (x_grid - np.sum(lam)) / scale
     remote = np.abs(z) > 64
     x_grid = np.where(remote, np.sum(lam), x_grid)
@@ -282,12 +276,13 @@ def pixel_sf(thresholds, i_c, gamma, p_kernel, phi_c, norm, chunk=4096, gl_nodes
     Returns an (npix, nthresh) array. The rotated frame diagonalizes the
     quadrature covariance: ``sigma1^2 = (Gamma + |P|)/2`` along P's
     principal axis, ``sigma2^2 = (Gamma - |P|)/2`` across it, static
-    offset (mu1, mu2). After relabeling so W1 contributes more to the
-    variance of the intensity, the survival probability is the
+    offset (mu1, mu2). With W1 the component that adds more to the variance
+    of the intensity, the survival probability is the
     ``|W2| > sqrt(x)`` Gaussian mass plus the inside-strip integral of
-    the W1 tail masses. The strip is clipped at ten standard deviations
-    (less than 2e-23 omitted mass). For rank one the two normal tails
-    suffice. With no halo the contrast delta is identically zero.
+    the W1 tail masses -- every term positive, so the deep tail keeps
+    relative accuracy (a 1 - cdf form would not) down to about 1e-20: the
+    strip is cut at ten standard deviations of W2. Without a halo the
+    contrast delta is zero.
 
     ``i_c``, ``gamma``, ``p_kernel``, ``phi_c`` are VECTOR per-pixel
     parameters, shape ``(npix,)``; ``thresholds`` and the returned delta
@@ -335,19 +330,18 @@ def pixel_sf(thresholds, i_c, gamma, p_kernel, phi_c, norm, chunk=4096, gl_nodes
         alpha = 0.5 * np.angle(pk)
         s1 = np.sqrt((gam + np.abs(pk)) / 2.0)
         s2 = np.sqrt(np.maximum(gam - np.abs(pk), 0.0) / 2.0)
-
         amp_c = np.sqrt(i_c[lo:hi, None])
         mu1 = amp_c * np.cos(phi_c[lo:hi, None] - alpha)
         mu2 = amp_c * np.sin(phi_c[lo:hi, None] - alpha)
         x_int = i_c[lo:hi, None] + thresholds[None, :] * norm
         rad = np.sqrt(np.maximum(x_int, 0.0))
-        # Condition on the component contributing less intensity variance.
-        # This keeps the conditional CDF smooth even for a bright off-axis mean.
+        # Integrate over the component that adds less to the variance of W1^2 + W2^2,
+        # so that the tail mass of the other one is smooth along the strip.
         swap = s2**2 * (2 * mu2**2 + s2**2) > s1**2 * (2 * mu1**2 + s1**2)
         mu1, mu2 = np.where(swap, mu2, mu1), np.where(swap, mu1, mu2)
         s1, s2 = np.where(swap, s2, s1), np.where(swap, s1, s2)
-        # Integrate in standard deviations of the chosen component. The
-        # sine substitution resolves the square root at the strip edges.
+        # u counts standard deviations of W2. The sine substitution resolves the
+        # square root at the edges of the strip.
         a = np.where(s1 > 0, s1, 1.0)
         b = np.where(s2 > 0, s2, 1.0)
         low, high = (-rad - mu2) / b, (rad - mu2) / b
@@ -394,12 +388,12 @@ def pixel_pdf(x_grid, i_c_p, gamma_p, p_p, phi_c_p, norm, n_theta=4096):
     ``I = i_c_p + x_grid * norm``. Returns the density in delta units -- the
     ``norm *`` prefactor is exactly the change-of-variables Jacobian.
 
-    Below zero total intensity the density vanishes. A singular law has no
-    two-dimensional Gaussian density. Use pixel_sf for its probabilities.
+    The density is zero where the total intensity is negative. A pixel that
+    one mode moves (``gamma = |P|``) has no rank-two law: use ``pixel_sf``.
 
     Args:
         x_grid: Contrast-delta points at which to evaluate the density,
-            shape (n,).
+            shape ``(n,)``.
         i_c_p: Scalar per-pixel coherent intensity.
         gamma_p: Scalar per-pixel halo Gamma (incoherent intensity).
         p_p: Scalar per-pixel complex pseudo-covariance P.
@@ -424,9 +418,7 @@ def pixel_pdf(x_grid, i_c_p, gamma_p, p_p, phi_c_p, norm, n_theta=4096):
     p_p = np.asarray(p_p, dtype=np.complex128)
     alpha = 0.5 * np.angle(p_p)
     s1 = np.sqrt((gamma_p + abs(p_p)) / 2.0)
-    if gamma_p <= abs(p_p):
-        raise ValueError("pixel_pdf requires two positive quadrature variances")
-    s2 = np.sqrt((gamma_p - abs(p_p)) / 2)
+    s2 = max(np.sqrt(max(gamma_p - abs(p_p), 0.0) / 2.0), 1e-12 * s1)
     mu1 = np.sqrt(i_c_p) * np.cos(phi_c_p - alpha)
     mu2 = np.sqrt(i_c_p) * np.sin(phi_c_p - alpha)
     theta = np.linspace(0.0, 2.0 * np.pi, n_theta, endpoint=False)

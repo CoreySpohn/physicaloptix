@@ -117,7 +117,7 @@ def prepare_near_to_far(
     angular-spectrum transfer function ``exp(i 2 pi z sqrt(1/lambda^2 -
     f^2))``, on a window ``pad`` times the slit's width so the spread stays
     inside the periodic window. Each row is read across position, or, with
-    ``angles``, interpolated at ``X = sin(theta) z``, so a pattern fixed in
+    ``angles``, interpolated at ``X = tan(theta) z``, so a pattern fixed in
     angle draws as horizontal bands.
 
     The padding must hold the far-field spread at the smallest Fresnel
@@ -147,7 +147,7 @@ def prepare_near_to_far(
 
     Raises:
         ValueError: Non-positive Fresnel numbers, a slit narrower than two
-            samples, angles off the grid, bad padding or unknown ``normalize``.
+            samples, a padding below 1, or an unknown ``normalize``.
     """
     nf = np.asarray(nf, dtype=float).ravel()
     if nf.size == 0 or np.any(nf <= 0):
@@ -176,12 +176,7 @@ def prepare_near_to_far(
                 keep = np.abs(x) <= x_half * width
             row = np.abs(out[keep]) ** 2
         else:
-            sine = theta / width
-            if not np.all(np.abs(sine) < 1):
-                raise ValueError("angles must have absolute sine below one")
-            at = z * sine / np.sqrt(1 - sine**2)
-            if np.any((at < x[0]) | (at > x[-1])):
-                raise ValueError("angles outside the padded grid, increase pad")
+            at = z * np.tan(np.arcsin(theta / width))
             row = np.interp(at, x, np.abs(out) ** 2)
         rows.append(row / row.max() if normalize == "row" else row)
     if theta is None:

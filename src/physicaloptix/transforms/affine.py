@@ -43,7 +43,7 @@ from physicaloptix._sky import optical_cutoff_cycles_per_sample
 from physicaloptix.core import AbstractChromaticOp, Field, PlaneKind, validate_field
 from physicaloptix.core.grid import grid_axis
 
-_SAME_CLOCK = 1e-9  # tol: floating-point, rad, one angle computed two ways
+_SAME_CLOCK = 1e-9  # tol: algorithm, rad, one angle computed two ways
 
 
 def _factor_basis(basis):

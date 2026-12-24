@@ -854,10 +854,6 @@ def contrast_row(
             f"{mismatch_idx} has extent {item_extents[mismatch_idx]}"
         )
         raise ValueError(msg)
-    if baseline_extent is not None and None in item_extents:
-        raise ValueError(
-            "contrast_row cannot mix pixel indices and physical coordinates"
-        )
     extent = baseline_extent
 
     n = len(maps)

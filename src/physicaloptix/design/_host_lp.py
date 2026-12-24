@@ -55,7 +55,7 @@ def solve_box_lp(cost, rows):
     rows = np.asarray(rows, dtype=np.float64)
     if not np.isfinite(cost).all() or not np.isfinite(rows).all():
         return HostLP("failure", "nonfinite objective or constraint matrix")
-    if max(np.max(abs(cost)), np.max(abs(rows), initial=0.0)) >= _MAX_ENTRY:
+    if max(np.max(abs(cost)), np.max(rows), -np.min(rows)) >= _MAX_ENTRY:
         return HostLP("failure", "model error: coefficient outside solver range")
     # Both signs of every finite row vanish at zero, and the box includes
     # zero. Status 2 cannot certify infeasibility for this formulation.

@@ -177,9 +177,8 @@ def _difference_charge(terms, widths):
         math.isfinite(w) and w >= 0 for w in widths
     ):
         raise ValueError("expected one finite nonnegative width per term")
-    exact = abs(sum(map(Fraction, terms))) + sum(map(Fraction, widths), Fraction()) / 2
-    rounded = float(exact)
-    return math.nextafter(rounded, math.inf) if rounded < exact else rounded
+    change, width = (sum(map(Fraction, values)) for values in (terms, widths))
+    return _outward(abs(change) + width / 2, math.inf)
 
 
 @dataclasses.dataclass(frozen=True)

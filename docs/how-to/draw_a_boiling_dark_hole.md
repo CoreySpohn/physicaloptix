@@ -327,7 +327,7 @@ drift_frames = np.stack(
 annulus = (radius > 3.0) & (radius < 7.0)
 lag_h = (times_s - times_s[0]) / 3600.0
 corr = [np.corrcoef(drift_frames[0][annulus], f[annulus])[0, 1] for f in drift_frames]
-stated = process.autocorrelation(times_s)[0]
+stated = process.autocorrelation(times_s, renormalized=True)[0]
 print(f"with the first frame: {corr[10]:.2f} at {lag_h[10]:.2f} h, {corr[-1]:.2f} at {lag_h[-1]:.2f} h")
 print(f"stated for the modes: {stated[10]:.2f} and {stated[-1]:.2f}")
 

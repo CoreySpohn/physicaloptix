@@ -90,8 +90,6 @@ def _inside(points, loops):
     correct, only slower.
     """
     parity = np.zeros(len(points), dtype=bool)
-    if not len(points):
-        return parity
     order = np.argsort(points[:, 1], kind="stable")
     ys = points[order, 1]
     starts = np.flatnonzero(np.r_[True, ys[1:] != ys[:-1]])
