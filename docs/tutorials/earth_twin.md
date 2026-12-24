@@ -15,13 +15,10 @@ kernelspec:
 An Earth twin sits about $10^{-10}$ as bright as its star and only a few diffraction widths away from it.
 Can a coronagraph built from the pieces of the earlier tutorials let that planet through, and how well?
 This page answers for the planet the sibling libraries share, an Earth-like world at 1 AU around a Sun-like
-star 10 pc away, and ends with the two curves an exposure-time calculation reads from a coronagraph.
+star 10 pc away, and ends with the two curves that summarize a coronagraph for an exposure time.
 
 The page uses one wavelength, 550 nm, the center of the 525 to 575 nm band the sibling libraries share,
-and a clear aperture of the EAC1 diameter. It stops at the coronagraph's curves: the photon rates, the
-collecting area of 33.6 m$^2$, the quantum efficiency and the post-processing factor belong to the
-[optixstuff exposure-time tutorial](https://optixstuff.readthedocs.io/en/latest/tutorials/exposure_time.html),
-which reads the two curves built here.
+and a clear aperture of the EAC1 diameter. It stops at the coronagraph's curves and does not form photon rates.
 
 ```{code-cell} python
 :tags: [remove-cell]
@@ -53,7 +50,6 @@ from physicaloptix import (
     Fraunhofer,
     MultiScaleVortex,
     OpticalPath,
-    PathCoronagraph,
     PlaneKind,
     Stage,
 )
@@ -282,56 +278,73 @@ but not exact), and the [validation page](../explanation/validation) shows how t
 ## The planet loses light as well
 
 The star is suppressed because the mask changes the wavefront near the axis, and a planet close to the
-axis is changed by the mask too. The fraction of a point source's light that survives the coronagraph is
-its throughput $\tau(s)$ at separation $s$. {class}`~physicaloptix.PathCoronagraph` measures it by
-propagating off-axis sources through the path, and reduces the star's residual to a leakage density,
-from which it reports a raw contrast,
+axis is changed by the mask too. Both effects are measured in the same place, a circular aperture of radius
+$0.7\,\lambda/D$ around the planet. The throughput $\tau(s)$ is the fraction of a point source's light that lands in
+the aperture when the source is at separation $s$, and $f_\star(s)$ is the fraction of the star's light that lands in
+the same aperture. Their ratio is the raw contrast,
 
-$$ c_\mathrm{raw}(s) = \frac{\ell(s)\,A}{\tau(s)}, $$
+$$ c_\mathrm{raw}(s) = \frac{f_\star(s)}{\tau(s)}, $$
 
-where $\ell(s)$ is the fraction of the star's light per unit area, in $(\lambda/D)^{-2}$, averaged over position
-angle at separation $s$, $A$ is the area in $(\lambda/D)^2$ of the aperture the planet is measured in, and $\tau$
-is the throughput. So $\ell A$ is the fraction of the star's light inside the planet's aperture, and dividing by $\tau$
-asks what planet contrast would put as much light there as the star leaks. The raw contrast is the leakage
+which asks what planet contrast would put as much light in the aperture as the star leaks. It is the leakage
 before any post-processing: it is not yet a detection statement.
 
+A planet off the axis is a tilt across the pupil. The star's residual has rings, so $f_\star$ is averaged over
+24 position angles at each separation.
+
 ```{code-cell} python
-coro = PathCoronagraph.from_path(
-    core_path,
-    flat,
-    pupil=primary,
-    reference_wavelength_nm=WL,
-    max_separation_lod=10.0,
-    wavelength_nm=WL,
+axis = np.asarray(focal.coordinates().x[0])
+XF, YF = np.meshgrid(axis, axis)
+power_in = np.sum(clear**2) * pupil.step**2
+angles = np.linspace(0.0, 2 * np.pi, 24, endpoint=False)
+
+
+def in_aperture(image, cx, cy):
+    """The fraction of the entrance light in the planet's aperture at (cx, cy)."""
+    core = np.hypot(XF - cx, YF - cy) <= 0.7
+    return image[core].sum() * PSCALE**2 / power_in
+
+
+def throughput(s):
+    tilted = Field(
+        data=jnp.asarray(clear * np.exp(2j * np.pi * s * xg)),
+        grid=pupil,
+        plane=PlaneKind.PUPIL,
+    )
+    image = np.abs(np.asarray(sci_path.propagate(tilted)[0].data)) ** 2
+    return in_aperture(image, s, 0.0)
+
+
+star_image = np.abs(np.asarray(sci_path.propagate(flat)[0].data)) ** 2
+seps = np.linspace(0.5, 9.5, 37)
+tau = np.array([throughput(s) for s in seps])
+leak = np.array(
+    [np.mean([in_aperture(star_image, s * np.cos(a), s * np.sin(a)) for a in angles]) for s in seps]
 )
-curves = coro.curves()
-print(f"inner working angle = {curves.iwa_lod:.2f} lambda/D")
+raw = leak / tau
 for s in (sep_near, sep_far):
     print(
-        f"s = {s:.2f} lambda/D: throughput = {float(curves.evaluate('throughput', s)):.3f}, "
-        f"raw contrast = {float(curves.evaluate('raw_contrast', s)):.1e}"
+        f"s = {s:.2f} lambda/D: throughput = {np.interp(s, seps, tau):.3f}, "
+        f"raw contrast = {np.interp(s, seps, raw):.1e}"
     )
 ```
 
-The inner working angle is the first separation where the throughput reaches half its maximum, and the code applies
-no cut: a planet inside it is dimmed, not forbidden. The curves show how the dimming and the residual change with
+The inner working angle is the first separation where the throughput reaches half its value far from the axis.
+A planet inside it is dimmed, not forbidden. The curves show how the dimming and the residual change with
 separation.
 
 ```{code-cell} python
-seps = np.linspace(0.3, 9.5, 120)
-tau = np.array([float(curves.evaluate("throughput", s)) for s in seps])
-raw = np.array([float(curves.evaluate("raw_contrast", s)) for s in seps])
+iwa = np.interp(0.5 * throughput(12.0), tau[seps <= 8.0], seps[seps <= 8.0])
+print(f"inner working angle = {iwa:.2f} lambda/D")
 
 fig, (ax_t, ax_c) = plt.subplots(1, 2, figsize=(8.4, 3.4))
 for ax in (ax_t, ax_c):
     ax.axvspan(sep_near, sep_far, color=planet_color, alpha=0.15)
-    ax.axvline(curves.iwa_lod, color="0.4", ls=":", lw=1)
+    ax.axvline(iwa, color="0.4", ls=":", lw=1)
     ax.set_xlabel(r"separation [$\lambda/D$]")
 ax_t.plot(seps, tau, color="0.2")
 ax_t.set(ylabel=r"throughput $\tau$", title="what survives of the planet")
-ax_t.text(curves.iwa_lod + 0.1, 0.02, "IWA", fontsize=8, color="0.4")
+ax_t.text(iwa + 0.1, 0.02, "IWA", fontsize=8, color="0.4")
 ax_c.semilogy(seps, raw, color="0.2")
-ax_c.set_ylim(1e-11, 1e-6)
 ax_c.axhline(1e-10, color=planet_color, lw=1.2)
 ax_c.set(ylabel=r"raw contrast $c_\mathrm{raw}$", title="what is left of the star")
 ax_c.text(7.0, 1.7e-10, "Earth twin", fontsize=8, color=planet_color, bbox={"fc": "white", "ec": "none", "pad": 1.5});
@@ -339,28 +352,6 @@ ax_c.text(7.0, 1.7e-10, "Earth twin", fontsize=8, color=planet_color, bbox={"fc"
 
 The shaded band is where the planet moves during its orbit. Where $c_\mathrm{raw}$ is below the horizontal
 line the planet is the brighter of the two in its aperture, before any post-processing.
-
-The two numbers on the curves do not match the ring mean measured on the image above, and the next cell shows why.
-It rebuilds $c_\mathrm{raw}$ at the far end of the orbit by hand from the quantities the curves hold.
-
-```{code-cell} python
-frac = float(curves.evaluate("leakage_fraction", sep_far))
-area = float(curves.evaluate("core_area_lod2", sep_far))
-tau_far = float(curves.evaluate("throughput", sep_far))
-density_curves = frac / area
-density_image = ring_mean * np.pi / 4  # peak of an Airy image is pi/4 of the light per (lambda/D)^2
-print(f"flux fraction in the planet's aperture = {frac:.2e}  (aperture area {area:.2f} lambda/D squared)")
-print(f"raw contrast = fraction / throughput   = {frac / tau_far:.2e}  (the curve says {float(curves.evaluate('raw_contrast', sep_far)):.2e})")
-print(f"density from the curves                = {density_curves:.1e} per (lambda/D)^2")
-print(f"density from the image ring mean       = {density_image:.1e} per (lambda/D)^2")
-```
-
-The identity $c_\mathrm{raw}=\ell A/\tau$ holds exactly. The image ring mean and the curves' density differ by the
-factor printed above, for two reasons. The ring mean is of the image at one pixel scale, while the curves tabulate
-the leakage every 0.5 $\lambda/D$ and interpolate, and the residual has rings with a period near 1 $\lambda/D$ that the
-table undersamples. The curves also average over the planet's aperture, which smooths the rings. Treat $c_\mathrm{raw}$
-as a smooth summary of a rippled residual, good to a factor of order two at one separation. Dividing a ring mean by the
-throughput would instead give a contrast per pixel, not the contrast in the planet's aperture.
 
 ## Whether the planet is detected is a different question
 
@@ -370,23 +361,15 @@ leakage. The ratio of the planet's contrast to that residual says how far above 
 does not say whether the planet is detected, because photon noise and the exposure time are missing.
 
 ```{code-cell} python
-raw_orbit = np.asarray(curves.evaluate("raw_contrast", sep_orbit))
+raw_orbit = np.interp(sep_orbit, seps, raw)
 print(f"share of the orbit with raw contrast below 1e-10: {np.mean(raw_orbit < 1e-10):.2f}")
 for label, s in (("near end", sep_near), ("far end", sep_far)):
-    residual = float(curves.evaluate("raw_contrast", s)) / 30
+    residual = np.interp(s, seps, raw) / 30
     print(f"{label}: planet / (raw contrast / 30) = {1e-10 / residual:.0f}")
 ```
 
-At the near end of the orbit the planet is dimmer than the raw leakage but sits above the post-processed
-residual, so the raw-contrast share printed above understates how much of the orbit is usable. The signal-to-noise
-ratio that decides it is built from throughput, raw contrast, the collecting area and the detector in
-[optixstuff](https://optixstuff.readthedocs.io/en/latest/tutorials/exposure_time.html), and the
-[jaxedith tutorial](https://jaxedith.readthedocs.io/en/latest/tutorials/exposure_time.html) turns it into an
-exposure time for this same planet.
-
-These two curves are the coronagraph's whole contribution to an exposure time:
-`optixstuff.exposure_time` and the libraries built on it read throughput and raw contrast at the planet's separation and
-turn them into photon rates.
+The signal-to-noise ratio that decides it also needs the collecting area, the detector and the exposure time, which
+[jaxedith](https://jaxedith.readthedocs.io/en/latest/tutorials/exposure_time.html) takes.
 
 ## What a segmented aperture adds
 
@@ -497,7 +480,7 @@ the planet's level across the orbit, and for the segments it stays several order
 ## What you can do now
 
 You can place a planet in units of $\lambda/D$ from its orbit and distance, build a vortex coronagraph path,
-measure its throughput, inner working angle and raw contrast with
-{class}`~physicaloptix.PathCoronagraph`, and see how much of the residual starlight is set by the aperture
-rather than by the mask, and tell a raw contrast from a detection. The next page, [Wavefront error and elements](wavefront_error_and_elements),
-adds the aberrations of a real mirror and shows how they set the floor.
+measure its throughput, inner working angle and raw contrast from propagated images, see how much of the residual
+starlight is set by the aperture rather than by the mask, and tell a raw contrast from a detection. The next page,
+[Wavefront error and elements](wavefront_error_and_elements), adds the aberrations of a real mirror and shows how
+they set the floor.

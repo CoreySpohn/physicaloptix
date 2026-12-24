@@ -23,7 +23,6 @@ from optixstuff.grids import Image, Measure, footprint_overlap, integrate_footpr
 from physicaloptix.core import Field
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.phasors import opd_phasor, tilt_phasor
-from physicaloptix.transforms import Fraunhofer
 
 
 def broadcast_to_spectrum(field, spectrum):
@@ -122,43 +121,6 @@ def point_source(
         if opd_nm is not None:
             data = data * opd_phasor(opd_nm, wavelengths)
     return Field(data=data, grid=field.grid, plane=field.plane, spectrum=spectrum)
-
-
-def _fixed_angle_camera(base, grid, *, reference_wavelength_nm, low_nm, spectrum=None):
-    """Build a camera and place entrance fields in its fixed sky frame.
-
-    Args:
-        base: Entrance field, optionally already carrying the build spectrum.
-        grid: Camera output grid in reference-wavelength lambda/D.
-        reference_wavelength_nm: Wavelength defining both camera and source angles.
-        low_nm: Shortest active wavelength for the camera sampling check.
-        spectrum: Optional build quadrature for a monochromatic entrance field.
-
-    Returns:
-        The Fraunhofer camera and a function mapping an (x, y) offset in its
-        reference lambda/D to the tilted entrance field.
-    """
-    science = Fraunhofer(
-        base.grid, grid, reference_wavelength_nm=reference_wavelength_nm, low_nm=low_nm
-    )
-
-    def place(position_lod):
-        """Place a source in the camera's angular frame.
-
-        Args:
-            position_lod: (x, y) offset in reference-wavelength lambda/D.
-
-        Returns:
-            The entrance field with the corresponding phase ramp.
-        """
-        return point_source(
-            base,
-            spectrum=spectrum,
-            position_lod=position_lod,
-            reference_wavelength_nm=reference_wavelength_nm,
-        )
-
-    return science, place
 
 
 class PointSource(eqx.Module):

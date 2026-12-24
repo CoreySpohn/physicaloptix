@@ -271,12 +271,7 @@ brightness, not a per-pixel photon count. The matching `backward` divides
 each slice by the same factor, so it is the adjoint of `forward` under the
 fixed grids' weighted inner products at every wavelength (not only the
 reference) and, at a wavelength whose native spacing makes the fixed focal
-grid a complete conjugate grid, the exact inverse propagation. `PathCoronagraph` uses this native
-sky-angle grid for all wavelengths. Their native source and stellar images
-are point densities. Requesting a grid from the live or table-backed model
-integrates the density over each pixel, including at native pitch. A live
-model's `calibration` holds its aperture curves and uniform-sky products at
-build time. Call `recalibrated()` on an edited train to refresh that snapshot.
+grid a complete conjugate grid, the exact inverse propagation.
 
 A monochromatic field carries no wavelength of its own: the *element's*
 `wavelength_nm` performs the OPD-to-phase conversion, and nothing can
@@ -317,7 +312,7 @@ Deep results are quoted as {term}`contrast`, but three normalizations
 coexist in the stack and must not be mixed:
 
 - **Per-pixel flux fraction** (the convention at the boundary between libraries: the
-  `AbstractImagingCoronagraph` maps {class}`~physicaloptix.PathCoronagraph` serves,
+  images of {class}`~physicaloptix.LiveOptics`,
   the YIP packages table readers consume, and the maps of `SpeckleProcess.moments`): the fraction of
   pre-coronagraph stellar flux landing in each pixel,
   $I\,\mathrm{d}u^2/E_{\mathrm{in}}$. An image-simulation consumer
@@ -341,13 +336,10 @@ coexist in the stack and must not be mixed:
   fractions shipped survey packages carry by the inverse pixel cell area.
   Check which convention a package uses before serving it to a table reader.
 
-Detectors consume named rates. Construct `optixstuff.Detector`, `GaussianDetector` or
-`IdealDetector`, form photon `Rates` on a dimensional `Quadrature`, call
-`detector.electrons(rates)` once, and then `detector.draw(key,
-rates, FramePlan(frame_time_s, n_frames))`. For a draw that is
-differentiable in the rates use `optixstuff.GaussianDetector`: it samples the
-same Gaussian that its `log_prob` scores, with the analog detector's moments.
-It is approximate at low counts.
+Detectors take charge, not optics. Form the mean charge of each pixel from the
+image, the collecting area and the time, and give it to a
+`chargedup.integration.IntegratingDetector` or a
+`chargedup.counting.CountingDetector`.
 A peak-normalized sensor map must first be multiplied by its explicitly
 stated stellar peak photon rate at the caller.
 
@@ -481,42 +473,18 @@ sequence for nonuniform sampling.
 `quantity="field_power"`; use `.data` for array arithmetic. Its numerical
 values and density convention are unchanged. `Field` subclasses `GridArray`.
 
-`PathCoronagraph` PSFs and stellar maps on a requested grid, and `PolychromaticPath.image`
-are `Image` objects with `measure=Measure.integral()` and
-`quantity="stellar_flux_fraction"`. Their values are fractions of the
-unocculted source flux in each pixel. With `grid=None`, the live coronagraph
-returns its propagated point densities per grid unit squared. In a yield input
+`PolychromaticPath.image` is an `Image` with `measure=Measure.integral()` and
+`quantity="stellar_flux_fraction"`. Its values are fractions of the
+unocculted source flux in each pixel. In a yield input
 package the stellar and off-axis FITS values are centre samples multiplied by
 the cell area. Sky transmission maps
 use `measure=Measure.intensive()`, `quantity="transmission"`, and no area factor.
-Use `detector.collect(image, grid)` for pixel integration. For displaced
+For displaced
 footprints, `footprint_overlap(source, grid, shift_xy_px=(dx, dy))` moves
 content toward increasing columns and rows for positive displacements.
 Pass the overlap to `integrate_footprints`. The compatibility function
 `integrate_detector_pixels` accepts shifts in the older row-first order.
 `plot_field` accepts these Images directly.
-
-Construct `PathCoronagraph.from_path` with `pupil`,
-`reference_wavelength_nm`, and `max_separation_lod`, the largest separation at which
-the records are sampled. The adapter exposes
-its native `grid` and prepares `curves(Circular(0.7))` and
-`curves(HalfMaximum(0.5))`; request additional aperture rules with `rules=`.
-Choose a native `pixel_scale_lod` no larger than
-$\lambda_{\min}/(2 L \lambda_{\mathrm{ref}})$, where $L$ is the full pupil
-grid width in diameters and $\lambda_{\min}$ is the shortest active wavelength.
-Reduce any coarser build pitch and pass the detector pitch on the caller grid.
-The current complex field is `coro.core_path.propagate(coro.input_field)[0]`, and the measured photometry and sky
-response are in `coro.calibration`.
-
-### Live and measured readers
-
-A `PathCoronagraph` serves the star, a single off-axis source and a set of sources by following its path every
-time (live), and the aperture records and uniform-sky products from a snapshot taken when it was built
-(measured). An edit changes the live products at once; the measured ones keep describing the original path until
-`recalibrated()` is called. `coro.frozen_reads(reader)` lists the parts of the model a cached reader was
-measured through, `coro.calibration_stamps()` the build facts of the measurement, and `coro.stale_calibration()`
-names the facts that differ from the model as it is now. The how-to
-[Edit an element of a coronagraph and recalibrate it](../how-to/edit_and_recalibrate) runs through it.
 
 All coronagraph image methods take a target `PixelGrid`. Scalar performance
 methods take `time_d`; speckle methods take `elapsed_s`, seconds on the field's
