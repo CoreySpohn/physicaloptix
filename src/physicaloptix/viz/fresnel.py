@@ -21,6 +21,7 @@ Three pictures of Fresnel diffraction, each in units of the wavelength:
 import math
 from typing import NamedTuple
 
+import eyepiece as ep
 import hwostyle
 import matplotlib
 import matplotlib.pyplot as plt
@@ -30,7 +31,6 @@ from optixstuff.grids import PixelGrid
 from scipy.special import fresnel
 
 from physicaloptix.core.grid import grid_axis
-from physicaloptix.viz import _require
 from physicaloptix.viz.fields import _resolved_phase_cmap
 from physicaloptix.viz.propagation import plot_propagation
 
@@ -267,7 +267,6 @@ def plot_near_to_far(
             rejects (a shape mismatch, a non-monotonic or non-positive
             ``nf``).
     """
-    ep = _require.eyepiece()
     if axis not in _AXES:
         msg = f"plot_near_to_far: axis must be one of {_AXES}, not {axis!r}"
         raise ValueError(msg)
@@ -301,7 +300,7 @@ def plot_near_to_far(
     if edges is None:
         edges = (-0.5, 0.5) if axis == "position" else ()
     kw = {
-        "color": _require.eyepiece().style.neutral(_EDGE_LEVEL),
+        "color": ep.style.neutral(_EDGE_LEVEL),
         "ls": ":",
         "lw": _EDGE_LW * matplotlib.rcParams["lines.linewidth"],
         **(edge_kw or {}),
@@ -394,7 +393,6 @@ def plot_fresnel_zones(
             samples, or an ``nf`` (first or in ``update``) with more zone
             boundaries than ``max_rings``.
     """
-    ep = _require.eyepiece()
     if not radius > 0:
         msg = f"plot_fresnel_zones: radius must be positive, not {radius!r}"
         raise ValueError(msg)
@@ -433,7 +431,7 @@ def plot_fresnel_zones(
             360.0,
             width=_SCREEN_OUTER - 1.0,
             facecolor="none",
-            edgecolor=_require.eyepiece().style.neutral(_SCREEN_LEVEL),
+            edgecolor=ep.style.neutral(_SCREEN_LEVEL),
             hatch=_HATCH,
             lw=0,
             zorder=0,
@@ -459,7 +457,7 @@ def plot_fresnel_zones(
             (0.0, 0.0),
             float(bounds[i]) if i < len(bounds) else 0.5,
             facecolor="none",
-            edgecolor=_require.eyepiece().style.neutral(_RING_LEVEL)
+            edgecolor=ep.style.neutral(_RING_LEVEL)
             if ring_color is None
             else ring_color,
             lw=_RING_LW * base,
@@ -472,9 +470,7 @@ def plot_fresnel_zones(
         (0.0, 0.0),
         1.0,
         facecolor="none",
-        edgecolor=_require.eyepiece().style.neutral(_RIM_LEVEL)
-        if rim_color is None
-        else rim_color,
+        edgecolor=ep.style.neutral(_RIM_LEVEL) if rim_color is None else rim_color,
         lw=_RIM_LW * base,
         zorder=4,
         gid=f"{gid}/rim",
@@ -565,7 +561,6 @@ def plot_cornu(
         ValueError: A window whose ends are equal or both infinite on the
             same side.
     """
-    ep = _require.eyepiece()
 
     def parts(win):
         v0, v1 = (float(v) for v in win)
@@ -583,9 +578,7 @@ def plot_cornu(
     (thin,) = ax.plot(
         spiral.real,
         spiral.imag,
-        color=_require.eyepiece().style.neutral(_SPIRAL_LEVEL)
-        if spiral_color is None
-        else spiral_color,
+        color=ep.style.neutral(_SPIRAL_LEVEL) if spiral_color is None else spiral_color,
         lw=_SPIRAL_LW * base,
         gid=f"{gid}/spiral",
     )
@@ -627,7 +620,7 @@ def plot_cornu(
             [0.5, -0.5],
             [0.5, -0.5],
             "+",
-            color=_require.eyepiece().style.neutral(_EYE_LEVEL),
+            color=ep.style.neutral(_EYE_LEVEL),
             ms=matplotlib.rcParams["lines.markersize"],
             gid=f"{gid}/eyes",
         )

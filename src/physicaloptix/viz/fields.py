@@ -11,6 +11,7 @@ the declared 1D cut through the image -- direction-correct for a rectangular
 array on an asymmetric extent, not just the square/symmetric fixtures.
 """
 
+import eyepiece as ep
 import hwostyle
 import matplotlib
 import matplotlib.pyplot as plt
@@ -19,7 +20,6 @@ from matplotlib.patches import Circle
 from optixstuff.grids import Image
 
 from physicaloptix.core import Field
-from physicaloptix.viz import _require
 
 # eyepiece owns the unit vocabulary (label_lod, label_arcsec, label_au) for
 # every plane it has a helper for; see _label_plane, which calls
@@ -600,7 +600,6 @@ def plot_field(
             wrong shape/length for the active mode; or a chromatic Field
             with ``kind != "intensity"`` given no ``channel``.
     """
-    ep = _require.eyepiece()
     _validate_call(kind, cut, ax, axes, fig)
 
     data, resolved_extent, resolved_plane = _resolve(field_or_map, channel, kind)
@@ -825,8 +824,6 @@ def contrast_row(
             `fields_or_maps` mixes Fields on different grid extents; or
             `norm_policy` is not "shared" or "independent".
     """
-    ep = _require.eyepiece()
-
     maps = []
     item_extents = []
     for item in fields_or_maps:
