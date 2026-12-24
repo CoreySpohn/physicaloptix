@@ -214,10 +214,12 @@ class MultiScaleVortex(LinearStage):
     plane_out: PlaneKind = eqx.field(static=True)
     outer_taper: float | None = eqx.field(static=True, default=_DEFAULT_TAPER)
 
+    cap_lod: float = eqx.field(static=True, default=128.0)
+
     @property
     def untapered_half_width_lod(self) -> float:
         """Usable half-width along each axis at two coarse samples per lambda/D."""
-        half = self.levels[0][0].size / 4
+        half = min(self.grid.shape[0] / 2, self.cap_lod)
         return half if self.outer_taper is None else half * self.outer_taper
 
     @property
@@ -262,6 +264,7 @@ class MultiScaleVortex(LinearStage):
             plane_in=PlaneKind.PUPIL,
             plane_out=PlaneKind.PUPIL,
             outer_taper=outer_taper,
+            cap_lod=float(kwargs.get("cap_num_airy0", 128.0)),
         )
 
     def __call__(self, field):

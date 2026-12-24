@@ -518,9 +518,7 @@ class LiveOptics(AbstractOptics):
         lattice = self.accept_lattice(grid, lattice)
         points = lattice.grid
         turned = self._focus(points).clock_rad
-        if not math.isclose(
-            turned, self.clock_rad, rel_tol=0, abs_tol=_CLOCK_MATCH_ATOL
-        ):
+        if abs(math.remainder(turned - self.clock_rad, math.tau)) > _CLOCK_MATCH_ATOL:
             raise ValueError("expected a lattice on the clocked axes")
         forward = draws * math.prod(points.shape)
         backward = (1 + _READ * draws) * math.prod(grid.shape)
@@ -637,7 +635,7 @@ class LiveOptics(AbstractOptics):
                 batch_size=node_batch if node_batch > 1 else None,
             )
         data = jnp.where(placed, data, 0.0)
-        source = self._focus(grid).to_clocked(at)
+        source = self._focus(grid).to_clocked(positions)
         unknown = negative | self._unknown(grid, shift, nodes, source)
         status = _mark_source(self, placed, place, diameter_arcsec, grid, pose)
         status = status | jnp.where(placed & unknown, PIXEL_UNKNOWN, 0)
@@ -676,7 +674,11 @@ class LiveOptics(AbstractOptics):
         source = self._focus(grid)
         offset = eqx.error_if(
             offset,
-            jnp.any(self._unknown(grid, shift, nodes, source.to_clocked(offset))),
+            jnp.any(
+                self._unknown(
+                    grid, shift, nodes, source.to_clocked(offset + width * ring)
+                )
+            ),
             "some samples of the grid, moved by the pose, lie too far from the source "
             "or from the axis for the sampled pupil",
         )

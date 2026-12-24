@@ -35,6 +35,10 @@ class CoordinateInversion(Element):
 
     def __check_init__(self):
         """Validate the axis name."""
+        center = self.grid.center_x if self.axis == "x" else self.grid.center_y
+        length = self.grid.shape[1 if self.axis == "x" else 0]
+        if center != (length - 1) / 2:
+            raise ValueError("inversion requires a centered axis")
         if self.axis not in ("x", "y"):
             raise ValueError(f"axis must be 'x' or 'y', got {self.axis!r}")
 

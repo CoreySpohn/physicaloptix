@@ -444,6 +444,8 @@ class LatticeApodizer(AbstractFreeDrawing):
         Returns:
             Transmission, shape (n, n).
         """
+        if not self.coeffs.size:
+            return jnp.zeros((y.shape[0], x.shape[1]), dtype=self.coeffs.dtype)
         slots = self._slots()
         nodes = jnp.where(slots >= 0, self.coeffs[np.maximum(slots, 0)], 0.0)
         dtype = self.coeffs.dtype

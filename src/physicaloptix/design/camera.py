@@ -368,7 +368,7 @@ def build_interpolants(
         order, pad, remainder = 1, 0.0, 0.0
     else:
         threshold = 1 + math.pi * radius * max(half)
-        start = math.floor(min(threshold, policy.max_order)) + 1
+        start = 1 if radius == 0 else math.floor(min(threshold, policy.max_order)) + 1
         for order in range(start, policy.max_order + 1):
             remainder = remainder_field(order, radius, half, mass)
             if remainder <= pad / policy.remainder_divisor:

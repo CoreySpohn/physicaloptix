@@ -78,14 +78,14 @@ def _clocked_basis(basis, clock):
         its rows and its columns exchanged.
     """
     first, tri = _factor_basis(basis)
-    if clock is None or math.isclose(first, clock, rel_tol=0, abs_tol=_SAME_CLOCK):
+    if clock is None or abs(math.remainder(first - clock, math.tau)) <= _SAME_CLOCK:
         return first, tri, False
     exchanged = np.asarray(basis, dtype=np.float64)[::-1, ::-1]
     mirrored, swapped = _factor_basis(exchanged)
     if np.linalg.det(exchanged) < 0:
         # The second axis of a reflected grid points the other way: half a turn.
         mirrored, swapped = mirrored - math.copysign(math.pi, mirrored), -swapped
-    if math.isclose(-mirrored, clock, rel_tol=0, abs_tol=_SAME_CLOCK):
+    if abs(math.remainder(-mirrored - clock, math.tau)) <= _SAME_CLOCK:
         return -mirrored, swapped, True
     return first, tri, False
 

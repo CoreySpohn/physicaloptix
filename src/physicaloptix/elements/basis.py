@@ -154,8 +154,8 @@ class TiltFreeBasis(eqx.Module):
     """A wavefront basis with piston, tip and tilt removed, and its prior.
 
     Built by :func:`tilt_free_basis`. The map for coefficients ``c`` is
-    ``c @ B``. Its prior covariance is ``B.T @ prior_cov @ B`` on the full grid,
-    equal to that of the input basis after projection.
+    ``c @ B``. Its prior covariance is ``B.T @ prior_cov @ B`` on the grid.
+    It equals the projected input covariance on illuminated pixels only.
 
     Attributes:
         B: Retained mode stack, shape ``(k, y, x)``, orthogonal to piston, tip
@@ -364,7 +364,7 @@ def tilt_free_colouring(colour, weight, xy_m, *, rtol=None, null_tol=None, maxit
     # direction when its residual vanishes: ``L (S v) = T v`` lies in the span.
     _, s_res, vt = np.linalg.svd(np.stack(resids, axis=1), full_matrices=False)
     s_res = np.concatenate([s_res, np.zeros(3 - len(s_res))])
-    scale = np.linalg.svd(targets, compute_uv=False)[0]
+    scale = np.linalg.norm(vt @ targets, axis=1)
     null = s_res <= null_tol * scale
     found = [np.asarray(sols).T @ vt[i] for i in range(3) if null[i]]
     vectors = []

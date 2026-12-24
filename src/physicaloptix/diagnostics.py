@@ -29,8 +29,8 @@ def mft_sampling_parameter(x_in, x_out):
     """
     x_in = np.asarray(x_in, float)
     x_out = np.asarray(x_out, float)
-    dx_in = abs(x_in[1] - x_in[0])
-    dx_out = abs(x_out[1] - x_out[0])
+    dx_in = np.max(np.abs(np.diff(x_in)))
+    dx_out = np.max(np.abs(np.diff(x_out)))
     p_in = 1.0 / (2.0 * np.max(np.abs(x_out)) * dx_in)
     p_out = 1.0 / (2.0 * np.max(np.abs(x_in)) * dx_out)
     return float(min(p_in, p_out))
@@ -42,7 +42,7 @@ def fresnel_sampling_parameter(grid, alpha):
     The transfer function's fastest fringe sits at the grid's Nyquist frequency;
     sampling it without aliasing on the ``npix``-point frequency grid gives
 
-        p = (npix * dx) / sqrt(npix * alpha)     [ == D / sqrt(N lambda z) ]
+        p = (npix * dx) / sqrt(npix * abs(alpha))     [ == D / sqrt(N lambda abs(z)) ]
 
     the dimensionless form of abcdLux's ``asm_sampling_parameter`` (Desdoigts;
     the same advisory-metric lineage as :func:`mft_sampling_parameter`). ``p``
@@ -58,9 +58,9 @@ def fresnel_sampling_parameter(grid, alpha):
         alpha: The dimensionless Fresnel parameter ``lambda * z / D^2``.
 
     Returns:
-        The scalar Nyquist ratio (``inf`` when ``alpha <= 0``).
+        The scalar Nyquist ratio (``inf`` when ``alpha == 0``).
     """
-    if alpha <= 0.0:
+    if alpha == 0.0:
         return float("inf")
     extent = grid.shape[0] * grid.step
-    return float(extent / np.sqrt(grid.shape[0] * alpha))
+    return float(extent / np.sqrt(grid.shape[0] * abs(alpha)))

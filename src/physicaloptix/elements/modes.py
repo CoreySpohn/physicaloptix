@@ -161,7 +161,7 @@ def noll_zernike(j, rho, theta):
     """
     n, m = noll_to_nm(j)
     rho = np.asarray(rho, dtype=float)
-    theta = np.asarray(theta, dtype=float)
+    rho, theta = np.broadcast_arrays(rho, np.asarray(theta, dtype=float))
     scale = math.sqrt(n + 1) if m == 0 else math.sqrt(2 * (n + 1))
     return scale * _zernike(n, m, rho, theta)
 

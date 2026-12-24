@@ -1,5 +1,6 @@
 """PROPER-convention array helpers."""
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -7,6 +8,7 @@ from hwoutils.numerics import eps
 from hwoutils.testing import ulps
 
 from physicaloptix.proper import (
+    beam,
     ellipse_mask,
     mft2,
     noll_z6,
@@ -138,3 +140,39 @@ def test_the_instruments_package_is_gone():
 
     with pytest.raises(ModuleNotFoundError):
         importlib.import_module("physicaloptix.instruments")
+
+
+def test_forced_plane_lens():
+    """A plane-to-plane lens carries just the lens power."""
+    first = beam.PilotBeam.begin(0.02, 5e-7, 64, 0.5)
+    focused, _ = beam.plan_lens(first, 2.0)
+    plane, _, _ = beam.plan_propagate(focused, 1.0, to_plane=True)
+    length = float(plane.z - plane.z_w0)
+    assert beam.plan_lens(plane, length)[1].value == 1 / length
+
+
+def test_odd_center_sample():
+    """Index two is the center of five samples."""
+    assert shift_center(jnp.arange(5)[None])[0, 0] == 2
+
+
+def test_even_subsample_symmetry():
+    """Sampling a centered circle preserves reflection symmetry."""
+    disk = np.asarray(ellipse_mask(32, 0.1, 0.73, nsub=4))
+    np.testing.assert_array_equal(disk[1:, 1:], disk[:0:-1, :0:-1])
+
+
+def test_rectangular_map_origin():
+    """An on-axis peak stays on axis."""
+    data = np.zeros((21, 41))
+    data[10, 20] = 1.0
+    assert resample_map(data, 1.0, 1.0, 16)[8, 8] == 1.0
+
+
+def test_astigmatism_radius_derivative():
+    """Z6 scales with inverse squared radius, including at the origin."""
+
+    def power(r):
+        return jnp.sum(noll_z6(8, 0.1, r) ** 2)
+
+    np.testing.assert_allclose(jax.grad(power)(1.0), -4 * power(1.0), rtol=1e-6)

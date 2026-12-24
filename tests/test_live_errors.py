@@ -1,5 +1,7 @@
 """Errors on the pupil of a live optic, and the light that they make behind it."""
 
+from dataclasses import replace
+
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
@@ -9,6 +11,7 @@ from optixstuff.grids import PixelGrid
 from optixstuff.light import Wavefront
 from optixstuff.wavefront_error import fit_contrast
 
+from physicaloptix.path import OpticalPath
 from tests.test_live import LOD, D, _optic
 
 pytestmark = pytest.mark.float64_only(reason="fields of picometers of path")
@@ -163,3 +166,52 @@ def test_errors_of_amplitude_keep_the_light_of_the_star():
     pupil = np.asarray(optic.entrance.data)
     peaks = [np.sum(f) ** 2 / np.sum(f**2) for f in (pupil, pupil * np.exp(waves))]
     np.testing.assert_allclose(stars[1] / stars[0], peaks[1] / peaks[0], rtol=1e-12)
+
+
+def test_contrast_of_duplicate_polarizations():
+    """Splitting a field into equal incoherent paths preserves inferred power."""
+    one = _optic("vortex")
+    pair = replace(one, polarizations=(OpticalPath(()), OpticalPath(())))
+
+    def power(optic):
+        return fit_contrast(1e-9, optic, 520.0, 100.0)[0].path_nm2
+
+    np.testing.assert_allclose(power(pair), power(one), rtol=1e-10)
+
+
+@pytest.mark.parametrize("method", ["fields", "columns"])
+def test_limb_outside_band(method):
+    """The center is sampled but one side of the disk aliases."""
+    optic = _optic("open")
+    grid = PixelGrid(
+        (1, 1), -119.0, 0.0, ((0.1 * LOD, 0.0), (0.0, 0.1 * LOD)), "arcsec"
+    )
+    args = jnp.zeros(2), LOD, jnp.array([float(optic.band.low_nm)]), grid
+    if method == "columns":
+        assert optic.columns(*args).status.item() != 0
+    else:
+        with pytest.raises(Exception, match="too far"):
+            optic.fields(*args)
+
+
+def test_wrapped_clock():
+    """A full turn gives the same orientation and focal field."""
+    optic = _optic("open")
+    grid = _grid(clock=-np.pi / 2)
+
+    def field(angle):
+        return (
+            OpticalPath(())
+            .focal_field(
+                optic.entrance,
+                jnp.zeros(2),
+                520.0,
+                grid,
+                band=optic.band,
+                diameter_m=D,
+                clock_rad=angle,
+            )
+            .data
+        )
+
+    np.testing.assert_allclose(field(-np.pi / 2), field(1.5 * np.pi), atol=1e-12)

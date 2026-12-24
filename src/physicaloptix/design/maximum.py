@@ -206,7 +206,7 @@ def enclose_peak(
         raise ValueError("region extends outside the interpolation box")
     if interpolant.l1_mass == 0:
         if isinstance(region, AnnulusRegion):
-            center_lod = (region.center_x_lod, region.center_y_lod)
+            center_lod = _witness_lod(region, 0, 0, 1)
         return Peak(Interval(0.0, 0.0), center_lod)
 
     degrees = policy.retained_degrees if retained_degree is None else (retained_degree,)

@@ -2,6 +2,7 @@
 
 import dataclasses
 import math
+from fractions import Fraction
 
 import ineedvalidation as vv
 import numpy as np
@@ -11,6 +12,7 @@ from hwoutils.testing import ulps
 from optixstuff.grids import PixelGrid
 
 from physicaloptix.core.grid import grid_axis
+from physicaloptix.design import _host_lp, drawings, judgment, maximum, problem
 from physicaloptix.design._failure import MeasurementError
 from physicaloptix.design.camera import (
     CameraPolicy,
@@ -299,3 +301,39 @@ def test_remainder_needs_full_support_radius():
         halved = remainder_field(primary.order, 0.25, (4.0, 0.25), 1.0)
         assert error > 1_000_000 * POLICY.field_pad
         assert halved < error <= primary.remainder_field
+
+
+def test_unconstrained_box():
+    """Each coordinate minimizes its own linear cost."""
+    answer = _host_lp.solve_box_lp([-1.0, 2.0], np.empty((0, 2)))
+    np.testing.assert_array_equal(answer.x, [1.0, 0.0])
+
+
+def test_outward_charge():
+    """The lower endpoint of a sub-ulp charge cannot certify its upper bound."""
+    assert Fraction(judgment._difference_charge([1.0], [2.0**-53])) >= 1 + Fraction(
+        1, 2**54
+    )
+
+
+def test_constant_camera_order():
+    """A central pupil sample gives a constant polynomial."""
+    pupil = synthetic_pupil(np.ones((1, 1), complex), 1.0)
+    assert build_interpolants(pupil, BOX, 1.0, CameraPolicy(max_order=1))[0].order == 1
+
+
+def test_opaque_lattice():
+    """Removing every coefficient makes a black stop."""
+    dark = drawings.LatticeApodizer(np.ones(0), 5, "none", (False,) * 25)
+    x = np.arange(-2, 3) / 5
+    np.testing.assert_array_equal(dark.draw(x[None], x[:, None], 0.2), 0.0)
+
+
+def test_dark_ring_witness():
+    """Even a tied maximum has to lie inside its annulus."""
+    pupil = synthetic_pupil(np.zeros((5, 5), complex), 0.25)
+    pair = build_interpolants(pupil, BOX, 1.0, POLICY)
+    peak = maximum.region_maximum(
+        pair, problem.AnnulusRegion(5.0, 8.0), allowance=1e-3, policy=POLICY
+    )
+    assert 5 <= np.hypot(*peak.witness_lod) <= 8

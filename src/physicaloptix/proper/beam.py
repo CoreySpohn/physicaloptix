@@ -249,7 +249,7 @@ def plan_lens(beam, lens_fl):
     else:
         new, r_new = "OUTSIDE", beam.z - z_w0
     ptype = beam.beam_type_old + "_to_" + new
-    if ptype == "INSIDE__to_INSIDE_":
+    if r_old == 0 and r_new == 0:
         phase = 1.0 / lens_fl
     elif ptype == "INSIDE__to_OUTSIDE":
         phase = 1.0 / lens_fl + 1.0 / r_new

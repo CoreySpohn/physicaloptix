@@ -197,10 +197,10 @@ class SampledPhaseScreen(Element, AbstractChromaticOp):
 
     def __check_init__(self):
         """Validate that the OPD map matches the grid."""
-        npix = self.grid.shape[0]
-        if self.opd_nm.shape != (npix, npix):
+        if self.opd_nm.shape != self.grid.shape:
             raise ValueError(
-                f"opd_nm shape {self.opd_nm.shape} does not match grid ({npix}, {npix})"
+                f"opd_nm shape {self.opd_nm.shape} does not match grid "
+                f"{self.grid.shape}"
             )
 
     def spectral_breaks_nm(self) -> np.ndarray:
