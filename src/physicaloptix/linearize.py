@@ -241,7 +241,8 @@ class Linearization(eqx.Module):
             ValueError: A requested wavelength list relabels the propagated nodes, or
                 the drift is given in no way or in two.
         """
-        if sum(x is not None for x in (drift, knee_hz, decorr_hours)) != 1:
+        ways = (drift, knee_hz, decorr_hours), (drift, per_mode_rms, total_rms)
+        if any(sum(x is not None for x in way) != 1 for way in ways):
             raise ValueError(
                 "say how the modes drift in one way: a drift, per_mode_rms with "
                 "knee_hz, or decorr_hours with total_rms"
@@ -261,6 +262,8 @@ class Linearization(eqx.Module):
             knee_hz = 1 / (2 * np.pi * 3600 * decorr_hours)
         if drift is None:
             drift = Process.from_knee(response.names, per_mode_rms, knee_hz, **kwargs)
+        elif kwargs:
+            raise TypeError(f"the drift is given, and {sorted(kwargs)} would change it")
         return SpeckleProcess(response, drift)
 
 

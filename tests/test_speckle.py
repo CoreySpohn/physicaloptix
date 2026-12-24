@@ -258,9 +258,11 @@ class TestChromaticProcess:
         np.testing.assert_allclose(shared.drift.sigma, np.full(count, 0.3 / count**0.5))
         np.testing.assert_allclose(shared.drift.tau_s, np.full(count, 36000.0))
         assert lin.to_speckle_process(shared.drift).drift is shared.drift
-        for ways in ({}, dict(drift=shared.drift, knee_hz=1.0, per_mode_rms=1.0)):
+        for ways in ({}, dict(drift=shared.drift, per_mode_rms=1.0), dict(knee_hz=1.0)):
             with pytest.raises(ValueError, match="one way"):
                 lin.to_speckle_process(**ways)
+        with pytest.raises(TypeError, match="would change it"):
+            lin.to_speckle_process(shared.drift, slope=-3.0)
 
 
 _CROSS_WLS = (500.0, 550.0, 600.0)
