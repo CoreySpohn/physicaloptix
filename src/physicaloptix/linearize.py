@@ -733,7 +733,7 @@ def linearize_stages(
         record = replace(
             base.remainder,
             bounded=False,
-            is_exact=False,
+            exact=False,
             pure_phase=False,
             path_gain=jnp.full_like(base.remainder.path_gain, jnp.inf),
             row_gain=jnp.full_like(base.remainder.row_gain, jnp.inf),

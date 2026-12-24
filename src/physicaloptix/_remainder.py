@@ -209,7 +209,7 @@ def _record(
         probe_errors=empty,
         suggested_radius=jnp.zeros((), dtype),
         exceedance_upper=jnp.ones((), dtype),
-        is_exact=exact_affine,
+        exact=exact_affine,
     )
 
 
