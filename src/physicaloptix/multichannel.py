@@ -144,7 +144,7 @@ def _channel_record(trunk_record, system, branch, grid, dtype):
         trunk_record,
         bounded=bounded,
         path_gain=jnp.asarray(gain, trunk_record.path_gain.dtype),
-        is_exact=exact,
+        exact=exact,
         center=stamp_words((("center", center),))[0],
     )
 

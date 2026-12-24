@@ -9,13 +9,9 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from conftest import TEST_FRAME
+from hwoutils.status import NO_LINEAR_BOUND, NONFINITE, OUT_OF_LINEAR_RANGE
 from hwoutils.testing import ulps
-from optixstuff import (
-    NO_LINEAR_BOUND,
-    NONFINITE,
-    OUT_OF_LINEAR_RANGE,
-    FocalResponse,
-)
+from optixstuff import FocalResponse
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 

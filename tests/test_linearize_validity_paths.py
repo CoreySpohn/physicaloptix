@@ -13,7 +13,8 @@ import numpy as np
 import pytest
 from conftest import TEST_FRAME
 from hwoutils.numerics import eps
-from optixstuff import NO_LINEAR_BOUND, Placement
+from hwoutils.status import NO_LINEAR_BOUND
+from optixstuff import Placement
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 from test_polychromatic import _masked
