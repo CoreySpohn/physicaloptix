@@ -580,7 +580,7 @@ class OpticalSystem(eqx.Module):
 
         The returned path is ``trunk stages + a single-output SplitterPort
         shim + the branch's stages``, so every existing single-path tool
-        (``linearize``, a control loop, ``PathCoronagraph``) runs on a channel
+        (``linearize``, a control loop, ``LiveOptics``) runs on a channel
         verbatim. NOTE: flattening DUPLICATES the trunk pytree per channel, so
         use a flattened path for per-channel work only; joint control of a
         shared trunk mirror across channels must go through this container

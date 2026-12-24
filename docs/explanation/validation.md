@@ -586,7 +586,7 @@ source offset are in $\lambda/D$ at the reference wavelength.
 Use float64 when you need agreement finer than the floor for your path.
 Vortex mask construction also depends on precision. Building the same vortex
 independently in each precision gave a total contrast difference of
-$8.07\times10^{-11}$. `PathCoronagraph.from_path` accepts no target contrast,
+$8.07\times10^{-11}$. A path accepts no target contrast,
 so callers choose the precision. Sampling regimes rejected at construction
 (`on_undersampled="raise"`) are outside the validated range.
 

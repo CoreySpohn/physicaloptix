@@ -182,9 +182,4 @@ Yield Input Package
   transmission maps. The [yippy](https://yippy.readthedocs.io/en/latest/examples/Basics.html) library
   interpolates a YIP; physicaloptix is its live-propagation sibling.
 
-AbstractImagingCoronagraph
-  The optixstuff interface for stellar, point-source and uniform-sky images,
-  together with scalar performance such as {term}`throughput` and
-  {term}`inner working angle`. Both a live-propagation `PathCoronagraph` and a
-  sampled {term}`Yield Input Package` fill the same slot interchangeably.
 ```

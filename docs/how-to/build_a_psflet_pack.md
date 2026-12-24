@@ -174,7 +174,5 @@ centroid to place a template on the detector. A stop tilt that displaces a PSFle
 
 You can generate PSFlet templates at the wavelengths of an integral-field spectrograph, follow the light through
 the lenslet, and read the capture efficiency of its stop. Building a detector scene from these PSFlets and
-extracting spectra is the job of the pipeline that consumes the pack. The next page,
-[Edit an element and recalibrate](edit_and_recalibrate), changes an element of a coronagraph path and refreshes
-its measured products. The [architecture page](../explanation/architecture) places the lenslet chain in the rest
+extracting spectra is the job of the pipeline that consumes the pack. The [architecture page](../explanation/architecture) places the lenslet chain in the rest
 of the library.
