@@ -22,13 +22,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.constants import m2nm, nm2m
-from hwoutils.numerics import COARSEST
+from hwoutils.numerics import COARSEST, split_host
 from hwoutils.precision import complex_of
 from optixstuff.grids import PixelGrid
 
 from physicaloptix.core import Field, LinearStage, PlaneKind, validate_field
 from physicaloptix.diagnostics import check_sampling, fresnel_sampling_parameter
-from physicaloptix.transforms._phase import _spatial_cycles, _split_host
+from physicaloptix.transforms._phase import _spatial_cycles
 
 
 class Fresnel(LinearStage):
@@ -241,11 +241,11 @@ class Fresnel(LinearStage):
             # scaled by the same exact power of two before differencing.
             cutoff_mantissa, cutoff_exponent = np.frexp(cutoff)
             cutoff_pair = tuple(
-                jnp.asarray(x, wavelength.dtype) for x in _split_host(cutoff_mantissa)
+                jnp.asarray(x, wavelength.dtype) for x in split_host(cutoff_mantissa)
             )
             path_pair = tuple(
                 jnp.asarray(x, wavelength.dtype)
-                for x in _split_host(distance / (cutoff * scale))
+                for x in split_host(distance / (cutoff * scale))
             )
             spatial, radicand, propagating, evanescent = _spatial_cycles(
                 jnp.ldexp(wavelength_nm, -jnp.asarray(cutoff_exponent)),

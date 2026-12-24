@@ -49,7 +49,7 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import is_concrete, require_range
 from hwoutils.numerics import eps as machine_eps
-from hwoutils.numerics import same
+from hwoutils.numerics import safe_norm, same
 from hwoutils.provenance import (
     Stamps,
     build_stamps,
@@ -60,7 +60,6 @@ from jaxtyping import Array
 from optixstuff import (
     FocalResponse,
     LinearRemainder,
-    l2_norm,
 )
 from optixstuff.linear_remainder import _command, peak_row_norm
 
@@ -878,7 +877,7 @@ def _exact_map(linearization, path, field, basis):
 
 def _reference_norm(linearization, field):
     """Input energy norm in units of a sample on the output grid."""
-    return l2_norm(field.data) * jnp.sqrt(
+    return safe_norm(field.data, axis=None) * jnp.sqrt(
         field.grid.pixel_area / linearization.response.grid.pixel_area
     )
 
@@ -936,7 +935,7 @@ def linearity_residual(linearization, path, field, basis, eps, *, weight=None):
         )
     norm = _reference_norm(linearization, field)
     require_range("reference norm", norm, 0, open_low=True)
-    return l2_norm(difference) / norm
+    return safe_norm(difference, axis=None) / norm
 
 
 def remainder_bound(linearization, path, field, basis, eps):
