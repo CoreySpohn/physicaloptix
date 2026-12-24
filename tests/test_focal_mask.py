@@ -11,7 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from conftest import TEST_FRAME
+from conftest import TEST_FRAME, mask_window, select_mask_transform
 from hwoutils.testing import ulps
 from jax.test_util import check_grads
 from optixstuff import Outline, Segment
@@ -23,8 +23,6 @@ from physicaloptix.elements import (
     BandLimitedRoundMask,
     FocalPlaneMask,
     MaskRegion,
-    mask_window,
-    select_mask_transform,
 )
 from physicaloptix.transforms import Fraunhofer, FullBandFraunhofer
 
@@ -176,58 +174,29 @@ class TestFullBandMaskStage:
         with pytest.raises(ValueError, match="plane"):
             mask.adjoint(field)
 
-    def test_auto_picks_fft_on_the_full_band_and_mft_on_a_window(self):
-        pupil = PixelGrid.pupil(16)
-        full = mask_window(pupil, 2, frame=TEST_FRAME)
-        small = mask_window(pupil, 2, extent_lod=8.0, frame=TEST_FRAME)
-        assert isinstance(select_mask_transform(pupil, full, 2), FullBandFraunhofer)
-        assert isinstance(select_mask_transform(pupil, small, 2), Fraunhofer)
-
     def test_padded_pupil_uses_its_physical_band(self):
         """Fails if 16 samples spanning two diameters imply a 16 lod band.
 
         At 49, 98 and 196 samples the reciprocal pitch misses 1 / 4 by roundoff,
-        which must not lose the FFT.
+        which must not lose the registration with the FFT.
         """
         for n in (49, 98, 196):
             grid = PixelGrid.pupil(n)
             window = mask_window(grid, 4, frame=TEST_FRAME)
-            for choice in ("auto", "fft"):
-                transform = select_mask_transform(grid, window, 4, choice)
-                assert isinstance(transform, FullBandFraunhofer)
+            fft = FullBandFraunhofer(grid, TEST_FRAME, window.shape[0] // n)
+            assert fft.grid_out.same_registration(window)
         pupil = PixelGrid.regular((16, 16), 1 / 8, "pupil_diameter")
-        full = mask_window(pupil, 4, frame=TEST_FRAME)
-        assert full == PixelGrid.focal(32, 0.25, TEST_FRAME)
-        fft = select_mask_transform(pupil, full, 4)
-        assert isinstance(fft, FullBandFraunhofer)
-        assert fft.grid_out == full
-        narrow = mask_window(pupil, 8, frame=TEST_FRAME, extent_lod=4)
-        assert narrow.shape == full.shape
-        assert isinstance(select_mask_transform(pupil, narrow, 8), Fraunhofer)
-        with pytest.raises(ValueError, match="full-band"):
-            select_mask_transform(pupil, narrow, 8, "fft")
+        assert FullBandFraunhofer(pupil, TEST_FRAME, 2).grid_out == PixelGrid.focal(
+            32, 0.25, TEST_FRAME
+        )
 
-    def test_fft_is_refused_where_it_does_not_apply(self):
+    def test_fft_refuses_what_it_cannot_transform(self):
         pupil = PixelGrid.pupil(16)
-        small = mask_window(pupil, 2, extent_lod=8.0, frame=TEST_FRAME)
-        with pytest.raises(ValueError, match="full-band"):
-            select_mask_transform(pupil, small, 2, "fft")
-        with pytest.raises(ValueError, match="integer"):
-            select_mask_transform(
-                pupil, mask_window(pupil, 2.5, frame=TEST_FRAME), 2.5, "fft"
-            )
-        with pytest.raises(ValueError, match="mask_transform"):
-            select_mask_transform(
-                pupil, mask_window(pupil, 2, frame=TEST_FRAME), 2, "dft"
-            )
         with pytest.raises(ValueError, match="oversample"):
             FullBandFraunhofer(pupil, TEST_FRAME, 0)
         rectangular = PixelGrid.regular((1, 4), 1, "pupil_diameter")
         with pytest.raises(ValueError, match="square"):
             FullBandFraunhofer(rectangular, TEST_FRAME, 4)
-        for extent_lod in (0.1, 0.5):
-            with pytest.raises(ValueError, match="fewer than two samples"):
-                mask_window(pupil, 2, extent_lod=extent_lod, frame=TEST_FRAME)
 
 
 class TestBandLimitedRoundMask:

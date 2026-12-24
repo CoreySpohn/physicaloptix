@@ -298,36 +298,6 @@ def test_masked_zernikes_lose_piston_tip_and_tilt_on_the_lit_support():
     np.testing.assert_allclose(got, want, atol=1e3 * eps * np.abs(want).max())
 
 
-@pytest.mark.parametrize("build", ["dense", "matrix-free", "mode-basis"])
-def test_weight_stamp_refuses_another_pupil(build, pupil):
-    """A same-shaped pupil with different weights is refused, also by the
-    ``ModeBasis`` made from a tilt-free basis."""
-    weight, xy = pupil
-    if build == "matrix-free":
-        free = tilt_free_colouring(_fft_colour(weight.shape, 1.0), weight, xy)
-    else:
-        free = tilt_free_basis(_bases()["random"], weight, xy)
-        if build == "mode-basis":
-            free = free.mode_basis()
-            assert (
-                free.weight_digest
-                == tilt_free_basis(_bases()["random"], weight, xy).weight_digest
-            )
-    free.check_weight(weight)
-    other = weight.copy()
-    other[16, 24] += 1e-9  # one lit pixel changed, same shape and support
-    for bad in (weight * 1.01, other, np.rot90(weight) + 0.5 * weight):
-        with pytest.raises(ValueError, match="different weight"):
-            free.check_weight(bad)
-
-
-def test_mode_basis_without_a_stamp_cannot_be_checked(pupil):
-    weight, _ = pupil
-    plain = ModeBasis(B=jnp.zeros((1, *weight.shape)), coeffs=jnp.zeros(1))
-    with pytest.raises(ValueError, match="no weight stamp"):
-        plain.check_weight(weight)
-
-
 def test_tilt_free_refuses_bad_inputs(pupil):
     weight, xy = pupil
     modes = _bases()["random"]

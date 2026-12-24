@@ -6,6 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from conftest import mask_window
 from hwoutils.leaves import canonical
 from hwoutils.testing import ulps
 from jax.test_util import check_grads
@@ -21,7 +22,7 @@ from physicaloptix.design import (
     VortexMask,
     circular_outline,
 )
-from physicaloptix.elements import FocalPlaneMask, WindowMask, mask_window
+from physicaloptix.elements import FocalPlaneMask, WindowMask
 from physicaloptix.live import LiveOptics
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.transforms import Fraunhofer, FullBandFraunhofer

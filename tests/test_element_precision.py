@@ -4,7 +4,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from conftest import TEST_FRAME
+from conftest import TEST_FRAME, mask_window, select_mask_transform
 from hwoutils.leaves import canonical
 from hwoutils.testing import assert_precision_closed, precision_pair, ulps
 from hwoutils.transforms import shift_image
@@ -21,8 +21,6 @@ from physicaloptix.elements import (
     PhaseScreen,
     SampledOptic,
     SampledPhaseScreen,
-    mask_window,
-    select_mask_transform,
 )
 from physicaloptix.elements.vortex import vortex_forward
 from physicaloptix.transforms import FullBandFraunhofer

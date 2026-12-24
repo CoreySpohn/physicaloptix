@@ -287,6 +287,7 @@ $$ c_\mathrm{raw}(s) = \frac{f_\star(s)}{\tau(s)}, $$
 
 which asks what planet contrast would put as much light in the aperture as the star leaks. It is the leakage
 before any post-processing: it is not yet a detection statement.
+The page computes these curves itself; for an instrument, `coronagraphoto.reduce_to_apertures` gives what an aperture collects from a planet at each place and `coronagraphoto.collect_background` what it collects from the star.
 
 A planet off the axis is a tilt across the pupil. The star's residual has rings, so $f_\star$ is averaged over
 24 position angles at each separation.

@@ -61,18 +61,6 @@ class ModeBasis(eqx.Module):
         ):
             raise ValueError("expected a tuple of distinct names, one per mode")
 
-    def check_weight(self, weight):
-        """Refuse a pupil weight other than the one the modes were built on.
-
-        Args:
-            weight: The weight map of the pupil the basis is paired with.
-
-        Raises:
-            ValueError: The basis carries no weight stamp, or the weight
-                differs from the stamped one.
-        """
-        _check_weight(self.weight_digest, weight, "basis")
-
     @property
     def n_modes(self):
         """Number of modes in the stack."""
@@ -97,21 +85,6 @@ def _weight_digest(weight):
     """Provenance stamp of a weight map: dtype, shape and float64 values."""
     host = np.ascontiguousarray(np.asarray(weight, dtype=np.float64))
     return stamp_value(host, label="weight")
-
-
-def _check_weight(stamped, weight, what):
-    """Raise unless ``weight`` carries the stamp ``stamped`` (seam).
-
-    The one weight-digest check of the three basis classes. A missing stamp is refused
-    here too.
-    """
-    if stamped is None:
-        raise ValueError(f"this {what} carries no weight stamp to check against")
-    if _weight_digest(weight) != stamped:
-        raise ValueError(
-            f"this {what} was made tilt-free under a different weight "
-            "(pupil); rebuild it on the weight it is paired with"
-        )
 
 
 def _piston_tilt_frame(weight, xy_m):
@@ -202,17 +175,6 @@ class TiltFreeBasis(eqx.Module):
     weight_digest: str = eqx.field(static=True)
     n_removed: int = eqx.field(static=True)
     kind: str = eqx.field(static=True, default="opd")
-
-    def check_weight(self, weight):
-        """Refuse a weight other than the one the basis was built on.
-
-        Args:
-            weight: The weight map of the pupil the basis is paired with.
-
-        Raises:
-            ValueError: The weight differs from the stamped one.
-        """
-        _check_weight(self.weight_digest, weight, "basis")
 
     def mode_basis(self, coeffs=None):
         """The retained modes as a :class:`ModeBasis`.
@@ -327,17 +289,6 @@ class TiltFreeColouring(eqx.Module):
     weight: Array
     weight_digest: str = eqx.field(static=True)
     n_removed: int = eqx.field(static=True)
-
-    def check_weight(self, weight):
-        """Refuse a weight other than the one the map was built on.
-
-        Args:
-            weight: The weight map of the pupil the map is paired with.
-
-        Raises:
-            ValueError: The weight differs from the stamped one.
-        """
-        _check_weight(self.weight_digest, weight, "colouring")
 
     def __call__(self, w):
         """The tilt-free map for retained white coefficients ``w``.

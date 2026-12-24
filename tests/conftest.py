@@ -23,7 +23,7 @@ from physicaloptix.core.stage import apply, inner
 from physicaloptix.elements import ModeBasis, SampledOptic
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.speckle import SpeckleProcess
-from physicaloptix.transforms import Fraunhofer
+from physicaloptix.transforms import Fraunhofer, FullBandFraunhofer
 
 # Released hwoutils versions may not include the optional budget plugin yet.
 pytest_plugins = []
@@ -229,3 +229,64 @@ def adjoint_defect(op, u, v):
     gap = jnp.abs(inner(v, t_u) - inner(t_star_v, u))
     norm = jnp.sqrt(jnp.real(inner(t_u, t_u))) * jnp.sqrt(jnp.real(inner(v, v)))
     return gap / norm
+
+
+def mask_window(pupil_grid, oversample, *, frame, extent_lod=None):
+    """The mask-plane window grid for a pupil grid.
+
+    Args:
+        pupil_grid: The pupil grid (``npix`` samples spanning ``npix * dx``).
+        oversample: Window samples per lambda/D (a pitch of ``1 / oversample``).
+        frame: Primary frame defining the mask-plane lambda/D unit.
+        extent_lod: Full window width in lambda/D; ``None`` is the pupil
+            raster's full Nyquist band, ``1 / pupil_grid.step`` lambda/D.
+
+    Returns:
+        The focal ``PixelGrid`` of the window.
+
+    Raises:
+        ValueError: The window holds fewer than two samples along an axis.
+    """
+    extent = 1.0 / pupil_grid.step if extent_lod is None else extent_lod
+    n_mask = round(extent * oversample)
+    if n_mask < 2:
+        raise ValueError(
+            f"mask-plane window of {extent} lambda/D at {oversample} "
+            "samples per lambda/D holds fewer than two samples"
+        )
+    return PixelGrid.focal(n_mask, 1.0 / oversample, frame)
+
+
+def select_mask_transform(pupil_grid, window, oversample, mask_transform="auto"):
+    """The transform pair from the pupil grid to the mask-plane window.
+
+    Args:
+        pupil_grid: The pupil grid.
+        window: The window grid from ``mask_window``.
+        oversample: The window samples per lambda/D used to build it.
+        mask_transform: ``"auto"`` (FFT on the full band, MFT otherwise),
+            ``"fft"`` (full band only) or ``"mft"`` (any window).
+
+    Returns:
+        A ``FullBandFraunhofer`` or a ``Fraunhofer`` (sampling gate "raise").
+
+    Raises:
+        ValueError: ``mask_transform`` is unknown, or ``"fft"`` is requested
+            for a window that does not match an integer-padded full band.
+    """
+    if mask_transform not in ("auto", "fft", "mft"):
+        raise ValueError(
+            f"mask_transform must be auto, fft or mft, got {mask_transform!r}"
+        )
+    padding, remainder = divmod(window.shape[0], pupil_grid.shape[0])
+    if mask_transform != "mft" and padding and not remainder:
+        fft = FullBandFraunhofer(pupil_grid, window.frame, padding)
+        # The reciprocal pitch of an ordinary pupil size carries roundoff.
+        if fft.grid_out.same_registration(window):
+            return fft
+    if mask_transform == "fft":
+        raise ValueError(
+            "mask_transform='fft' needs the full-band window with integer "
+            f"pupil padding; use 'mft' for this window at oversample {oversample}"
+        )
+    return Fraunhofer(pupil_grid, window, on_undersampled="raise")
