@@ -1,4 +1,4 @@
-"""Stop renderers: the interface, the order-3 translation adapter and the test renderer.
+"""Stop renderers: the interface, the signed-distance adapter and the test renderer.
 
 Truth sources. The reference render is independent of every renderer: a binary inside
 test of a convex pentagon with a circular hole (half-planes and a radius, written out
@@ -9,7 +9,9 @@ held under a tenth of the threshold it checks (spike). Derivatives are checked w
 identity ``<A x, y> = <x, A^T y>`` is exact-algebra up to the rounding of the two sums
 (``ulps`` per term plus ``sum_roundoff`` over the cells). Each acceptance test also
 records the failing mutants: the same comparison on a deliberately broken input must
-miss by more than ten times the tolerance.
+miss by more than ten times the tolerance. A placement in all six coordinates is checked
+against a rectangle, whose placed edges, area, centroid and second moments have a closed
+form, and so have their derivatives.
 """
 
 import ineedvalidation as vv
@@ -220,25 +222,27 @@ def _loss(renderer, outline, grid):
     return loss
 
 
-def test_the_adapter_is_differentiable_in_its_shift(raster, outline, grid):
-    """Fails if ``check_grads`` finds the shift derivative of the adapter transmission
-    inconsistent with finite differences at the off-nominal fractional shift, to order
-    two (the B-spline weights and the edge profile are C2 in the shift)."""
+def test_the_adapter_is_differentiable_in_its_placement(raster, outline, grid):
+    """Fails if ``check_grads`` finds the derivative of the adapter transmission in its
+    shift, clock or magnification inconsistent with finite differences at an off-nominal
+    placement, to order two (the B-spline weights and the edge profile are C2)."""
     loss = _loss(raster, outline, grid)
 
-    def f(shift):
-        return loss(shift, 0.0, 0.0, 0.0)
+    def f(shift, clock, log_mag):
+        return loss(shift, clock, log_mag, 0.0)
 
+    args = jnp.asarray(SHIFT_M), 0.08, 0.02
     check_grads(
         f,
-        (jnp.asarray(SHIFT_M),),
+        args,
         order=2,
         modes=("rev",),
         eps=GRAD_EPS,
         atol=GRAD_TOL,
         rtol=GRAD_TOL,
     )
-    assert float(jnp.max(jnp.abs(jax.grad(f)(jnp.asarray(SHIFT_M))))) > 0.0
+    grads = jax.grad(f, argnums=(0, 1, 2))(*args)
+    assert all(float(jnp.max(jnp.abs(g))) > 0.0 for g in grads)
 
 
 @pytest.mark.medium
@@ -310,37 +314,109 @@ def test_the_adjoint_identity_holds_for_every_renderer(
     assert float(jnp.abs(lhs - broken)) > 10 * float(tol)
 
 
-@pytest.mark.parametrize(
-    "refused",
-    [
-        {"clock_rad": 0.01},
-        {"log_magnification": 0.01},
-        {"shear": (0.01, 0.0)},
-    ],
-    ids=["clock", "log_magnification", "shear"],
-)
-def test_the_adapter_refuses_every_coordinate_but_the_shift(
-    raster, outline, grid, refused
+# A rectangle beside the pivot, by its center and sides in samples, and a placement of
+# it in shift, clock, log magnification and both shears. The profile rounds each corner
+# off by a third of a square sample, so this grid is finer than the others.
+FINE = 4 * N
+CENTER_PX, SIDES_PX = np.array([16.0, -12.0]), np.array([88.0, 52.0])
+MOVE = np.array([*SHIFT_M, 0.21, 0.03, 0.02, -0.035])
+
+
+def _rectangle_moments(move):
+    """Area, centroid and second central moments of the placed rectangle, in samples."""
+    a, b = move[4:]
+    values, turn = np.linalg.eigh([[a, b], [b, -a]])
+    stretch = turn @ np.diag(np.exp(values + move[3])) @ turn.T
+    cos, sin = np.cos(move[2]), np.sin(move[2])
+    matrix = np.array([[cos, -sin], [sin, cos]]) @ stretch
+    x, y = move[:2] / D * FINE + matrix @ CENTER_PX
+    spread = matrix @ np.diag(SIDES_PX**2 / 12) @ matrix.T
+    area = np.prod(SIDES_PX) * np.linalg.det(matrix)
+    return np.array([area, x, y, spread[0, 0], spread[0, 1], spread[1, 1]])
+
+
+@pytest.fixture(scope="module")
+def rectangle():
+    """The moments of the drawn rectangle as a function of its placement."""
+    corners = CENTER_PX + SIDES_PX / 2 * np.array([(-1, -1), (1, -1), (1, 1), (-1, 1)])
+    corners = [tuple(corner) for corner in (corners * D / FINE).tolist()]
+    edges = [
+        Segment(*pair) for pair in zip(corners, corners[1:] + corners[:1], strict=True)
+    ]
+    outline = Outline.from_loops([edges], unit="m", frame=FRAME)
+    grid = PixelGrid.pupil(FINE)
+    raster = GeometricStopRenderer.from_outline(outline, grid, pupil_diameter_m=D)
+    y, x = jnp.indices((FINE, FINE)) - (FINE - 1) / 2
+
+    @jax.jit
+    def moments(move):
+        place = Placement(
+            shift_m=move[:2],
+            clock_rad=move[2],
+            log_magnification=move[3],
+            shear=move[4:],
+            frame=FRAME,
+        )
+        t = raster.transmission(grid, outline, place)
+        area = t.sum()
+        cx, cy = (t * x).sum() / area, (t * y).sum() / area
+        dx, dy = x - cx, y - cy
+        xx, xy, yy = (jnp.sum(t * each) / area for each in (dx * dx, dx * dy, dy * dy))
+        # The edge is three samples wide, and its profile has a variance of 1/4.
+        return jnp.stack([area, cx, cy, xx - 0.25, xy, yy - 0.25])
+
+    return moments
+
+
+# tol: spike, in square samples, samples and square samples: measured 0.93 of 4,859 (the
+# corners), 4e-5, and 0.25 of 670. A slope was off by 6e-4 of the largest of its row.
+MOMENT_TOL = np.array([2.0, 5e-3, 5e-3, 0.5, 0.5, 0.5])
+SLOPE_TOL = 2e-3
+
+
+@vv.case("stop-renderer-reference", "code-verification", basis="exact-algebra")
+def test_a_placed_rectangle_has_its_area_place_and_axes_in_closed_form(
+    rectangle, record_property
 ):
-    """Fails if the adapter silently ignores a clock, magnification, shear or edge
-    offset, concrete or traced."""
-    with pytest.raises(ValueError, match="translates only"):
-        raster.transmission(grid, outline, _placement(SHIFT_M, **refused))
+    """Fails if the adapter turns, stretches or shears a stop by another amount, in the
+    other sense or in another order than ``Placement`` says, against the moments of a
+    parallelogram. The failing mutants turn a clock or one of the shears over."""
+    found, want = np.asarray(rectangle(jnp.asarray(MOVE))), _rectangle_moments(MOVE)
+    for name, miss in zip("area x y xx xy yy".split(), found - want, strict=True):
+        record_property(f"miss_{name}", float(miss))
+    assert np.all(np.abs(found - want) < MOMENT_TOL)
+    for i in (2, 3, 4, 5):
+        other = MOVE * np.where(np.arange(6) == i, -1.0, 1.0)
+        miss = np.abs(np.asarray(rectangle(jnp.asarray(other))) - want) / MOMENT_TOL
+        record_property(f"mutant_{i}", float(miss.max()))
+        assert miss.max() > 10
 
 
-def test_the_adapter_refuses_an_edge_offset_and_a_traced_clock(raster, outline, grid):
-    """Fails if a nonzero edge offset, or a traced nonzero clock inside ``jit``, is
-    accepted by the adapter."""
-    with pytest.raises(ValueError, match="translates only"):
+def test_the_derivatives_of_a_placed_rectangle_have_a_closed_form(
+    rectangle, record_property
+):
+    """Fails if the slope of an area, a place or an axis of the drawn stop in any
+    coordinate of its placement is not that of the parallelogram: shift, clock,
+    magnification and both shears."""
+    found = np.asarray(jax.jacfwd(rectangle)(jnp.asarray(MOVE)))
+    step = 1e-5 * np.eye(6)
+    ends = [_rectangle_moments(MOVE + h) - _rectangle_moments(MOVE - h) for h in step]
+    want = np.stack(ends, axis=1) / 2e-5
+    size = np.abs(want).max(axis=1, keepdims=True)
+    record_property("largest_relative_miss", float(np.max(np.abs(found - want) / size)))
+    np.testing.assert_allclose(found / size, want / size, atol=SLOPE_TOL)
+
+
+def test_the_adapter_refuses_an_edge_offset(raster, outline, grid):
+    """Fails if the adapter accepts a nonzero edge offset, concrete or traced."""
+    with pytest.raises(ValueError, match="edge_offset_m is zero"):
         raster.transmission(grid, outline, _placement(SHIFT_M), 0.01)
 
     @jax.jit
-    def traced(clock):
-        return raster.transmission(
-            grid, outline, _placement(SHIFT_M, clock_rad=clock)
-        ).sum()
+    def traced(offset):
+        return raster.transmission(grid, outline, _placement(SHIFT_M), offset).sum()
 
-    with pytest.raises(Exception, match="translates only"):
+    with pytest.raises(Exception, match="edge_offset_m is zero"):
         traced(0.01).block_until_ready()
     assert np.isfinite(float(traced(0.0)))
 

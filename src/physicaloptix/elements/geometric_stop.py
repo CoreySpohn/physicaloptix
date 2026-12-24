@@ -1,12 +1,12 @@
-"""A pupil stop rendered from its geometry, smooth in a fractional shift.
+"""A pupil stop rendered from its geometry, smooth in where it is placed.
 
 ``GeometricStop.from_sampled`` takes a sampled stop, extracts its 0.5 contour on the
-host (marching squares) and stores the signed distance to that contour. ``rendered``
-shifts the distance field by a cubic B-spline and maps it through a C2 edge profile,
+host (marching squares) and stores the signed distance to that contour. ``read`` takes
+the distance at any places by a cubic B-spline and maps it through a C2 edge profile,
 so the transmission, and any loss built on it, is twice continuously differentiable in
-the shift, including at integer shifts where a bilinearly shifted ``SampledOptic`` has
-a kink. The shift is an argument of ``rendered``: the stop holds none, and a fitted
-stop is placed by ``PlacedStop`` through ``GeometricStopRenderer``.
+the places, including at integer shifts where a bilinearly shifted ``SampledOptic`` has
+a kink. The stop holds no placement: a fitted stop is shifted, turned, stretched and
+sheared by ``PlacedStop`` through ``GeometricStopRenderer``.
 """
 
 import math
@@ -18,6 +18,7 @@ from hwoutils.leaves import as_float_leaf, is_concrete
 from jaxtyping import Array
 from optixstuff import Outline
 from optixstuff.grids import PixelGrid
+from optixstuff.placement import COORDINATES
 
 from physicaloptix.core import Field, PlaneKind, validate_field
 from physicaloptix.elements.base import (
@@ -203,33 +204,38 @@ def _signed_distance(transmission, start, end, band_px):
     return np.where(transmission >= LEVEL, distance, -distance)
 
 
-def _shift_axis(values, shift, axis, fill):
-    """``values`` moved by ``shift`` samples along ``axis`` with a cubic B-spline.
+def _spline_taps(at):
+    """Return the first sample below each place, and the weights of the four around it.
 
-    The output at index ``i`` is the B-spline approximation at ``i - shift``. The
-    weights are C2 in the shift, including across integers, and reproduce linear data
-    exactly; an integer shift applies the same weights as a zero shift to rolled taps,
-    so it is an exact roll. Taps beyond the array read ``fill``.
+    The weights are those of a uniform cubic B-spline. They are C2 in the place, also
+    across a sample, and reproduce linear data exactly.
     """
-    u = -shift
-    whole = jnp.floor(u)
-    f = u - whole
+    whole = jnp.floor(at)
+    f = at - whole
     weights = (
         (1 - f) ** 3 / 6,
         (3 * f**3 - 6 * f**2 + 4) / 6,
         (-3 * f**3 + 3 * f**2 + 3 * f + 1) / 6,
         f**3 / 6,
     )
-    size = values.shape[axis]
-    base = jnp.arange(size) + whole.astype(jnp.int32)
-    shape = [1] * values.ndim
-    shape[axis] = size
-    out = jnp.zeros_like(values)
-    for offset, weight in zip((-1, 0, 1, 2), weights, strict=True):
-        index = base + offset
-        valid = ((index >= 0) & (index < size)).reshape(shape)
-        taps = jnp.take(values, jnp.clip(index, 0, size - 1), axis=axis)
-        out = out + weight * jnp.where(valid, taps, fill)
+    return whole.astype(jnp.int32), weights
+
+
+def _read_spline(values, rows, columns, fill):
+    """Read an array at fractional rows and columns with a cubic B-spline.
+
+    Beyond the array every sample is ``fill``. Places that lie whole samples apart are
+    read with the same weights, so a move by whole samples is an exact roll.
+    """
+    ny, nx = values.shape
+    values = jnp.pad(values, 1, constant_values=fill)
+    (row, down), (column, along) = _spline_taps(rows), _spline_taps(columns)
+    # The four samples begin one before the place, and the rim adds one again.
+    across = [jnp.clip(column + j, 0, nx + 1) for j in range(4)]
+    out = 0.0
+    for i, weight in enumerate(down):
+        line = values[jnp.clip(row + i, 0, ny + 1)[..., None], jnp.stack(across, -1)]
+        out = out + weight * sum(w * line[..., j] for j, w in enumerate(along))
     return out
 
 
@@ -249,12 +255,12 @@ def _edge_profile(distance):
 
 
 class GeometricStop(Element):
-    """A real stop rendered from the signed distance to its edge, C2 in its shift.
+    """A real stop rendered from the signed distance to its edge, C2 in its place.
 
     The raster behind ``GeometricStopRenderer``, for fitting the position of a stop
     (a Lyot stop) where a bilinearly shifted ``SampledOptic`` puts a kink in the loss
     at every integer shift. The stop is held as a signed distance field to its edge and
-    rendered by ``rendered``:
+    rendered by ``rendered``, at a shift, or by ``read``, at any places:
 
     - Construction (``from_sampled``, on the host, NumPy): the 0.5 contour of the
       sampled stop is extracted by marching squares (a sample is inside when its value
@@ -264,8 +270,8 @@ class GeometricStop(Element):
       ``band_px`` samples, clamped to ``+-band_px`` beyond, positive inside. It is
       stored as a strong float leaf of the working precision; the module holds no
       NumPy leaf.
-    - Render: the distance field is shifted by the shift in samples with a uniform cubic
-      B-spline along each axis (C2 in the shift, exact for linear data, so a locally
+    - Render: the distance field is read where each sample comes from, with a uniform
+      cubic B-spline along each axis (C2 in the place, exact for linear data, so a
       straight edge moves rigidly; taps beyond the array read ``-band_px``, opaque,
       as the zero fill of ``SampledOptic``) and mapped through the integrated quadratic
       B-spline, a C2 step from 0 to 1 over ``|d| < 1.5`` samples (edge width 3
@@ -405,12 +411,31 @@ class GeometricStop(Element):
         Returns:
             Real array ``(ny, nx)`` in ``[0, 1]``, in the dtype of the distance field.
         """
+        shift = jnp.asarray(shift_px).astype(self.signed_distance_px.dtype)
+        rows, columns = jnp.indices(self.grid.shape, dtype=shift.dtype)
+        return self.read(columns - shift[0], rows - shift[1])
+
+    def read(self, columns, rows, magnification=1.0):
+        """The transmission at places given in samples of the stored stop.
+
+        A stop that was moved is read where each of its samples was before the move.
+
+        Args:
+            columns: Column of each place, of any shape.
+            rows: Row of each place, the same shape.
+            magnification: How much longer a distance is on the grid of the result than
+                on that of the stop. It keeps the edge three samples wide.
+
+        Returns:
+            Real array of that shape in ``[0, 1]``.
+        """
         distance = self.signed_distance_px
-        fill = jnp.asarray(-self.band_px, distance.dtype)
-        shift = jnp.asarray(shift_px).astype(distance.dtype)
-        distance = _shift_axis(distance, shift[1], 0, fill)
-        distance = _shift_axis(distance, shift[0], 1, fill)
-        return _edge_profile(distance)
+        rows, columns = (
+            jnp.asarray(at).astype(distance.dtype) for at in (rows, columns)
+        )
+        return _edge_profile(
+            magnification * _read_spline(distance, rows, columns, -self.band_px)
+        )
 
     def prepare(self, name=None):
         """The stop rendered once at zero shift, as the equivalent ``SampledOptic``.
@@ -455,66 +480,31 @@ class GeometricStop(Element):
         )
 
 
-def _translation_pixels(grid, placement, pupil_diameter_m, edge_offset_m):
-    """The shift of a translation-only placement in samples of ``grid``.
-
-    For a pure translation the map is ``x = u + t`` at every pivot, so only ``shift_m``
-    enters. Any other coordinate (clock, magnification, shear, edge offset) is refused
-    (feature-gap): concrete nonzero values raise, traced ones fail at run time through
-    ``equinox.error_if`` instead of being ignored.
-
-    Args:
-        grid: The pupil grid, in metres or pupil diameters.
-        placement: A pupil ``Placement``.
-        pupil_diameter_m: Pupil diameter in metres for a pupil-diameter grid.
-        edge_offset_m: Edge offset in metres.
-
-    Returns:
-        ``(columns, rows)`` shift, shape (2,), differentiable in ``shift_m``.
-
-    Raises:
-        ValueError: A coordinate other than the shift is nonzero (concrete), or the
-            grid unit is not a pupil unit.
-    """
-    refused = (
-        jnp.abs(placement.clock_rad)
-        + jnp.abs(placement.log_magnification)
-        + jnp.sum(jnp.abs(placement.shear))
-        + jnp.abs(jnp.asarray(edge_offset_m))
-    )
-    message = (
-        "this renderer translates only: clock, log magnification, shear and edge "
-        "offset must be zero"
-    )
-    shift = placement.shift_m
-    if is_concrete(refused):
-        if float(refused) != 0.0:
-            raise ValueError(message)
-    else:
-        shift = eqx.error_if(shift, refused != 0.0, message)
-    return grid.shift_to_pixels(shift / meters_per_unit(grid, pupil_diameter_m))
-
-
 class GeometricStopRenderer(AbstractStopRenderer):
-    """The signed-distance raster behind the renderer interface, translated only.
+    """The signed distance to the edge of a stop, read where the placement moved it.
 
-    The G1 stand-in for a renderer of the outline itself: the stop raster of
-    ``GeometricStop``, moved at order 3 by the shift of the placement and refused for
-    every other coordinate and for an edge offset. It renders through
-    ``GeometricStop.rendered``, so there is one render path. ``from_outline`` rasterizes
-    the outline on the grid by area coverage at the nominal placement; the contour of
-    that coverage places the edge to a fraction of a sample, and the edge profile is the
-    three-sample C2 step of ``GeometricStop``. Later calls must pass the outline the
-    raster was built from.
+    ``from_outline`` rasterizes the outline on the grid by area coverage at the nominal
+    placement. The contour of that coverage places the edge to a fraction of a sample.
+    A placed stop is the one ``GeometricStop`` read at the inverse of the placement, so
+    a shift, a clock, a magnification and a shear go through one render, C2 in all six
+    coordinates. Later calls must pass the outline the raster was built from.
+
+    **The edge lies where the placement puts it, for a placement of any size.** Its
+    profile is three samples wide in the direction across it. A shear changes that width
+    by its own size, because the distance to an edge is stretched differently along the
+    two axes. A sample beside the edge is then wrong by up to a quarter of the shear,
+    with opposite signs on the two sides, so the light that passes is not.
+
+    An offset of the edge is refused: it changes the part and not its place.
 
     Attributes:
-        qualified: ``shift_x`` and ``shift_y``.
+        qualified: Every coordinate of a ``Placement``.
         stop: The raster.
         outline_digest: Digest of the outline the raster was built from (static).
         pupil_diameter_m: Pupil diameter in metres for a pupil-diameter grid (static).
     """
 
-    qualified = ("shift_x", "shift_y")
+    qualified = COORDINATES
     stop: GeometricStop
     outline_digest: str = eqx.field(static=True)
     pupil_diameter_m: float | None = eqx.field(static=True, default=None)
@@ -550,20 +540,20 @@ class GeometricStopRenderer(AbstractStopRenderer):
         return cls(stop, outline.digest, pupil_diameter_m)
 
     def transmission(self, grid, outline, placement, edge_offset_m=0.0):
-        """The raster translated by the placement shift.
+        """The stop where the placement puts it.
 
         Args:
             grid: The pupil grid; must be the grid of the raster.
             outline: The outline the raster was built from.
-            placement: A pupil ``Placement``; only ``shift_m`` may be nonzero.
+            placement: A pupil ``Placement``.
             edge_offset_m: Must be zero.
 
         Returns:
             Real array ``(ny, nx)`` in ``[0, 1]``.
 
         Raises:
-            ValueError: The grid or outline differs from the raster's, or a refused
-                coordinate is nonzero.
+            ValueError: The grid or outline differs from the raster's, or the edge has
+                an offset. A traced one fails at run time.
         """
         if grid != self.stop.grid:
             raise ValueError("the field grid differs from the grid of the raster")
@@ -576,7 +566,20 @@ class GeometricStopRenderer(AbstractStopRenderer):
                 f"placement frame {placement.frame!r} does not match outline frame "
                 f"{outline.frame!r}"
             )
-        shift = _translation_pixels(
-            grid, placement, self.pupil_diameter_m, edge_offset_m
-        )
-        return self.stop.rendered(shift)
+        unit_m = meters_per_unit(grid, self.pupil_diameter_m)
+        placed_m = unit_m * jnp.stack(grid.coordinates(), axis=-1)
+        placed_m = _without_offset(placed_m, edge_offset_m)
+        part = placement.inverse(placed_m) / unit_m
+        columns, rows = grid.unit_to_pixel(part[..., 0], part[..., 1])
+        return self.stop.read(columns, rows, jnp.exp(placement.log_magnification))
+
+
+def _without_offset(value, edge_offset_m):
+    """Return a value, and refuse an edge that is not where the outline has it."""
+    why = "this renderer draws the edge where the outline has it: edge_offset_m is zero"
+    moved = jnp.asarray(edge_offset_m) != 0
+    if not is_concrete(moved):
+        return eqx.error_if(value, moved, why)
+    if moved:
+        raise ValueError(why)
+    return value
