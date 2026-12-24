@@ -214,6 +214,41 @@ modes = segment_ptt_basis(pupil, entrance)
 assert modes.n_modes == 3 * pupil.n_segments
 ```
 
+### Edges that a fit can move
+
+A mirror and a stop can be given as outlines. {class}`~physicaloptix.PlacedStop` draws one on the pupil
+grid from the exact share of each sample that is open, so a gap that is a quarter of a sample wide
+takes a quarter of its light. As the `entrance` of `LiveOptics` it is the mirror under even light, and as
+a stage of the path it is a stop:
+
+```python
+from dataclasses import replace
+
+from optixstuff import Placement
+from optixstuff.grids import PixelGrid
+from physicaloptix import PlacedStop
+
+mirror = PlacedStop(
+    pupil.outline,
+    Placement(frame="pupil"),
+    PixelGrid.pupil(128),
+    {"gap": 0.0},
+    pupil_diameter_m=pupil.circumscribed_diameter_m,
+)
+darker = replace(mirror, edge_offset_m={"gap": -1e-3})
+assert darker.transmission().sum() < mirror.transmission().sum()
+```
+
+The free values are `edge_offset_m`, in meters and positive away from the light, and the shift, clock,
+size and shear of `placement`. An image has slopes in all of them.
+
+The samples of a `PlacedStop` are not the bare shares: 1/24 of their second difference is taken off, so that
+the image of few samples is right to fourth order (see [what a raster value holds](raster_values.md)).
+For a mirror of 18 segments and a stop with 14 holes behind a round mask, at 4.4 um and with 4e5 electrons
+in the brightest pixel, a fit to exact images from 256 samples across 6.6 m is off by 0.04 mm in the edge
+of the stop and by 0.005 mm in the gaps, where the noise allows 0.05 mm and 0.01 mm. With the bare shares it
+is off by 0.31 mm and 0.03 mm.
+
 ### Modes of the amplitude
 
 `LiveOptics.amplitude_modes` takes maps without unit on the entrance pupil, with names, in a

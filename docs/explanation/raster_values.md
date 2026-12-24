@@ -316,19 +316,19 @@ family; the scaling is the one derived above.
 
 | Raster | What a pixel holds |
 |---|---|
-| `SegmentedPupil.sample(grid, subpixels=16)` | An estimate of the pixel mean: the fraction of a 16 by 16 lattice of points inside the segments. It reproduces the design-survey pupils, which were made the same way |
-| `outline_coverage`, `outline_moments` | The pixel mean itself: the exact area fraction of the pixel inside the outline, with straight edges and circular arcs integrated in closed form. `SegmentedPupil.outline` is the outline of the segments. `outline_moments` also returns the centroid of the covered part of each pixel |
+| `Outline.shares`, `SegmentedPupil.amplitude` | The pixel mean itself: the exact area fraction of the pixel inside the outline, for straight edges and circular arcs that are moved, turned, stretched and sheared, with slopes in all of it and in the offset of the edges. `SegmentedPupil.outline` is the outline of the segments |
+| `PlacedStop` | The pixel mean less 1/24 of its second difference along each axis. This undoes the factor $\operatorname{sinc}(u/n)\,\operatorname{sinc}(v/n)$ of the pixel mean to fourth order. A fit of a stop from 256 samples then finds its edge as well as from 512 samples without it |
+| `Prescription.draw` | The same fractions on the host, and for a hard stop the centroid of the open part of each pixel |
 | `SampledOptic` | The array it was given. A delivered apodizer or stop is whatever its designer optimized |
-| `GeometricStop` | Not a pixel mean: a smooth edge three samples wide, built so that a fitted stop position has continuous derivatives |
 | Phase screens, mode bases, source tilts | The value of the function at the pixel center, on both sides of the rim. A Zernike mode is held beyond the last pixel that its disk can light. The modes of a segment also count with its share of what is open in the pixel, so their pupil has to be the pixel mean of the same outline |
 
-Two properties of the rasters that count points (the pupil union and the individual segment planes) are worth knowing:
+Two things are worth knowing:
 
-- **A count of k by k points places a straight edge to within 1/k of a pixel**,
-  and the misplacement is the same all along a straight edge, so it does not
-  average out along the edge the way it does around a curve. The area of a
-  shape with long straight edges (struts, segment gaps) is the first thing to
-  check when a model built from geometry does not converge.
+- **A raster that counts points is not a pixel mean.** A count of k by k points places a
+  straight edge to within 1/k of a pixel, and the misplacement is the same all along a
+  straight edge, so it does not average out along the edge the way it does around a
+  curve. Nothing in the library counts points, and a pupil that was made elsewhere may
+  have been drawn that way.
 - **A delivered design is exempt from all of this.** Its optimizer cancelled the
   field of the raster it was given, edge pixels included. That raster is the right
   model of that design at that sampling, and no drawing rule should be applied on

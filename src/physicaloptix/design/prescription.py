@@ -14,6 +14,7 @@ from hwoutils.provenance import stamp_tree
 from optixstuff import Outline
 from optixstuff.grids import Frame, PixelGrid
 
+from physicaloptix._moments import outline_moments
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.design._failure import (
     PUPIL_CLIPPED,
@@ -28,7 +29,6 @@ from physicaloptix.design.drawings import (
     DiscOcculter,
 )
 from physicaloptix.elements import FocalPlaneMask, SampledOptic, WindowMask
-from physicaloptix.elements.stop_renderer import outline_moments
 from physicaloptix.path import OpticalPath, Stage
 
 # Include the rasterization rule in the identity of an unsampled design.

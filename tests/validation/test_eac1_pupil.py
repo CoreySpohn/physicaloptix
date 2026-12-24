@@ -1,11 +1,10 @@
 """Validation gate: the synthesized EAC-1 pupil vs the design-survey FITS.
 
-The owned rasterizer must reproduce the HWO Coronagraph Design Survey
-baseline pupil (2048 px across 7.2 m, 16x supersampled gray pixels) from the
-bundled geometry YAML, and the unit-energy-normalized pupil must match the
-cached reference the acceptance gates run on. Finally the full AAVC chain is
-re-run on the synthesized pupil: because the design masks were optimized for
-this exact pupil, the gate thresholds are unchanged.
+The bundled geometry YAML, counted on 16 by 16 points in each pixel as the survey did,
+must reproduce the HWO Coronagraph Design Survey baseline pupil (2048 px across 7.2 m),
+and the unit-energy-normalized pupil must match the cached reference the acceptance
+gates run on. Finally the full AAVC chain is re-run on the synthesized pupil: because
+the design masks were optimized for this exact pupil, the gate thresholds are unchanged.
 """
 
 from pathlib import Path
@@ -43,9 +42,32 @@ def cds_pupil_fits():
     pytest.skip("design-survey EAC-1 pupil FITS not found")
 
 
+def _counted(primary, n, sub):
+    """The share of ``sub`` by ``sub`` points in each pixel that lie in a segment.
+
+    The survey drew its pupil this way, and its masks are made for that drawing. The
+    library draws the exact share, ``primary.amplitude``.
+    """
+    radius = primary.segment_point_to_point_m / 2
+    height = primary.segment_flat_to_flat_m / 2
+    step = primary.circumscribed_diameter_m / n
+    axis = (np.arange(n) - (n - 1) / 2) * step
+    offsets = ((np.arange(sub) + 0.5) / sub - 0.5) * step
+    counts = np.zeros((n, n))
+    for x, y in primary.segment_centers_m:
+        rows, columns = (np.abs(axis - c) <= radius + step for c in (y, x))
+        window = np.ix_(rows, columns)
+        for dy in offsets:
+            v = np.abs(axis[rows, None] + dy - y)
+            for dx in offsets:
+                u = np.abs(axis[None, columns] + dx - x)
+                counts[window] += (v <= height) & (np.sqrt(3) * u + v <= 2 * height)
+    return counts / sub**2
+
+
 @pytest.fixture(scope="session")
 def synthesized_pupil():
-    return np.asarray(eac1_pupil().sample(PixelGrid.pupil(2048), subpixels=16))
+    return _counted(eac1_pupil(), 2048, 16)
 
 
 class TestPupilReproduction:

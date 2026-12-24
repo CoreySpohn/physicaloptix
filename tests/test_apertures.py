@@ -1,4 +1,4 @@
-"""Tests for the pupil YAML loader and the segmented rasterizer."""
+"""Tests for the pupil YAML loader and the drawing of the bundled pupil."""
 
 import numpy as np
 import pytest
@@ -7,6 +7,7 @@ from hwoutils.testing import ulps
 from optixstuff import SegmentedPupil
 from optixstuff.grids import PixelGrid
 
+from physicaloptix._moments import outline_moments
 from physicaloptix.apertures import eac1_pupil
 from physicaloptix.core import Field, PlaneKind
 
@@ -39,122 +40,23 @@ class TestYamlLoader:
         )
 
 
-@pytest.fixture(scope="module")
-def raster():
-    primary = eac1_pupil()
-    return primary, np.asarray(primary.sample(PixelGrid.pupil(192), subpixels=4))
+def test_a_segment_needs_a_size():
+    with pytest.raises(ValueError, match="segment size"):
+        SegmentedPupil(n_rings=2, segment_point_to_point_m=0.0)
 
 
-class TestRasterizer:
-    def test_values_are_gray_levels(self, raster):
-        _, pupil = raster
-        assert pupil.shape == (192, 192)
-        assert pupil.min() >= 0.0
-        assert pupil.max() <= 1.0
-        assert pupil.max() == 1.0  # interior pixels are fully open
+@pytest.mark.float64_only(reason="narrows a float64 pupil to float32")
+def test_a_narrowed_pupil_is_drawn_from_the_same_geometry():
+    """Fails if the drawing reads the segment geometry at leaf precision.
 
-    def test_coverage_matches_collecting_area(self, raster):
-        primary, pupil = raster
-        cell = (primary.diameter("circumscribed") / 192) ** 2
-        np.testing.assert_allclose(
-            pupil.sum() * cell, float(primary.collecting_area_m2), rtol=2e-3
-        )
-
-    def test_layout_symmetries(self, raster):
-        _, pupil = raster
-        np.testing.assert_array_equal(pupil, np.flipud(pupil))
-        np.testing.assert_array_equal(pupil, np.fliplr(pupil))
-
-    def test_gaps_are_open(self, raster):
-        """The mid-gap between the center and a ring-1 segment is dark."""
-        primary, pupil = raster
-        pitch = float(primary.segment_pitch_m)
-        delta = primary.diameter("circumscribed") / 192
-        coords = (np.arange(192) - 96 + 0.5) * delta
-        # Mid-gap point along the +x lattice direction (flat-top: 30 deg).
-        gx = pitch / 2.0 * np.sqrt(3.0) / 2.0
-        gy = pitch / 2.0 * 0.5
-        ix = int(np.argmin(np.abs(coords - gx)))
-        iy = int(np.argmin(np.abs(coords - gy)))
-        assert pupil[iy, ix] < 1.0
-
-    def test_requires_exact_segment_size(self):
-        with pytest.raises(ValueError, match="segment size"):
-            SegmentedPupil(n_rings=2, segment_point_to_point_m=0.0)
-
-
-class TestSegmentRasterizer:
-    def test_stack_sums_to_the_full_pupil(self):
-        primary = eac1_pupil()
-        npix = 96
-        stack = np.asarray(
-            primary.sample(PixelGrid.pupil(npix), subpixels=4, per_segment=True)
-        )
-        full = np.asarray(primary.sample(PixelGrid.pupil(npix), subpixels=4))
-        assert stack.shape == (primary.n_segments, npix, npix)
-        np.testing.assert_allclose(stack.sum(axis=0), full, rtol=1e-12)
-
-    def test_no_pixel_is_over_illuminated(self):
-        """The masks partition the pupil at the subpixel level (the hexagons
-        are gap-separated), so summed coverage never exceeds a full pixel."""
-        primary = eac1_pupil()
-        stack = np.asarray(
-            primary.sample(PixelGrid.pupil(96), subpixels=4, per_segment=True)
-        )
-        assert stack.sum(axis=0).max() <= 1.0 + 1e-12
-
-    def test_centre_segment_is_localized(self):
-        """A segment mask is confined to its own hexagon, so a segment-local
-        mode built on it cannot leak into the rest of the pupil."""
-        primary = eac1_pupil()
-        npix = 96
-        stack = np.asarray(
-            primary.sample(PixelGrid.pupil(npix), subpixels=4, per_segment=True)
-        )
-        delta = primary.diameter("circumscribed") / npix
-        coords = (np.arange(npix) - npix / 2 + 0.5) * delta
-        xx, yy = np.meshgrid(coords, coords)
-        radius = np.sqrt(xx**2 + yy**2)
-        bound = primary.segment_point_to_point_m / 2 + delta
-        assert np.all(stack[0][radius > bound] == 0.0)
-
-    def test_each_segment_is_a_gray_mask(self):
-        primary = eac1_pupil()
-        stack = np.asarray(
-            primary.sample(PixelGrid.pupil(96), subpixels=4, per_segment=True)
-        )
-        assert stack.min() >= 0.0
-        assert stack.max() <= 1.0
-        # Every segment covers some pixels.
-        assert np.all(stack.sum(axis=(1, 2)) > 0.0)
-
-    def test_requires_exact_segment_size(self):
-        with pytest.raises(ValueError, match="segment size"):
-            SegmentedPupil(n_rings=2, segment_point_to_point_m=0.0)
-
-    @pytest.mark.float64_only(reason="narrows a float64 pupil to float32")
-    def test_narrowing_the_pupil_leaves_the_segment_masks_unchanged(self):
-        """Fails if the rasterizer reads the segment geometry at leaf precision.
-
-        Truth: the segment size, gap and diameters of a pupil are static
-        float64 values that ``canonical`` does not touch, so the masks of the
-        bundled pupil narrowed to float32 equal those of the float64 pupil.
-        Basis: exact, bitwise, and mutation for the sampling. A geometry read
-        from float32 leaves rounds the size, gap and diameter by 4e-9 to 5e-8
-        relative; at 176 pixels with 4 by 4 subsamples that flips the coverage
-        of 4 pixels, while a coarser sampling (96 pixels, 4 by 4) happens to
-        see no flip, so this sampling is the one that discriminates.
-        """
-        primary = eac1_pupil()
-        narrowed = canonical(primary, precision="float32")
-        np.testing.assert_array_equal(
-            np.asarray(
-                narrowed.sample(PixelGrid.pupil(176), subpixels=4, per_segment=True)
-            ),
-            np.asarray(
-                primary.sample(PixelGrid.pupil(176), subpixels=4, per_segment=True)
-            ),
-        )
+    The segment size, gap and diameters of a pupil are static float64 values that
+    ``canonical`` does not touch, so the bundled pupil narrowed to float32 is drawn
+    from the same outline, and only its shares are rounded.
+    """
+    primary, grid = eac1_pupil(), PixelGrid.pupil(64)
+    narrowed = canonical(primary, precision="float32").amplitude(grid)
+    want = np.asarray(primary.amplitude(grid), dtype=np.float32)
+    np.testing.assert_array_equal(np.asarray(narrowed), want)
 
 
 def _clip(polygon, axis, bound, keep_below):
@@ -181,28 +83,8 @@ def _area(polygon):
     return 0.5 * abs(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))
 
 
-def _crosses(edge, j, i):
-    """Whether a segment passes through the open square of pixel (row i, column j)."""
-    (x0, y0), (x1, y1) = edge
-    t0, t1 = 0.0, 1.0
-    for p, q in (
-        (x0 - x1, x0 - (j - 0.5)),
-        (x1 - x0, (j + 0.5) - x0),
-        (y0 - y1, y0 - (i - 0.5)),
-        (y1 - y0, (i + 0.5) - y0),
-    ):
-        if p == 0:
-            if q <= 0:
-                return False
-        elif p < 0:
-            t0 = max(t0, q / p)
-        else:
-            t1 = min(t1, q / p)
-    return t1 - t0 > 1e-12
-
-
 def _exact_pupil(primary, npix):
-    """Exact open fraction, edge crossings and centre test of every pixel.
+    """Exact open fraction of every pixel.
 
     Each segment is the flat-top hexagon with vertices at 0, 60, ..., 300 deg
     from its centre at the circumradius (a vertex on the x axis, flat edges on
@@ -214,24 +96,11 @@ def _exact_pupil(primary, npix):
     radius = float(primary.segment_point_to_point_m) / 2 / delta
     angles = np.radians(np.arange(6) * 60.0)
     fraction = np.zeros((npix, npix))
-    crossings = np.zeros((npix, npix), dtype=int)
-    inside = np.zeros((npix, npix), dtype=bool)
-    margin = np.inf
-    rows, columns = np.indices((npix, npix))
     for cx, cy in np.asarray(primary.segment_centers_m, dtype=float) / delta:
         hexagon = [
             (cx + centre + radius * np.cos(t), cy + centre + radius * np.sin(t))
             for t in angles
         ]
-        edges = list(zip(hexagon[-1:] + hexagon[:-1], hexagon, strict=True))
-        # Centre test from the vertices: left of every counterclockwise edge.
-        side = np.full((npix, npix), np.inf)
-        for (x0, y0), (x1, y1) in edges:
-            length = np.hypot(x1 - x0, y1 - y0)
-            cross = ((x1 - x0) * (rows - y0) - (y1 - y0) * (columns - x0)) / length
-            side = np.minimum(side, cross)
-        inside |= side >= 0
-        margin = min(margin, np.abs(side).min())
         xs, ys = zip(*hexagon, strict=True)
         for i in range(max(0, int(min(ys))), min(npix, int(max(ys)) + 2)):
             for j in range(max(0, int(min(xs))), min(npix, int(max(xs)) + 2)):
@@ -244,55 +113,35 @@ def _exact_pupil(primary, npix):
                 ):
                     polygon = _clip(polygon, axis, bound, below)
                 fraction[i, j] += _area(polygon)
-                crossings[i, j] += sum(_crosses(edge, j, i) for edge in edges)
-    return fraction, crossings, inside, margin
+    return fraction
 
 
-def test_parity_binary_pupil():
-    """Fails if either pupil sampling departs from the stated segment geometry.
+def test_the_bundled_pupil_is_its_clipped_hexagons():
+    """Fails if either drawing departs from the stated segment geometry.
 
-    The relay entrance field samples ``SegmentedPupil.amplitude`` at pixel
-    centres; the all-in-one builds use ``SegmentedPupil.sample``. Truth: the flat-top
-    hexagons built from their vertices (independently of either rasterizer's
-    half-plane normals) from the stored segment values read in float64, as
-    both samplers read them, with each pixel square clipped exactly against
-    them.
-    (1) The binary pupil is the centre-in-hexagon test, exactly; no centre lies
-    within 1e-6 pixel of an edge (asserted), far above round-off. (2) One
-    subsample per pixel of the gray raster is that same test, exactly. (3) At
-    16 subsamples, a pixel no edge crosses is exactly open or dark, and a
-    crossed pixel is within 1/32 of its exact open fraction per crossing edge:
-    the midpoint count of each of the 16 subsample columns rounds by at most
-    half a sample per boundary crossing, exact in the column for a straight
-    edge (a spike found at most 0.73 of the bound, at junctions and vertices).
-    The clipped fractions sum to the hexagon-area formula to round-off.
+    A pupil is drawn by ``SegmentedPupil.amplitude``, which a fit can move, and on the
+    host by ``outline_moments``. Truth: the flat-top hexagons built from their vertices,
+    with each pixel square clipped against them. They sum to the hexagon area. The
+    truth has the rounding of its products of two coordinates, which reach 64 squared.
     """
     primary = eac1_pupil()
     npix = 64
-    fraction, crossings, inside, margin = _exact_pupil(primary, npix)
+    grid, fraction = PixelGrid.pupil(npix), _exact_pupil(primary, npix)
     delta = float(primary.diameter("circumscribed")) / npix
     size = float(primary.segment_point_to_point_m)
     area = primary.n_segments * 3 * np.sqrt(3) / 8 * size**2
     np.testing.assert_allclose(fraction.sum(), area / delta**2, rtol=1e-12)
-    assert margin > 1e-6
-    binary = np.asarray(primary.amplitude(PixelGrid.pupil(npix)), dtype=float)
-    np.testing.assert_array_equal(binary, inside.astype(float))
-    np.testing.assert_array_equal(
-        np.asarray(primary.sample(PixelGrid.pupil(npix), subpixels=1)), binary
-    )
-    gray = np.asarray(primary.sample(PixelGrid.pupil(npix), subpixels=16))
-    crossed = crossings > 0
-    np.testing.assert_array_equal(gray[~crossed], fraction[~crossed])
-    assert set(np.unique(fraction[~crossed])) == {0.0, 1.0}
-    error = np.abs(gray - fraction)[crossed]
-    assert np.all(error <= crossings[crossed] / 32)
-    assert 0 < crossed.sum() < npix**2 // 4
+    drawn = primary.amplitude(grid)
+    rounding = float(ulps(4, np.asarray(npix**2, drawn.dtype)))
+    np.testing.assert_allclose(drawn, fraction, atol=rounding, rtol=0)
+    held = outline_moments(primary.outline, grid, primary.circumscribed_diameter_m)[0]
+    np.testing.assert_allclose(held, fraction, atol=4e-12, rtol=0)
 
 
 class TestNormalization:
     def test_unit_energy(self):
         primary = eac1_pupil()
-        pupil = np.asarray(primary.sample(PixelGrid.pupil(96), subpixels=2))
+        pupil = np.asarray(primary.amplitude(PixelGrid.pupil(96)))
         delta = 7.2 / 96
         grid = PixelGrid.regular(pupil.shape, delta, "meter")
         field = Field(pupil, grid, PlaneKind.PUPIL)

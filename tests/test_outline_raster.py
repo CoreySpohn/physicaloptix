@@ -8,13 +8,9 @@ import pytest
 from optixstuff import Outline
 from optixstuff.grids import PixelGrid
 from optixstuff.placement import Arc, Segment
-from test_support_stop_renderers import FRAME, PENTAGON, D, demo_outline
+from test_support_outline import FRAME, PENTAGON, D, demo_outline
 
-from physicaloptix.elements.stop_renderer import (
-    _inside,
-    outline_coverage,
-    outline_moments,
-)
+from physicaloptix._moments import outline_moments
 
 CENTER_M = np.array([0.43, -0.52])
 OFFSETS_PX = ((0, 0), (0.27, -0.34), (-0.41, 0.18))
@@ -208,12 +204,12 @@ def test_shared_diagonal_through_pixel_corners():
     grid = PixelGrid.regular((5, 5), 1, "meter")
     lower, upper = _polygon([a, b, c]), _polygon([a, c, d])
     parts = [
-        outline_coverage(Outline.from_loops([loop], unit="m", frame=FRAME), grid)
+        outline_moments(Outline.from_loops([loop], unit="m", frame=FRAME), grid)[0]
         for loop in (lower, upper, _polygon([a, b, c, d]))
     ]
     np.testing.assert_array_equal(parts[0] + parts[1], parts[2])
     joined = Outline.from_loops([lower, upper], unit="m", frame=FRAME)
-    np.testing.assert_array_equal(outline_coverage(joined, grid), np.ones(grid.shape))
+    np.testing.assert_array_equal(outline_moments(joined, grid)[0], np.ones(grid.shape))
 
 
 @vv.case("outline-raster", "code-verification", basis="floating-point")
@@ -228,7 +224,7 @@ def test_circle_crossing_grid_corners():
         [_circle((0, 0), 100)], unit="m", frame=FRAME, support=((-150, 150),) * 2
     )
     grid = PixelGrid.regular((200, 200), 1, "meter")
-    a = outline_coverage(outline, grid)
+    a = outline_moments(outline, grid)[0]
     np.testing.assert_array_max_ulp(a.sum(), np.pi * 100**2, maxulp=8)
     np.testing.assert_array_equal(a[180:, 160:], 0)
 
@@ -255,7 +251,7 @@ def test_abutting_loops_with_rounded_shared_edges():
                 loops.append(_polygon(center + corners))
     outline = Outline.from_loops(loops, unit="m", frame=FRAME)
     n = 1024
-    a = outline_coverage(outline, PixelGrid.pupil(n), 6.0)
+    a = outline_moments(outline, PixelGrid.pupil(n), 6.0)[0]
     # A segment in the first ring is surrounded: sample a pixel on a shared edge
     # between the two rings and require it whole.
     shared = a[n // 2 + int(1.5 * np.sqrt(3) * side / 6.0 * n), n // 2]
@@ -281,7 +277,9 @@ def test_subpixel_strut_and_hole():
     expected = np.ones(grid.shape)
     expected[:, 1] -= 0.015
     expected[2, 3] -= np.pi * 0.02**2
-    np.testing.assert_array_max_ulp(outline_coverage(outline, grid), expected, maxulp=8)
+    np.testing.assert_array_max_ulp(
+        outline_moments(outline, grid)[0], expected, maxulp=8
+    )
 
 
 @vv.case("outline-raster", "code-verification", basis="floating-point")
@@ -294,7 +292,7 @@ def test_clip_at_the_left_edge():
     grid = PixelGrid.regular((6, 6), 1, "meter")
     outline = Outline.from_loops([_circle((-3, 0.25), 2)], unit="m", frame=FRAME)
     with pytest.raises(ValueError, match="outside the raster"):
-        outline_coverage(outline, grid)
+        outline_moments(outline, grid)[0]
     a, x, y = outline_moments(outline, grid, clip=True)
     rows, cols = np.indices(grid.shape)
     mx = (a * (cols + 0.5 + x)).sum()
@@ -302,7 +300,7 @@ def test_clip_at_the_left_edge():
     np.testing.assert_array_max_ulp(
         [a.sum(), mx, my], [2 * np.pi, 16 / 3, np.pi / 2], maxulp=16
     )
-    np.testing.assert_array_equal(outline_coverage(outline, grid, clip=True), a)
+    np.testing.assert_array_equal(outline_moments(outline, grid, clip=True)[0], a)
 
 
 @vv.case("outline-raster", "code-verification", basis="exact-algebra")
@@ -322,7 +320,7 @@ def test_refuses_invalid_geometry(defect):
     elif defect == "unequal":
         grid = replace(grid, basis=((1, 0), (0, 2)))
     elif defect == "unit":
-        unit, match = "mas", "meters"
+        unit, match = "mas", "no place on a grid"
     else:
         loops *= 2
         match = "coverage"
@@ -332,8 +330,8 @@ def test_refuses_invalid_geometry(defect):
 
 
 @vv.case("outline-raster", "code-verification", basis="equivalence")
-def test_oblique_polygon_against_even_odd_point_count():
-    """Fails if the signed integral disagrees with an independent parity count.
+def test_oblique_polygon_against_a_point_count():
+    """Fails if the signed integral disagrees with a count of points inside.
 
     Each row of the convex polygon cuts one interval per pixel, so midpoint
     counting errs by at most one subpixel width. The clipped width rises and
@@ -343,10 +341,12 @@ def test_oblique_polygon_against_even_odd_point_count():
     n, sub = 6, 128
     axis = (np.arange(n * sub) + 0.5) / sub - n / 2
     x, y = np.meshgrid(axis, axis)
-    mask = _inside(np.column_stack((x.ravel(), y.ravel())), [np.array(PENTAGON)])
+    ends = zip(PENTAGON, PENTAGON[1:] + PENTAGON[:1], strict=True)
+    left = [(c - a) * (y - b) >= (d - b) * (x - a) for (a, b), (c, d) in ends]
+    mask = np.all(left, axis=0)
     reference = mask.reshape(n, sub, n, sub).mean(axis=(1, 3))
     grid = PixelGrid.regular((n, n), 1, "meter")
     outline = Outline.from_loops([_polygon(PENTAGON)], unit="m", frame=FRAME)
     np.testing.assert_allclose(
-        outline_coverage(outline, grid), reference, atol=2 / sub, rtol=0
+        outline_moments(outline, grid)[0], reference, atol=2 / sub, rtol=0
     )

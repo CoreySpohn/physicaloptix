@@ -19,10 +19,11 @@ import math
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import is_concrete
+from optixstuff.placement import units_per_grid_unit
 from scipy.special import eval_jacobi, j1
 
+from physicaloptix._moments import outline_moments
 from physicaloptix.elements.basis import ModeBasis
-from physicaloptix.elements.stop_renderer import meters_per_unit, outline_coverage
 
 # A part of a cell below this can be the rounding of its area. It counts as none, even
 # where nothing else opens the cell, and holds no more light than this.
@@ -191,7 +192,7 @@ def segment_ptt_basis(pupil, entrance, *, ptt_nm=1.0):
     Args:
         pupil: A ``SegmentedPupil``.
         entrance: Field that the modes act on, from ``pupil.outline``: the ``entrance``
-            that ``Prescription.draw`` returns, or ``outline_coverage`` in a ``Field``.
+            that ``Prescription.draw`` returns, or ``pupil.amplitude`` in a ``Field``.
             It may have less light than the segments let through, for example behind
             struts. With a gray mask in the entrance, make the modes from the entrance
             without the mask. Its grid, in meters or circumscribed diameters, is that
@@ -211,11 +212,11 @@ def segment_ptt_basis(pupil, entrance, *, ptt_nm=1.0):
     grid, diameter_m = entrance.grid, pupil.diameter("circumscribed")
     modes = np.zeros((pupil.n_segments, 3, *grid.shape))
     for maps, edge in zip(modes, pupil.segment_outlines, strict=True):
-        maps[0] = outline_coverage(edge, grid, diameter_m)
+        maps[0] = outline_moments(edge, grid, diameter_m)[0]
     opening = modes[:, 0].sum(axis=0)
     if is_concrete(entrance.data):
         _check_entrance(np.abs(np.asarray(entrance.data, dtype=complex)), opening)
-    x_m, y_m = meters_per_unit(grid, diameter_m) * _coordinates(grid)
+    x_m, y_m = units_per_grid_unit("m", grid, diameter_m) * _coordinates(grid)
     # The mean of x**2 over a hexagon is 5/24 of its squared radius to a corner.
     rms_m = math.sqrt(5 / 24) * pupil.segment_point_to_point_m / 2
     for maps, center_m in zip(modes, pupil.segment_centers_m, strict=True):
@@ -238,9 +239,8 @@ def _check_entrance(light, opening):
         raise ValueError(
             "the entrance has light where the segments leave no opening for it, so it "
             "is another pupil or another drawing of this one; draw it from "
-            "pupil.outline, not with SegmentedPupil.sample or amplitude. If it holds a "
-            "gray mask, make the modes from the entrance without the mask, and put the "
-            "mask on afterwards"
+            "pupil.outline. If it holds a gray mask, make the modes from the entrance "
+            "without the mask, and put the mask on afterwards"
         )
 
 

@@ -22,11 +22,6 @@ from physicaloptix.elements.focal_mask import (
     FocalPlaneMask,
     MaskRegion,
 )
-from physicaloptix.elements.geometric_stop import (
-    GeometricStop,
-    GeometricStopRenderer,
-    contour_loops,
-)
 from physicaloptix.elements.inversion import CoordinateInversion
 from physicaloptix.elements.modes import (
     fourier_dm_basis,
@@ -37,23 +32,17 @@ from physicaloptix.elements.modes import (
     zernike_name,
 )
 from physicaloptix.elements.phase_screen import PhaseScreen, SampledPhaseScreen
-from physicaloptix.elements.stop_renderer import (
-    AbstractStopRenderer,
-    PlacedStop,
-)
+from physicaloptix.elements.placed_stop import PlacedStop
 from physicaloptix.elements.vortex import MultiScaleVortex
 
 __all__ = [
     "AbstractCommandableElement",
-    "AbstractStopRenderer",
     "AngularMask",
     "BandLimitedRoundMask",
     "CoordinateInversion",
     "DispersiveScreen",
     "Element",
     "FocalPlaneMask",
-    "GeometricStop",
-    "GeometricStopRenderer",
     "MaskRegion",
     "ModeBasis",
     "MultiScaleVortex",
@@ -66,7 +55,6 @@ __all__ = [
     "TiltFreeColouring",
     "WindowMask",
     "array_leaf",
-    "contour_loops",
     "fourier_dm_basis",
     "noll_to_nm",
     "noll_zernike",

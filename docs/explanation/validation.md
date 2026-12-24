@@ -538,10 +538,10 @@ computed by an independent code (HCIPy). These tests read a locally cached
 reference export (`$PHYSICALOPTIX_EAC1_CACHE` or `tests/data/`) and **skip
 when it is absent**, so run them before trusting a propagation-core change.
 
-- **Aperture.** The EAC-1 pupil rasterized from the mission YAML matches the
-  design-survey FITS pupil to within one part in 256 (the rasterization
-  quantum); the only differing pixels sit on segment edges at most one gray
-  level apart (`test_eac1_pupil.py`).
+- **Aperture.** The survey drew its pupil by counting 16 by 16 points in each pixel. The
+  same count over the segments of the mission YAML matches its FITS file to within one
+  part in 256; the only differing pixels sit on segment edges at most one gray
+  level apart (`test_eac1_pupil.py`). The library itself draws the exact shares.
 - **Telescope PSF.** Scale-fit residual below $10^{-9}$: machine precision
   once the overall normalization is fit (`test_eac1_gates.py`).
 - **Off-axis PSFs.** Planets at 7 and 15 $\lambda/D$ match to residuals

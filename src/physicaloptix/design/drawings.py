@@ -19,13 +19,10 @@ from optixstuff import Outline
 from optixstuff.grids import PixelGrid
 from optixstuff.placement import Arc, Segment
 
+from physicaloptix._moments import outline_moments
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements import Element, FocalPlaneMask, MultiScaleVortex
-from physicaloptix.elements.stop_renderer import (
-    outline_coverage,
-    scaled_outline_moments,
-)
 from physicaloptix.transforms import Fraunhofer
 
 _ORBIT_OVERLAP_FLOOR = 1e-6  # tol: algorithm, fraction of the raster area
@@ -406,7 +403,7 @@ class LatticeApodizer(AbstractFreeDrawing):
             ValueError: The outline, sampling or symmetry is invalid.
         """
         grid = PixelGrid.pupil(n_pupil)
-        support = outline_coverage(outline, grid, diameter_m) > 0
+        support = outline_moments(outline, grid, diameter_m)[0] > 0
         index, count = _lattice_orbits(n_lattice, symmetry)
         hat = _hats(n_lattice, grid_axis(grid), grid.step)
         node_overlap = hat @ support @ hat.T
@@ -618,7 +615,7 @@ class DiscOcculter(AbstractFocalDrawing):
         disc = Outline.from_loops(
             [[Arc(start, start, (0.0, 0.0))]], unit="mas", frame="focal"
         )
-        covered = scaled_outline_moments(disc, window, mas_per_lod)[0]
+        covered = outline_moments(disc, window)[0]
         return FocalPlaneMask(
             Fraunhofer(pupil_grid, window, on_undersampled="raise"),
             jnp.asarray(1.0 - covered),

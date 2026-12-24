@@ -5,7 +5,6 @@ import numpy as np
 from physicaloptix.core import ChromaticTable
 from physicaloptix.elements.angular_mask import AngularMask, WindowMask
 from physicaloptix.elements.focal_mask import FocalPlaneMask
-from physicaloptix.elements.stop_renderer import PlacedStop
 from physicaloptix.transforms import (
     Fraunhofer,
     Fresnel,
@@ -61,8 +60,6 @@ def _check_focal_stage(name, op, diameter_m, band):
 
     if isinstance(op, AngularMask):
         diameter = op.transform.frame.diameter_m
-    elif isinstance(op, PlacedStop):
-        diameter = op.renderer.pupil_diameter_m
     else:
         diameter = getattr(op, "pupil_diameter_m", getattr(op, "diameter_m", None))
     if diameter is not None and diameter != diameter_m:

@@ -4,9 +4,9 @@ import numpy as np
 import pytest
 from optixstuff.grids import PixelGrid
 
+from physicaloptix._moments import outline_moments
 from physicaloptix.design import circular_outline
 from physicaloptix.elements.modes import fourier_dm_basis
-from physicaloptix.elements.stop_renderer import outline_coverage
 
 
 def _fft_peak_radius(mode):
@@ -66,7 +66,7 @@ class TestFourierDmBasis:
         basis = fourier_dm_basis(
             grid, n_actuators=24, k_min=1.0, k_max=10.0, rms_nm=2.5
         )
-        cover = outline_coverage(circular_outline(0.5), grid, 1.0)
+        cover = outline_moments(circular_outline(0.5), grid, 1.0)[0]
         rms = np.sqrt(np.einsum("iyx,yx->i", np.asarray(basis.B) ** 2, cover))
         np.testing.assert_allclose(rms / np.sqrt(cover.sum()), 2.5, rtol=tolerance)
 
