@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from conftest import TEST_FRAME, adjoint_defect
+from conftest import TEST_FRAME, adjoint_defect, mask_window, select_mask_transform
 from hwoutils.numerics import eps
 from hwoutils.testing import ulps
 from hwoutils.transforms import shift_image
@@ -21,8 +21,6 @@ from physicaloptix.elements import (
     CoordinateInversion,
     FocalPlaneMask,
     SampledOptic,
-    mask_window,
-    select_mask_transform,
 )
 from physicaloptix.transforms import (
     Fraunhofer,

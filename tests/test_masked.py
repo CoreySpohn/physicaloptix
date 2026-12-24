@@ -6,6 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from conftest import mask_window
 from hwoutils.conversions import lambda_d_to_arcsec
 from hwoutils.testing import ulps
 from optixstuff import Placement
@@ -25,7 +26,6 @@ from physicaloptix.elements import (
     PhaseScreen,
     PlacedStop,
     SampledOptic,
-    mask_window,
 )
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.sources import PointSource

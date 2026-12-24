@@ -27,6 +27,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from conftest import mask_window, select_mask_transform
 from hwoutils.numerics import eps
 from hwoutils.testing import ulps
 from hwoutils.transforms import shift_image
@@ -42,8 +43,6 @@ from physicaloptix.elements import (
     PhaseScreen,
     SampledOptic,
     SampledPhaseScreen,
-    mask_window,
-    select_mask_transform,
 )
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.plan import PlanDomain

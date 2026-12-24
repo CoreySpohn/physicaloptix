@@ -21,8 +21,6 @@ from physicaloptix.elements.focal_mask import (
     BandLimitedRoundMask,
     FocalPlaneMask,
     MaskRegion,
-    mask_window,
-    select_mask_transform,
 )
 from physicaloptix.elements.geometric_stop import (
     GeometricStop,
@@ -70,13 +68,11 @@ __all__ = [
     "array_leaf",
     "contour_loops",
     "fourier_dm_basis",
-    "mask_window",
     "noll_to_nm",
     "noll_zernike",
     "optional_float_leaf",
     "optional_leaf",
     "segment_ptt_basis",
-    "select_mask_transform",
     "tilt_free_basis",
     "tilt_free_colouring",
     "zernike_basis",
