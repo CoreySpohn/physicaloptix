@@ -3,6 +3,7 @@
 from dataclasses import replace
 from pathlib import Path
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -285,7 +286,7 @@ class TestTemporalKernel:
         times = jnp.array([0.0, *lags.tolist()])
         eps = jax.vmap(lambda key: proc.draw(key, times).nm)(keys)  # (N, 1 + n_lags, m)
         measured = jnp.mean(eps[:, :1] * eps[:, 1:], axis=0) / proc.per_mode_rms**2
-        predicted = proc.autocorrelation(lags)  # (m, n_lags)
+        predicted = proc.autocorrelation(lags, renormalized=True)  # (m, n_lags)
         # Unit-variance Gaussian modes: the product of two samples with
         # correlation rho has variance 1 + rho^2. The level is shared by cells.
         decision = register("speckle autocorrelation", tails=2, level=1e-4)
@@ -1555,3 +1556,45 @@ def test_ou_exposure_neff_integrates_the_exponential_kernel():
     np.testing.assert_allclose(derivative, 1 / 6, rtol=0, atol=ulps(2, derivative))
     with pytest.raises(ValueError, match="positive"):
         ou_exposure_neff(0.0, 1.0)
+
+
+def test_fitted_knees_have_independent_slopes():
+    """Independent fits agree with rebuilding one process per perturbation."""
+    proc = _small_process()
+
+    def total(k):
+        return eqx.tree_at(lambda p: p.knee_hz, proc, k).autocorrelation(50.0).sum()
+
+    step = 1e-8
+
+    def rebuilt(k):
+        return _small_process(knee_hz=k).autocorrelation(50.0).sum()
+
+    reference = [
+        (rebuilt(proc.knee_hz + d) - rebuilt(proc.knee_hz - d)) / (2 * step)
+        for d in step * jnp.eye(_M)
+    ]
+    np.testing.assert_allclose(jax.grad(total)(proc.knee_hz), reference, rtol=1e-3)
+
+
+@pytest.mark.parametrize("exposure", [False, True])
+def test_fixed_rms_line_shares(exposure):
+    """For two normals the mean shares are proportional to root weights."""
+    proc = _small_process(n_freq=2, decades_below=1, decades_above=1)
+    f = np.asarray(proc.frequencies_hz())
+    root = np.sqrt(np.asarray(proc.line_weights()[0]))
+    time = 400.0
+    kernel = np.sinc(f * time) ** 2 if exposure else np.cos(2 * np.pi * f * time)
+    if exposure:
+        got = 1 / proc.exposure_neff(time, renormalized=True)
+    else:
+        got = proc.autocorrelation(time, renormalized=True)
+    np.testing.assert_allclose(got, kernel @ root / root.sum(), atol=1e-6)
+
+
+@pytest.mark.parametrize("view", ["n_eff", "impropriety"])
+def test_dark_band_pair(view):
+    """Zero light supplies no independent channels or improper component."""
+    cb = _chromatic_process(coherent=False).cross_band_moments()
+    dark = jax.tree.map(jnp.zeros_like, cb)
+    np.testing.assert_array_equal(getattr(dark, view)(), 0.0)

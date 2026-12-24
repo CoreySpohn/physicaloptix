@@ -34,9 +34,13 @@ class CoordinateInversion(Element):
     plane: PlaneKind = eqx.field(static=True, default=PlaneKind.PUPIL)
 
     def __check_init__(self):
-        """Validate the axis name."""
+        """Validate the axis: its name, and that the optical axis is its middle."""
         if self.axis not in ("x", "y"):
             raise ValueError(f"axis must be 'x' or 'y', got {self.axis!r}")
+        (ny, nx), x, y = self.grid.shape, self.grid.center_x, self.grid.center_y
+        middle, size = (x, nx) if self.axis == "x" else (y, ny)
+        if middle != (size - 1) / 2:
+            raise ValueError("an inversion needs a grid centered on the optical axis")
 
     def spectral_breaks_nm(self) -> np.ndarray:
         """Flipping a grid axis is independent of wavelength.

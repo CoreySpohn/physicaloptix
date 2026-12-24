@@ -160,7 +160,7 @@ class PolychromaticPath(eqx.Module):
         """Validate the relay mapping and bind the path at every node."""
         matrix = np.asarray(self.entrance_from_detector, dtype=np.float64)
         if matrix.shape != (2, 2) or (
-            np.max(np.abs(matrix @ matrix.T - np.eye(2))) > _ORTHONORMAL_ATOL
+            not np.max(np.abs(matrix @ matrix.T - np.eye(2))) <= _ORTHONORMAL_ATOL
         ):
             raise ValueError(
                 "entrance_from_detector must be an orthonormal 2 by 2 map, got "

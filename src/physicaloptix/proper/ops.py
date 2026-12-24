@@ -124,8 +124,8 @@ def ellipse_mask(n, dx, radius_m, xc_m=0.0, yc_m=0.0, nsub=11):
     mask = mask * (1 - inside) + inside
     y_edge, x_edge = np.where(mask == -1)
     sy, sx = np.mgrid[0:nsub, 0:nsub]
-    sub_x = (sx - nsub // 2) / float(nsub) + (minx - xcenter)
-    sub_y = (sy - nsub // 2) / float(nsub) + (miny - ycenter)
+    sub_x = (sx - (nsub - 1) / 2) / float(nsub) + (minx - xcenter)
+    sub_y = (sy - (nsub - 1) / 2) / float(nsub) + (miny - ycenter)
     for j, i in zip(y_edge, x_edge, strict=True):
         xs = (sub_x + i) / rad
         ys = (sub_y + j) / rad
@@ -173,8 +173,8 @@ def resample_map(
         pixscale_m: Map sample spacing.
         dx_m: Wavefront sample spacing.
         n: Wavefront grid size.
-        xc: Map column on the optical axis (default ``shape[0] // 2``).
-        yc: Map row on the optical axis (default ``shape[1] // 2``).
+        xc: Map column on the optical axis (default ``shape[1] // 2``).
+        yc: Map row on the optical axis (default ``shape[0] // 2``).
         xshift_m: Shift of the map on the wavefront along x.
         yshift_m: Shift of the map on the wavefront along y.
 
@@ -182,8 +182,8 @@ def resample_map(
         The resampled map ``(n, n)``, centered like the field.
     """
     dmap = np.asarray(dmap, dtype=np.float64)
-    xc = dmap.shape[0] // 2 if xc is None else xc
-    yc = dmap.shape[1] // 2 if yc is None else yc
+    xc = dmap.shape[1] // 2 if xc is None else xc
+    yc = dmap.shape[0] // 2 if yc is None else yc
     grid = np.arange(n, dtype=np.float64) - int(n / 2)
     x = grid * dx_m / pixscale_m + (xc - xshift_m / pixscale_m)
     y = grid * dx_m / pixscale_m + (yc - yshift_m / pixscale_m)
@@ -246,9 +246,7 @@ def noll_z6(n, dx_m, beam_radius_m):
     dx_m = like(dx_m, (dx_m, beam_radius_m))
     beam_radius_m = like(beam_radius_m, dx_m)
     x = (jnp.arange(n, dtype=dx_m.dtype) - n // 2) * dx_m / beam_radius_m
-    r2 = x[None, :] ** 2 + x[:, None] ** 2
-    t = jnp.arctan2(x[:, None], x[None, :])
-    return math.sqrt(6.0) * r2 * jnp.cos(2 * t)
+    return math.sqrt(6.0) * (x[None, :] ** 2 - x[:, None] ** 2)
 
 
 def proper_trim(a, n):

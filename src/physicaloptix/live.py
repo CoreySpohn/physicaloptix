@@ -473,15 +473,17 @@ class LiveOptics(AbstractOptics):
         """
         science = self._focus(grid)
         xy = jnp.stack(grid.coordinates(), axis=-1)
-        seen = science.to_clocked(xy if shift is None else xy - shift)[..., None, :]
+        seen = science.to_clocked(xy if shift is None else xy - shift)
         # The magnification moves the images of the sources and widens the pattern.
         grown = jnp.broadcast_to(self._magnification(nodes), nodes.shape)
         lod = lambda_d_to_arcsec(1.0, nodes * grown, self.diameter_m)[:, None, None]
-        sources = grown[:, None, None, None, None] * sources
-        copied = (
-            jnp.abs(seen - sources).max((-2, -1)) > 0.5 / self.entrance.grid.step * lod
+        # Along an axis the farthest source is the first or the last one.
+        first, last = (
+            grown[:, None, None, None] * end for end in (sources.min(0), sources.max(0))
         )
-        return copied | (jnp.abs(seen).max((-2, -1)) > self._vortex_limit_lod * lod)
+        far = jnp.maximum(seen - first, last - seen).max(-1)
+        copied = far > 0.5 / self.entrance.grid.step * lod
+        return copied | (jnp.abs(seen).max(-1) > self._vortex_limit_lod * lod)
 
     def apply(
         self,
@@ -518,9 +520,7 @@ class LiveOptics(AbstractOptics):
         lattice = self.accept_lattice(grid, lattice)
         points = lattice.grid
         turned = self._focus(points).clock_rad
-        if not math.isclose(
-            turned, self.clock_rad, rel_tol=0, abs_tol=_CLOCK_MATCH_ATOL
-        ):
+        if abs(math.remainder(turned - self.clock_rad, math.tau)) > _CLOCK_MATCH_ATOL:
             raise ValueError("expected a lattice on the clocked axes")
         forward = draws * math.prod(points.shape)
         backward = (1 + _READ * draws) * math.prod(grid.shape)
@@ -637,7 +637,7 @@ class LiveOptics(AbstractOptics):
                 batch_size=node_batch if node_batch > 1 else None,
             )
         data = jnp.where(placed, data, 0.0)
-        source = self._focus(grid).to_clocked(at)
+        source = self._focus(grid).to_clocked(positions)
         unknown = negative | self._unknown(grid, shift, nodes, source)
         status = _mark_source(self, placed, place, diameter_arcsec, grid, pose)
         status = status | jnp.where(placed & unknown, PIXEL_UNKNOWN, 0)
@@ -676,7 +676,11 @@ class LiveOptics(AbstractOptics):
         source = self._focus(grid)
         offset = eqx.error_if(
             offset,
-            jnp.any(self._unknown(grid, shift, nodes, source.to_clocked(offset))),
+            jnp.any(
+                self._unknown(
+                    grid, shift, nodes, source.to_clocked(offset + width * ring)
+                )
+            ),
             "some samples of the grid, moved by the pose, lie too far from the source "
             "or from the axis for the sampled pupil",
         )

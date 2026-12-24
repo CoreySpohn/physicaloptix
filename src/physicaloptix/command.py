@@ -97,7 +97,11 @@ class CommandResponse(eqx.Module):
         indices = jnp.arange(command.size)
 
         def column(index):
-            return self.jvp(jax.nn.one_hot(index, command.size, dtype=command.dtype))
+            return self.jvp(
+                jax.nn.one_hot(index, command.size, dtype=command.dtype).reshape(
+                    command.shape
+                )
+            )
 
         if chunk_size is None or chunk_size >= command.size:
             return jax.vmap(column)(indices)

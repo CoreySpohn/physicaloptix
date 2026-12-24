@@ -177,7 +177,8 @@ def _difference_charge(terms, widths):
         math.isfinite(w) and w >= 0 for w in widths
     ):
         raise ValueError("expected one finite nonnegative width per term")
-    return abs(math.fsum(terms)) + math.fsum(widths) / 2
+    change, width = (sum(map(Fraction, values)) for values in (terms, widths))
+    return _outward(abs(change) + width / 2, math.inf)
 
 
 @dataclasses.dataclass(frozen=True)

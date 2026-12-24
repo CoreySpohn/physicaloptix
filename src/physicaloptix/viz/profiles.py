@@ -109,6 +109,7 @@ def plot_contrast_profile(
     """
     ep = _require.eyepiece()
     _validate_ax(ax)
+    floors = None if floors is None else tuple(floors)
     _validate_floors(floors)
 
     image = (

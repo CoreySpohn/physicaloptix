@@ -371,3 +371,21 @@ class TestErrors:
         )
         with pytest.raises(ValueError):
             stop(focal)
+
+
+def test_threshold_vertices():
+    """Four straight sides through samples enclose a five by five square."""
+    data = np.zeros((12, 12))
+    data[3:9, 3:9] = 0.5
+    data[4:8, 4:8] = 1.0
+    (loop,) = geometric_stop.contour_loops(data)
+    x, y = loop.T
+    assert np.sum(x * np.roll(y, -1) - y * np.roll(x, -1)) / 2 == 25
+
+
+def test_fractional_distance():
+    """A horizontal crossing halfway between rows has distance one half."""
+    data = np.zeros((8, 8))
+    data[2:6, 2:6] = 1.0
+    ends = geometric_stop._contour_segments(data)
+    assert geometric_stop._signed_distance(data, *ends, 5)[2, 3] == 0.5

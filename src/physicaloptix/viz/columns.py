@@ -645,6 +645,8 @@ def field_columns(
 
     def update(new_fields):
         _, new_items = _keyed(new_fields)
+        if isinstance(new_fields, Mapping):
+            new_items = [new_fields[key] for key in keys]
         for col, i in enumerate(picks):
             data = _complex_data(new_items[i], keys[i])[0]
             if keys[i] in intensity:

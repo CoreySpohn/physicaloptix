@@ -17,7 +17,7 @@ from physicaloptix.viz import (
     plot_near_to_far,
     prepare_near_to_far,
 )
-from physicaloptix.viz.fresnel import NearToFar
+from physicaloptix.viz.fresnel import NearToFar, _bowl_phase, _cornu, _zone_radii
 
 # A small slit keeps the propagations quick: 16 wavelengths at 4 samples
 # per wavelength, on a window 40 slit widths across.
@@ -215,3 +215,34 @@ def test_cornu_artists_and_update():
     assert len(bare.artists["lines"]) == 1
     with pytest.raises(ValueError, match="empty"):
         plot_cornu((1.0, 1.0))
+
+
+def test_increasing_fresnel_direction():
+    """The smallest Fresnel number is farthest away."""
+    prep = prepare_near_to_far([0.1, 1.0, 10.0], width=10.0, pitch=0.2, pad=60)
+    assert "farther left" in plot_near_to_far(*prep).ax.get_xlabel()
+
+
+def test_wide_slit_angle():
+    """The first null is one wavelength per slit width to finite-distance accuracy."""
+    angles = np.linspace(0.5, 1.5, 401)
+    row = prepare_near_to_far([0.01], width=2.0, pitch=0.1, pad=800, angles=angles)
+    assert abs(angles[row.intensity[0].argmin()] - 1) < 0.03
+
+
+def test_distant_zones():
+    """The leading zone radius tends to sqrt(z) at large distances."""
+    assert _zone_radii(1e16, 1.1e8)[0] == pytest.approx(1e8, rel=1e-12)
+
+
+def test_distant_phase():
+    """One quarter wave of excess path gives a right angle."""
+    rho = np.array([np.sqrt(5e15)])
+    assert _bowl_phase(rho, 1e16, 1e8)[0] == pytest.approx(np.pi / 2)
+
+
+def test_finite_cornu_endpoint():
+    """The displayed stretch and chord share their endpoints."""
+    line = plot_cornu((-8.0, 2.0)).artists["lines"][1]
+    x, y = line.get_data()
+    assert x[0] + 1j * y[0] == pytest.approx(_cornu(-8.0))

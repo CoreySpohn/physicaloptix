@@ -17,7 +17,13 @@ from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 
 from physicaloptix import Field, PlaneKind
-from physicaloptix.viz import plot_field
+from physicaloptix.viz import (
+    columns,
+    fields,
+    plot_field,
+    profiles,
+    raytrace,
+)
 
 
 def _mono(npix=16):
@@ -470,3 +476,48 @@ def test_draw_dark_zone_resolves_under_every_hwostyle_family():
                 plt.close(fig)
         finally:
             hwostyle.use(prev_mode or "dark")
+
+
+def test_update_by_plane_name():
+    """Reordered input preserves the identity of each plane."""
+    a = np.ones((4, 4), complex)
+    view = columns.field_columns({"pupil": a, "focus": a * 0.1})
+    view.update({"focus": a * 0.1, "pupil": a})
+    assert view.artists["image"][0].get_array().max() == 1.0
+
+
+def test_bare_channel():
+    """The second requested plane has intensity two."""
+    cube = np.arange(1.0, 4.0)[:, None, None] * np.ones((3, 5, 5))
+    assert plot_field(cube, channel=1).artists["image"].get_array().max() == 2
+
+
+def test_phase_hole():
+    """Only the missing phase is hidden."""
+    data = np.ones((5, 5), complex)
+    data[0, 0] = np.nan
+    assert np.isfinite(fields._masked_phase(data)).sum() == 24
+
+
+def test_upper_origin_cut():
+    """Row zero lies half a pixel below the upper extent."""
+    data = 10.0 ** (np.indices((6, 6))[0] + 1)
+    view = plot_field(
+        data, extent=(-3, 3, -3, 3), cut="y", imshow_kw={"origin": "upper"}
+    )
+    assert view.artists["line"].get_ydata()[0] == 2.5
+
+
+def test_iterable_floor():
+    """One reference curve survives validation."""
+    r = np.linspace(1, 3, 5)
+    view = profiles.plot_contrast_profile(
+        np.ones((16, 16)), pixscale_lod=0.5, floors=iter([(r, r, "a")])
+    )
+    assert len(view.artists["lines"]) == 1
+
+
+def test_endpoint_hit():
+    """A plane at the last sample is still intersected."""
+    wall = raytrace.Mirror(lambda z, y: z - 40.0, lambda lo, hi, n=2: np.zeros((n, 2)))
+    assert raytrace._hit((0.0, 0.0), (1.0, 0.0), wall, 40.0, 4000) == 40.0

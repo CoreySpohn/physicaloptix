@@ -439,8 +439,9 @@ class OpticalPath(eqx.Module):
         science = AffineFraunhofer(
             pupil, grid, frame.diameter_m, shift, clock=clock_rad
         )
-        if not math.isclose(
-            science.clock_rad, clock_rad, rel_tol=0, abs_tol=_CLOCK_MATCH_ATOL
+        if (
+            abs(math.remainder(science.clock_rad - clock_rad, math.tau))
+            > _CLOCK_MATCH_ATOL
         ):
             raise ValueError(
                 f"science grid has clock {science.clock_rad} rad but the optics "
