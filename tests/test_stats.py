@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from conftest import EPOCH, TEST_FRAME, speckle_grid
+from conftest import TEST_FRAME, speckle_grid
 from optixstuff import FocalResponse
 from optixstuff.grids import PixelGrid
 
@@ -117,17 +117,11 @@ class TestMonteCarloConsistency:
             ),
             per_mode_rms=rms,
             knee_hz=1e-3,
-            epoch=EPOCH,
         )
         keys = jax.random.split(jax.random.PRNGKey(0), 400)
-        # Each draw is one frozen realization; sample its eps at a fixed time.
-        total = np.zeros((n, n))
-        for key in keys:
-            field = process.draw(key)
-            eps = field.coefficients(elapsed_s=0.0)
-            e = e_nom + jnp.tensordot(eps, g, axes=1)
-            total += np.asarray(jnp.abs(e) ** 2)
-        mean = total / len(keys)
+        times = jnp.array([0.0, 1.0])
+        eps = jax.vmap(lambda key: process.draw(key, times).nm[0])(keys)
+        mean = np.mean(np.abs(e_nom + np.tensordot(eps, g, axes=1)) ** 2, axis=0)
         ic = np.asarray(coherent_intensity(e_nom))
         is_ = np.asarray(incoherent_intensity(g, rms * jnp.ones(3)))
         # Dark-zone-scale statistics: agree to a few percent over 400 draws.

@@ -1,14 +1,15 @@
 """prepare_speckles: the speckle science, computed once, as a prepared Sequence.
 
-Everything scientific about a boiling dark hole -- evaluating the field per
-epoch, the deterministic floor, peak referencing, the display bounds, the
-dark-zone trace -- happens in preparation. Frames, strips, and animations
-then only index the prepared storage, so no renderer ever re-evaluates the
-field.
+Everything scientific about a boiling dark hole -- the star at each instant of a
+history, peak referencing, the display bounds, the dark-zone trace -- happens in
+preparation. Frames, strips, and animations then only index the prepared storage, so
+no renderer ever asks the optic again.
 """
 
+from dataclasses import replace
+
+import jax.numpy as jnp
 import matplotlib
-from conftest import analytic_from_density, speckle_grid
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -37,21 +38,32 @@ def _times(n=4):
     return np.linspace(0.0, 3.0, n)
 
 
-def _cube_from(field, times):
-    return np.stack(
-        [
-            np.asarray(
-                field.realize(wavelength_nm=500.0, elapsed_s=float(t)).image.data
-            )
-            for t in times
-        ]
-    )
+def _cube(times):
+    """Frames that change in time and differ along x and y."""
+    y, x = np.ogrid[:SPECKLE_NPIX, :SPECKLE_NPIX]
+    return np.stack([1e-9 * (1 + 0.5 * np.sin(t)) * (1.0 + x + 3 * y) for t in times])
 
 
 def _bare(cube, times, **kwargs):
     kwargs.setdefault("sample_kind", "instantaneous")
     kwargs.setdefault("quantity", "total")
     return prepare_speckles(cube, times_s=times, **kwargs)
+
+
+def _light_by_hand(hole, times):
+    """Share of the star's light per pixel, from the arrays of its response.
+
+    The pixels are the middle 16 of 22 samples in each direction, and the times lie
+    before the second sample. Between the two the light lies on a line, and not the
+    modes.
+    """
+    response, step_s = hole.response, float(hole.history.times_s[1])
+    first, second = (
+        jnp.abs(response.field(nm)[0][0]) ** 2 for nm in hole.history.nm[:2]
+    )
+    part = np.asarray(times)[:, None, None] / step_s
+    middle = ((1 - part) * first + part * second)[:, 3:-3, 3:-3]
+    return middle * response.grid.pixel_area / float(response.input_energy[0])
 
 
 def _profile():
@@ -99,17 +111,13 @@ def test_negative_stride_and_read_only_memmap_keep_storage_and_orientation(tmp_p
     assert np.array_equal(frame, base[1])
 
 
-def test_floor_and_peak_on_a_bare_cube_are_hand_computable():
+def test_a_peak_divides_a_bare_cube_and_keeps_its_precision():
     cube = np.arange(1, 25, dtype=np.float32).reshape(4, 2, 3)
-    floor = np.full((2, 3), 0.5, dtype=np.float32)
-    sequence = _bare(cube, _times(4), floor=floor, telescope_peak=2.0)
+    sequence = _bare(cube, _times(4), peak=2.0)
     for index in range(4):
         data = sequence.frame(index).data
         assert data.dtype == np.float32
-        assert np.array_equal(data, (cube[index] + 0.5) / 2.0)
-    # One output allocation, filled by frame: every frame views the same buffer.
-    assert sequence.frame(0).data.base is sequence.frame(3).data.base
-    assert not np.shares_memory(sequence.frame(0).data, cube)
+        assert np.array_equal(data, cube[index] / 2.0)
     assert sequence.frame(0).quantity == "contrast"
 
 
@@ -126,7 +134,7 @@ def test_supplied_bounds_bypass_the_percentiles(monkeypatch):
 
 def test_default_total_bounds_are_whole_cube_percentiles():
     """A few near-zero pixels must not swallow the shared log norm."""
-    cube = _cube_from(_FakeCube(), _times(3))
+    cube = _cube(_times(3))
     cube[0, 0, 0] = 1e-19  # four decades below the bulk, as the real data has
     sequence = _bare(cube, _times(3))
     scale = sequence.frame(0).scale
@@ -137,24 +145,6 @@ def test_default_total_bounds_are_whole_cube_percentiles():
     assert scale.floor == scale.vmin
     # One scale for every frame and every strip panel.
     assert all(sequence.frame(i).scale is scale for i in range(3))
-
-
-class _FakeCube:
-    """Deterministic positive frames without the counter fixture."""
-
-    def realize(self, *, wavelength_nm, elapsed_s=0.0):
-        y, x = np.ogrid[:SPECKLE_NPIX, :SPECKLE_NPIX]
-        from optixstuff import SpeckleRealization
-        from optixstuff.grids import Image, Measure
-
-        image = Image(
-            1e-9 * (1.0 + 0.5 * np.sin(elapsed_s)) * (1.0 + x + 3.0 * y),
-            speckle_grid((SPECKLE_NPIX, SPECKLE_NPIX)),
-            (),
-            Measure.integral(),
-            "stellar_flux_fraction",
-        )
-        return SpeckleRealization(image, 0)
 
 
 # --- declared sample semantics ------------------------------------------------
@@ -180,45 +170,8 @@ def test_bare_arrays_must_declare_total_or_delta():
         )
 
 
-def test_objects_declare_instantaneous_samples_and_derive_the_quantity(
-    protocol_fake,
-):
-    delta = prepare_speckles(
-        protocol_fake, times_s=_times(3), wavelength_nm=500.0, include_floor=False
-    )
-    assert delta.sample_kind == "instantaneous"
-    assert delta.frame(0).scale.kind == "symmetric"
-    assert "delta" in delta.frame(0).quantity
-
-    total = prepare_speckles(
-        protocol_fake,
-        times_s=_times(3),
-        wavelength_nm=500.0,
-        floor=np.full((SPECKLE_NPIX, SPECKLE_NPIX), 7e-9),
-    )
-    assert total.frame(0).scale.kind == "log"
-    assert total.frame(0).quantity == "flux fraction"
-
-    with pytest.raises(ValueError, match="unsupported"):
-        prepare_speckles(
-            protocol_fake,
-            times_s=_times(3),
-            wavelength_nm=500.0,
-            include_floor=False,
-            sample_kind="integrated",
-        )
-    with pytest.raises(ValueError, match="quantity"):
-        prepare_speckles(
-            protocol_fake,
-            times_s=_times(3),
-            wavelength_nm=500.0,
-            include_floor=False,
-            quantity="total",
-        )
-
-
 def test_a_signed_delta_takes_a_diverging_scale_with_symmetric_bounds():
-    cube = _cube_from(_FakeCube(), _times(3))
+    cube = _cube(_times(3))
     cube = cube - cube.mean()
     sequence = _bare(cube, _times(3), quantity="delta")
     scale = sequence.frame(0).scale
@@ -318,23 +271,13 @@ def test_annulus_trace_honours_an_input_mask():
     assert series[0] == pytest.approx((8.0 + 12.0 + 14.0) / 3.0)
 
 
-def test_annulus_trace_matches_hwoutils_radius_on_the_fake(protocol_fake):
+def test_annulus_trace_takes_the_pixels_of_the_grid(boiling_hole):
     times = _times(4)
-    cube = _cube_from(_FakeCube(), times)
-    radius = np.hypot(
-        *np.ogrid[
-            -(SPECKLE_NPIX - 1) / 2.0 : (SPECKLE_NPIX - 1) / 2.0 : SPECKLE_NPIX * 1j,
-            -(SPECKLE_NPIX - 1) / 2.0 : (SPECKLE_NPIX - 1) / 2.0 : SPECKLE_NPIX * 1j,
-        ]
-    )
-    mask = (radius * 0.25 >= 0.5) & (radius * 0.25 <= 1.5)
-    expected = cube[:, mask].mean(axis=1)
+    radius = np.hypot(*map(np.asarray, boiling_hole.view["grid"].coordinates()))
+    mask = (radius >= 0.5) & (radius <= 1.5)
+    expected = _light_by_hand(boiling_hole, times)[:, mask].mean(axis=1)
     sequence = prepare_speckles(
-        protocol_fake,
-        times_s=times,
-        wavelength_nm=500.0,
-        include_floor=False,
-        trace=(0.5, 1.5),
+        boiling_hole.star, times_s=times, **boiling_hole.view, trace=(0.5, 1.5)
     )
     drawn = find_element(sequence.frame(0), "series").xy[:, 1]
     assert np.allclose(drawn, expected, rtol=1e-6)
@@ -404,13 +347,6 @@ def test_without_a_pixel_scale_the_image_keeps_pixel_index_edges():
     assert not axes.show_ticks
 
 
-def test_a_field_supplies_its_own_pixel_scale(protocol_fake):
-    sequence = prepare_speckles(
-        protocol_fake, times_s=_times(2), wavelength_nm=500.0, include_floor=False
-    )
-    assert sequence.frame(0).axes.x_limits == (-2.0, 2.0)
-
-
 def test_times_are_held_in_a_readable_unit_shared_by_clock_and_trace():
     times_s = np.array([0.0, 86400.0, 172800.0])
     sequence = _bare(np.ones((3, 3, 3)), times_s, bounds=(0.5, 2.0), trace=np.ones(3))
@@ -422,7 +358,56 @@ def test_times_are_held_in_a_readable_unit_shared_by_clock_and_trace():
     assert find_element(frame, "active").xy[0, 0] == pytest.approx(1.0)
 
 
-# --- floor and units on fields ---------------------------------------------------
+# --- an optic and its history ---------------------------------------------------
+
+
+def test_a_frame_is_the_star_at_an_instant(boiling_hole):
+    """Fails if the light is per arcsec, of another time, or without its still part."""
+    times = np.array([0.0, 2e4, 4e4])
+    hole = boiling_hole
+    total = prepare_speckles(hole.star, times_s=times, **hole.view)
+    expected = _light_by_hand(hole, times)
+    seen = np.stack([total.frame(i).data for i in range(3)])
+    np.testing.assert_allclose(seen, expected, rtol=1e-9, atol=1e-9 * expected.max())
+    assert total.sample_kind == "instantaneous"
+    assert total.frame(0).scale.kind == "log"
+    assert total.frame(0).quantity == "flux fraction"
+    assert total.frame(0).axes.x_limits == (-2.0, 2.0)
+
+    delta = prepare_speckles(hole.star, times_s=times, **hole.view, quantity="delta")
+    still = np.abs(hole.response.e_nom[0]) ** 2 * hole.response.grid.pixel_area / 2.0
+    np.testing.assert_allclose(
+        delta.frame(2).data, expected[2] - still[3:-3, 3:-3], atol=1e-9 * expected.max()
+    )
+    assert delta.frame(0).scale.kind == "symmetric"
+    assert delta.frame(0).quantity == "flux fraction delta"
+    contrast = prepare_speckles(hole.star, times_s=times, **hole.view, peak=0.25)
+    np.testing.assert_allclose(contrast.frame(1).data, 4 * total.frame(1).data)
+    assert contrast.frame(0).quantity == "contrast"
+
+
+def test_an_optic_needs_its_history_its_pixels_and_a_wavelength(boiling_hole):
+    hole = boiling_hole
+    with pytest.raises(ValueError, match="history=, grid=, wavelength_nm="):
+        prepare_speckles(hole.star, times_s=_times(3))
+    with pytest.raises(ValueError, match="the view lasts"):
+        prepare_speckles(hole.star, times_s=[0.0, 9e5], **hole.view)
+    with pytest.raises(ValueError, match="quantity"):
+        prepare_speckles(hole.star, times_s=_times(3), **hole.view, quantity="flux")
+    with pytest.raises(ValueError, match="lambda/D"):
+        view = hole.view | {"grid": hole.view["grid"].to_arcsec(500.0)}
+        prepare_speckles(hole.star, times_s=_times(3), **view)
+
+
+def test_pixels_that_the_optic_marks_are_not_drawn(boiling_hole):
+    """Fails if a mark of the optic is dropped, as where its samples end."""
+    hole = boiling_hole
+    view = hole.view | {"grid": hole.response.grid}
+    valid = prepare_speckles(hole.star, times_s=_times(2), **view).frame(0).valid
+    assert valid[3:-3, 3:-3].all() and not valid[0].any() and not valid[:, 0].any()
+    beyond = replace(hole.star, reach_nm=1e-3)
+    with pytest.raises(ValueError, match="no positive finite valid sample"):
+        prepare_speckles(beyond, times_s=_times(2), **hole.view)
 
 
 @pytest.mark.parametrize(
@@ -436,188 +421,26 @@ def test_times_are_held_in_a_readable_unit_shared_by_clock_and_trace():
         ([1.0, 0.0], "strictly increasing"),
     ],
 )
-def test_bad_times_are_refused_by_name_before_any_evaluation(
-    protocol_fake, times_s, problem
-):
+def test_bad_times_are_refused_by_name(boiling_hole, times_s, problem):
     with pytest.raises(ValueError, match=f"times_s.*{problem}"):
-        prepare_speckles(
-            protocol_fake, times_s=times_s, wavelength_nm=500.0, include_floor=False
-        )
-    assert protocol_fake.calls == 0
-
-
-def test_include_floor_on_the_bare_protocol_names_both_remedies(protocol_fake):
-    with pytest.raises(ValueError, match="floor=") as excinfo:
-        prepare_speckles(protocol_fake, times_s=_times(), wavelength_nm=500.0)
-    assert "include_floor=False" in str(excinfo.value)
-    assert protocol_fake.calls == 0  # refused before evaluating anything
-
-
-def test_explicit_floor_is_added_in_flux_fraction_units(protocol_fake):
-    times = _times(3)
-    floor = np.full((SPECKLE_NPIX, SPECKLE_NPIX), 7e-9)
-    bare = prepare_speckles(
-        protocol_fake, times_s=times, wavelength_nm=500.0, include_floor=False
-    )
-    with_floor = prepare_speckles(
-        protocol_fake, times_s=times, wavelength_nm=500.0, floor=floor
-    )
-    delta = with_floor.frame(0).data - bare.frame(0).data
-    assert np.allclose(delta, 7e-9)
-
-
-def test_analytic_field_reconstructs_its_own_floor(analytic_speckle_field):
-    field = analytic_speckle_field(coherent=True)
-    times = _times(3)
-    expected = (
-        np.abs(np.asarray(field.response.e_nom[0])) ** 2
-        * field.grid.pixel_area
-        / float(field.response.input_energy[0])
-    )
-    bare = prepare_speckles(
-        field, times_s=times, wavelength_nm=500.0, include_floor=False
-    )
-    total = prepare_speckles(field, times_s=times, wavelength_nm=500.0)
-    delta = total.frame(0).data - bare.frame(0).data
-    assert np.allclose(delta, expected, rtol=1e-6)
-
-
-def test_chromatic_field_uses_the_requested_node_floor():
-    import jax.numpy as jnp
-
-    rng = np.random.default_rng(0)
-    shape = (2, SPECKLE_NPIX, SPECKLE_NPIX)
-    field = analytic_from_density(
-        jnp.asarray(rng.normal(size=shape) * 1e-4, dtype=complex),
-        jnp.asarray(
-            rng.normal(size=(2, 3, SPECKLE_NPIX, SPECKLE_NPIX)) * 1e-5, dtype=complex
-        ),
-        amplitudes=jnp.asarray(rng.random((3, 2))),
-        frequencies_hz=jnp.asarray([1e-3, 3e-3]),
-        phases=jnp.asarray(rng.random((3, 2))),
-        input_energy=jnp.asarray([1.0, 1.0]),
-        grid=speckle_grid(
-            (jnp.asarray(rng.normal(size=shape) * 0.0001, dtype=complex)).shape[-2:],
-            0.25,
-            500.0,
-        ),
-        reference_wavelength_nm=500.0,
-        coherent=True,
-        wavelengths_nm=jnp.asarray([500.0, 600.0]),
-    )
-    sequence = prepare_speckles(field, times_s=_times(2), wavelength_nm=500.0)
-    expected = (
-        field.realize(wavelength_nm=500.0).image.data
-        + np.abs(field.response.e_nom[0]) ** 2
-        * field.grid.pixel_area
-        / field.response.input_energy[0]
-    )
-    np.testing.assert_allclose(sequence.frame(0).data, expected, rtol=1e-14, atol=0)
-
-
-def test_missing_wavelength_is_refused(protocol_fake):
-    with pytest.raises(ValueError, match="wavelength_nm"):
-        prepare_speckles(protocol_fake, times_s=_times(), include_floor=False)
-
-
-def test_telescope_peak_rescales_by_normalization_over_peak(analytic_speckle_field):
-    field = analytic_speckle_field()
-    times = _times(3)
-    peak = 3.0
-    flux = prepare_speckles(
-        field, times_s=times, wavelength_nm=500.0, include_floor=False
-    )
-    contrast = prepare_speckles(
-        field,
-        times_s=times,
-        wavelength_nm=500.0,
-        include_floor=False,
-        telescope_peak=peak,
-    )
-    ratio = contrast.frame(0).data / flux.frame(0).data
-    assert np.allclose(
-        ratio,
-        float(field.response.input_energy[0]) / (field.grid.pixel_area * peak),
-        rtol=1e-6,
-    )
-    assert contrast.frame(0).quantity == "contrast delta"
-
-
-def test_peak_contrast_route_agrees_with_the_normalization_factor(
-    analytic_speckle_field,
-):
-    """Two code paths for one physical conversion are pinned together."""
-    field = analytic_speckle_field()
-    times = _times(3)
-    peak = 2.5
-    via_peak_contrast = prepare_speckles(
-        field,
-        times_s=times,
-        wavelength_nm=500.0,
-        include_floor=False,
-        telescope_peak=peak,
-    )
-    via_factor = prepare_speckles(
-        field,
-        times_s=times,
-        wavelength_nm=500.0,
-        floor=np.zeros((SPECKLE_NPIX, SPECKLE_NPIX)),
-        telescope_peak=peak,
-    )
-    for index in range(3):
-        assert np.allclose(
-            via_peak_contrast.frame(index).data,
-            via_factor.frame(index).data,
-            rtol=1e-6,
-        )
+        prepare_speckles(boiling_hole.star, times_s=times_s, **boiling_hole.view)
 
 
 # --- prepared once ---------------------------------------------------------------
 
 
-def test_each_requested_epoch_is_evaluated_exactly_once(protocol_fake):
-    import eyepiece.mpl as mpl
-
-    times = _times(5)
-    sequence = prepare_speckles(
-        protocol_fake,
-        times_s=times,
-        wavelength_nm=500.0,
-        include_floor=False,
-        trace=(0.5, 1.5),
-    )
-    assert protocol_fake.calls == len(times)
-
-    for index in range(len(times)):
-        sequence.frame(index)
-    sequence.strip([0, 4, 2])
-    sequence.at(1.7)
-    result = mpl.render(sequence.frame(0))
-    result.update(sequence.frame(3))
-    anim = mpl.animate(sequence, run_time=0.5, fps=10)
-    for index in range(anim.n_frames):
-        anim.draw(anim.fig, index)
-    assert protocol_fake.calls == len(times)
-    plt.close("all")
-
-
-def test_updates_survive_a_field_that_can_no_longer_be_evaluated(
-    protocol_fake, monkeypatch
-):
+def test_every_view_lives_without_the_optic(boiling_hole, monkeypatch):
+    """Fails if a still, a strip or a movie asks the optic again."""
     import eyepiece.mpl as mpl
 
     sequence = prepare_speckles(
-        protocol_fake,
-        times_s=_times(4),
-        wavelength_nm=500.0,
-        include_floor=False,
-        trace=(0.5, 1.5),
+        boiling_hole.star, times_s=_times(4), **boiling_hole.view, trace=(0.5, 1.5)
     )
 
-    def broken(**kwargs):
-        raise RuntimeError("the field was evaluated after preparation")
+    def broken(*args, **kwargs):
+        raise RuntimeError("the optic was asked after preparation")
 
-    monkeypatch.setattr(protocol_fake, "realize", broken)
+    monkeypatch.setattr(type(boiling_hole.star), "columns", broken)
 
     frame = sequence.frame(2)
     strip = sequence.strip([0, 3])
@@ -681,58 +504,11 @@ def test_the_default_clock_format_is_eyepiece_compact_text():
     assert find_element(sequence.frame(1), "clock").text == "7 s"
 
 
-def test_a_bad_clock_format_is_refused_before_any_evaluation(protocol_fake):
+def test_a_bad_clock_format_is_refused(boiling_hole):
     with pytest.raises(ValueError, match="fmt"):
         prepare_speckles(
-            protocol_fake,
+            boiling_hole.star,
             times_s=_times(3),
-            wavelength_nm=500.0,
-            include_floor=False,
+            **boiling_hole.view,
             clock_fmt="{epoch}",
         )
-    assert protocol_fake.calls == 0
-
-
-def test_preparation_uses_returned_image_coordinates(protocol_fake, monkeypatch):
-    """Fails if a field's scale replaces the returned Image's offset affine grid.
-
-    Basis: exact pixel-edge coordinates and an explicit coordinate-space
-    annulus; float64 reductions agree within 16 eps, no resampling involved.
-    """
-    from dataclasses import replace
-
-    from conftest import TEST_FRAME
-    from optixstuff.grids import PixelGrid
-
-    grid = PixelGrid(
-        (SPECKLE_NPIX, SPECKLE_NPIX),
-        6.0,
-        8.0,
-        ((0.2, 0.0), (0.0, 0.4)),
-        "lod",
-        TEST_FRAME,
-    )
-    original = protocol_fake.realize
-
-    def realize(**kwargs):
-        realization = original(**kwargs)
-        return replace(realization, image=replace(realization.image, grid=grid))
-
-    monkeypatch.setattr(protocol_fake, "realize", realize)
-    sequence = prepare_speckles(
-        protocol_fake,
-        times_s=_times(2),
-        wavelength_nm=500.0,
-        include_floor=False,
-        trace=(0.5, 1.5),
-    )
-    image = find_element(sequence.frame(0), "image")
-    assert image.axes.x_limits == pytest.approx((-1.3, 1.9))
-    assert image.axes.y_limits == pytest.approx((-3.4, 3.0))
-    x, y = grid.coordinates()
-    mask = (np.hypot(x, y) >= 0.5) & (np.hypot(x, y) <= 1.5)
-    trace = find_element(sequence.frame(0), "series").xy[:, 1]
-    expected = [
-        find_element(sequence.frame(i), "image").data[mask].mean() for i in range(2)
-    ]
-    np.testing.assert_allclose(trace, expected, rtol=16 * np.finfo(float).eps, atol=0)

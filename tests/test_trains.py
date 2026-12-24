@@ -3,7 +3,7 @@
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from conftest import EPOCH, TEST_FRAME
+from conftest import TEST_FRAME
 from hwoutils.testing import ulps
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
@@ -223,7 +223,6 @@ class TestBuildMirrorTrain:
 
 class TestSpeckleProcessWiring:
     def test_chromatic_train_feeds_speckle_process(self):
-        import jax
 
         from physicaloptix import Fraunhofer
         from physicaloptix.linearize import linearize_stages
@@ -266,15 +265,12 @@ class TestSpeckleProcessWiring:
         assert np.asarray(lin.response.G).shape == (3, 6, 64, 64)
         assert slices == {"a_drift": slice(0, 3), "b_drift": slice(3, 6)}
         process = lin.to_speckle_process(
-            per_mode_rms=0.05 * jnp.ones(6), knee_hz=1e-3, slope=-2.0, epoch=EPOCH
+            per_mode_rms=0.05 * jnp.ones(6), knee_hz=1e-3, slope=-2.0
         )
-        realization = process.draw(jax.random.PRNGKey(0))
-        # the chromatic draw carries every channel through
-        assert realization.grid == focal
-        assert np.asarray(realization.response.e_nom).shape[0] == 3
-        np.testing.assert_allclose(
-            realization.response.G, lin.response.G, rtol=1e-14, atol=0
-        )
+        assert process.response.grid == focal
+        np.testing.assert_array_equal(process.response.G, lin.response.G)
+        # Two stages without names give twelve modes with six names, so they say whose.
+        assert lin.response.names[2:4] == ("a_drift mode 2", "b_drift mode 0")
 
 
 class TestLoadTrainYaml:

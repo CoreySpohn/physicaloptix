@@ -44,13 +44,13 @@ decorrelate two channels, so two different curves mixed across the modes are
 the minimum chromatic ingredient.
 
 ```{code-cell} ipython3
+import equinox as eqx
 import eyepiece as ep
 import hwostyle
 import jax
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
-from hwoutils.epoch import Epoch
 from optixstuff import SimplePupil
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
@@ -104,9 +104,10 @@ lin = linearize(
     path, broadcast_to_spectrum(flat, spectrum), basis,
     wavelengths_nm=WLS, dispersion=dispersion,
 )
-proc = lin.to_speckle_process(
-    decorr_hours=2.0, total_rms=5.0, coherent=False, epoch=Epoch()
-)
+with_leak = lin.to_speckle_process(decorr_hours=2.0, total_rms=5.0)
+# the speckles alone, without the still light that they interfere with
+dark = jnp.zeros_like(lin.response.e_nom)
+proc = eqx.tree_at(lambda p: p.response.e_nom, with_leak, dark)
 mask = np.asarray(
     stats.dark_zone_mask(focal, inner_working_angle_lod=2.0, outer_working_angle_lod=4.0)
 )
@@ -295,7 +296,7 @@ The rest of the page derives these results.
 ## The linear model and the two kernels
 
 Throughout, $x = (r, \lambda)$ denotes a pixel-wavelength pair, $\delta(x)$ the
-flux-fraction delta {meth}`~physicaloptix.AnalyticSpeckleField.realize` returns,
+flux-fraction delta, the light of the star over that of the still optics at an instant,
 and $\epsilon \in \mathbb{R}^m$ the real mode-coefficient vector with
 $\mathrm{rms}_k = \sqrt{\mathrm{Var}(\epsilon_k)}$. The field is the linear model
 
@@ -308,12 +309,10 @@ $\lambda$ to mode $k$, computed once by {func}`~physicaloptix.linearize` and
 stacked across channels, then multiplied by the square root of the pixel area to
 convert density amplitudes to per-pixel amplitudes. $G$, $A$, $\Gamma$ and $P$
 use that per-pixel convention, and $N_i$ is the input energy of channel $i$.
-Because {meth}`~physicaloptix.SpeckleProcess.draw` synthesizes one $\epsilon(t)$
-with no wavelength axis and only
-{meth}`~physicaloptix.ChromaticAnalyticSpeckleField.realize` interpolates the
-per-channel $(E_{\mathrm{nom}}, G)$ afterward, the shared-$\epsilon$ structure is
-how the generator is built, and it holds for any chromatic process constructed
-this way.
+Because {meth}`~physicaloptix.SpeckleProcess.draw` gives one $\epsilon(t)$
+with no wavelength axis, and the per-channel $(E_{\mathrm{nom}}, G)$ belongs to the
+star that it moves, the shared-$\epsilon$ structure holds for any chromatic process
+constructed this way.
 
 ### Why one kernel is not enough
 
@@ -370,8 +369,7 @@ the falling curve of the impropriety figure.
 ## The joint intensity law
 
 With $A_i = E_{\mathrm{nom}}(i)$ the deterministic nominal field in channel $i$,
-the exact joint covariance of the deltas
-{meth}`~physicaloptix.AnalyticSpeckleField.realize` returns is
+the exact joint covariance of the deltas is
 
 $$
 N_i N_j\,\mathrm{Cov}[\delta_i, \delta_j] = |\Gamma_{ij}|^2 + |P_{ij}|^2
@@ -379,7 +377,7 @@ N_i N_j\,\mathrm{Cov}[\delta_i, \delta_j] = |\Gamma_{ij}|^2 + |P_{ij}|^2
 + \overline{A_i}\,\overline{A_j}\,P_{ij}\right],
 $$
 
-with the heterodyne bracket present only for a `coherent` process and
+with the heterodyne bracket zero where $A$ is, and
 $N_i\,\mathbb{E}[\delta_i] = \Gamma_{ii}$. The first two terms are the
 zero-offset (speckle-only) part. They are exact and noncentral, not an
 approximation: the complex Gaussian moment theorem applied to the
@@ -390,25 +388,22 @@ classical circular zero-offset case this reduces to Goodman's $|\Gamma|^2$; the
 noncentral heterodyne bracket, and the instantiation of both on the
 shared-$\epsilon$ modal kernels across wavelength, is what this library adds.
 
-The cell below builds the coherent process on the same path and evaluates the
+The cell below takes the process with its still light and evaluates the
 law by hand at the dark-zone pixel. The library stores
 $\mathrm{Cov}[\delta_i, \delta_j]$ already divided by $N_i N_j$.
 
 ```{code-cell} ipython3
-proc_c = lin.to_speckle_process(
-    decorr_hours=2.0, total_rms=5.0, coherent=True, epoch=Epoch()
-)
-e_c, G_c = proc_c.response.per_pixel()
+e_c, G_c = with_leak.response.per_pixel()
 A = np.asarray(e_c)[:, py, px]
 Gc = np.asarray(G_c)[:, :, py, px]
-N = np.asarray(proc_c.response.input_energy)
+N = np.asarray(with_leak.response.input_energy)
 gam, pse = kernels(Gc, rms)
 AA = np.outer(A.conj(), A)
 by_hand = (
     np.abs(gam) ** 2 + np.abs(pse) ** 2
     + 2 * np.real(AA * gam + np.outer(A.conj(), A.conj()) * pse)
 ) / np.outer(N, N)
-library = np.asarray(proc_c.cross_band_moments().cov_map)[:, :, py, px]
+library = np.asarray(with_leak.cross_band_moments().cov_map)[:, :, py, px]
 print(f"largest relative difference, law vs cross_band_moments: {np.abs(by_hand / library - 1).max():.1e}")
 print(f"heterodyne share of Cov[0, last]: {1 - (np.abs(gam[0, -1]) ** 2 + np.abs(pse[0, -1]) ** 2) / (by_hand[0, -1] * N[0] * N[-1]):.3f}")
 ```
@@ -580,7 +575,7 @@ both kernels inherit the same factor at each channel,
 $\Gamma_{ij} = c_i c_j\,\Gamma_{00}$ and $P_{ij} = c_i c_j\,P_{00}$, with
 $\Gamma_{00}$, $P_{00}$ the reference-band values. Write
 $K_2 = |\Gamma_{00}|^2 + |P_{00}|^2$ for the speckle-only weight at the reference
-band and, for a `coherent` process with a **frozen** nominal field
+band and, for a process with a **frozen** nominal field
 $A_i \equiv A_0$ (as in a single-plane response),
 $K_1 = 2\,\mathrm{Re}\!\left[|A_0|^2\,\Gamma_{00} + \overline{A_0}^2\,P_{00}\right]$
 for the heterodyne weight. The joint law then gives, up to a
@@ -598,12 +593,12 @@ $$
 \rho_{ij} = \frac{c_i c_j\,K_2 + K_1}{\sqrt{\left(c_i^2 K_2 + K_1\right)\left(c_j^2 K_2 + K_1\right)}}.
 $$
 
-Setting $K_1 = 0$ (the incoherent case) gives exactly 1 for any pair of
+Setting $K_1 = 0$ (no still light) gives exactly 1 for any pair of
 channels, in any basis, improper or not. With $K_1 > 0$, writing
 $u = c_i^2 K_2$ and $v = c_j^2 K_2$ turns $\rho_{ij} \le 1$ into
 $2\sqrt{uv} \le u + v$, the arithmetic-geometric mean inequality, with equality
 only at $c_i = c_j$. **The frozen nominal field therefore strictly decorrelates
-bands under coherent statistics whenever the pinned heterodyne variance is
+bands beside still light whenever the pinned heterodyne variance is
 nonzero and the two channels differ**: an artifact of the approximation, not a
 physical effect.
 

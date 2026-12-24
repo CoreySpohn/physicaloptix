@@ -105,8 +105,9 @@ Built on [JAX](https://github.com/google/jax) and
   cds EAC-1 on-axis null).
 - **The optical path** (`physicaloptix.path`) -- `OpticalPath`, named plane-checked
   stages folded once, with static taps for free instrumented propagation.
-- **The speckle layer** -- `SpeckleProcess` / `AnalyticSpeckleField`, the
-  linear speckle generator (E_nom, G) behind optixstuff's `AbstractSpeckleField`.
+- **The speckle layer** -- `SpeckleProcess`, which draws histories of the
+  wavefront for a linearized path (E_nom, G) and states the moments of its
+  starlight. `star_of` of optixstuff makes the star of a camera from the same path.
 - **Interop** (`physicaloptix.interop`) -- `PathCoronagraph`, the
   optixstuff `AbstractImagingCoronagraph` adapter, with live image propagation and
   rule-specific throughput, core area and leakage density from a separation sweep.

@@ -7,8 +7,8 @@ primitives. What is added here is the domain vocabulary and, above all, the
 UNITS CONTRACT -- which is the whole reason these functions exist.
 
 The units trap, stated once because every function below is shaped by it:
-:meth:`AnalyticSpeckleField.realize` returns a per-pixel FLUX-FRACTION
-DELTA, the wavefront-error excess over the deterministic floor. The promoted
+the moments of a ``SpeckleProcess`` are those of a per-pixel FLUX-FRACTION
+DELTA, the light of the star over that of the still optics. The promoted
 ``pixel_pdf``/``pixel_sf`` laws are delta-referenced to match it (total
 intensity ``I = i_c + delta * normalization``). The legacy
 ``modified_rician_pdf``, by contrast, is a RAW-INTENSITY law. Plotting a
@@ -87,7 +87,7 @@ def _resolve_from_process(process, pixel):
         msg = "plot_speckle_ensemble: process= needs pixel=(iy, ix) to pick a pixel"
         raise ValueError(msg)
     moments = process.moments()
-    e_nom = process.response.per_pixel(pixels=pixel)[0][0] if process.coherent else 0j
+    e_nom = process.response.per_pixel(pixels=pixel)[0][0]
     return {
         "i_c": float(abs(e_nom) ** 2),
         "phi_c": float(np.angle(e_nom)),
@@ -185,8 +185,8 @@ def plot_speckle_ensemble(
     modified Rician it reduces to, overlaid on one panel over the SAME
     histogram, in the SAME units.
 
-    **Units.** ``draws`` are per-pixel flux-fraction contrast deltas -- what
-    ``AnalyticSpeckleField.realize()`` returns -- and the abscissa is in
+    **Units.** ``draws`` are per-pixel flux-fraction contrast deltas -- the light
+    of the star over that of the still optics -- and the abscissa is in
     those units throughout. ``stats.pixel_pdf`` is already delta-referenced
     and passes through; ``stats.modified_rician_pdf`` is a RAW-INTENSITY law
     and is converted here, argument and Jacobian both (see

@@ -266,20 +266,20 @@ The measured products and their statistical accuracy are listed in the reference
 Deep contrast is limited by residual starlight, speckles, not by the ideal
 PSF. {func}`~physicaloptix.linearize.linearize` reduces any path to its first-order
 model about an operating point: a nominal field `E_nom` and a Jacobian `G`
-that maps small wavefront perturbations to focal-field changes. That linear
-`(E_nom, G)` pair is the generator behind
-{class}`~physicaloptix.SpeckleProcess` and
-{class}`~physicaloptix.AnalyticSpeckleField`, and it feeds the statistical
-tools in `physicaloptix.stats`. The [speckle theory tutorial](../tutorials/speckles_from_first_principles) builds
+that maps small wavefront perturbations to focal-field changes. A
+{class}`~physicaloptix.SpeckleProcess` holds that pair with the spectrum of each
+mode. It draws histories of the wavefront, and it states the moments of the
+starlight that they make. `star_of` of `optixstuff.delivered_star` makes the star
+of a camera from the same pair, and the telescope of the camera plays the history.
+The pair also feeds the statistical tools in `physicaloptix.stats`. The [speckle theory tutorial](../tutorials/speckles_from_first_principles) builds
 this picture up from first principles, and the [speckle-layer-in-code tutorial](../tutorials/speckle_layer_in_code)
 drives the `linearize` / `stats` / `SpeckleProcess` API end to end. A chromatic process,
 `e_nom` / `G` with a leading wavelength axis, gets its own joint statistics
 through {meth}`~physicaloptix.SpeckleProcess.cross_band_moments`, derived in
 [cross-band speckle statistics](cross-band-statistics) and driven in code by the
-[cross-band tutorial](../tutorials/cross_band_in_code). The same `(E_nom, G)` product is the seam the
-`tiptilt` library builds on: physicaloptix supplies the linearization, and
-tiptilt uses it to generate drifting wavefront-error realizations and to close a
-wavefront-control loop.
+[cross-band tutorial](../tutorials/cross_band_in_code). The `tiptilt` library has more
+histories, such as walks and creeps that no spectrum can draw, and it closes a
+wavefront-control loop on the same linear model.
 
 ## Scope: what lives elsewhere
 

@@ -318,18 +318,17 @@ coexist in the stack and must not be mixed:
 
 - **Per-pixel flux fraction** (the convention at the boundary between libraries: the
   `AbstractImagingCoronagraph` maps {class}`~physicaloptix.PathCoronagraph` serves,
-  the YIP packages table readers consume, and what every `AbstractSpeckleField.realize` returns): the fraction of
+  the YIP packages table readers consume, and the maps of `SpeckleProcess.moments`): the fraction of
   pre-coronagraph stellar flux landing in each pixel,
   $I\,\mathrm{d}u^2/E_{\mathrm{in}}$. An image-simulation consumer
-  multiplies these maps by the star's total photon rate. The speckle classes
-  derive this normalization at construction from the stored primitives
-  (`input_energy`, `grid`), which `linearize` records from the
-  field it is handed.
+  multiplies these maps by the star's total photon rate. The stored primitives
+  (`input_energy`, `grid`) give this normalization, and `linearize` records them
+  from the field it is handed.
 - **Peak-referenced contrast** (a derived *view*): intensity divided by the
   unaberrated *telescope* PSF peak (the aperture with no coronagraph), so a
-  raw stellar peak is $1$ and an Earth twin sits near $10^{-10}$. Obtain it
-  from a flux-fraction field via
-  {meth}`~physicaloptix.AnalyticSpeckleField.peak_contrast` with
+  raw stellar peak is $1$ and an Earth twin sits near $10^{-10}$. Multiply a
+  flux fraction by the `contrast_scale` of
+  {meth}`~physicaloptix.SpeckleProcess.photometry`, which takes
   {func}`~physicaloptix.telescope_peak`; compute the peak **on the same
   focal grid as the data being normalized** (the half-pixel grid has no
   sample at the exact center, so the sampled maximum is
@@ -406,46 +405,35 @@ A single wavelength keeps its length-one axis. Both `wavelengths_nm` and
 this layout change. Use `response.increment(eps)` for a density increment or
 `response.field(eps)` for the predicted field with a status per plane.
 
-A speckle realization is a **flux-fraction delta**: the wavefront-error
-excess over the deterministic floor $|E_{\mathrm{nom}}|^2$, expressed as
-per-pixel flux fractions ($\Delta I\,\mathrm{d}u^2/E_{\mathrm{in}}$); the
-consumer's stellar-intensity map already carries the floor, so adding it
-here would double count. `SpeckleProcess` and `LinearSpeckleField` both
-store a density-amplitude `optixstuff.FocalResponse`. Use
+The moments of a `SpeckleProcess` are those of a **flux-fraction delta**: the light
+of the star over that of the still optics, $|E_{\mathrm{nom}}|^2$, at an instant,
+as per-pixel flux fractions ($\Delta I\,\mathrm{d}u^2/E_{\mathrm{in}}$). The star of
+a camera (`star_of`) shows all of the light, the still part included. Both read one
+density-amplitude `optixstuff.FocalResponse`. Use
 `response.per_pixel()` to get the nominal and sensitivity amplitudes
-on the pixel grid. The shared intensity law divides their intensity
-difference by `response.input_energy`. A process with `coherent=False`
-constructs a pure halo with zero nominal amplitude. Use `coherent=True`
-to retain the pinning cross term.
-`peak_contrast` accepts the telescope peak density and converts it to
-peak-pixel energy using the field's grid.
+on the pixel grid. The interference of the drift with the still light follows from
+`e_nom`: for the halo alone, take a response with an `e_nom` of zeros.
 
-`realize` returns an `optixstuff.SpeckleRealization`: the image and an int32
-status word per wavelength and time. The response's `remainder` record and
-`tolerance` set the word; a response with no record, built by hand or by a
-linearization asked for none, is unbounded and reports `NO_LINEAR_BOUND`
-everywhere, and a nonfinite input or pixel reports `NONFINITE`. A consumer
-merges the word into the status of the rates it builds; `peak_contrast`
-returns NaN wherever the word is nonzero unless asked for the word.
+`response.field(eps)` returns the field with an int32 status word per plane. The
+response's `remainder` record and `tolerance` set the word; a response with no
+record, built by hand or by a linearization asked for none, is unbounded and reports
+`NO_LINEAR_BOUND` everywhere, and a nonfinite input or pixel reports `NONFINITE`. The
+star of a camera does not read that record. It marks its image where a mode leaves the
+`reach_nm` that it was given.
 
 A known monochromatic law applies at the grid reference. An unknown
 generator or an off-reference propagation produces a one-node table. OPD sensitivities
 scale by reference wavelength divided by wavelength, and fractional-amplitude
-sensitivities are achromatic. Propagated chromatic
-processes draw `ChromaticAnalyticSpeckleField`, retaining every stored
+sensitivities are achromatic. A propagated chromatic response keeps every stored
 complex `e_nom` and `G` node and input energy. Queries interpolate amplitudes
-linearly with clamped endpoints, then delegate to the shared law. At stored
-nodes the propagated values are exact; between nodes this is an
-linear prediction without node certification. `broadened(quadrature=..., elapsed_s=...)` returns
-the realization of the normalized node sum at fixed native lambda/D coordinates.
-For detector photometry, resample each node at its wavelength before
-spectral weighting. `coefficients(elapsed_s=...)` returns the coefficients; complex increments can be formed by contracting these with the Jacobian from
-`response.per_pixel()` and applying the wavelength factor. Raw moment kernels are named
+linearly with clamped endpoints. At stored
+nodes the propagated values are exact; between nodes this is a
+linear prediction without node certification. Raw moment kernels are named
 `gamma_pixel_map`, `p_pixel_map`, and `var_x_pixel_map` in energy/pixel units.
 
-The time axis is a frozen spectral synthesis: a draw fixes amplitudes and
-phases, after which `realize` is deterministic and differentiable in time;
-realizations vary by key, never by repeated calls at the same time. The
+The time axis is a spectral synthesis: a key fixes amplitudes and phases, so
+`draw(key, times_s)` samples one path of the modes, whatever the times are. Between
+two samples a `WavefrontHistory` puts the light on a line. The
 temporal PSD is the knee form $(1 + (f/f_{\mathrm{knee}})^2)^{s/2}$, and a
 decorrelation time $\tau$ maps to $f_{\mathrm{knee}} = 1/(2\pi\tau)$ (the
 Ornstein-Uhlenbeck identification, exact for $s = -2$). A field runs on

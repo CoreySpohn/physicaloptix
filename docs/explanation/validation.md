@@ -318,8 +318,16 @@ halo scaling.
   times too slowly: an error invisible to every equal-time gate above.
   Beyond a few decorrelation times the finite line sum stops approximating
   the integral and $\rho$ rings at the $10^{-2}$ level; raising `n_freq`
-  reduces this only slowly, so long-baseline temporal work wants an explicit
-  trajectory (`TabulatedSpeckleField`) rather than more lines.
+  reduces this only slowly, so long-baseline temporal work wants an exact
+  trajectory, such as `ou_trajectory` of tiptilt, rather than more lines.
+
+- **Images of drawn histories** (`test_drawn_histories.py`): the closed forms are
+  compared with the images of the star itself, behind a Lyot coronagraph with a
+  figure error, in 8000 drawn histories. Over the dark hole the mean light and the
+  mean variance agree within 3 of their errors, which are 1.1 and 2.5 percent, and
+  each pixel within 5 of its own. The same history moves the live optic, which
+  propagates the whole wavefront, and the two images agree to 2 percent of the mean
+  light.
 
 - **The realized spectrum** (`test_speckle.py`): the kernel anchor above is
   computed from the same line weights the draw uses, so it cannot detect an

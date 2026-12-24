@@ -63,7 +63,8 @@ flowchart LR
     yip -.AbstractImagingCoronagraph.-> cor
     po -.PerformanceCurves.-> jed
     po -."(E_nom, G)".-> tip
-    tip -.AbstractSpeckleField.-> cor
+    po -.star and history.-> cor
+    tip -.history.-> cor
 ```
 
 physicaloptix and yippy are interchangeable coronagraph backends: one propagates on demand, the other
