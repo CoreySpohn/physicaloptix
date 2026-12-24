@@ -549,7 +549,7 @@ def field_columns(
         for ax in (top_ax, phase_ax):
             ax.set_yticks([])
         top_ax.tick_params(labelbottom=False)
-        _label_plane(ep, phase_ax, plane)
+        _label_plane(phase_ax, plane)
         top_ax.set_xlabel("")
         phase_ax.set_ylabel("")
         title = (titles or {}).get(key, roles.get(key, (None, None))[1])

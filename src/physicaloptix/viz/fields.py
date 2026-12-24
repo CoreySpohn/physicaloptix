@@ -96,7 +96,7 @@ def _resolve(field_or_map, channel, kind):
     return np.asarray(data), grid.extent(), plane
 
 
-def _label_plane(ep, ax, plane):
+def _label_plane(ax, plane):
     """Apply eyepiece's axis labels for a plane, falling back to _LABELS."""
     if plane == "focal":
         ep.plot.label_lod(ax)
@@ -199,7 +199,6 @@ def _plot_phase(ax, data, extent, cmap, colorbar, cbar_label, imshow_kw, cbar_kw
 
 
 def _draw_panel(
-    ep,
     ax,
     data,
     kind,
@@ -609,12 +608,11 @@ def plot_field(
     if kind == "complex":
         result = ep.plot.show_field(data, fig=fig, axes=axes, extent=extent)
         for panel_ax in result.axes.ravel():
-            _label_plane(ep, panel_ax, plane)
+            _label_plane(panel_ax, plane)
         return result
 
     if cut is None:
         result, _, _ = _draw_panel(
-            ep,
             ax,
             data,
             kind,
@@ -628,7 +626,7 @@ def plot_field(
             imshow_kw,
             cbar_kw,
         )
-        _label_plane(ep, result.ax, plane)
+        _label_plane(result.ax, plane)
         return result
 
     owned = axes is None
@@ -639,7 +637,6 @@ def plot_field(
         image_ax, cut_ax = axes[0], axes[1]
 
     result, image_data, semilog = _draw_panel(
-        ep,
         image_ax,
         data,
         kind,
@@ -653,7 +650,7 @@ def plot_field(
         imshow_kw,
         cbar_kw,
     )
-    _label_plane(ep, result.ax, plane)
+    _label_plane(result.ax, plane)
 
     if owned:
         cut_ax = _owned_cut_axes(result.ax, cut)

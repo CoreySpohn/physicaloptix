@@ -141,7 +141,7 @@ def _rail_positions(n, rail_kw):
     return list((np.arange(n) + 0.5) / n)
 
 
-def _draw_rail(ep, target, gs, stages, rail_kw, highlight):
+def _draw_rail(target, gs, stages, rail_kw, highlight):
     """Draw the rail spanning the top gridspec row, with plane sublabels.
 
     ``eyepiece.plot.rail`` owns the glyph + label; the ``PlaneKind.value`` text
@@ -193,11 +193,10 @@ def _phase_channel(item, channel):
     return channel
 
 
-def _draw_stage_panel(ep, ax, item, kind_of_panel, override, imshow_kw, channel=None):
+def _draw_stage_panel(ax, item, kind_of_panel, override, imshow_kw, channel=None):
     """Draw one panel (intensity or phase) for a tapped Field, via fields.py.
 
     Args:
-        ep: The eyepiece module.
         ax: Axes to draw into.
         item: The tapped ``Field``.
         kind_of_panel: "intensity" or "phase".
@@ -231,7 +230,6 @@ def _draw_stage_panel(ep, ax, item, kind_of_panel, override, imshow_kw, channel=
         else:
             floor = default_floor
     result, _, _ = _draw_panel(
-        ep,
         ax,
         data,
         kind_of_panel,
@@ -247,12 +245,11 @@ def _draw_stage_panel(ep, ax, item, kind_of_panel, override, imshow_kw, channel=
     )
     ax.set_xticks([])
     ax.set_yticks([])
-    _label_plane(ep, result.ax, plane)
+    _label_plane(result.ax, plane)
     return result.artists["image"]
 
 
 def _draw_block(
-    ep,
     target,
     stages,
     *,
@@ -275,7 +272,6 @@ def _draw_block(
     or a caller-supplied ``SubFigure`` -- see ``gs``.
 
     Args:
-        ep: The eyepiece module.
         target: The Figure or SubFigure every axes is added to.
         stages: ``(name, kind, Field)`` triples, input first, in draw order.
         rail: Whether to draw the schematic rail spanning the top row.
@@ -324,7 +320,7 @@ def _draw_block(
     row = 0
     label_ax = None
     if rail:
-        rail_ax, rail_artists = _draw_rail(ep, target, gs, stages, rail_kw, highlight)
+        rail_ax, rail_artists = _draw_rail(target, gs, stages, rail_kw, highlight)
         axes.append(rail_ax)
         artists["rail"] = rail_artists
         row = 1
@@ -336,7 +332,7 @@ def _draw_block(
     for col, (_, _, item) in enumerate(stages):
         ax = target.add_subplot(gs[row, col])
         override = panel_norms[col] if col < len(panel_norms) else None
-        images.append(_draw_stage_panel(ep, ax, item, "intensity", override, imshow_kw))
+        images.append(_draw_stage_panel(ax, item, "intensity", override, imshow_kw))
         panel_axes.append(ax)
     axes.extend(panel_axes)
 
@@ -353,7 +349,7 @@ def _draw_block(
         for col, (_, _, item) in enumerate(stages):
             ax = target.add_subplot(gs[row + 1, col])
             images.append(
-                _draw_stage_panel(ep, ax, item, "phase", None, imshow_kw, channel)
+                _draw_stage_panel(ax, item, "phase", None, imshow_kw, channel)
             )
             phase_axes.append(ax)
         axes.extend(phase_axes)
@@ -410,7 +406,6 @@ def _collect_system_stages(system, field, taps, kinds):
 
 
 def _plot_system(
-    ep,
     system,
     field,
     fig,
@@ -462,7 +457,6 @@ def _plot_system(
             rows, max(len(stages), 1), height_ratios=height_ratios
         )
         block = _draw_block(
-            ep,
             fig,
             stages,
             rail=rail,
@@ -581,7 +575,6 @@ def plot_path(
 
     if isinstance(path_or_system, OpticalSystem):
         return _plot_system(
-            ep,
             path_or_system,
             field,
             fig,
@@ -603,7 +596,6 @@ def plot_path(
             layout="constrained", figsize=_owned_figsize(len(stages), height_ratios)
         )
     return _draw_block(
-        ep,
         fig,
         stages,
         rail=rail,
