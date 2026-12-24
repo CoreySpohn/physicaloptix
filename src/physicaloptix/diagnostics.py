@@ -6,7 +6,31 @@ adapted from abcdLux's advisory metrics (Desdoigts), promoted here to
 construction-time gates.
 """
 
+import warnings
+
 import numpy as np
+
+
+def check_sampling(policy, parameter, kernel):
+    """Apply the sampling policy of a propagator at its construction.
+
+    Args:
+        policy: What to do where the parameter is below 1: "raise", "warn" or "record".
+        parameter: Nyquist ratio of the kernel.
+        kernel: What the parameter belongs to, for the error or warning.
+
+    Raises:
+        ValueError: The policy is unknown, or it is "raise" and the kernel is
+            undersampled.
+    """
+    if policy not in ("raise", "warn", "record"):
+        raise ValueError(f"on_undersampled must be raise/warn/record, got {policy!r}")
+    if parameter >= 1.0 or policy == "record":
+        return
+    message = f"{kernel} is undersampled: sampling parameter {parameter:.3g} < 1"
+    if policy == "raise":
+        raise ValueError(message)
+    warnings.warn(message, stacklevel=3)
 
 
 def mft_sampling_parameter(x_in, x_out):
