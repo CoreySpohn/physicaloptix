@@ -17,7 +17,6 @@
   "tests/test_design_pupil.py": 60,
   "tests/test_design_solve_verify.py": 262,
   "tests/test_design_verify.py": 82,
-  "tests/test_detector.py": 162,
   "tests/test_dispersive.py": 66,
   "tests/test_element_precision.py": 388,
   "tests/test_exact_speed.py": 540,
@@ -90,7 +89,6 @@
   "tests/test_design_pupil.py": 181,
   "tests/test_design_solve_verify.py": 1016,
   "tests/test_design_verify.py": 375,
-  "tests/test_detector.py": 510,
   "tests/test_dispersive.py": 206,
   "tests/test_element_precision.py": 1218,
   "tests/test_exact_speed.py": 2242,
@@ -145,6 +143,6 @@
   "tests/validation/test_fresnel_validation.py": 173,
   "tests/validation/test_multi_mirror_validation.py": 28
  },
- "programs_total": 19913,
+ "programs_total": 19751,
  "unique_programs": 14871
 }

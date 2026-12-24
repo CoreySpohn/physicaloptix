@@ -182,7 +182,7 @@ class Linearization(eqx.Module):
 
         Returns:
             Predicted density and the combined status across all planes. The
-            status keeps every bit; admit it with ``status_ok``.
+            status keeps every bit, and 0 is a field within its bound.
         """
         value, status = _response_field(
             replace(self.response, tolerance=tolerance), eps
@@ -733,7 +733,7 @@ def linearize_stages(
         record = replace(
             base.remainder,
             bounded=False,
-            is_exact=False,
+            exact=False,
             pure_phase=False,
             path_gain=jnp.full_like(base.remainder.path_gain, jnp.inf),
             row_gain=jnp.full_like(base.remainder.row_gain, jnp.inf),

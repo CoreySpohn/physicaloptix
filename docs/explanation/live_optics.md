@@ -46,7 +46,12 @@ import jax
 jax.config.update("jax_enable_x64", True)
 
 from optixstuff.spectral import Band
-from physicaloptix.design import Prescription, SamplingPlan, VortexMask, circular_outline
+from physicaloptix.design import (
+    Prescription,
+    SamplingPlan,
+    VortexMask,
+    circular_outline,
+)
 from physicaloptix.live import LiveOptics
 
 

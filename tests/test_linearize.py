@@ -11,10 +11,10 @@ import numpy as np
 import pytest
 from conftest import TEST_FRAME
 from hwoutils.provenance import StampMismatchError, UnverifiedWarning, stamp_value
+from hwoutils.status import OUT_OF_LINEAR_RANGE
 from hwoutils.testbudget.compiles import compile_count, install
 from hwoutils.testing import ulps
 from jax.test_util import check_grads
-from optixstuff import OUT_OF_LINEAR_RANGE
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 

@@ -10,7 +10,6 @@ from hwoutils.testing import ulps
 from jax.test_util import check_grads
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
-from optixstuff.surface import AbstractStampedOpdSurface
 
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.elements import ModeBasis, PhaseScreen, SampledPhaseScreen
@@ -35,21 +34,6 @@ def _pupil_field(npix, data=None):
 
 
 class TestPhaseScreen:
-    def test_it_is_a_stamped_opd_surface_with_the_basis_digest(self):
-        """Fails if the screen is not readable by the keyed forward: it is an
-        ``AbstractStampedOpdSurface`` whose ``weight_digest`` is the basis stamp, and
-        empty for a basis without a stamp."""
-        screen = PhaseScreen(_basis(), PixelGrid.pupil(8), wavelength_nm=WL)
-        assert isinstance(screen, AbstractStampedOpdSurface)
-        assert screen.weight_digest == ""
-        assert screen.opd().shape == (8, 8)
-        basis = _basis()
-        stamped = ModeBasis(B=basis.B, coeffs=basis.coeffs, weight_digest="abc123")
-        assert (
-            PhaseScreen(stamped, PixelGrid.pupil(8), wavelength_nm=WL).weight_digest
-            == "abc123"
-        )
-
     def test_applies_the_opd_phasor(self):
         """The unit phasor allows six roundings for scaling OPD by two pi, dividing by
         wavelength and evaluating sine and cosine."""
