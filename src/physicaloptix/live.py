@@ -30,7 +30,6 @@ from physicaloptix._extended import (
     weighted_sum,
 )
 from physicaloptix._sampling import _check_focal_stage
-from physicaloptix._sky import unit_energy
 from physicaloptix.core import ChromaticTable, Field, PlaneKind
 from physicaloptix.elements import (
     AngularMask,
@@ -91,6 +90,11 @@ def _refuse_slope(primals, tangents):
 _without_slope.defjvp(_refuse_slope, symbolic_zeros=True)
 
 
+def _light(whole, field):
+    """Return the light in each sample, from the field in its open part and its mean."""
+    return jnp.real(jnp.conj(whole.data) * field.data)
+
+
 def _has_names(op):
     """Whether a wavefront can reach the modes of a stage."""
     return isinstance(op, PhaseScreen) and op.basis.names is not None
@@ -108,10 +112,11 @@ class LiveOptics(AbstractOptics):
         entrance: Field at one wavelength on PixelGrid.pupil(n), or the mirror as a
             PlacedStop on that grid, which is drawn under even light at each read, so
             that a fit can move the edges of its gaps: ``optic.entrance.edge_offset_m``.
-            The power is normalized at each read, so put losses in the stages. It is
-            the sum of the squares of the samples, which counts a sample that an edge
-            cuts for too little: an image is 1 percent too bright for gaps of 7 mm in
-            samples of 26 mm. A zero point from ``passed_share`` takes this out.
+            The power is normalized at each read, so put losses in the stages. A sample
+            of a PlacedStop counts for its open share of the light. One of a Field is an
+            amplitude and counts for its square, so a mirror with gray samples is better
+            given as its outline: as a Field its image is 1 percent too bright for gaps
+            of 7 mm in samples of 26 mm.
         path: Stages that relay the pupil to the exit pupil, which must fit inside the
             circle of diameter_m. Maps in a stage are in its own coordinates, after
             the reflections in front of it. A PhaseScreen with names on its basis is a
@@ -282,20 +287,38 @@ class LiveOptics(AbstractOptics):
         return eqx.tree_at(coefficients, self, new)
 
     @property
-    def _lit(self) -> Field:
-        """The light that the mirror sends on, before its power is normalized."""
-        entrance = self.entrance
-        return entrance.lit() if isinstance(entrance, PlacedStop) else entrance
+    def _lit(self) -> tuple[Field, Field]:
+        """The field of the mirror at unit power, and the one in its open parts.
 
-    def _incident(self) -> Field:
-        """Return the field on the entrance pupil: unit power, then its modes."""
-        field = unit_energy(self._lit)
+        The light in a sample is the product of the two. The samples of a ``PlacedStop``
+        are open shares under even light. Those of a ``Field`` are amplitudes, and
+        count with their squares.
+        """
+        lit = whole = self.entrance
+        if isinstance(lit, PlacedStop):
+            lit = lit.lit()
+            whole = Field(jnp.ones_like(lit.data), lit.grid, lit.plane)
+        total = jnp.sum(_light(whole, lit)) * lit.grid.pixel_area
+        return lit.normalized(total), whole.normalized(total)
+
+    def _incident(self) -> tuple[Field, Field]:
+        """Return the two fields of the mirror with the modes of its amplitude."""
         if self.amplitude_modes is None:
-            return field
+            return self._lit
         modes = self.amplitude_modes
         x, y = self.path._parity
         gain = 1 + jnp.tensordot(modes.coeffs, modes.B, axes=1)[::y, ::x]
-        return eqx.tree_at(lambda f: f.data, field, field.data * gain)
+        lit, whole = self._lit
+        return tuple(
+            eqx.tree_at(lambda f: f.data, field, field.data * gain)
+            for field in (lit, whole)
+        )
+
+    @property
+    def open_share(self) -> Array:
+        """Open area of the pupil over that of a full disk of ``diameter_m``."""
+        _, whole = self._lit
+        return 4 / np.pi / jnp.max(power(whole.data))
 
     def _focus(self, grid: PixelGrid) -> AffineFraunhofer:
         """Return the transform from the pupil to a grid, on the axes of the maps."""
@@ -606,7 +629,7 @@ class LiveOptics(AbstractOptics):
         placed = jnp.hypot(*place) + width / 2 <= self.reach_arcsec
         at = jnp.where(placed, offset, 0.0)
         shift = None if pose is None else pose.shift_arcsec
-        entrance = self._incident()
+        entrance, _ = self._incident()
         optic, steps, weights = self._drift(wavefront)
 
         positions = at + jnp.where(placed, diameter, 0.0) * ring
@@ -682,7 +705,7 @@ class LiveOptics(AbstractOptics):
         )
         optic, _, _ = self._drift(wavefront)
         shift = None if pose is None else pose.shift_arcsec
-        entrance = self._incident()
+        entrance, _ = self._incident()
         source = self._focus(grid)
         offset = eqx.error_if(
             offset,
@@ -733,10 +756,10 @@ class LiveOptics(AbstractOptics):
         require_float64("LiveOptics.pupil_response", self, nodes, wavefront, pose)
         optic, _, _ = self._drift(wavefront)
         shift = None if pose is None else pose.shift_arcsec
-        entrance = self._incident()
+        entrance, _ = self._incident()
         # The power is that of the entrance without its amplitude modes.
-        share = power(unit_energy(self._lit).data)
-        share = share / jnp.sum(share)
+        lit, whole = self._lit
+        share = _light(whole, lit) * lit.grid.pixel_area
         rows, columns = jnp.asarray(rows), jnp.asarray(columns)
 
         def backward(path, nm):
@@ -775,8 +798,8 @@ class LiveOptics(AbstractOptics):
         The mirror is that of the optic, amplitude modes included, and so is every other
         stop. The light is counted as in an image, where one is what falls on the
         entrance pupil without its amplitude modes. A sample that the edge of the stop
-        cuts passes its open share of the light, and not the square of it, which is what
-        reaches an image of so few samples. The share costs no propagation.
+        or of a ``PlacedStop`` at the entrance cuts passes its open share of the light,
+        and not the square of it. The share costs no propagation.
 
         Args:
             stop: Where to put the stop of the path, a ``PlacedStop``. That of the optic
@@ -798,18 +821,17 @@ class LiveOptics(AbstractOptics):
             )
         optic = eqx.tree_at(lambda o: o.path.stages[placed[0]].op.placement, self, stop)
         name, optic = self.path.stages[placed[0]].name, optic.without_mask()
-        entrance, nm = optic._incident(), self.band.center_nm
+        (entrance, whole), nm = optic._incident(), self.band.center_nm
 
-        def passed(stages):
+        def passed(stages, field):
             path = OpticalPath(stages).prepare().at_wavelength(nm)
-            return path.propagate(entrance)[0].data
+            return path.propagate(field)[0]
 
         light = 0.0
         for path in optic._paths:
             free = tuple(stage for stage in path.stages if stage.name != name)
-            light = light + jnp.sum(
-                jnp.real(jnp.conj(passed(free)) * passed(path.stages))
-            )
+            behind = passed(free, whole), passed(path.stages, entrance)
+            light = light + jnp.sum(_light(*behind))
         return self._share * light * entrance.grid.pixel_area
 
     def grid_contrast(
@@ -887,7 +909,8 @@ class LiveOptics(AbstractOptics):
         Args:
             path_nm: Optical path to add at each sample of the pupil, in nm. A slope
                 moves the image like that of a mode.
-            log_amplitude: Logarithm of the factor on the amplitude there.
+            log_amplitude: Logarithm of the factor on the amplitude there. It moves
+                light on the pupil and adds none.
         """
         maps, coeffs = as_float_leaf(path_nm)[None], jnp.ones(1)
         names = ("error that nobody names",)
@@ -895,11 +918,19 @@ class LiveOptics(AbstractOptics):
             maps = jnp.concatenate((self.modes.B, maps))
             coeffs = jnp.concatenate((self.modes.coeffs, coeffs))
             names = self.modes.names + names
-        lit = self._lit
-        entrance = eqx.tree_at(
-            lambda field: field.data,
-            lit,
-            lit.data * jnp.exp(as_float_leaf(log_amplitude)),
+        x, y = self.path._parity
+        lit, whole = self._lit
+        light = _light(whole, lit)[::y, ::x] * lit.grid.pixel_area
+        gain = jnp.exp(as_float_leaf(log_amplitude))
+        gain = gain / jnp.sqrt(jnp.sum(light * gain**2))
+        if self.amplitude_modes is not None:
+            own = self.amplitude_modes
+            gain = gain * (1 + jnp.tensordot(own.coeffs, own.B, axes=1))
+        amplitude = ModeBasis(
+            (gain - 1)[None],
+            jnp.ones(1),
+            kind="amplitude",
+            names=("amplitude that nobody names",),
         )
         modes = ModeBasis(maps, coeffs, names=names)
-        return replace(self, entrance=entrance, modes=modes)
+        return replace(self, modes=modes, amplitude_modes=amplitude)

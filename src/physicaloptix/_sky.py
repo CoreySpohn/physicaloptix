@@ -47,16 +47,3 @@ def entrance_energy(field):
     intensity = field.intensity()
     area = intensity.grid.cell_area(intensity.measure.area)
     return jnp.sum(intensity.data, axis=(-2, -1)) * area
-
-
-def unit_energy(field):
-    """Normalize to unit entrance power, weighted over the build spectrum.
-
-    Args:
-        field: Entrance field to normalize.
-
-    Returns:
-        Field with the same grid, plane and spectrum whose data are divided by the
-        square root of its entrance power, so that its entrance power is one.
-    """
-    return field.normalized(entrance_energy(field))

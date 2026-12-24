@@ -111,7 +111,7 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, points, invari
     drift = None
     if steps is not None and points is not None:
         drift = jnp.tensordot(steps[:, : modes.n_modes], modes.B, axes=1)
-    entrance = optic._incident()
+    entrance, _ = optic._incident()
     pupil = entrance.grid
     sources, lost = np.zeros((1, 2)), np.zeros((0, 2))
     if points is not None:

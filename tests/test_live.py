@@ -1035,7 +1035,8 @@ def test_the_entrance_may_be_a_mirror_whose_gaps_move():
     """Fails if a mirror given as an outline is not the field that it lets through.
 
     The image is that of the field drawn from the same outline with the same gaps, which
-    are darker on each side by 0.5 mm. Its slope in that offset is that of
+    are darker on each side by 0.5 mm, but for its light: that of a field is the sum of
+    squares, and that of a mirror its open shares. Its slope in that offset is that of
     differences. A mirror on a pupil of another width is refused.
     """
     optic = _optic("lyot", n=32)
@@ -1048,7 +1049,9 @@ def test_the_entrance_may_be_a_mirror_whose_gaps_move():
     def image(offset, drawn=False):
         gaps = PlacedStop(outline, here, pupil, {"gap": offset}, pupil_diameter_m=D)
         own = replace(optic, entrance=gaps.lit() if drawn else gaps)
-        return own.columns(jnp.zeros(2), None, nodes, grid).data
+        seen = own.columns(jnp.zeros(2), None, nodes, grid).data
+        shares = gaps.transmission()
+        return seen * jnp.sum(shares**2) / jnp.sum(shares) if drawn else seen
 
     offset = jnp.asarray(-5e-4)
     seen, slope = jax.jvp(image, (offset,), (jnp.asarray(1.0),))
@@ -1059,6 +1062,33 @@ def test_the_entrance_may_be_a_mirror_whose_gaps_move():
     other = PlacedStop(outline, here, pupil, pupil_diameter_m=2 * D)
     with pytest.raises(ValueError, match="diameter_m"):
         replace(optic, entrance=other)
+
+
+@vv.case("airy-fraunhofer", "code-verification", basis="exact-algebra")
+def test_the_light_of_a_mirror_is_its_open_area():
+    """Fails if a sample that a gap or the rim cuts counts for the square of its share.
+
+    At the middle of the image all light is in phase, so an area of A gives A over the
+    square of the wavelength for each unit of light. The area is that of the hexagons.
+    A stop around the whole mirror passes all of its light.
+    """
+    mirror = SegmentedPupil(
+        n_rings=1, segment_point_to_point_m=0.3 * D, segment_gap_m=0.004 * D
+    )
+    pupil, here = PixelGrid.pupil(32), Placement(frame="pupil")
+    drawn = PlacedStop(mirror.outline, here, pupil, pupil_diameter_m=D)
+    edge = 0.499 * D
+    corners = [(-edge, -edge), (edge, -edge), (edge, edge), (-edge, edge)]
+    ends = zip(corners, corners[1:] + corners[:1], strict=True)
+    frame = Outline.from_loops([[Segment(*e) for e in ends]], unit="m", frame="pupil")
+    stop = Stage("stop", PlacedStop(frame, here, pupil, pupil_diameter_m=D))
+    optic = LiveOptics(drawn, OpticalPath((stop,)), BAND, D)
+    middle = PixelGrid.regular((1, 1), 0.4 * LOD, "arcsec")
+    peak = optic.columns(jnp.zeros(2), None, [BAND.low_nm], middle).data.item()
+    area = mirror.collecting_area_m2 / D**2
+    np.testing.assert_allclose(peak, area / LOD**2, rtol=1e-12)
+    np.testing.assert_allclose(optic.open_area_m2(), mirror.collecting_area_m2)
+    np.testing.assert_allclose(optic.passed_share(here), 1.0, rtol=1e-12)
 
 
 @vv.case("airy-fraunhofer", "code-verification", basis="exact-algebra")
