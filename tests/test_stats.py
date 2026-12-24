@@ -411,3 +411,61 @@ def test_stats_is_public_api():
 
     assert "stats" in physicaloptix.__all__
     assert physicaloptix.stats.pixel_pdf is pixel_pdf
+
+
+@pytest.mark.float64_only(reason="host probability laws")
+@pytest.mark.parametrize("ratio", [1.0, 10.0, 100.0, 1e3, 1e4, 1e5, 1e6])
+def test_bright_pixel_tail(ratio):
+    """Circular quadratures give a noncentral chi square with two degrees."""
+    from scipy.stats import ncx2
+
+    x = 1 + np.sqrt(2 * ratio + 1) * np.arange(-1, 4)
+    p = pixel_sf(x, [ratio], [1.0], [0j], [0.8], 1.0)[0]
+    np.testing.assert_allclose(p, ncx2.sf(2 * (ratio + x), 2, 2 * ratio), atol=2e-8)
+
+
+@pytest.mark.float64_only(reason="host probability laws")
+def test_singular_pixel_laws():
+    """A single real quadrature gives an ordinary squared normal."""
+    x = np.array([-1.0, 0.0, 1.0])
+    np.testing.assert_allclose(
+        pixel_sf(x, [0.0], [1.0], [1j], [0.0], 1.0)[0], [1.0, 1.0, 0.317310507862914]
+    )
+    np.testing.assert_array_equal(
+        pixel_sf(x, [3.0], [0.0], [0j], [0.0], 1.0)[0], [1.0, 0.0, 0.0]
+    )
+
+
+@pytest.mark.float64_only(reason="host probability laws")
+def test_density_support():
+    """Negative intensities carry no mass."""
+    assert pixel_pdf(np.array([-2.0]), 1.0, 1.0, 0j, 0.0, 1.0)[0] == 0
+
+
+@pytest.mark.float64_only(reason="host probability laws")
+def test_rician_bright_limit():
+    """At one normal standard deviation the asymptotic density falls by exp(-1/2)."""
+    ic = 1e16
+    ratio = modified_rician_pdf(ic + np.sqrt(2 * ic), ic, 1.0) / modified_rician_pdf(
+        ic, ic, 1.0
+    )
+    np.testing.assert_allclose(ratio, np.exp(-0.5), rtol=1e-6)
+
+
+@pytest.mark.float64_only(reason="host probability laws")
+@pytest.mark.parametrize("density", [False, True])
+def test_quadratic_law_units(density):
+    """A linear term alone gives a Gaussian at any scale."""
+    x = np.array([1e12])
+    if density:
+        np.testing.assert_allclose(
+            genchi2_pdf(x, [0.0], [1e12]) * 1e12, [0.24197072451914337]
+        )
+    else:
+        np.testing.assert_allclose(genchi2_sf(x, [0.0], [1e12]), [0.15865525393145707])
+        np.testing.assert_array_equal(
+            genchi2_sf(np.array([-1.0, 0.0]), [0.0], [0.0]), [1.0, 0.0]
+        )
+        np.testing.assert_array_equal(
+            genchi2_sf(np.array([-1e12, 1e12]), [1.0], [1.0]), [1.0, 0.0]
+        )

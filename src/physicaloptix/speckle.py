@@ -368,8 +368,11 @@ class CrossBandMoments(eqx.Module):
             Effective number of independent spectral channels per pixel, (y, x).
         """
         self._require_equal_time("n_eff")
-        trace = jnp.einsum("iiyx->yx", self.cov_map)
-        return trace**2 / jnp.einsum("ijyx,jiyx->yx", self.cov_map, self.cov_map)
+        scale = jnp.max(jnp.abs(self.cov_map), axis=(0, 1))
+        scaled = self.cov_map / jnp.where(scale > 0, scale, 1.0)
+        trace = jnp.einsum("iiyx->yx", scaled)
+        power = jnp.einsum("ijyx,jiyx->yx", scaled, scaled)
+        return trace**2 / jnp.where(power > 0, power, 1.0)
 
     def impropriety(self) -> Array:
         """Cross-band degree of impropriety ``|P_ij| / sqrt(Gamma_ii Gamma_jj)``.
@@ -385,7 +388,13 @@ class CrossBandMoments(eqx.Module):
         """
         self._require_equal_time("impropriety")
         g = jnp.real(jnp.einsum("iiyx->iyx", self.gamma_pixel_map))
-        return jnp.abs(self.p_pixel_map) / jnp.sqrt(g[:, None] * g[None, :])
+        active = g > 0
+        root = jnp.sqrt(jnp.where(active, g, 1.0))
+        return jnp.where(
+            active[:, None] & active[None, :],
+            jnp.abs(self.p_pixel_map) / (root[:, None] * root[None, :]),
+            0.0,
+        )
 
 
 class SpeckleProcess(eqx.Module):
@@ -603,7 +612,12 @@ class SpeckleProcess(eqx.Module):
                 self.n_freq,
                 base=base,
             )
-        log_knee = jnp.log10(self.knee_hz)  # (m,)
+        return self._mode_frequencies()
+
+    def _mode_frequencies(self):
+        """Keep fitted modes independent even when their initial values agree."""
+        base = like(10.0, self.knee_hz)
+        log_knee = jnp.log10(self.knee_hz)
         return jax.vmap(
             lambda lk: jnp.logspace(
                 lk - self.decades_below, lk + self.decades_above, self.n_freq, base=base
@@ -633,16 +647,16 @@ class SpeckleProcess(eqx.Module):
         return (1.0 + (f / knee) ** 2) ** (slope / 2.0)
 
     def _lines(self):
-        """Keep a shared spectrum one-dimensional until modes need separate draws."""
-        f = self.frequencies_hz()
+        """Resolve each mode separately for fits and draws."""
+        f = self._mode_frequencies()
         return f, self.psd(f) * trapezoid_weights(f)
 
     def line_weights(self) -> Array:
         """Per-line spectral power weights, shape ``(m, f)``.
 
         The spectral-synthesis coefficient of line ``j`` carries mean power
-        proportional to this weight, so it -- not :meth:`psd` -- is the
-        quantity the draw and the realized autocorrelation are built from.
+        proportional to this weight before per-draw normalization. Fixed-rms
+        draws use the expectation of normalized random powers instead.
         The weight is the trapezoid quadrature element ``S(f_j) df_j``
         of ``int S(f) df``.
 
@@ -655,9 +669,20 @@ class SpeckleProcess(eqx.Module):
         _, weights = self._lines()
         return jnp.broadcast_to(weights, (self.response.G.shape[-3], self.n_freq))
 
-    def _line_average(self, times, kernel):
-        """Average over frequencies before broadcasting shared results to modes."""
+    def _line_average(self, times, kernel, renormalized):
+        """Average over the expected fraction of power in each line."""
         f, weights = self._lines()
+        if renormalized:
+            # For independent standard normals, integrate the Laplace transform
+            # of 1/sum(w Z^2) on a log grid to get E[w_i Z_i^2 / sum(w Z^2)].
+            def fractions(w):
+                w = w / w.sum()
+                u = jnp.linspace(-32.0, 48.0, 321, dtype=w.dtype)
+                q = w[:, None] * jnp.exp(u)
+                kernel_mass = jnp.exp(-0.5 * jnp.log1p(2 * q).sum(axis=0))
+                return jnp.trapezoid(q / (1 + 2 * q) * kernel_mass, u, axis=-1)
+
+            weights = jax.lax.map(fractions, weights)
         t = like(times, f)
         values = kernel(f[..., None], t.reshape(-1))
         total = jnp.sum(weights[..., None] * values, axis=-2)
@@ -665,12 +690,12 @@ class SpeckleProcess(eqx.Module):
         result = average.reshape((*f.shape[:-1], *t.shape))
         return jnp.broadcast_to(result, (self.response.G.shape[-3], *t.shape))
 
-    def autocorrelation(self, lag_s) -> Array:
+    def autocorrelation(self, lag_s, *, renormalized=True) -> Array:
         """Realized modal autocorrelation ``rho(tau)`` of the synthesis.
 
         The spectral synthesis makes each mode's realized autocorrelation
         ``rho_k(tau) = sum_j w_kj cos(2 pi f_kj tau) / sum_j w_kj`` for the
-        line weights ``w`` of :meth:`line_weights`. This is the generator's
+        expected line power fractions. This is the generator's
         temporal kernel AS BUILT -- the quantity that sets decorrelation
         times, ADI floors, and any two-time statistic -- so it is worth
         checking against the continuous transform of the PSD it names rather
@@ -682,15 +707,18 @@ class SpeckleProcess(eqx.Module):
         spans.
 
         Args:
+            renormalized: Use fixed-rms shares, or False for Gaussian weights.
             lag_s: Lag ``tau`` in seconds; scalar or array, broadcast against
                 the mode axis.
 
         Returns:
             ``rho`` with shape ``(m,) + jnp.shape(lag_s)``.
         """
-        return self._line_average(lag_s, lambda f, t: jnp.cos(2.0 * jnp.pi * f * t))
+        return self._line_average(
+            lag_s, lambda f, t: jnp.cos(2.0 * jnp.pi * f * t), renormalized
+        )
 
-    def exposure_neff(self, exposure_s) -> Array:
+    def exposure_neff(self, exposure_s, *, renormalized=True) -> Array:
         """Independent realizations a mode averages over in one exposure.
 
         A detector integrates, so the quantity a frame carries is the
@@ -702,8 +730,8 @@ class SpeckleProcess(eqx.Module):
 
         which for this synthesis' line spectrum is exactly
         ``sum_j w_kj sinc^2(f_kj T) / sum_j w_kj`` (``sinc(x) =
-        sin(pi x) / (pi x)``) -- no quadrature needed, since each line
-        integrates in closed form.
+        sin(pi x) / (pi x)``) with expected power shares. The time
+        integral of each line is analytic.
 
         Read it as a regime test rather than a correction factor. ``N_eff``
         near 1 means the exposure is short against the mode's decorrelation
@@ -712,8 +740,8 @@ class SpeckleProcess(eqx.Module):
         speckle realizations, so an instant overstates the fluctuation by
         ``sqrt(N_eff)``.
 
-        This is the exact ``N_eff`` of the synthesis AS BUILT, and it inherits
-        the same limit :meth:`autocorrelation` documents: the finite line sum
+        For fixed-rms draws the expected shares are integrated numerically.
+        As in :meth:`autocorrelation`, the finite line sum
         stops decaying past a few decorrelation times, so against the
         Lorentzian a ``slope=-2`` process names -- exact factor
         ``2(u - 1 + e^-u) / u^2`` at ``u = T / tau`` -- it agrees to a percent
@@ -723,13 +751,16 @@ class SpeckleProcess(eqx.Module):
         either number.
 
         Args:
+            renormalized: Use fixed-rms shares, or False for Gaussian weights.
             exposure_s: Exposure length in seconds; scalar or array,
                 broadcast against the mode axis.
 
         Returns:
             ``N_eff`` with shape ``(m,) + jnp.shape(exposure_s)``.
         """
-        reduction = self._line_average(exposure_s, lambda f, t: jnp.sinc(f * t) ** 2)
+        reduction = self._line_average(
+            exposure_s, lambda f, t: jnp.sinc(f * t) ** 2, renormalized
+        )
         return 1.0 / reduction
 
     def draw(self, key, times_s, *, renormalize=True) -> WavefrontHistory:
@@ -858,10 +889,6 @@ class SpeckleProcess(eqx.Module):
             integrand = t**2 * jnp.exp(log_prod) * inner  # dt = t dlog(t)
             return -1.5 * 3.0 * jnp.trapezoid(integrand, jnp.log(t))
 
-        m = self.response.G.shape[-3]
-        if not self.per_mode_freq:
-            # Every mode shares one grid, so one quadrature serves them all.
-            return jnp.broadcast_to(kappa_of(weights), (m,))
         return jax.lax.map(kappa_of, weights)
 
     def photometry(self, *, telescope_peak=None, unity_tol=1e-6) -> "Photometry":
@@ -1066,7 +1093,7 @@ class SpeckleProcess(eqx.Module):
             )
         e_pixel, g_pixel = self.response.per_pixel()
         rms2 = self.per_mode_rms**2
-        damped = rms2 * self.autocorrelation(tau_s)
+        damped = rms2 * self.autocorrelation(tau_s, renormalized=False)
         gamma = jnp.einsum("m,imyx,jmyx->ijyx", damped, g_pixel, jnp.conj(g_pixel))
         p = jnp.einsum("m,imyx,jmyx->ijyx", damped, g_pixel, g_pixel)
         w = self.wavelengths_nm.shape[0]
@@ -1151,7 +1178,7 @@ class SpeckleProcess(eqx.Module):
                 f"grid {tuple(self.response.G.shape[-2:])}"
             )
         e, g = self.response.per_pixel(pixels=(rows, cols))
-        damped = self.per_mode_rms**2 * self.autocorrelation(tau_s)
+        damped = self.per_mode_rms**2 * self.autocorrelation(tau_s, renormalized=False)
         gamma = jnp.einsum("m,imp,jmq->ipjq", damped, g, jnp.conj(g))
         p_kern = jnp.einsum("m,imp,jmq->ipjq", damped, g, g)
         a_i, a_j = jnp.conj(e)[:, :, None, None], e[None, None, :, :]

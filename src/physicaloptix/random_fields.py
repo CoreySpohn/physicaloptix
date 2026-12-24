@@ -156,7 +156,9 @@ class StationaryGaussianField:
         Returns:
             Real white-noise coordinates of the field, with the shape of the input.
         """
-        return jnp.fft.ifft2(jnp.fft.fft2(field) / self.amplitude).real
+        return jnp.fft.ifft2(
+            jnp.fft.fft2(jnp.where(self.support, field, 0.0)) / self.amplitude
+        ).real
 
     def log_prob(self, field):
         """Gaussian quadratic log density, omitting parameter-dependent constants.

@@ -119,7 +119,7 @@ def modified_rician_pdf(intensity, ic, is_):
     require_float64("physicaloptix.stats.modified_rician_pdf", intensity, ic, is_)
     intensity, ic, is_ = (as_float_leaf(value) for value in (intensity, ic, is_))
     arg = 2.0 * jnp.sqrt(intensity * ic) / is_
-    return jnp.exp(-(intensity + ic) / is_ + arg) * i0e(arg) / is_
+    return jnp.exp(-((jnp.sqrt(intensity) - jnp.sqrt(ic)) ** 2) / is_) * i0e(arg) / is_
 
 
 def _ndtr(x):
@@ -162,7 +162,9 @@ def genchi2_pdf(x_grid, lam, beta, n_u=4000, u_max_sigmas=60.0):
     require_float64("physicaloptix.stats.genchi2_pdf", x_grid, lam, beta)
     x_grid, lam, beta = (np.asarray(a, dtype=np.float64) for a in (x_grid, lam, beta))
     scale = np.sqrt(np.sum(2.0 * lam**2 + beta**2))
-    u = np.linspace(1e-9, u_max_sigmas / scale, n_u)
+    if scale == 0:
+        raise ValueError("a point mass has no density")
+    u = np.linspace(0.0, u_max_sigmas / scale, n_u)
     denom = 1.0 - 2j * lam[:, None] * u[None, :]
     log_phi = (-0.5 * np.log(denom)).sum(axis=0) - 0.5 * np.sum(
         beta[:, None] ** 2 * u[None, :] ** 2 / denom, axis=0
@@ -211,7 +213,9 @@ def genchi2_sf(x_grid, lam, beta, n_u=100000, u_max_sigmas=20000.0, chunk=8):
     The accuracy is absolute, about 1e-6 or better at the defaults, not
     relative: it degrades in the deep tail once ``sf`` nears that floor. Raise
     ``n_u`` and ``u_max_sigmas`` together, keeping their ratio, for a deeper
-    tail. Peak memory scales as ``max(chunk, len(lam)) * n_u`` complex128
+    tail. The frequency grid is refined for distant thresholds up to
+    64 standard deviations, beyond which the smaller tail is below 2e-16.
+    Peak memory scales as ``max(chunk, len(lam)) * n_u`` complex128
     elements, so ``chunk`` alone does not bound it at a large mode count.
 
     Args:
@@ -239,14 +243,18 @@ def genchi2_sf(x_grid, lam, beta, n_u=100000, u_max_sigmas=20000.0, chunk=8):
     scalar_input = x_grid.ndim == 0
     x_grid = np.atleast_1d(x_grid)
     scale = np.sqrt(np.sum(2.0 * lam**2 + beta**2))
-    # Lower endpoint 1e-14, not genchi2_pdf's 1e-9: the omitted [0, endpoint)
-    # sliver biases the integral by endpoint * (integrand's u -> 0 limit) /
-    # pi. For genchi2_pdf that limit is 1 (x-independent, negligible at
-    # 1e-9). For this survival-form integral it is (k1 - x), so the same
-    # 1e-9 endpoint biases sf by a term growing linearly with |x - k1| --
-    # worst exactly where a survival function is read. 1e-14 keeps that
-    # bias below the quadrature's own floor at the chosen defaults.
-    u = np.linspace(1e-14, u_max_sigmas / scale, n_u)
+    if scale == 0:
+        result = (x_grid < 0).astype(float)
+        return result[0] if scalar_input else result
+    # The Gaussian quadratic form has one-sided tails <= exp(-t) beyond
+    # sqrt(2*t) * scale + 2*t * max(abs(lam)). At t=38 this is <64 sigma.
+    # Avoid allocating a frequency grid proportional to a remote threshold.
+    z = (x_grid - np.sum(lam)) / scale
+    remote = np.abs(z) > 64
+    x_grid = np.where(remote, np.sum(lam), x_grid)
+    span = np.max(np.where(remote, 0.0, np.abs(z)), initial=0.0)
+    n_u = max(n_u, int(u_max_sigmas * (span + 2) / np.pi) + 2)
+    u = np.linspace(0.0, u_max_sigmas / scale, n_u)
     denom = 1.0 - 2j * lam[:, None] * u[None, :]
     log_phi = (-0.5 * np.log(denom)).sum(axis=0) - 0.5 * np.sum(
         beta[:, None] ** 2 * u[None, :] ** 2 / denom, axis=0
@@ -257,10 +265,12 @@ def genchi2_sf(x_grid, lam, beta, n_u=100000, u_max_sigmas=20000.0, chunk=8):
         hi = min(lo + chunk, x_grid.shape[0])
         xg = x_grid[lo:hi]
         integrand = (
-            np.imag(phi[None, :] * np.exp(-1j * u[None, :] * xg[:, None])) / u[None, :]
+            np.imag(phi[None, :] * np.exp(-1j * u[None, :] * xg[:, None]))
+            / np.where(u == 0, 1.0, u)[None, :]
         )
+        integrand[:, 0] = np.sum(lam) - xg
         sf[lo:hi] = 0.5 + np.trapezoid(integrand, u, axis=1) / np.pi
-    sf = np.clip(sf, 0.0, 1.0)
+    sf = np.where(remote, z < 0, np.clip(sf, 0.0, 1.0))
     return sf[0] if scalar_input else sf
 
 
@@ -272,10 +282,12 @@ def pixel_sf(thresholds, i_c, gamma, p_kernel, phi_c, norm, chunk=4096, gl_nodes
     Returns an (npix, nthresh) array. The rotated frame diagonalizes the
     quadrature covariance: ``sigma1^2 = (Gamma + |P|)/2`` along P's
     principal axis, ``sigma2^2 = (Gamma - |P|)/2`` across it, static
-    offset (mu1, mu2). The survival probability is the
-    ``|W1| > sqrt(x)`` Gaussian mass plus the inside-strip integral of
-    the W2 tail masses -- every term positive, so the deep tail keeps
-    relative accuracy (a 1 - cdf form would not).
+    offset (mu1, mu2). After relabeling so W1 contributes more to the
+    variance of the intensity, the survival probability is the
+    ``|W2| > sqrt(x)`` Gaussian mass plus the inside-strip integral of
+    the W1 tail masses. The strip is clipped at ten standard deviations
+    (less than 2e-23 omitted mass). For rank one the two normal tails
+    suffice. With no halo the contrast delta is identically zero.
 
     ``i_c``, ``gamma``, ``p_kernel``, ``phi_c`` are VECTOR per-pixel
     parameters, shape ``(npix,)``; ``thresholds`` and the returned delta
@@ -297,7 +309,7 @@ def pixel_sf(thresholds, i_c, gamma, p_kernel, phi_c, norm, chunk=4096, gl_nodes
             ``dens`` buffers inside the loop each carry the Gauss-Legendre
             axis alongside the pixel and threshold axes.
         gl_nodes: Number of Gauss-Legendre nodes for the inside-strip
-            integral; controls the accuracy of the W2 tail-mass term.
+            integral; controls the accuracy of the conditional tail masses.
 
     Returns:
         The survival probability ``P(delta > x)``, shape
@@ -323,24 +335,45 @@ def pixel_sf(thresholds, i_c, gamma, p_kernel, phi_c, norm, chunk=4096, gl_nodes
         alpha = 0.5 * np.angle(pk)
         s1 = np.sqrt((gam + np.abs(pk)) / 2.0)
         s2 = np.sqrt(np.maximum(gam - np.abs(pk), 0.0) / 2.0)
-        s2 = np.maximum(s2, 1e-12 * s1)
+
         amp_c = np.sqrt(i_c[lo:hi, None])
         mu1 = amp_c * np.cos(phi_c[lo:hi, None] - alpha)
         mu2 = amp_c * np.sin(phi_c[lo:hi, None] - alpha)
         x_int = i_c[lo:hi, None] + thresholds[None, :] * norm
         rad = np.sqrt(np.maximum(x_int, 0.0))
-        outside = _ndtr((mu1 - rad) / s1) + _ndtr((-rad - mu1) / s1)
-        u = rad[:, :, None] * nodes[None, None, :]
-        half = np.sqrt(np.maximum(x_int[:, :, None] - u**2, 0.0))
-        tails = _ndtr((mu2[:, :, None] - half) / s2[:, :, None]) + _ndtr(
-            (-half - mu2[:, :, None]) / s2[:, :, None]
+        # Condition on the component contributing less intensity variance.
+        # This keeps the conditional CDF smooth even for a bright off-axis mean.
+        swap = s2**2 * (2 * mu2**2 + s2**2) > s1**2 * (2 * mu1**2 + s1**2)
+        mu1, mu2 = np.where(swap, mu2, mu1), np.where(swap, mu1, mu2)
+        s1, s2 = np.where(swap, s2, s1), np.where(swap, s1, s2)
+        # Integrate in standard deviations of the chosen component. The
+        # sine substitution resolves the square root at the strip edges.
+        a = np.where(s1 > 0, s1, 1.0)
+        b = np.where(s2 > 0, s2, 1.0)
+        low, high = (-rad - mu2) / b, (rad - mu2) / b
+        outside = _ndtr(low) + _ndtr(-high)
+        low, high = np.clip(low, -10, 10), np.clip(high, -10, 10)
+        mid, span = (high + low) / 2, (high - low) / 2
+        theta = nodes * np.pi / 2
+        u = mid[..., None] + span[..., None] * np.sin(theta)
+        half = np.sqrt(
+            np.maximum(x_int[..., None] - (mu2[..., None] + b[..., None] * u) ** 2, 0.0)
         )
-        dens = np.exp(-0.5 * ((u - mu1[:, :, None]) / s1[:, :, None]) ** 2) / (
-            s1[:, :, None] * np.sqrt(2.0 * np.pi)
+        tails = _ndtr((mu1[..., None] - half) / a[..., None]) + _ndtr(
+            (-mu1[..., None] - half) / a[..., None]
         )
-        inside = (rad[:, :, None] * weights[None, None, :] * dens * tails).sum(axis=2)
-        sf = outside + inside
-        sf[x_int <= 0.0] = 1.0
+        dens = np.exp(-(u**2) / 2) / np.sqrt(2 * np.pi)
+        inside = span * np.sum(
+            weights * np.cos(theta) * (np.pi / 2) * tails * dens, axis=-1
+        )
+        radius = np.sqrt(np.maximum(x_int - mu2**2, 0.0))
+        line = _ndtr((mu1 - radius) / a) + _ndtr((-mu1 - radius) / a)
+        sf = np.where(s2 == 0, line, outside + inside)
+        sf = np.where(
+            gam == 0,
+            thresholds[None, :] < 0,
+            np.where(x_int <= 0, 1.0, np.clip(sf, 0.0, 1.0)),
+        )
         out[lo:hi] = sf
     return out
 
@@ -361,15 +394,12 @@ def pixel_pdf(x_grid, i_c_p, gamma_p, p_p, phi_c_p, norm, n_theta=4096):
     ``I = i_c_p + x_grid * norm``. Returns the density in delta units -- the
     ``norm *`` prefactor is exactly the change-of-variables Jacobian.
 
-    ``x_grid`` must satisfy ``x >= -i_c_p / norm`` (total intensity ``I``
-    non-negative). Below that bound the total-intensity radius is clamped
-    rather than zeroed, so the returned value is a nonzero plateau, not a
-    density; callers must restrict ``x_grid`` themselves.
+    Below zero total intensity the density vanishes. A singular law has no
+    two-dimensional Gaussian density. Use pixel_sf for its probabilities.
 
     Args:
         x_grid: Contrast-delta points at which to evaluate the density,
-            shape ``(n,)``. Must satisfy ``x_grid >= -i_c_p / norm``; see
-            above.
+            shape (n,).
         i_c_p: Scalar per-pixel coherent intensity.
         gamma_p: Scalar per-pixel halo Gamma (incoherent intensity).
         p_p: Scalar per-pixel complex pseudo-covariance P.
@@ -394,7 +424,9 @@ def pixel_pdf(x_grid, i_c_p, gamma_p, p_p, phi_c_p, norm, n_theta=4096):
     p_p = np.asarray(p_p, dtype=np.complex128)
     alpha = 0.5 * np.angle(p_p)
     s1 = np.sqrt((gamma_p + abs(p_p)) / 2.0)
-    s2 = max(np.sqrt(max(gamma_p - abs(p_p), 0.0) / 2.0), 1e-12 * s1)
+    if gamma_p <= abs(p_p):
+        raise ValueError("pixel_pdf requires two positive quadrature variances")
+    s2 = np.sqrt((gamma_p - abs(p_p)) / 2)
     mu1 = np.sqrt(i_c_p) * np.cos(phi_c_p - alpha)
     mu2 = np.sqrt(i_c_p) * np.sin(phi_c_p - alpha)
     theta = np.linspace(0.0, 2.0 * np.pi, n_theta, endpoint=False)
@@ -405,4 +437,4 @@ def pixel_pdf(x_grid, i_c_p, gamma_p, p_p, phi_c_p, norm, n_theta=4096):
     dens = np.exp(-0.5 * ((w1 - mu1) / s1) ** 2 - 0.5 * ((w2 - mu2) / s2) ** 2) / (
         2.0 * np.pi * s1 * s2
     )
-    return norm * np.pi * dens.mean(axis=1)
+    return np.where(x_int < 0, 0.0, norm * np.pi * dens.mean(axis=1))

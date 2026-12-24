@@ -3,6 +3,7 @@
 from dataclasses import replace
 from pathlib import Path
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -595,7 +596,7 @@ class TestExposureNeff:
         # Bound the temporary (draw, time, mode, frequency) phase array.
         eps = jax.lax.map(trajectory, keys, batch_size=100)  # (n, t, m)
         measured = np.asarray(eps.mean(axis=1).var(axis=0) / eps[:, 0, :].var(axis=0))
-        predicted = 1.0 / np.asarray(proc.exposure_neff(exposure))
+        predicted = 1.0 / np.asarray(proc.exposure_neff(exposure, renormalized=False))
         np.testing.assert_allclose(measured, predicted, rtol=0.12)
 
     def test_per_mode_timescales_give_per_mode_neff(self):
@@ -1018,7 +1019,7 @@ class TestCrossBandMoments:
         """
         proc = _chromatic_process(coherent=True)
         tau = 300.0
-        r = float(np.asarray(proc.autocorrelation(tau))[0])
+        r = float(np.asarray(proc.autocorrelation(tau, renormalized=False))[0])
         cbm_0 = proc.cross_band_moments()
         cbm_t = proc.cross_band_moments(tau_s=tau)
         diag = np.real(np.einsum("iiyx->iyx", np.asarray(cbm_0.gamma_pixel_map)))
@@ -1555,3 +1556,42 @@ def test_ou_exposure_neff_integrates_the_exponential_kernel():
     np.testing.assert_allclose(derivative, 1 / 6, rtol=0, atol=ulps(2, derivative))
     with pytest.raises(ValueError, match="positive"):
         ou_exposure_neff(0.0, 1.0)
+
+
+def test_fitted_knees_have_independent_slopes():
+    """Independent fits agree with rebuilding one process per perturbation."""
+    proc = _small_process()
+
+    def total(k):
+        return eqx.tree_at(lambda p: p.knee_hz, proc, k).autocorrelation(50.0).sum()
+
+    step = 1e-8
+
+    def rebuilt(k):
+        return _small_process(knee_hz=k).autocorrelation(50.0).sum()
+
+    reference = [
+        (rebuilt(proc.knee_hz + d) - rebuilt(proc.knee_hz - d)) / (2 * step)
+        for d in step * jnp.eye(_M)
+    ]
+    np.testing.assert_allclose(jax.grad(total)(proc.knee_hz), reference, rtol=1e-3)
+
+
+@pytest.mark.parametrize("exposure", [False, True])
+def test_fixed_rms_line_shares(exposure):
+    """For two normals the mean shares are proportional to root weights."""
+    proc = _small_process(n_freq=2, decades_below=1, decades_above=1)
+    f = np.asarray(proc.frequencies_hz())
+    root = np.sqrt(np.asarray(proc.line_weights()[0]))
+    time = 400.0
+    kernel = np.sinc(f * time) ** 2 if exposure else np.cos(2 * np.pi * f * time)
+    got = 1 / proc.exposure_neff(time) if exposure else proc.autocorrelation(time)
+    np.testing.assert_allclose(got, kernel @ root / root.sum(), atol=1e-6)
+
+
+@pytest.mark.parametrize("view", ["n_eff", "impropriety"])
+def test_dark_band_pair(view):
+    """Zero light supplies no independent channels or improper component."""
+    cb = _chromatic_process(coherent=False).cross_band_moments()
+    dark = jax.tree.map(jnp.zeros_like, cb)
+    np.testing.assert_array_equal(getattr(dark, view)(), 0.0)
