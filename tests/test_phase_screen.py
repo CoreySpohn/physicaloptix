@@ -38,7 +38,7 @@ class TestPhaseScreen:
     def test_it_is_a_stamped_opd_surface_with_the_basis_digest(self):
         """Fails if the screen is not readable by the keyed forward: it is an
         ``AbstractStampedOpdSurface`` whose ``weight_digest`` is the basis stamp, and
-        empty for an unstamped basis (which ``surface_stamp`` then refuses)."""
+        empty for a basis without a stamp."""
         screen = PhaseScreen(_basis(), PixelGrid.pupil(8), wavelength_nm=WL)
         assert isinstance(screen, AbstractStampedOpdSurface)
         assert screen.weight_digest == ""

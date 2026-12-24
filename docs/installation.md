@@ -65,8 +65,7 @@ uv run sphinx-build docs docs/.build/html
 ## Where physicaloptix sits in the stack
 
 physicaloptix is a downstream consumer of `optixstuff` and a functional
-sibling of `yippy`; both back the same optixstuff `AbstractImagingCoronagraph`
-slot.
+sibling of `yippy`; a camera reads the optics of either.
 
 | Package | Role |
 |---|---|

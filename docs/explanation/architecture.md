@@ -244,22 +244,10 @@ named branches, with energy-conservation checks at the split. The
 this through; the [detector readout](../how-to/read_out_a_detector) and
 [lenslet pack](../how-to/build_a_psflet_pack) how-tos cover the other subsystems.
 
-{class}`~physicaloptix.PathCoronagraph` is the interoperability layer. It wraps
-an `OpticalPath` and presents the `AbstractImagingCoronagraph` interface to
-the rest of the simulation suite. Each stellar or source image propagates
-through the current train. The throughput curve and inner working angle are
-measured from a separation sweep and stored with the uniform-sky products in
-a calibration snapshot.
-
-Aperture rules and performance reduction live in `optixstuff.apertures` and
-`optixstuff.performance`. `PathCoronagraph` uses those shared definitions;
-`yippy.Coronagraph` directly implements the sampled `AbstractTableCoronagraph`
-contract. Both expose `source_psfs(wavelength_nm, x_lod, y_lod, grid=...)`,
-`stellar_map(wavelength_nm, stellar_diameter_lod, grid=...)`, and `curves(rule)`.
-`at_wavelength(wavelength_nm)` identifies the native grid of each product.
-`source_psfs` returns an image stack and a validity flag for each source.
-
-The measured products and their statistical accuracy are listed in the reference section at the end of this page.
+{class}`~physicaloptix.LiveOptics` is what a camera reads. It takes an entrance
+field and the `OpticalPath` of the pupil relay, and each read propagates through
+the current path, so there is no snapshot to refresh after an edit.
+[Live optics](live_optics) has its measured errors.
 
 ## The speckle layer
 
@@ -289,8 +277,7 @@ physicaloptix is deliberately narrow. It does the diffraction and nothing else:
   detector, filters, lives in
   [optixstuff](https://optixstuff.readthedocs.io/en/latest/explanation/architecture.html). physicaloptix consumes it.
 - **Sampled PSF tables** are [yippy](https://yippy.readthedocs.io/en/latest/examples/Basics.html)'s job.
-  physicaloptix is the live-propagation sibling; both back the same
-  `AbstractImagingCoronagraph` slot, and downstream tools cannot tell them apart.
+  physicaloptix is the live-propagation sibling; a camera reads the optics of either.
 - **Image simulation** (assembling a scene onto a detector) is
   [coronagraphoto](https://coronagraphoto.readthedocs.io/en/latest/tutorials/count_rates_and_exposure_time.html), and
   **exposure-time and yield** calculations are
@@ -306,15 +293,3 @@ physicaloptix is deliberately narrow. It does the diffraction and nothing else:
 Keeping these boundaries sharp is what keeps physicaloptix a propagation engine
 rather than a monolith: it can be tested against diffraction ground truth in
 isolation, and reused by any tool that needs a PSF.
-
-## Reference: the live coronagraph's measured products
-
-The live model estimates `uniform_sky_map` from independent complex pupil
-screens and `uniform_sky_response` from annular means of that map. Its relative standard error is
-1 / sqrt(`n_sky_screens`) per resolution element (3.2 percent at the default 1000);
-the image and aperture routes inherit it, the annular profile averages it down. The annular
-profile is the public field `uniform_sky_profile`, and
-`uniform_sky_response(separation_lod)` evaluates it. `PathCoronagraph.bandpass`
-is the entrance quadrature's `Band`, or `None` for an untagged field.
-It supports only point stars: a concrete nonzero stellar diameter raises
-`ValueError`, and a traced nonzero diameter produces a NaN image.

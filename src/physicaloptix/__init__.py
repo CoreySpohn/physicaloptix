@@ -13,9 +13,8 @@ and ``linearize`` (the unified (E_nom, G) entry point feeding the speckle
 layer and ``physicaloptix.stats``) -- validated against the cds_pipeline
 EAC-1 AAVC (acceptance gates in ``tests/validation/``).
 
-``PathCoronagraph`` wraps an ``OpticalPath`` behind optixstuff's
-``AbstractImagingCoronagraph`` with performance curves derived from the propagated
-PSFs. The speckle layer (``SpeckleProcess``) draws histories of the wavefront
+``LiveOptics`` gives the camera of an observation its light from a path. The
+speckle layer (``SpeckleProcess``) draws histories of the wavefront
 for a linearized path and states the moments of its starlight.
 """
 
@@ -67,11 +66,6 @@ from physicaloptix.ifs import (
     LensletChain,
     detector_scene,
     psflet_pack,
-)
-from physicaloptix.interop import (
-    CalibrationSettings,
-    PathCoronagraph,
-    RelayCoronagraph,
 )
 from physicaloptix.linearize import (
     Linearization,
@@ -132,7 +126,6 @@ __all__ = [
     "AngularMask",
     "BeamSplitter",
     "Branch",
-    "CalibrationSettings",
     "ChannelLinearization",
     "ChromaticTable",
     "CommandResponse",
@@ -153,7 +146,6 @@ __all__ = [
     "MultiScaleVortex",
     "OpticalPath",
     "OpticalSystem",
-    "PathCoronagraph",
     "PhaseScreen",
     "Photometry",
     "PlacedStop",
@@ -161,7 +153,6 @@ __all__ = [
     "PlaneKind",
     "PointSource",
     "PolychromaticPath",
-    "RelayCoronagraph",
     "SampledOptic",
     "SampledPhaseScreen",
     "SpeckleMoments",

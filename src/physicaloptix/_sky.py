@@ -1,15 +1,8 @@
 """Uniform illumination by an incoherent ensemble of complex pupil screens."""
 
-import equinox as eqx
-import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.conversions import lambda_d_to_arcsec
-from hwoutils.numerics import COARSEST
-from hwoutils.precision import like
-from optixstuff.grids import Image, Measure
-
-from physicaloptix.core import Field
 
 
 def optical_cutoff_cycles_per_sample(grid, wavelength_nm, pupil_diameter_m):
@@ -67,80 +60,3 @@ def unit_energy(field):
         square root of its entrance power, so that its entrance power is one.
     """
     return field.normalized(entrance_energy(field))
-
-
-@eqx.filter_jit
-def _screen_sum(core_path, science, base, key, n_screens):
-    """Sum the focal intensity of the screens, one propagation held at a time."""
-    grid = base.grid
-
-    @jax.checkpoint
-    def add(total, index):
-        # The first of two keys, so a seed keeps the screens that it always gave.
-        k_screen = jax.random.split(jax.random.fold_in(key, index))[0]
-        # Draw at one precision, so a seed gives the same screens at any other.
-        real, imag = jax.random.normal(k_screen, (2, *grid.shape), COARSEST)
-        data = base.data * like(jax.lax.complex(real, imag), base.data)
-        lyot, _ = core_path.propagate(Field(data, grid, base.plane, base.spectrum))
-        return total + science.forward(lyot).intensity().data, None
-
-    zero = jnp.zeros(science.grid_out.shape, dtype=base.data.real.dtype)
-    return jax.lax.scan(add, zero, jnp.arange(n_screens))[0]
-
-
-def _require_inside_pupil_nyquist(grid, input_field, *, low_nm=None):
-    """Refuse a focal product grid that reaches past the pupil Nyquist radius.
-
-    The entrance sampling carries angles up to ``0.5 / step`` in lambda/D; a
-    product beyond that holds an alias of the field, not light the model
-    computes. At a wavelength below the grid reference the bound shrinks in
-    the reference lambda/D by the ratio of the wavelengths (``low_nm``).
-    """
-    nyquist = 0.5 / input_field.grid.step
-    scale = 1.0
-    if low_nm is not None and grid.frame.reference_wavelength_nm:
-        scale = grid.frame.reference_wavelength_nm / float(low_nm)
-    x0, x1, y0, y1 = grid.extent()
-    reach = scale * max(abs(x0), abs(x1), abs(y0), abs(y1))
-    if reach > nyquist:
-        raise ValueError(
-            f"product grid reaches {reach:.4g} lambda/D, past the pupil Nyquist "
-            f"radius {nyquist:.4g} lambda/D of the entrance sampling; "
-            "refine the entrance grid or shrink the product grid"
-        )
-
-
-def uniform_sky_image(core_path, science, base, *, n_screens, seed):
-    """Propagate independent Gaussian screens through a unit-energy pupil.
-
-    The entrance field keeps its quadrature at every draw. The screens are drawn
-    inside a scan, so neither the compiled program nor the memory of a read or its
-    gradient grows with their number.
-
-    Args:
-        core_path: Optical path from the entrance field to the Lyot pupil plane.
-        science: Fraunhofer propagator from the Lyot pupil grid to the focal product
-            grid. Its reference wavelength scales the sky draws and its output grid is
-            the grid of the result.
-        base: Unit-energy entrance field, mono (y, x) or chromatic (wavelength, y, x);
-            each screen multiplies its data.
-        n_screens: Number of independent complex Gaussian screens, at least 1.
-        seed: Seed of the random key that draws the screens. The draw does not
-            depend on the working precision, and a larger ``n_screens`` extends the
-            same sequence.
-
-    Returns:
-        Dimensionless intensive transmission image of uniform sky on the output grid of
-        science, averaged over the screens.
-    """
-    if n_screens < 1:
-        raise ValueError("n_screens must be positive")
-    sky = _screen_sum(core_path, science, base, jax.random.key(seed), n_screens)
-    return Image(
-        sky / (2.0 * n_screens * base.grid.pixel_area),
-        science.grid_out,
-        (),
-        Measure.intensive(),
-        "transmission",
-        reconstruction="linear",
-    )

@@ -11,12 +11,6 @@
 Physical optics -- PSFs and diffraction -- for the HWO direct-imaging
 simulation suite.
 
-The native grid samples a fixed sky angle at each wavelength. Pass a grid to
-`stellar_map` or `source_psfs` to integrate flux over its pixels, including
-pixels at native pitch. The curves and uniform-sky products in
-`coro.calibration` describe the train at build time. After editing the train
-with `eqx.tree_at`, use `coro = coro.recalibrated()` to refresh them.
-
 ## What physicaloptix is
 
 `physicaloptix` turns an [optixstuff](https://github.com/CoreySpohn/optixstuff)
@@ -34,48 +28,10 @@ sampling gates, validated against the HWO Coronagraph Design Survey
 (cds_pipeline) EAC-1 AAVC to an on-axis null of 3.05e-11 (0.2 percent of the
 reference; the acceptance gates live in `tests/validation/`).
 
-The key piece is `PathCoronagraph`, which implements optixstuff's
-`AbstractImagingCoronagraph`: build an `OpticalPath` (entrance pupil to Lyot plane),
-wrap it, and use it in a diskless observation. Its IWA and scalar performance
-curves are derived from the propagated PSFs at construction, never declared.
-Aperture rules and performance reduction come from `optixstuff.apertures` and
-`optixstuff.performance`; the sampled counterpart is `yippy.Coronagraph`, which
-implements `AbstractTableCoronagraph` directly. `PathCoronagraph.bandpass` exposes
-the entrance quadrature's `Band`, or `None` for an untagged field. Stellar maps
-support point stars; nonzero diameters raise eagerly and return NaN under tracing.
-
-Requires a configured optical path, pupil field, and output sampling.
-
-```python notest
-import physicaloptix as po
-from optixstuff.grids import PixelGrid
-from optixstuff import IdealDetector, Instrument, Observatory, SimplePupil, Telescope
-
-pupil = SimplePupil(circumscribed_diameter_m=6.0, collecting_area_m2=28.0)
-
-coro = po.PathCoronagraph.from_path(
-    core_path,
-    pupil_field,
-    pupil=pupil,
-    reference_wavelength_nm=600.0,
-    max_separation_lod=32.0,
-)
-target = PixelGrid.focal(npix, 0.25, pupil.frame(600.0))
-psf = coro.on_axis_psf(600.0, target)  # per-pixel flux-fraction Image
-eta = coro.curves().evaluate("throughput", 6.0)  # derived, not declared
-
-# serve the path through an observatory: the telescope shares the pupil
-detector = IdealDetector(pixel_scale_arcsec=0.01, shape=(64, 64))
-observatory = Observatory(
-    Telescope(pupil), (Instrument("imager", coronagraph=coro, detector=detector),)
-)
-imager = observatory.select("imager")
-```
-
-The star and point sources follow the path live, while the aperture curves and the
-uniform-sky response are measured once when the model is built. After editing the
-path, `coro.stale_calibration()` names what changed, and `coro.recalibrated()`
-measures the edited path again.
+The key piece for a camera is `LiveOptics`: give it the entrance field and the
+`OpticalPath` of the pupil relay, and it propagates the light of an observation
+through them, so an edit of an element reaches the next image. `yippy.table.TableOptics`
+reads a precomputed table in the same place.
 
 ## What physicaloptix is *not*
 
@@ -84,7 +40,7 @@ measures the edited path again.
   consumes it.
 - **Not a PSF interpolator.** That is [yippy](https://github.com/CoreySpohn/yippy)'s
   job (a sampled YIP table). physicaloptix is its functional sibling -- live
-  propagation -- and both back the same `AbstractImagingCoronagraph` slot.
+  propagation -- and both are optics that a camera reads.
 - **Not a scene model.** Stars, planets, disks, and zodi live in
   [skyscapes](https://github.com/CoreySpohn/skyscapes).
 
@@ -108,26 +64,24 @@ Built on [JAX](https://github.com/google/jax) and
 - **The speckle layer** -- `SpeckleProcess`, which draws histories of the
   wavefront for a linearized path (E_nom, G) and states the moments of its
   starlight. `star_of` of optixstuff makes the star of a camera from the same path.
-- **Interop** (`physicaloptix.interop`) -- `PathCoronagraph`, the
-  optixstuff `AbstractImagingCoronagraph` adapter, with live image propagation and
-  rule-specific throughput, core area and leakage density from a separation sweep.
-  The uniform-sky image and its annular means come from incoherent illumination.
+- **Live optics** (`physicaloptix.live`) -- `LiveOptics`, the optics of a camera:
+  it propagates the light of point sources, drawn starlight and uniform sky
+  through the current path.
 
 ### Ecosystem position
 
 ```mermaid
 flowchart TB
-    optix["<b>optixstuff</b><br/>Telescope / Coronagraph / Detector / Instrument"]
-    physopt["<b>physicaloptix</b><br/>Owned propagation core / diffraction<br/>OpticalPath / PathCoronagraph"]
+    optix["<b>optixstuff</b><br/>Pupil / optics / camera contracts"]
+    physopt["<b>physicaloptix</b><br/>Owned propagation core / diffraction<br/>OpticalPath / LiveOptics"]
     yippy["<b>yippy</b><br/>Sampled-YIP PSF interpolation"]
     corono["<b>coronagraphoto</b><br/>2D image simulation"]
     jaxedith["<b>jaxEDITH</b><br/>Exposure-time / yield"]
 
     optix --> physopt
     optix --> yippy
-    physopt -- AbstractImagingCoronagraph --> corono
-    physopt -- PerformanceCurves --> jaxedith
-    yippy -- AbstractImagingCoronagraph --> corono
+    physopt -- LiveOptics --> corono
+    yippy -- TableOptics --> corono
 ```
 
 ## Installation
@@ -139,8 +93,8 @@ pip install physicaloptix
 ## Status
 
 Early development. The owned core propagates a full apodized vortex
-coronagraph chain (see `tests/validation/`), and `PathCoronagraph` serves it
-through the optixstuff interface with derived performance curves. The optical
+coronagraph chain (see `tests/validation/`), and `LiveOptics` gives a camera
+its light. The optical
 model is scalar; the chain propagates broadband on a fixed angular grid, and
 the yield-input-package emitter freezes it to tables.
 

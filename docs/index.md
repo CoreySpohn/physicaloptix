@@ -8,11 +8,10 @@ coronagraph and exposure-time libraries of the Habitable Worlds Observatory (HWO
 whole path is a JAX function it can be differentiated, compiled, and mapped over wavelength or field angle.
 
 It owns a plane-aware `PixelGrid` / `Field` data model, the continuous-Fourier matrix-DFT pair, the
-multi-scale vortex, and the `OpticalPath` fold with construction-time sampling gates. Its central type,
-{class}`~physicaloptix.PathCoronagraph`, implements optixstuff's `AbstractImagingCoronagraph`: build an
-{class}`~physicaloptix.OpticalPath` from the entrance pupil to the Lyot plane, wrap it, and use it in an
-observation. Its inner working angle and performance curves are derived from the propagated PSFs at
-construction, never declared. The [verification and validation page](explanation/validation) lists the
+multi-scale vortex, and the `OpticalPath` fold with construction-time sampling gates. For a camera,
+{class}`~physicaloptix.LiveOptics` takes the entrance field and the
+{class}`~physicaloptix.OpticalPath` of the pupil relay and propagates the light of an observation through
+them. The [verification and validation page](explanation/validation) lists the
 analytic anchors and cross-code comparisons behind the numbers.
 
 The [Earth twin tutorial](tutorials/earth_twin) runs the question end to end for the planet the sibling
@@ -23,9 +22,8 @@ telescope at 550 nm.
 
 - **A propagation engine.** Wavefronts through pupil and focal planes via the continuous-FT MFT pair, with
   the sampling checked at construction rather than trusted at runtime.
-- **A coronagraph backend.** {class}`~physicaloptix.PathCoronagraph` is the live-propagation counterpart to
-  [yippy](https://yippy.readthedocs.io/en/latest/examples/Basics.html)'s sampled tables; both fill the same optixstuff
-  `AbstractImagingCoronagraph` slot.
+- **Optics for a camera.** {class}`~physicaloptix.LiveOptics` is the live-propagation counterpart to
+  [yippy](https://yippy.readthedocs.io/en/latest/examples/Basics.html)'s sampled tables; a camera reads either.
 - **A speckle model.** {func}`~physicaloptix.linearize.linearize` reduces any path to the linear `(E_nom, G)`
   speckle generator that feeds {class}`~physicaloptix.SpeckleProcess` and `physicaloptix.stats`. The same
   product is what the [tiptilt](https://tiptilt.readthedocs.io/en/latest/) wavefront-control library builds its
@@ -38,7 +36,7 @@ telescope at 550 nm.
 - **Not a hardware model.** The telescope, coronagraph interface and detector description live in
   [optixstuff](https://optixstuff.readthedocs.io/en/latest/explanation/architecture.html); physicaloptix consumes it.
 - **Not a PSF interpolator.** That is yippy's job (a sampled YIP table). Both back the same
-  `AbstractImagingCoronagraph` slot.
+  optics of a camera.
 - **Not an instrument library.** The NIRCam and Roman Coronagraph models are in the separate instrumentarium
   package, which builds on physicaloptix.
 - **Not a scene or an image simulator.** Stars, planets, disks and zodi are
@@ -59,20 +57,15 @@ flowchart LR
 
     opt --> po
     opt --> yip
-    po -.AbstractImagingCoronagraph.-> cor
-    yip -.AbstractImagingCoronagraph.-> cor
-    po -.PerformanceCurves.-> jed
+    po -.LiveOptics.-> cor
+    yip -.TableOptics.-> cor
     po -."(E_nom, G)".-> tip
     po -.star and history.-> cor
     tip -.history.-> cor
 ```
 
 physicaloptix and yippy are interchangeable coronagraph backends: one propagates on demand, the other
-interpolates a precomputed table. Downstream tools consume either as an `AbstractImagingCoronagraph`.
-Aperture rules and performance records are defined by optixstuff, which also owns the
-[exposure-time arithmetic](https://optixstuff.readthedocs.io/en/latest/tutorials/exposure_time.html) that turns the curves
-physicaloptix produces into an observing time.
-
+interpolates a precomputed table. A camera reads either.
 ## Quickstart
 
 ```python
@@ -113,8 +106,7 @@ coronagraph that nulls an on-axis star.
   [glossary](reference/glossary) defines it, and the [conventions](reference/conventions) page states the units and
   grid choices they all assume.
 - **Doing a task:** the how-to guides cover [splitting a beam](how-to/split_the_beam),
-  [reading out a detector](how-to/read_out_a_detector), [IFS template packs](how-to/build_a_psflet_pack),
-  [editing a coronagraph and recalibrating](how-to/edit_and_recalibrate), and the three figure guides:
+  [reading out a detector](how-to/read_out_a_detector), [IFS template packs](how-to/build_a_psflet_pack), and the three figure guides:
   [a boiling dark hole](how-to/draw_a_boiling_dark_hole),
   [a field along its path](how-to/draw_a_field_along_its_path) and [a ray train](how-to/draw_a_ray_train).
 - **Understanding the design:** [architecture](explanation/architecture),
@@ -156,7 +148,6 @@ tutorials/cross_band_in_code
 how-to/split_the_beam
 how-to/read_out_a_detector
 how-to/build_a_psflet_pack
-how-to/edit_and_recalibrate
 how-to/draw_a_boiling_dark_hole
 how-to/draw_a_field_along_its_path
 how-to/draw_a_ray_train
