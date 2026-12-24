@@ -72,6 +72,22 @@ def test_relay_returns_to_planar_with_magnified_sampling():
     assert b.dx == pytest.approx(_beam().dx * 0.5, rel=1e-4)
 
 
+def test_a_weak_lens_is_the_phase_of_its_sphere():
+    """Fails if the phase of a lens has another sign, center or unit.
+
+    A lens of 1 km leaves the waist inside the Rayleigh distance of 157 m, so nothing of
+    its phase goes into the reference surface. It is -pi r^2 / (wavelength f).
+    """
+    b = _beam()
+    after, op = plan_lens(b, 1000.0)
+    assert after.reference == "PLANAR"
+    seen = _corner(run_ops(jnp.ones((64, 64), complex), (op,), LAM))
+    x = (np.arange(64) - 32) * b.dx
+    r2 = x[None, :] ** 2 + x[:, None] ** 2
+    expected = np.exp(-1j * np.pi * r2 / (LAM * 1000.0))
+    np.testing.assert_allclose(seen, expected, rtol=0, atol=1e-14)
+
+
 def test_to_plane_forces_inside_end_but_keeps_beam_type():
     b, _ = plan_lens(_beam(), 0.5)
     b, _, _ = plan_propagate(b, 0.2)
