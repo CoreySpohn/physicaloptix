@@ -19,7 +19,6 @@ from dataclasses import dataclass
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import like
 from jaxtyping import Array
 from optixstuff import FocalResponse, LinearRemainder
@@ -366,10 +365,8 @@ class SpeckleProcess(eqx.Module):
         Returns:
             The modes at these times, with the names of ``response`` and in its unit.
         """
-        times = as_float_leaf(times_s)
-        return WavefrontHistory(
-            self.response.names, times, self.drift.sample(key, times), held="linear"
-        )
+        nm = self.drift.sample(key, times_s)
+        return WavefrontHistory(self.response.names, times_s, nm, held="linear")
 
     def photometry(self, *, telescope_peak=None, unity_tol=1e-6) -> "Photometry":
         """Report the photometric primitives, the derived divisor, and guards.
