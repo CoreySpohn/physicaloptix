@@ -6,3 +6,4 @@ optixstuff @ git+https://github.com/CoreySpohn/optixstuff@0d88f2717db12271381109
 skyscapes @ git+https://github.com/CoreySpohn/skyscapes@f6945f1f5a9594d6d914c2acd8be9edf1c181297
 sinchole @ git+https://github.com/CoreySpohn/sinchole@a86f3b3b492b480f9b0b52ef5d637ac5cab42b71
 priorities @ git+https://github.com/CoreySpohn/priorities@59e517e2cbd8a451c7f505433fb2d2a6aa5651f9
+chargedup @ git+https://github.com/CoreySpohn/chargedup@2611b253b39ec050ac240cda42df6d371dcad3e0

@@ -14,8 +14,8 @@ import pytest
 from conftest import TEST_FRAME
 from hwoutils.constants import two_pi
 from hwoutils.provenance import StampMismatchError
+from hwoutils.status import NO_LINEAR_BOUND, NONFINITE, OUT_OF_LINEAR_RANGE
 from hwoutils.testing import ulps
-from optixstuff import NO_LINEAR_BOUND, NONFINITE, OUT_OF_LINEAR_RANGE
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature, within_band
 from scipy.stats import beta

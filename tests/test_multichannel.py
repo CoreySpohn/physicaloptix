@@ -7,8 +7,8 @@ import numpy as np
 import pytest
 from conftest import TEST_FRAME
 from hwoutils.constants import two_pi
+from hwoutils.status import OUT_OF_LINEAR_RANGE
 from hwoutils.testing import ulps
-from optixstuff import OUT_OF_LINEAR_RANGE
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 

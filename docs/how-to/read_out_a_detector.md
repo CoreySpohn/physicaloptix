@@ -8,10 +8,9 @@ kernelspec:
 # Turn a propagated PSF into a noisy frame
 
 A propagated PSF is a noiseless intensity. A camera records electrons with shot noise, dark current and read
-noise. This page hands a physicaloptix PSF to an {class}`optixstuff.Detector`, which owns the readout model,
-and draws frames at two exposure times so the rings emerge from the noise as the signal grows.
-The detector models themselves, and the exposure-time arithmetic built on them, are described by
-[optixstuff](https://optixstuff.readthedocs.io/en/latest/how-to/choose_a_detector.html).
+noise. This page hands a physicaloptix PSF to a detector of
+[chargedup](https://chargedup.readthedocs.io/en/latest/), which owns the readout model, and draws frames at two
+exposure times so the rings emerge from the noise as the signal grows.
 
 ```{code-cell} python
 :tags: [remove-cell]
@@ -30,10 +29,11 @@ import hwostyle
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
+from chargedup import IntegratingDetector as Hardware
+from chargedup.integration import IntegratingDetector
 from matplotlib.colors import LogNorm
-from optixstuff import Detector, FramePlan, Rates, SimplePupil
+from optixstuff import FramePlan, SimplePupil
 from optixstuff.grids import PixelGrid
-from optixstuff.spectral import Quadrature
 
 from eyepiece.style import neutral as ep_neutral
 
@@ -68,41 +68,40 @@ psf = np.asarray(jnp.abs(airy.data) ** 2)
 psf = psf / psf.max()
 ```
 
-## Make a rate record and a detector
+## Make a detector
 
-A {class}`optixstuff.Rates` record names where the photons come from. Here the whole PSF is stellar,
-at 2000 photons per second in the peak pixel (a value chosen so the read-noise-limited and
-shot-noise-limited regimes both show up below). The detector has a quantum efficiency, a dark current and a
-read noise; its pixel scale only matters for photometry of extended sources.
+The star sends 2000 photons per second into the peak pixel, a value chosen so the read-noise-limited and
+shot-noise-limited regimes both show up below. The detector has a quantum efficiency, a dark current and a
+read noise. Its `quantum_yield` says how many electrons a photon of a wavelength gives. One sample of the PSF is
+one pixel here. An image that is sampled more finely goes through `detector.gather`, which integrates it over
+the pixels, and a camera of coronagraphoto does all of this for a whole scene.
 
 ```{code-cell} python
 stellar_peak_phot_per_s = 2.0e3
-rates = Rates(
-    Quadrature.monochromatic(WL),
-    "photon",
-    star_leakage=jnp.asarray(psf)[None, None] * stellar_peak_phot_per_s,
-)
-detector = Detector(
+hardware = Hardware(
     pixel_scale_arcsec=0.01,
     shape=psf.shape,
     qe=0.9,
     read_noise_e_rms=5.0,
     dark_current_e_per_pixel_s=0.02,
 )
-electrons = detector.electrons(rates)
+detector = IntegratingDetector(hardware)
+electrons_per_s = jnp.asarray(psf) * stellar_peak_phot_per_s * detector.quantum_yield(WL)
 ```
 
 ## Draw frames at two exposure times
 
-`detector.draw` takes a random key, the electron rates and a {class}`optixstuff.FramePlan` (frame time and
-number of frames) and returns Poisson shot noise with Gaussian read noise on top.
+`detector.draw` takes a random key, the mean photoelectrons in each pixel and a {class}`optixstuff.FramePlan`
+(frame time and number of frames). It adds the dark current, and returns electrons with their Poisson noise and
+Gaussian read noise on top.
 
 ```{code-cell} python
 key = jax.random.PRNGKey(0)
 reads = {}
 for t_exp in (1.0, 30.0):
     key, draw_key = jax.random.split(key)
-    reads[t_exp] = np.asarray(detector.draw(draw_key, electrons, FramePlan(t_exp, 1))[0])
+    plan = FramePlan(t_exp, 1)
+    reads[t_exp] = np.asarray(detector.draw(draw_key, electrons_per_s * plan.live_time_s, plan))
 
 fig, axes = plt.subplots(1, 3, figsize=(8.4, 2.9), layout="constrained")
 im0 = axes[0].imshow(
@@ -133,8 +132,8 @@ plt.show()
 ```
 
 At the short exposure the read-noise floor hides the rings. At the long exposure the signal has grown
-faster than the fixed read noise and the rings appear. `detector.draw` is a pure JAX function of the rates and the key, so a loop over
-exposure times or pointings can be `vmap`ped.
+faster than the fixed read noise and the rings appear. `detector.draw` is a pure JAX function of the electrons and the key,
+so a loop over pointings can be `vmap`ped.
 
 ## Read the noise off the frames
 
@@ -145,7 +144,7 @@ expectation; the right panel is a histogram of far-wing pixels where $\mu$ is sm
 noise and about half the reads are negative (the log scale above had to clip them).
 
 ```{code-cell} python
-e_map = np.asarray(electrons.star_leakage)[0]  # expected electrons per second, (y, x)
+e_map = np.asarray(electrons_per_s)  # expected electrons per second, (y, x)
 row = NFOC // 2
 xs = (np.arange(NFOC) - NFOC / 2 + 0.5) * PSCALE
 dark = 0.02
@@ -175,9 +174,9 @@ plt.show()
 
 ## What you can do now, and the next page
 
-You can hand any physicaloptix intensity to an optixstuff detector once it carries a photon rate, and check
+You can hand any physicaloptix intensity to a detector once it is in photons per second, and check
 the frame against the expected electrons and noise. The next page, [Draw a boiling dark hole](draw_a_boiling_dark_hole),
 lets the speckles themselves vary. Combining
-rates for the planet, the star's leakage and the backgrounds into an exposure time is the job of the
-exposure-time calculators ([jaxedith](https://jaxedith.readthedocs.io/en/latest/tutorials/exposure_time.html)), and
-image simulation with a scene is [coronagraphoto](https://coronagraphoto.readthedocs.io/en/latest/tutorials/count_rates_and_exposure_time.html).
+rates for the planet, the star's leakage and the backgrounds into an exposure time is the subject of the
+[count rates and exposure time](https://coronagraphoto.readthedocs.io/en/latest/tutorials/count_rates_and_exposure_time.html)
+page of coronagraphoto, which also makes images of a scene.

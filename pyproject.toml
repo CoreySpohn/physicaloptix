@@ -42,6 +42,8 @@ docs = [
     "matplotlib>=3.11.0",
     "eyepiece>=0.16.0",
     "imageio-ffmpeg>=0.5.1",
+    # The page that draws frames with noise.
+    "chargedup>=0.1.0",
 ]
 test = [
     "ineedvalidation>=1.1.0",

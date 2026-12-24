@@ -182,7 +182,7 @@ class Linearization(eqx.Module):
 
         Returns:
             Predicted density and the combined status across all planes. The
-            status keeps every bit; admit it with ``status_ok``.
+            status keeps every bit, and 0 is a field within its bound.
         """
         value, status = _response_field(
             replace(self.response, tolerance=tolerance), eps

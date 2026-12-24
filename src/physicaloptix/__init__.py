@@ -18,7 +18,7 @@ speckle layer (``SpeckleProcess``) draws histories of the wavefront
 for a linearized path and states the moments of its starlight.
 """
 
-from optixstuff import NO_LINEAR_BOUND, OUT_OF_LINEAR_RANGE
+from hwoutils.status import NO_LINEAR_BOUND, OUT_OF_LINEAR_RANGE
 
 from physicaloptix import field_factor, stats, tails
 from physicaloptix._version import __version__
