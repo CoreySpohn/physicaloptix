@@ -316,7 +316,11 @@ class LiveOptics(AbstractOptics):
 
     @property
     def open_share(self) -> Array:
-        """Open area of the pupil over that of a full disk of ``diameter_m``."""
+        """Open area of the pupil over that of a full disk of ``diameter_m``.
+
+        That of an outline is exact, and changes with the offset of its edges. A field
+        gives its light over that of its brightest sample.
+        """
         _, whole = self._lit
         return 4 / np.pi / jnp.max(power(whole.data))
 
