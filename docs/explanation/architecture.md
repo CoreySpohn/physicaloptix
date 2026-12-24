@@ -221,7 +221,8 @@ Everything that sits in a path between propagators is an element:
   distance to its edge, built from a sampled stop with `from_sampled`; its
   `rendered(shift_px)` is twice differentiable in a fractional shift, for fitting a
   stop position without the kink a bilinear shift has at integer shifts. It is the
-  raster behind {class}`~physicaloptix.GeometricStopRenderer`.
+  raster behind {class}`~physicaloptix.GeometricStopRenderer`, which also turns,
+  stretches and shears it as a `Placement` says.
 - {class}`~physicaloptix.MultiScaleVortex`: a charge-`n` vortex focal-plane
   mask, evaluated on a multi-resolution grid ladder so the sharp phase ramp at
   its center is well sampled.

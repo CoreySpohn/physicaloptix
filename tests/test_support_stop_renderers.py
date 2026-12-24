@@ -4,8 +4,8 @@
 offset boundary (``Outline.boundary`` with the placement and edge offset), then maps it
 through a fixed-width C2 smooth step. Because the boundary itself moves with the
 placement, the render is differentiable in every placement coordinate and in the edge
-offset, which the translation-only raster adapter refuses. It exists so tests can
-differentiate a clock and a magnification; it never enters a fit.
+offset, which the raster adapter refuses. It is a second render of the same part by
+another way; it never enters a fit.
 """
 
 import equinox as eqx

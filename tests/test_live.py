@@ -13,6 +13,7 @@ from hwoutils.testing import ulps
 from optixstuff.grids import Frame, PixelGrid
 from optixstuff.light import PIXEL_UNKNOWN, BandRule, Lattice, Pose, Wavefront
 from optixstuff.optics import AbstractOptics
+from optixstuff.placement import Outline, Placement, Segment
 from optixstuff.spectral import Band
 from optixstuff.starlight import turned_grid
 from optixstuff.testing_optics import check_optics
@@ -33,10 +34,12 @@ from physicaloptix.elements import (
     BandLimitedRoundMask,
     CoordinateInversion,
     DispersiveScreen,
+    GeometricStopRenderer,
     MaskRegion,
     ModeBasis,
     MultiScaleVortex,
     PhaseScreen,
+    PlacedStop,
     SampledOptic,
     SampledPhaseScreen,
     TabulatedPhaseScreen,
@@ -941,6 +944,87 @@ def test_the_square_of_the_fields_is_the_image_of_a_source():
     assert 0 < jnp.mean(marked) < 1
     with pytest.raises(RuntimeError, match="too far from the source"):
         eqx.filter_jit(pair.fields)(*aside, pose)
+
+
+@vv.case("sampled-light", "code-verification")
+def test_a_small_star_is_drawn_as_one_point():
+    """Fails if a star has another number of points than the optic says, without a word.
+
+    Up to the stated diameter it is the point in its middle, in an image and in a field.
+    A larger star is an error, and so is a derivative in the diameter, while those in
+    the place stay. What the point leaves out of the disk is the second moment of the
+    disk times the curvature of the image in the place of the star.
+    """
+    optic = _optic("lyot", n=16)
+    small = replace(optic, point_star_arcsec=0.01 * LOD)
+    grid, nm = PixelGrid.regular((6, 8), 0.45 * LOD, "arcsec"), jnp.array([BAND.low_nm])
+
+    def image(place, diameter, optic=small):
+        return optic.columns(place, diameter, nm, grid).data[0]
+
+    size = 0.009 * LOD
+    point = image(AT, None)
+    np.testing.assert_array_equal(image(AT, size), point)
+    assert small.fields(AT, size, nm, grid).shape[1] == 1
+    slope = jax.jit(jax.jacfwd(image))
+    np.testing.assert_array_equal(slope(AT, size), slope(AT, None))
+
+    bend = jnp.trace(jax.hessian(image)(AT, None), axis1=2, axis2=3)
+    left_out = image(AT, size, optic) - point
+    np.testing.assert_allclose(
+        left_out, size**2 / 32 * bend, rtol=0, atol=1e-3 * jnp.abs(left_out).max()
+    )
+
+    for read in (small.columns, small.fields):
+        with pytest.raises(RuntimeError, match="this one is larger"):
+            eqx.filter_jit(read)(AT, 0.011 * LOD, nm, grid)
+    for derivative in (jax.jacfwd, jax.jacrev):
+        with pytest.raises(ValueError, match="one point"):
+            jax.jit(derivative(image, argnums=1))(AT, size)
+    with pytest.raises(ValueError, match="not negative"):
+        replace(optic, point_star_arcsec=-1.0)
+
+
+@vv.case("image-radiometry", "code-verification", basis="exact-algebra")
+def test_the_share_that_passes_a_stop_follows_the_mirror():
+    """Fails if the share misses the amplitude of the mirror, a stop or an element.
+
+    The light is summed by hand in the pupil: that of the mirror behind the stop, where
+    the calibration had it, over that of the entrance. The stop of the optic stands
+    elsewhere and does not count, and neither does the mask.
+    """
+    optic = _optic("lyot", n=32)
+    pupil = optic.entrance.grid
+    corners = [(-2.0, -1.4), (1.0, -1.4), (1.0, 1.7), (-2.0, 1.7)]
+    ends = zip(corners, corners[1:] + corners[:1], strict=True)
+    outline = Outline.from_loops([[Segment(*e) for e in ends]], unit="m", frame="exit")
+    renderer = GeometricStopRenderer.from_outline(outline, pupil, pupil_diameter_m=D)
+    then = Placement(shift_m=(0.1, 0.0), clock_rad=0.05, frame="exit")
+    now = Placement(shift_m=(-0.4, 0.3), frame="exit")
+    x, y = pupil.coordinates()
+    maps = jnp.stack([x, x * y])
+    uneven = ModeBasis(maps, jnp.array([0.3, -0.8]), kind="amplitude", names=("a", "b"))
+    stop = Stage("placed", PlacedStop(renderer, outline, now, pupil))
+    glass = [
+        SampledOptic(jnp.full(pupil.shape, t), pupil, PlaneKind.PUPIL)
+        for t in (1.0, 0.5)
+    ]
+    optic = replace(
+        optic,
+        path=OpticalPath((*optic.path.stages, stop)),
+        amplitude_modes=uneven,
+        polarizations=tuple(OpticalPath((Stage("glass", g),)) for g in glass),
+    )
+    entrance = np.abs(np.asarray(optic.entrance.data)) ** 2
+    light = entrance * (1 + 0.3 * np.asarray(x) - 0.8 * np.asarray(x * y)) ** 2
+    fixed = np.asarray(optic.path.stage("stop").transmission)
+    behind = np.asarray(renderer.transmission(pupil, outline, then)) * fixed
+    share = np.sum(light * behind**2) / entrance.sum() * (1 + 0.5**2) / 2
+    np.testing.assert_allclose(optic.passed_share(then), share, rtol=1e-12)
+    with pytest.raises(ValueError, match="0 stops with a placement"):
+        _optic("lyot", n=16).passed_share(then)
+    with pytest.raises(ValueError, match="frame"):
+        optic.passed_share(Placement())
 
 
 @vv.case("airy-fraunhofer", "code-verification", basis="exact-algebra")

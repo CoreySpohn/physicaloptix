@@ -16,6 +16,7 @@ from jaxtyping import Array, ArrayLike
 from optixstuff.grids import PixelGrid
 from optixstuff.light import PIXEL_UNKNOWN, Image, Lattice, Pose, Wavefront
 from optixstuff.optics import AbstractOptics, Support
+from optixstuff.placement import Placement
 from optixstuff.spectral import Band
 from optixstuff.starlight import turned_grid
 
@@ -28,7 +29,7 @@ from physicaloptix._extended import (
     weighted_sum,
 )
 from physicaloptix._sampling import _check_focal_stage
-from physicaloptix._sky import unit_energy
+from physicaloptix._sky import entrance_energy, unit_energy
 from physicaloptix.core import ChromaticTable, Field, PlaneKind
 from physicaloptix.elements import (
     AngularMask,
@@ -37,6 +38,7 @@ from physicaloptix.elements import (
     ModeBasis,
     MultiScaleVortex,
     PhaseScreen,
+    PlacedStop,
     TabulatedPhaseScreen,
     optional_float_leaf,
 )
@@ -70,6 +72,27 @@ _HALF = 10  # tol: algorithm, points
 _ANGLE = np.arange(6) * (math.pi / 3)
 _RING = np.stack((np.cos(_ANGLE), np.sin(_ANGLE)), axis=1) / math.sqrt(6)
 _STAR = np.concatenate((np.zeros((1, 2)), _RING)), np.array([2.0] + [1.0] * 6) / 8
+
+
+@jax.custom_jvp
+def _without_slope(diameter_arcsec):
+    """Return the diameter of a star that is drawn as one point, which has no slope."""
+    return diameter_arcsec
+
+
+def _refuse_slope(primals, tangents):
+    (diameter,), (tangent,) = primals, tangents
+    if not isinstance(tangent, jax.custom_derivatives.SymbolicZero):
+        raise ValueError(
+            "a derivative in the diameter of the star was asked for, and these optics "
+            "draw the star as one point, whose image does not change with it. For a "
+            "diameter that a fit moves take "
+            "dataclasses.replace(optics, point_star_arcsec=None)"
+        )
+    return diameter, jnp.zeros_like(diameter)
+
+
+_without_slope.defjvp(_refuse_slope, symbolic_zeros=True)
 
 
 def _has_names(op):
@@ -121,6 +144,12 @@ class LiveOptics(AbstractOptics):
             its slope per micrometer. The lambda/D checks of the sampling and of the
             reach are those without it.
         size_reference_nm: Wavelength in nm about which size is written.
+        point_star_arcsec: Largest star that is drawn as one point, by its diameter in
+            arcsec, or None to draw every star as a disk of seven points. It is fixed,
+            so the number of propagations is known before anything is compiled. The
+            star keeps its diameter in the scene. A larger one is refused, and so is a
+            derivative in the diameter, which one point does not have. What the point
+            leaves out grows as the square of the diameter: see :meth:`columns`.
     """
 
     entrance: Field
@@ -135,10 +164,14 @@ class LiveOptics(AbstractOptics):
     amplitude_modes: ModeBasis | None = None
     size: jax.Array | None = eqx.field(default=None, converter=optional_float_leaf)
     size_reference_nm: float | None = eqx.field(static=True, default=None)
+    point_star_arcsec: float | None = eqx.field(static=True, default=None)
 
     def __check_init__(self):
         """Reject incompatible pupils, OPD bases and fixed-node stages."""
         require_float64("LiveOptics", self)
+        largest = self.point_star_arcsec
+        if largest is not None and not 0 <= largest < math.inf:
+            raise ValueError("point_star_arcsec must be finite and not negative")
         if type(self.batch_size) is not int or self.batch_size < 1:
             raise ValueError("batch_size must be a positive integer")
         if not 0 < self.diameter_m < math.inf or not math.isfinite(self.clock_rad):
@@ -375,6 +408,36 @@ class LiveOptics(AbstractOptics):
     def _point(self, *args) -> Array:
         return power(self._wave(*args))
 
+    def _star(self, diameter_arcsec):
+        """Return the diameter of a source, and the points that it is drawn with.
+
+        Returns:
+            The diameter, zero for a point, the places ``(C, 2)`` in units of it, and
+            their weights ``(C,)``.
+        """
+        one = np.zeros((1, 2)), np.ones(1)
+        if diameter_arcsec is None:
+            return 0.0, *one
+        diameter = as_float_leaf(diameter_arcsec)
+        require_float64("stellar diameter", diameter)
+        if diameter.ndim:
+            raise ValueError("expected one stellar diameter")
+        largest = self.point_star_arcsec
+        if largest is not None:
+            diameter = eqx.error_if(
+                _without_slope(diameter),
+                diameter > largest,
+                f"these optics draw a star of up to {1e3 * largest:g} mas as one "
+                "point, and this one is larger. Take "
+                "dataclasses.replace(optics, point_star_arcsec=None) to draw its disk",
+            )
+        diameter = eqx.error_if(
+            diameter,
+            ~(diameter >= 0) | ~jnp.isfinite(diameter),
+            "expected a finite nonnegative stellar diameter",
+        )
+        return diameter, *(_STAR if largest is None else one)
+
     def _drift(self, wavefront):
         """Add a wavefront to the optic's own modes.
 
@@ -504,12 +567,15 @@ class LiveOptics(AbstractOptics):
         """Image one source of unit light at each node, per square arcsec.
 
         A star is the average of seven points, exact through degree five in the
-        position on its disk. At diameter zero it is a point. The spread of a
-        wavefront is averaged over the mean and two points per column, at sqrt(3)
-        times the column. That is exact through degree five along each column, and
-        leaves out fourth moments of two columns together, so another root of the same
-        covariance can give another image. With R columns a node costs 1 + 2R
-        propagations for a point and 7(1 + 2R) for a star.
+        position on its disk. One of up to ``point_star_arcsec`` is a point in its
+        middle. That leaves out ``diameter**2 / 32`` times the Laplacian of the image in
+        the place of the star. The page "Live optics" has the size of it.
+
+        The spread of a wavefront is averaged over the mean and two points per column,
+        at sqrt(3) times the column. That is exact through degree five along a column,
+        and leaves out fourth moments of two columns together, so another root of the
+        same covariance can give another image. With R columns a node costs 1 + 2R
+        propagations for a point and 7(1 + 2R) for a disk.
 
         These samples carry PIXEL_UNKNOWN:
 
@@ -524,17 +590,7 @@ class LiveOptics(AbstractOptics):
         require_float64("LiveOptics.columns", self, offset, nodes, wavefront, pose)
         if offset.shape != (2,) or nodes.ndim != 1 or not nodes.size:
             raise ValueError("expected one (x, y) offset and a nonempty node vector")
-        diameter = 0.0
-        if diameter_arcsec is not None:
-            diameter = as_float_leaf(diameter_arcsec)
-            require_float64("stellar diameter", diameter)
-            if diameter.ndim:
-                raise ValueError("expected one stellar diameter")
-            diameter = eqx.error_if(
-                diameter,
-                ~(diameter >= 0) | ~jnp.isfinite(diameter),
-                "expected a finite nonnegative stellar diameter",
-            )
+        diameter, ring, shares = self._star(diameter_arcsec)
         # The place decides and marks, and has no slope: hypot has none at the axis.
         place, width = jax.lax.stop_gradient((offset, diameter))
         placed = jnp.hypot(*place) + width / 2 <= self.reach_arcsec
@@ -543,12 +599,8 @@ class LiveOptics(AbstractOptics):
         entrance = self._incident()
         optic, steps, weights = self._drift(wavefront)
 
-        positions = at[None]
-        if diameter_arcsec is not None:
-            ring, shares = _STAR
-            radius = jnp.where(placed, diameter, 0.0)
-            positions = at + radius * ring
-            weights = np.outer(shares, weights).ravel()
+        positions = at + jnp.where(placed, diameter, 0.0) * ring
+        weights = np.outer(shares, weights).ravel()
         batch = min(len(weights), self.batch_size)
         node_batch = min(len(nodes), self.batch_size // batch)
 
@@ -612,10 +664,7 @@ class LiveOptics(AbstractOptics):
             raise ValueError("a field belongs to one wavefront, without a spread")
         offset, nodes = as_float_leaf(offset_arcsec), as_float_leaf(nodes_nm)
         require_float64("LiveOptics.fields", self, offset, nodes, wavefront, pose)
-        ring, shares = (
-            (np.zeros((1, 2)), np.ones(1)) if diameter_arcsec is None else _STAR
-        )
-        width = 0.0 if diameter_arcsec is None else as_float_leaf(diameter_arcsec)
+        width, ring, shares = self._star(diameter_arcsec)
         offset = eqx.error_if(
             offset,
             ~(jnp.hypot(*offset) + width / 2 <= self.reach_arcsec),
@@ -707,6 +756,40 @@ class LiveOptics(AbstractOptics):
             if is_pointwise(bound.op) or isinstance(bound.op, Element)
         )
         return replace(self, path=OpticalPath(stages))
+
+    def passed_share(self, stop: Placement) -> Array:
+        """Return the share of the light on the pupil that passes the stops, mask out.
+
+        The mirror is that of the optic, amplitude modes included, and so is every other
+        stop. The light is counted as in an image, where one is what falls on the
+        entrance pupil without its amplitude modes. The share costs no propagation.
+
+        Args:
+            stop: Where to put the stop of the path, a ``PlacedStop``. That of the optic
+                may stand elsewhere, and stays there.
+
+        Raises:
+            ValueError: If the path has no stop with a placement, or more than one, or
+                the placement is in another frame.
+        """
+        placed = [
+            i
+            for i, stage in enumerate(self.path.stages)
+            if isinstance(stage.op, PlacedStop)
+        ]
+        if len(placed) != 1:
+            raise ValueError(
+                f"the path has {len(placed)} stops with a placement, and the share is "
+                "that behind one. Give the share at the calibration as a number"
+            )
+        optic = eqx.tree_at(lambda o: o.path.stages[placed[0]].op.placement, self, stop)
+        optic, nm = optic.without_mask(), self.band.center_nm
+        entrance = optic._incident()
+        light = [
+            entrance_energy(path.prepare().at_wavelength(nm).propagate(entrance)[0])
+            for path in optic._paths
+        ]
+        return self._share * sum(light)
 
     def grid_contrast(
         self, finer: "LiveOptics", *, from_lod: float = 2.0, to_lod: float = 10.0
