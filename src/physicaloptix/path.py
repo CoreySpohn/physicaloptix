@@ -443,10 +443,7 @@ class OpticalPath(eqx.Module):
             raise ValueError("expected one (x, y) offset and a scalar wavelength")
 
         frame = Frame(band.low_nm, diameter_m, "circumscribed")
-        shift = (0.0, 0.0) if shift_arcsec is None else shift_arcsec
-        science = AffineFraunhofer(
-            pupil, grid, frame.diameter_m, shift, clock=clock_rad
-        )
+        science = AffineFraunhofer(pupil, grid, frame.diameter_m, clock=clock_rad)
         if abs(math.remainder(science.clock_rad - clock_rad, math.tau)) > SAME_CLOCK:
             raise ValueError(
                 f"science grid has clock {science.clock_rad} rad but the optics "
@@ -466,12 +463,15 @@ class OpticalPath(eqx.Module):
             f"wavelength outside [{band.low_nm}, {band.high_nm}] nm",
         )
         if shift_arcsec is not None:
-            shifted = corners - science.to_clocked(shift)
-            nm = eqx.error_if(
-                nm,
+            # The check hangs on the shift alone, so that many of them, under
+            # ``jax.vmap``, share all that lies in front of the last transform.
+            shifted = corners - science.to_clocked(shift_arcsec)
+            shift = eqx.error_if(
+                shift_arcsec,
                 ~jnp.all(jnp.abs(shifted) <= limit),
                 "shifted grid extends beyond the pupil Nyquist band",
             )
+            science = dataclasses.replace(science, displacement_arcsec=shift)
         position = science.to_clocked(offset_arcsec)
         reach = lambda_d_to_arcsec(0.5 / pupil.step, nm, diameter_m)
         position = eqx.error_if(
