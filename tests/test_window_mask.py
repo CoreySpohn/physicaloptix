@@ -9,9 +9,9 @@ import pytest
 from conftest import mask_window
 from hwoutils.leaves import canonical
 from hwoutils.testing import ulps
-from jax.test_util import check_grads
 from optixstuff.grids import Frame, PixelGrid
 from optixstuff.spectral import Band, Quadrature
+from slopes import check_slopes
 
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.design import (
@@ -81,10 +81,8 @@ def test_a_design_drawn_in_a_compiled_function(mask):
     outside = eqx.filter_jit(
         lambda live: live.columns(jnp.zeros(2), 0.1 * LOD, nodes, grid).data
     )(optic(coeffs))
-    np.testing.assert_allclose(
-        jax.jit(leakage)(coeffs), jnp.log(jnp.sum(outside)), rtol=ulps(64, 1.0)
-    )
-    check_grads(jax.jit(leakage), (coeffs,), order=1, eps=1e-5, atol=1e-6, rtol=1e-6)
+    inside = check_slopes(leakage, (coeffs,), eps=1e-5, atol=1e-6, rtol=1e-6)
+    np.testing.assert_allclose(inside, np.log(np.sum(outside)), rtol=ulps(64, 1.0))
 
 
 def test_a_window_needs_a_size_on_the_sky():

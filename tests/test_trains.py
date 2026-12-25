@@ -134,6 +134,17 @@ class TestBuildMirrorTrain:
         assert path.stages[2].op.plane == PlaneKind.INTERMEDIATE
         assert path.stages[-1].op.plane_out == PlaneKind.PUPIL
 
+    @pytest.mark.parametrize(
+        "wrong", [dict(alpha=np.nan), dict(surface_nm=np.full((16, 16), np.nan))]
+    )
+    def test_a_mirror_that_is_nowhere_is_refused(self, wrong):
+        """Fails if a NaN stands for a mirror in the pupil, or fills every field."""
+        spec = MirrorSpec(**{"name": "m", "alpha": 0.0, **wrong})
+        with pytest.raises(ValueError, match="of mirror m"):
+            build_mirror_train(
+                (spec,), PixelGrid.pupil(16), wavelength_nm=500.0, beam_diameter_m=0.085
+            )
+
     def test_zero_error_train_is_identity(self):
         """The 3 Fresnel hops each use an FFT, a phase multiply and an inverse FFT, with
         four log2(N) butterfly stages per hop. Bound absolute error at incident peak

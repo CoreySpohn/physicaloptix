@@ -127,7 +127,7 @@ print(f"f x theta = {f * theta:.3f}")
 a sweep of the source angle is an animation of one figure:
 
 ```{code-cell} python
-relay.update(rays=[(0.5, 0.0), (-0.5, 0.0), (0.0, 0.08)])
+relay.update(rays=[(0.5, 0.0), (-0.5, 0.0), (0.0, 0.075)])
 fig  # the figure of the relay, now with the planet at half the angle
 ```
 

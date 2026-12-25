@@ -22,7 +22,10 @@ from physicaloptix.stats import (
 @pytest.mark.float64_only(reason="physicaloptix.stats requires float64")
 class TestDarkZoneMask:
     def test_annulus_geometry(self):
-        """Fails if the mask assumes a centered square or ignores the basis."""
+        """Fails if the mask assumes a centered square or ignores the basis.
+
+        Fails also if angles in mas pass for a zone, whose mean light is then NaN.
+        """
         grid = PixelGrid((3, 5), 1, 0, ((1, 0.5), (0, 2)), "lod", TEST_FRAME)
         mask = np.asarray(
             dark_zone_mask(
@@ -35,7 +38,10 @@ class TestDarkZoneMask:
             [False, False, False, False, False],
         ]
         np.testing.assert_array_equal(mask, expected)
-        assert mask.any() and not mask.all()
+        with pytest.raises(ValueError, match="no pixel"):
+            dark_zone_mask(
+                grid, inner_working_angle_lod=60.0, outer_working_angle_lod=200.0
+            )
 
 
 @pytest.mark.float64_only(reason="physicaloptix.stats requires float64")
@@ -139,13 +145,23 @@ def test_pixels_of_a_map_and_their_limits():
     moments, and no mode at all a step.
     """
     ratio = np.array([0.0, 1.0, 1e3, 1e6])
-    law = pixel_light(ratio, 1.0, 0j, 0.8)
-    x = ratio + 1 + np.sqrt(2 * ratio + 1) * np.array([-0.5, 1.0, 4.0])[:, None]
-    known = ncx2.sf(2 * x, 2, 2 * ratio)
-    np.testing.assert_allclose(np.exp(law.log_chance_above(x)), known, rtol=1e-9)
     g = np.append(1j, 1.3 * np.exp(1j * np.linspace(0.1, 3, 50)))
-    light = g.real**2 + g.imag**2
-    one = pixel_light(light, light, g**2, np.angle(g)).log_chance_above(4 * light)
-    np.testing.assert_allclose(np.exp(one), norm.sf(1) + norm.sf(3), rtol=1e-9)
-    still = pixel_light(3.0, 0.0, 0j, 0.0).log_chance_above(np.array([2.9, 3.1]))
-    np.testing.assert_array_equal(still, [0.0, -np.inf])
+    light, none = g.real**2 + g.imag**2, np.zeros(1)
+    # One map: four pixels without an axis, 51 behind one mode, and a still one.
+    law = pixel_light(
+        np.concatenate([ratio, light, 3.0 + none]),
+        np.concatenate([np.ones(4), light, none]),
+        np.concatenate([np.zeros(4), g**2, none]),
+        np.concatenate([np.full(4, 0.8), np.angle(g), none]),
+    )
+    x = ratio + 1 + np.sqrt(2 * ratio + 1) * np.array([-0.5, 1.0, 4.0])[:, None]
+    root = np.array([0.5, 2.0, 3.0])[:, None]
+    above = np.concatenate(
+        [x, root**2 * light, np.array([[2.0], [2.9], [3.1]])], axis=1
+    )
+    axis_free, one_mode, still = np.split(law.log_chance_above(above), [4, 55], axis=1)
+    known = ncx2.sf(2 * x, 2, 2 * ratio)
+    np.testing.assert_allclose(np.exp(axis_free), known, rtol=1e-9)
+    known = np.broadcast_to(norm.sf(root - 1) + norm.sf(root + 1), one_mode.shape)
+    np.testing.assert_allclose(np.exp(one_mode), known, rtol=1e-9)
+    np.testing.assert_array_equal(still[:, 0], [0.0, 0.0, -np.inf])

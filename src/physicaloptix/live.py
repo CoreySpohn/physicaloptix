@@ -44,13 +44,12 @@ from physicaloptix.elements import (
 )
 from physicaloptix.elements.base import Element
 from physicaloptix.path import OpticalPath, Stage, _check_entrance, _planes
-from physicaloptix.transforms import AffineFraunhofer
+from physicaloptix.transforms import AffineFraunhofer, Fresnel
 from physicaloptix.transforms.affine import SAME_CLOCK
 
-# The time of one read of 146 by 146 points of light over that of one propagation, for
-# 128 or 256 pupil samples on one CPU thread. It was 0.4 to 1.2 behind an occulter and
-# 0.04 to 0.13 for a vortex.
-_READ = 0.5  # tol: algorithm, propagations
+# The time of one read of a sample over that of one propagation. It was 0.15 to 0.4 for
+# an occulter and a vortex on 128 and 256 pupil samples, for any number of points.
+_READ = 0.3  # tol: algorithm, propagations
 
 # The lattice of extended light: points a quarter of the shortest lambda/D apart. A read
 # between them is right to 6e-8 for any wave that the pupil passes.
@@ -117,6 +116,9 @@ class LiveOptics(AbstractOptics):
             the reflections in front of it. A PhaseScreen with names on its basis is a
             second place of named modes, for example behind the mask. It has to follow
             every reflection, so that its modes too have the signs of the detector.
+            A deformable mirror out of the pupil is three stages: a
+            :class:`~physicaloptix.Fresnel` hop to ``PlaneKind.INTERMEDIATE``, the
+            screen in that plane, and the hop back over the opposite distance.
         band: Wavelengths that the optic accepts, in nm.
         diameter_m: Width of the pupil grid in meters.
         modes: Named OPD maps at the entrance, with the handedness of the detector and
@@ -192,7 +194,11 @@ class LiveOptics(AbstractOptics):
             )
         pupil = self.entrance.grid
         if self.modes is not None and self.modes.names is None:
-            raise ValueError("the entrance modes require names on the basis")
+            raise ValueError(
+                "the entrance modes need names, by which a drift, a history or a "
+                "command calls them: dataclasses.replace(modes, names=('focus', ...)), "
+                "one for each map"
+            )
         if self.modes is not None and (
             self.modes.grid_shape != pupil.shape or self.modes.kind != "opd"
         ):
@@ -201,7 +207,10 @@ class LiveOptics(AbstractOptics):
         if self.amplitude_modes is not None:
             amplitude = self.amplitude_modes
             if amplitude.names is None:
-                raise ValueError("the amplitude modes require names on the basis")
+                raise ValueError(
+                    "the amplitude modes need names, by which a prior calls them: "
+                    "dataclasses.replace(modes, names=('gray', ...)), one for each map"
+                )
             if amplitude.grid_shape != pupil.shape or amplitude.kind != "amplitude":
                 raise ValueError("expected amplitude modes on the entrance pupil")
             names = names + amplitude.names
@@ -224,7 +233,7 @@ class LiveOptics(AbstractOptics):
             _check_focal_stage(stage.name, op, self.diameter_m, self.band)
             if isinstance(op, ChromaticTable):
                 raise ValueError(f"stage {stage.name!r} needs a continuous band")
-            if _planes(op) != (PlaneKind.PUPIL, PlaneKind.PUPIL):
+            if not set(_planes(op)) <= {PlaneKind.PUPIL, PlaneKind.INTERMEDIATE}:
                 raise ValueError(f"stage {stage.name!r} must relay the pupil")
             grid = (
                 op.transform.grid_in
@@ -245,6 +254,10 @@ class LiveOptics(AbstractOptics):
                     f"stage {stage.name!r} does not cover the band; give it "
                     "wavelengths up to both edges, or make the band narrower"
                 )
+        for path in self._paths:
+            ends = [_planes(stage.op) for stage in path.stages]
+            if ends and (ends[0][0], ends[-1][1]) != (PlaneKind.PUPIL, PlaneKind.PUPIL):
+                raise ValueError("the path must start and end in a pupil")
         for stage in (stage for path in self._paths for stage in bound_stages(path)):
             if not stage.field_linear:
                 raise ValueError(f"stage {stage.name!r} must declare field_linear")
@@ -812,7 +825,8 @@ class LiveOptics(AbstractOptics):
 
         The C copies are the points on a star, for each element of the Jones pupil. The
         field is analytic in the wavefront, so ``jax.linearize`` in its coefficients is
-        the response that a wavefront control needs. A field has no status, so a source
+        the response that a wavefront control needs. Many poses under ``jax.vmap`` share
+        one propagation. A field has no status, so a source
         beyond the reach and a sample that :meth:`columns` marks are errors: leave such
         samples off the grid. A wavefront with a spread is refused.
         """
@@ -841,16 +855,16 @@ class LiveOptics(AbstractOptics):
         shift = None if pose is None else pose.shift_arcsec
         entrance, _ = self._incident()
         source = self._focus(grid)
-        offset = eqx.error_if(
-            offset,
-            jnp.any(
-                self._unknown(
-                    grid, shift, nodes, source.to_clocked(offset + width * ring)
-                )
-            ),
+        seen_from = source.to_clocked(offset + width * ring)
+        far = jnp.any(self._unknown(grid, shift, nodes, seen_from))
+        # On the shift, where there is one: the places of a pixel share a propagation.
+        checked = eqx.error_if(
+            offset if shift is None else shift,
+            far,
             "some samples of the grid, moved by the pose, lie too far from the source "
             "or from the axis for the sampled pupil",
         )
+        offset, shift = (checked, None) if shift is None else (offset, checked)
         roots = np.sqrt(self._share * shares)[:, None, None]
         optic, opd_nm = optic._ready(), optic._opd_nm()
 
@@ -889,13 +903,16 @@ class LiveOptics(AbstractOptics):
             raise ValueError("a field belongs to one wavefront, without a spread")
         nodes, offset = as_float_leaf(nodes_nm), as_float_leaf(offset_arcsec)
         require_float64("LiveOptics.pupil_response", self, nodes, wavefront, pose)
+        at = jnp.asarray(rows), jnp.asarray(columns)
+        return _pupil_response(self, nodes, grid, at, wavefront, pose, offset)
+
+    def _pupil_response(self, nodes, grid, at, wavefront, pose, offset) -> Array:
         optic, _, _ = self._drift(wavefront)
         shift = None if pose is None else pose.shift_arcsec
         entrance, _ = self._incident()
         # The power is that of the entrance without its amplitude modes.
         lit, whole = self._lit
         share = _light(whole, lit) * lit.grid.pixel_area
-        rows, columns = jnp.asarray(rows), jnp.asarray(columns)
         optic, opd_nm = optic._ready(), optic._opd_nm()
 
         def backward(path, nm):
@@ -904,10 +921,10 @@ class LiveOptics(AbstractOptics):
                     lambda f: f.data, entrance, entrance.data * (1 + error)
                 )
                 field = optic._wave(path, wave, offset, nm, grid, opd_nm, shift)
-                return field[rows, columns]
+                return field[at]
 
             _, pull = jax.vjp(field, jnp.zeros(share.shape, entrance.data.dtype))
-            each = jnp.eye(len(rows), dtype=entrance.data.dtype)
+            each = jnp.eye(len(at[0]), dtype=entrance.data.dtype)
             rows_of = jax.lax.map(lambda one: pull(one)[0], each, batch_size=16)
             return rows_of - jnp.sum(rows_of, (-2, -1), keepdims=True) * share
 
@@ -924,7 +941,8 @@ class LiveOptics(AbstractOptics):
                 self.path.stages, bound_stages(self.path), strict=True
             )
             # An element acts in one plane, and a mask is a way to the focus and back.
-            if is_pointwise(bound.op) or isinstance(bound.op, Element)
+            # A hop through free space is no mask.
+            if is_pointwise(bound.op) or isinstance(bound.op, Element | Fresnel)
         )
         return replace(self, path=OpticalPath(stages))
 
@@ -1077,3 +1095,6 @@ class LiveOptics(AbstractOptics):
 
 _columns = eqx.filter_jit(LiveOptics._columns)
 _fields = eqx.filter_jit(LiveOptics._fields)
+_pupil_response = eqx.filter_jit(
+    LiveOptics._pupil_response, inline=jax.Inline.JAX_EARLY
+)

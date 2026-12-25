@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -18,12 +19,16 @@ from physicaloptix.speckle import SpeckleProcess
 
 float64_only = pytest.mark.float64_only(reason="a history is one of float64 times")
 
-_PAIR_S = jnp.array([0.0, 1.0])
+
+def _noise(*shape, seed=0):
+    """Complex normal numbers with a variance of two."""
+    rng = np.random.default_rng(seed)
+    return rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
 
 
 def _halo(response):
     """Leave out the still field, with which the drift interferes."""
-    return replace(response, e_nom=jnp.zeros_like(response.e_nom))
+    return replace(response, e_nom=np.zeros(response.e_nom.shape, complex))
 
 
 def _delta(process, nm):
@@ -37,6 +42,16 @@ def _delta(process, nm):
     light = 2 * jnp.real(jnp.conj(still) * change) + jnp.abs(change) ** 2
     energy = response.input_energy[:, None, None]
     return light * response.grid.pixel_area / energy
+
+
+@eqx.filter_jit
+def _drawn_light(process, key, count, times_s):
+    """``_delta`` of independent histories, ``(history, time, wavelength, y, x)``."""
+
+    def one(key):
+        return jax.vmap(lambda nm: _delta(process, nm))(process.draw(key, times_s).nm)
+
+    return jax.vmap(one)(jax.random.split(key, count))
 
 
 def _e_in(norm, du=0.25):
@@ -77,12 +92,14 @@ def test_modes_that_share_pieces_or_noise():
     drift = Process(response.names, [0.5, 1.0, 1.5, 2.0], **times, mix=mix, stir=stir)
     pieces = replace(
         response,
-        G=jnp.einsum("mk,wmyx->wkyx", drift.gain, response.G),
+        G=np.einsum(
+            "mk,wmyx->wkyx", eqx.filter_jit(lambda x: x.gain)(drift), response.G
+        ),
         names=("x", "y", "z"),
     )
     mixed = SpeckleProcess(response, drift)
     alone = SpeckleProcess(
-        pieces, Process(pieces.names, jnp.ones(3), **times, stir=stir)
+        pieces, Process(pieces.names, np.ones(3), **times, stir=stir)
     )
     mask = np.ones((1, 12), bool)
     for tau_s in (0.0, 200.0):
@@ -98,26 +115,22 @@ def test_modes_that_share_pieces_or_noise():
         np.testing.assert_allclose(found, expected, atol=1e-13 * scale, rtol=0)
         # The map is the part of it for one pixel, and it knows which mode came first.
         np.testing.assert_allclose(
-            jnp.einsum("ipjp->ijp", found), one.cov_map[:, :, 0], atol=1e-13 * scale
+            np.einsum("ipjp->ijp", found), one.cov_map[:, :, 0], atol=1e-13 * scale
         )
 
 
 def _oracle_process(coherent, m=6, dims=8):
     """The Phase-2 self-oracle problem: mixed-rms G from rng(0), 8x8 grid."""
     rng = np.random.default_rng(0)
-    e_nom = jnp.asarray(
-        rng.standard_normal((dims, dims)) + 1j * rng.standard_normal((dims, dims))
-    )
-    g = jnp.asarray(
-        rng.standard_normal((m, dims, dims)) + 1j * rng.standard_normal((m, dims, dims))
-    )
-    rms = jnp.asarray(np.linspace(0.02, 0.08, m))
+    e_nom = rng.standard_normal((dims, dims)) + 1j * rng.standard_normal((dims, dims))
+    g = rng.standard_normal((m, dims, dims)) + 1j * rng.standard_normal((m, dims, dims))
+    rms = np.linspace(0.02, 0.08, m)
     response = FocalResponse(
         e_nom[None],
         g[None],
         speckle_grid((e_nom).shape[-2:], 0.25, 1000.0),
-        jnp.asarray([_e_in(5.0)]),
-        wavelengths_nm=jnp.asarray([1000.0]),
+        np.array([_e_in(5.0)]),
+        wavelengths_nm=np.array([1000.0]),
         wavelength_law="opd",
     )
     response = response if coherent else _halo(response)
@@ -141,31 +154,25 @@ class TestMoments:
         proc = _oracle_process(coherent)
         mom = proc.moments()
         n = 20000
-        keys = jax.random.split(jax.random.PRNGKey(0), n)
-
-        @jax.jit
-        def deltas_of(keys):
-            nm = jax.vmap(lambda k: proc.draw(k, _PAIR_S).nm[0])
-            return _delta(proc, nm(keys))[:, 0]
-
-        deltas = deltas_of(keys)  # (n, 8, 8)
+        light = _drawn_light(proc, jax.random.PRNGKey(0), n, (0.0, 1.0))
+        deltas = np.asarray(light)[:, 0, 0]  # (n, 8, 8)
         mean_meas = deltas.mean(0)
         var_meas = deltas.var(0)
-        m4 = jnp.mean((deltas - mean_meas) ** 4, axis=0)
-        se_mean = jnp.sqrt(var_meas / n)
-        se_var = jnp.sqrt((m4 - (n - 3) / (n - 1) * var_meas**2) / n)
-        assert jnp.all(jnp.abs(mean_meas - mom.mean_map) < 5.0 * se_mean)
-        assert jnp.all(jnp.abs(var_meas - mom.var_map) < 5.0 * se_var)
+        m4 = np.mean((deltas - mean_meas) ** 4, axis=0)
+        se_mean = np.sqrt(var_meas / n)
+        se_var = np.sqrt((m4 - (n - 3) / (n - 1) * var_meas**2) / n)
+        assert np.all(np.abs(mean_meas - mom.mean_map) < 5.0 * se_mean)
+        assert np.all(np.abs(var_meas - mom.var_map) < 5.0 * se_var)
 
     def test_moments_annulus_reductions(self):
         """A mask yields the mask-averaged mean and variance."""
         proc = _oracle_process(coherent=True)
         mask = np.zeros((8, 8), dtype=bool)
         mask[2:6, 2:6] = True
-        mom = proc.moments(mask=jnp.asarray(mask))
+        mom = proc.moments(mask=mask)
         assert mom.annulus_mean is not None
-        assert jnp.isclose(mom.annulus_mean, mom.mean_map[mask].mean())
-        assert jnp.isclose(mom.annulus_var, mom.var_map[mask].mean())
+        assert np.isclose(mom.annulus_mean, np.asarray(mom.mean_map)[mask].mean())
+        assert np.isclose(mom.annulus_var, np.asarray(mom.var_map)[mask].mean())
 
     def test_moments_none_mask_leaves_annulus_none(self):
         proc = _oracle_process(coherent=False)
@@ -193,7 +200,7 @@ class TestTelescopePeak:
         xx, yy = np.meshgrid(x, x)
         disk = ((xx**2 + yy**2) <= 0.25).astype(float)
         field = Field(
-            data=jnp.asarray(disk).astype(complex),
+            data=jnp.asarray(disk.astype(complex)),
             grid=pupil_grid,
             plane=PlaneKind.PUPIL,
         )
@@ -211,30 +218,10 @@ class TestTelescopePeak:
         )
 
 
-# input_energy = norm * du^2 makes the derived normalization equal `norm`
-# at the default pixel_scale_lod=0.25 (same helper test_speckle.py defines).
-_UNIT_E_IN = 0.25**2
-
-
 class TestChromaticProcess:
     def test_moments_raises_on_chromatic(self):
-        w, m, n = 3, 4, 16
-        key = jax.random.PRNGKey(0)
-        e_nom = jnp.zeros((w, n, n), dtype=complex)
-        g = jax.random.normal(key, (w, m, n, n, 2)) @ jnp.array([1.0, 1j])
-        proc = _process(
-            FocalResponse(
-                e_nom,
-                g,
-                speckle_grid((e_nom).shape[-2:], 0.25, 1000.0),
-                jnp.full((e_nom.shape[0],), _UNIT_E_IN),
-                wavelengths_nm=jnp.array([500.0, 550.0, 600.0]),
-                wavelength_law=None,
-            ),
-            100.0,
-        )
         with pytest.raises(NotImplementedError, match="monochromatic"):
-            proc.moments()
+            _chromatic_process(coherent=False).moments()
 
     def test_linearization_forwards_wavelengths_and_energies(
         self, small_path, chromatic_field, opd_basis
@@ -271,18 +258,31 @@ _CROSS_WLS = (500.0, 550.0, 600.0)
 def _chromatic_process(coherent, e_scale=0.5, seed=0):
     """Small chromatic process shared by the cross-band test classes."""
     w, m, ny, nx = 3, 4, 1, 12
-    k1, k2 = jax.random.split(jax.random.PRNGKey(seed))
-    g = jax.random.normal(k1, (w, m, ny, nx, 2)) @ jnp.array([1.0, 1j])
-    e = e_scale * (jax.random.normal(k2, (w, ny, nx, 2)) @ jnp.array([1.0, 1j]))
-    response = FocalResponse(
+    g = _noise(w, m, ny, nx, seed=seed)
+    e = e_scale * _noise(w, ny, nx, seed=seed + 1)
+    response = _three_bands(e, g, [1.0, 0.5, 2.0])
+    return _process(response if coherent else _halo(response), 1.0)
+
+
+def _three_bands(e, g, norm):
+    """A table of three wavelengths over one row of twelve pixels."""
+    return FocalResponse(
         e,
         g,
-        speckle_grid((e).shape[-2:], 0.25, 1000.0),
-        _e_in(jnp.array([1.0, 0.5, 2.0])),
-        wavelengths_nm=jnp.array(_CROSS_WLS),
+        speckle_grid(e.shape[-2:], 0.25, 1000.0),
+        _e_in(np.broadcast_to(norm, 3)),
+        wavelengths_nm=np.array(_CROSS_WLS),
         wavelength_law=None,
     )
-    return _process(response if coherent else _halo(response), 1.0)
+
+
+def _one_colour(seed=3):
+    """Three channels that see one pattern, which grows with the wavelength."""
+    g = (
+        _noise(4, 1, 12, seed=seed)
+        * (550.0 / np.array(_CROSS_WLS))[:, None, None, None]
+    )
+    return _process(_three_bands(np.zeros((3, 1, 12), complex), g, 1.0), 1.0)
 
 
 def _cross_band_covariance_scale(proc, equal_time):
@@ -314,36 +314,40 @@ class TestCrossBandMoments:
         """
         proc = _chromatic_process(coherent)
         cbm = proc.cross_band_moments()
+        e_nom, g, energy = (
+            np.asarray(getattr(proc.response, x))
+            for x in ("e_nom", "G", "input_energy")
+        )
         for i in range(len(self._WLS)):
             mono = _process(
                 FocalResponse(
-                    proc.response.e_nom[i : i + 1],
-                    proc.response.G[i : i + 1],
-                    speckle_grid((proc.response.e_nom[i]).shape[-2:], 0.25, 1000.0),
-                    proc.response.input_energy[i : i + 1],
-                    wavelengths_nm=jnp.asarray([1000.0]),
+                    e_nom[i : i + 1],
+                    g[i : i + 1],
+                    proc.response.grid,
+                    energy[i : i + 1],
+                    wavelengths_nm=np.array([1000.0]),
                     wavelength_law="amplitude",
                 ),
                 proc.drift.sigma,
             ).moments()
-            gamma = mono.gamma_pixel_map
-            e_pixel, g_pixel = proc.response.per_pixel()
-            norm = proc.response.input_energy[i]
-            m = g_pixel.shape[1]
+            gamma = np.asarray(mono.gamma_pixel_map)
+            norm, m = energy[i], g.shape[1]
             var_scale = 2 * gamma**2
             if coherent:
-                var_scale += 4 * jnp.abs(e_pixel[i]) ** 2 * gamma
+                e_pixel = e_nom[i] * proc.response.grid.pixel_area**0.5
+                var_scale += 4 * np.abs(e_pixel) ** 2 * gamma
+            mean, cov, kernel, p = (
+                np.asarray(getattr(cbm, x))
+                for x in ("mean_map", "cov_map", "gamma_pixel_map", "p_pixel_map")
+            )
+            of_mean = np.asarray(mono.mean_map)
             for actual, expected, tolerance in (
-                (cbm.mean_map[i], mono.mean_map, ulps(2 * (m + 6), mono.mean_map)),
-                (
-                    cbm.cov_map[i, i],
-                    mono.var_map,
-                    ulps(2 * (2 * m + 18), var_scale / norm**2),
-                ),
-                (cbm.gamma_pixel_map[i, i], gamma, ulps(2 * (2 * m + 6), gamma)),
-                (cbm.p_pixel_map[i, i], mono.p_pixel_map, ulps(2 * (2 * m + 6), gamma)),
+                (mean[i], of_mean, ulps(2 * (m + 6), of_mean)),
+                (cov[i, i], mono.var_map, ulps(2 * (2 * m + 18), var_scale / norm**2)),
+                (kernel[i, i], gamma, ulps(2 * (2 * m + 6), gamma)),
+                (p[i, i], mono.p_pixel_map, ulps(2 * (2 * m + 6), gamma)),
             ):
-                assert np.all(np.abs(actual - expected) <= tolerance)
+                assert np.all(np.abs(np.subtract(actual, expected)) <= tolerance)
 
     @float64_only
     def test_covariance_matches_monte_carlo(self):
@@ -354,19 +358,11 @@ class TestCrossBandMoments:
         pred_0 = np.asarray(proc.cross_band_moments().cov_map)
         pred_t = np.asarray(proc.cross_band_moments(tau_s=tau).cov_map)
         pred_mean = np.asarray(proc.cross_band_moments().mean_map)
-
-        def sample(key):
-            times = jnp.array([0.0, tau])
-            now, later = proc.draw(key, times).nm
-            return _delta(proc, now), _delta(proc, later)
-
-        batched = jax.jit(jax.vmap(sample))
         n_batch, batch = 12, 4000
         covs, covs_t, means = [], [], []
-        key = jax.random.PRNGKey(7)
-        for _ in range(n_batch):
-            key, sub = jax.random.split(key)
-            d0, d1 = (np.asarray(a) for a in batched(jax.random.split(sub, batch)))
+        for i in range(n_batch):
+            light = _drawn_light(proc, jax.random.PRNGKey(7 + i), batch, (0.0, tau))
+            d0, d1 = np.moveaxis(np.asarray(light), 1, 0)
             c0 = d0 - d0.mean(axis=0)
             c1 = d1 - d1.mean(axis=0)
             covs.append(np.einsum("niyx,njyx->ijyx", c0, c0) / (batch - 1))
@@ -407,24 +403,9 @@ class TestCrossBandMoments:
         Budget two complex mode sums, their squared norms, and the two
         square roots, product and division at unit correlation.
         """
-        _, m, ny, nx = 3, 4, 1, 12
-        key = jax.random.PRNGKey(3)
-        g0 = jax.random.normal(key, (m, ny, nx, 2)) @ jnp.array([1.0, 1j])
-        e_stack = jnp.zeros((3, ny, nx), dtype=complex)
-        g_stack = g0[None] * (550.0 / jnp.array(self._WLS))[:, None, None, None]
-        proc = _process(
-            FocalResponse(
-                e_stack,
-                g_stack,
-                speckle_grid((e_stack).shape[-2:], 0.25, 1000.0),
-                jnp.full((e_stack.shape[0],), _e_in(1.0)),
-                wavelengths_nm=jnp.array(self._WLS),
-                wavelength_law=None,
-            ),
-            1.0,
-        )
-        cov = proc.cross_band_moments().cov_map
-        d = jnp.sqrt(jnp.einsum("iiyx->iyx", cov))
+        m = 4
+        cov = np.asarray(_one_colour().cross_band_moments().cov_map)
+        d = np.sqrt(np.einsum("iiyx->iyx", cov))
         rho = cov / (d[:, None] * d[None, :])
         np.testing.assert_allclose(
             rho, 1.0, rtol=0, atol=ulps(4 * m + 12, rho.dtype.type(1))
@@ -458,13 +439,12 @@ class TestCrossBandMoments:
     def test_mask_reductions(self):
         """Allow six selected-pixel additions and a division per reduction."""
         proc = _chromatic_process(coherent=True)
-        mask = jnp.zeros((1, 12), dtype=bool).at[0, :6].set(True)
-        cbm = proc.cross_band_moments(mask=mask)
+        cbm = proc.cross_band_moments(mask=np.arange(12)[None] < 6)
         for actual, selected in (
-            (cbm.annulus_cov, cbm.cov_map[..., 0, :6]),
-            (cbm.annulus_mean, cbm.mean_map[:, 0, :6]),
+            (cbm.annulus_cov, np.asarray(cbm.cov_map)[..., 0, :6]),
+            (cbm.annulus_mean, np.asarray(cbm.mean_map)[:, 0, :6]),
         ):
-            scale = jnp.abs(selected).mean(-1)
+            scale = np.abs(selected).mean(-1)
             assert np.all(
                 np.abs(actual - selected.mean(-1)) <= ulps(2 * (6 + 1), scale)
             )
@@ -484,24 +464,8 @@ class TestCrossBandMoments:
         assert np.all(np.abs(jitted(proc) - cbm.cov_map) <= ulps(n_ops, scale))
 
     def test_guards(self):
-        w, m, ny, nx = 3, 4, 1, 12
-        key = jax.random.PRNGKey(0)
-        g = jax.random.normal(key, (w, m, ny, nx, 2)) @ jnp.array([1.0, 1j])
-        mono = _process(
-            FocalResponse(
-                jnp.zeros((ny, nx), dtype=complex)[None],
-                g[0][None],
-                speckle_grid(
-                    (jnp.zeros((ny, nx), dtype=complex)).shape[-2:], 0.25, 1000.0
-                ),
-                jnp.asarray([_e_in(1.0)]),
-                wavelengths_nm=jnp.asarray([1000.0]),
-                wavelength_law="amplitude",
-            ),
-            1.0,
-        )
         with pytest.raises(ValueError, match="chromatic"):
-            mono.cross_band_moments()
+            _oracle_process(coherent=False).cross_band_moments()
 
 
 class TestCrossBandViews:
@@ -511,8 +475,9 @@ class TestCrossBandViews:
 
     def test_correlation_is_unit_diagonal_and_bounded(self):
         """Two roots, their product and division round at unit correlation."""
-        cbm = _chromatic_process(coherent=True).cross_band_moments()
-        rho = np.asarray(cbm.correlation())
+        rho = np.asarray(
+            _chromatic_process(coherent=True).cross_band_moments().correlation()
+        )
         atol = ulps(4, rho.dtype.type(1))
         np.testing.assert_allclose(np.einsum("iiyx->iyx", rho), 1.0, rtol=0, atol=atol)
         assert np.all(np.abs(rho) <= 1.0 + atol)
@@ -524,32 +489,16 @@ class TestCrossBandViews:
         Count the mode products and sums twice for squared covariance,
         then the trace, band-pair reduction, squares and division at one.
         """
-        _, m, ny, nx = 3, 4, 1, 12
-        key = jax.random.PRNGKey(3)
-        g0 = jax.random.normal(key, (m, ny, nx, 2)) @ jnp.array([1.0, 1j])
-        e_stack = jnp.zeros((3, ny, nx), dtype=complex)
-        g_stack = g0[None] * (550.0 / jnp.array(self._WLS))[:, None, None, None]
-        proc = _process(
-            FocalResponse(
-                e_stack,
-                g_stack,
-                speckle_grid((e_stack).shape[-2:], 0.25, 1000.0),
-                jnp.full((e_stack.shape[0],), _e_in(1.0)),
-                wavelengths_nm=jnp.array(self._WLS),
-                wavelength_law=None,
-            ),
-            1.0,
-        )
-        n_eff = np.asarray(proc.cross_band_moments().n_eff())
+        m = 4
+        n_eff = np.asarray(_one_colour().cross_band_moments().n_eff())
         n_ops = 4 * m + 2 * len(self._WLS) ** 2 + 8
         np.testing.assert_allclose(
             n_eff, 1.0, rtol=0, atol=ulps(n_ops, n_eff.dtype.type(1))
         )
 
     def test_n_eff_between_one_and_w_for_chromatic(self):
-        n_eff = np.asarray(
-            _chromatic_process(coherent=False).cross_band_moments().n_eff()
-        )
+        cbm = _chromatic_process(coherent=False).cross_band_moments()
+        n_eff = np.asarray(cbm.n_eff())
         assert np.all(n_eff >= 1.0 - 1e-12)
         assert np.all(n_eff <= 3.0 + 1e-12)
         assert n_eff.max() > 1.01  # genuinely more than one look somewhere
@@ -586,7 +535,8 @@ class TestCrossBandViews:
         covariance cancellation does not shrink the roundoff scale.
         """
         proc = _chromatic_process(coherent=True)
-        mask = jnp.zeros((1, 12), dtype=bool).at[0, 2:7].set(True)
+        mask = np.zeros((1, 12), dtype=bool)
+        mask[0, 2:7] = True
         joint = np.asarray(proc.joint_covariance(mask))  # (w, 5, w, 5)
         cbm = proc.cross_band_moments()
         cov_map = np.asarray(cbm.cov_map)
@@ -620,13 +570,14 @@ class TestCrossBandViews:
         cbm = proc.cross_band_moments(tau_s=tau)
         host = proc.cross_band_moments(tau_s=50.0)
         np.testing.assert_array_equal(cbm.cov_map, host.cov_map)
+        cov_map = np.asarray(cbm.cov_map)
         scale = _cross_band_covariance_scale(proc, proc.cross_band_moments())
         tolerance = ulps(2 * (2 * proc.drift.sigma.size + 14), scale)
-        for value in (joint(tau), jax.jit(joint)(tau)):
-            assert value.dtype == cbm.cov_map.dtype
+        for value in map(np.asarray, (joint(tau), jax.jit(joint)(tau))):
+            assert value.dtype == cov_map.dtype
             for sel, pix in enumerate(pixels):
                 assert np.all(
-                    np.abs(value[:, sel, :, sel] - cbm.cov_map[:, :, 0, pix])
+                    np.abs(value[:, sel, :, sel] - cov_map[:, :, 0, pix])
                     <= tolerance[:, :, 0, pix]
                 )
 
@@ -635,20 +586,14 @@ class TestCrossBandViews:
         """One genuine cross-pixel cross-band MC anchor (the map route cannot
         see r != r' terms)."""
         proc = _chromatic_process(coherent=True)
-        mask = jnp.zeros((1, 12), dtype=bool).at[0, jnp.array([3, 9])].set(True)
+        mask = np.zeros((1, 12), dtype=bool)
+        mask[0, [3, 9]] = True
         pred = np.asarray(proc.joint_covariance(mask))  # (3, 2, 3, 2)
-
-        def sample(key):
-            nm = proc.draw(key, _PAIR_S).nm[0]
-            return _delta(proc, nm)[:, 0, jnp.array([3, 9])]  # (w, 2)
-
-        batched = jax.jit(jax.vmap(sample))
-        n_batch, batch = 10, 4800
+        n_batch, batch = 12, 4000
         covs = []
-        key = jax.random.PRNGKey(11)
-        for _ in range(n_batch):
-            key, sub = jax.random.split(key)
-            d = np.asarray(batched(jax.random.split(sub, batch)))
+        for i in range(n_batch):
+            light = _drawn_light(proc, jax.random.PRNGKey(29 + i), batch, (0.0, 110.0))
+            d = np.asarray(light)[:, 0, :, 0][..., [3, 9]]  # (history, w, 2)
             c = d - d.mean(axis=0)
             covs.append(np.einsum("nip,njq->ipjq", c, c) / (batch - 1))
         stack = np.array(covs)
@@ -660,20 +605,9 @@ class TestCrossBandViews:
     def test_joint_covariance_guards(self):
         proc = _chromatic_process(coherent=True)
         with pytest.raises(ValueError, match="4096"):
-            proc.joint_covariance(jnp.ones((40, 40), dtype=bool))
-        mono = _process(
-            FocalResponse(
-                proc.response.e_nom[:1],
-                proc.response.G[:1],
-                speckle_grid((proc.response.e_nom[0]).shape[-2:], 0.25, 1000.0),
-                jnp.asarray([_e_in(1.0)]),
-                wavelengths_nm=jnp.asarray([1000.0]),
-                wavelength_law="amplitude",
-            ),
-            proc.drift.sigma,
-        )
+            proc.joint_covariance(np.ones((40, 40), dtype=bool))
         with pytest.raises(ValueError, match="chromatic"):
-            mono.joint_covariance(jnp.ones((1, 12), dtype=bool))
+            _oracle_process(coherent=False).joint_covariance(np.ones((8, 8), bool))
 
     def test_joint_covariance_rejects_off_grid_mask(self):
         """A wrong-shaped mask must raise even when it is under the 4096 cap
@@ -682,24 +616,24 @@ class TestCrossBandViews:
         gather would otherwise clamp the out-of-range indices silently)."""
         proc = _chromatic_process(coherent=True)
         with pytest.raises(ValueError, match="shape"):
-            proc.joint_covariance(jnp.ones((2, 6), dtype=bool))
+            proc.joint_covariance(np.ones((2, 6), dtype=bool))
 
 
 class TestSingleBandImpropriety:
     """``SpeckleMoments.impropriety``: eta = |P| / Gamma, the mono counterpart."""
 
     @staticmethod
-    def _mono(g, rms=1.0, e_nom=None):
-        ny, nx = g.shape[-2:]
-        if e_nom is None:
-            e_nom = jnp.zeros((ny, nx), dtype=complex)
+    def _mono(*modes, rms=1.0, e_nom=0.0):
+        """Up to four modes on three by five pixels. The others move nothing."""
+        g = [np.broadcast_to(x, (3, 5)) for x in (*modes, 0j, 0j, 0j, 0j)[:4]]
+        e_nom = e_nom * np.ones((3, 5))
         return _process(
             FocalResponse(
                 e_nom[None],
-                g[None],
-                speckle_grid((e_nom).shape[-2:], 0.25, 1000.0),
-                jnp.asarray([_e_in(1.0)]),
-                wavelengths_nm=jnp.asarray([1000.0]),
+                np.stack(g)[None],
+                speckle_grid((3, 5), 0.25, 1000.0),
+                np.array([_e_in(1.0)]),
+                wavelengths_nm=np.array([1000.0]),
                 wavelength_law="opd",
             ),
             rms,
@@ -712,12 +646,12 @@ class TestSingleBandImpropriety:
         One real normal deviate with response 1+2j gives 50 + 4*x**2.
         """
 
-        def variance(x):
-            nominal = jnp.ones((1, 1)) * x
-            proc = self._mono(jnp.full((1, 1, 1), 1 + 2j), e_nom=nominal)
-            return proc.moments().var_map[0, 0]
+        @jax.jit
+        @jax.grad
+        def slope(x):
+            return self._mono(1 + 2j, e_nom=x).moments().var_map[0, 0]
 
-        assert jax.grad(variance)(0.0) == 0
+        assert slope(0.0) == 0
 
     @pytest.mark.float64_only(reason="the mode process requires float64 parameters")
     def test_weak_quadrature(self):
@@ -727,32 +661,26 @@ class TestSingleBandImpropriety:
         Allow 64 roundings including covariance construction.
         """
         gain = 1e-14 + 1e-9j
-        proc = self._mono(jnp.full((1, 1, 1), gain), e_nom=jnp.ones((1, 1)))
         expected = 4 * gain.real**2 + 2 * abs(gain) ** 4
-        value = proc.moments().var_map
+        value = self._mono(gain, e_nom=1.0).moments().var_map
         np.testing.assert_allclose(
             value, expected, rtol=0, atol=ulps(64, value.dtype.type(expected))
         )
 
-        response = replace(
-            proc.response,
-            e_nom=jnp.ones((2, 1, 1)),
-            G=jnp.full((2, 1, 1, 1), gain),
-            input_energy=jnp.full(2, _e_in(1.0)),
-            wavelengths_nm=jnp.array([1000.0, 1100.0]),
-            wavelength_law=None,
-        )
-        pair = SpeckleProcess(response, proc.drift)
-        for cov in (pair.cross_band_moments().cov_map, pair.joint_covariance([[True]])):
+        g = np.zeros((3, 4, 1, 12), complex)
+        g[:, 0] = gain
+        trio = _process(_three_bands(np.ones((3, 1, 12)), g, 1.0), 1.0)
+        for cov in (
+            trio.cross_band_moments().cov_map,
+            trio.joint_covariance(np.ones((1, 12), bool)),
+        ):
             np.testing.assert_allclose(
                 cov, expected, rtol=0, atol=ulps(64, cov.dtype.type(expected))
             )
 
     def test_matches_kernels(self):
         """Magnitude and division use four roundings on each path."""
-        key = jax.random.PRNGKey(0)
-        g = jax.random.normal(key, (4, 3, 5, 2)) @ jnp.array([1.0, 1j])
-        mom = self._mono(g).moments()
+        mom = self._mono(*_noise(4, 3, 5)).moments()
         eta = np.asarray(mom.impropriety())
         gamma = np.asarray(mom.gamma_pixel_map)
         expected = np.abs(np.asarray(mom.p_pixel_map)) / gamma
@@ -762,9 +690,7 @@ class TestSingleBandImpropriety:
 
     def test_one_mode_basis_is_exactly_one(self):
         """One mode has unit impropriety within eight product and norm roundings."""
-        key = jax.random.PRNGKey(0)
-        g = jax.random.normal(key, (1, 4, 4, 2)) @ jnp.array([1.0, 1j])
-        eta = np.asarray(self._mono(g).moments().impropriety())
+        eta = np.asarray(self._mono(_noise(3, 5)).moments().impropriety())
         np.testing.assert_allclose(eta, 1.0, rtol=0, atol=ulps(8, eta.dtype.type(1)))
 
     def test_quadrature_pair_is_exactly_zero(self):
@@ -772,48 +698,49 @@ class TestSingleBandImpropriety:
 
         The uncancelled terms sum to Gamma, so use unit impropriety scale.
         """
-        key = jax.random.PRNGKey(0)
-        g0 = jax.random.normal(key, (4, 4, 2)) @ jnp.array([1.0, 1j])
-        g = jnp.stack([g0, 1j * g0])
-        eta = np.asarray(self._mono(g).moments().impropriety())
+        g = _noise(3, 5)
+        eta = np.asarray(self._mono(g, 1j * g).moments().impropriety())
         np.testing.assert_allclose(eta, 0.0, rtol=0, atol=ulps(8, eta.dtype.type(1)))
 
     def test_bounded_by_one(self):
-        key = jax.random.PRNGKey(0)
-        g = jax.random.normal(key, (6, 5, 5, 2)) @ jnp.array([1.0, 1j])
-        rms = jnp.asarray([1.0, 0.4, 2.0, 0.1, 0.7, 1.3])
-        eta = np.asarray(self._mono(g, rms=rms).moments().impropriety())
+        proc = self._mono(*_noise(4, 3, 5), rms=np.array([1.0, 0.4, 2.0, 0.1]))
+        eta = np.asarray(proc.moments().impropriety())
         assert np.all(eta <= 1.0 + 1e-12)
         assert np.all(eta >= 0.0)
 
     def test_unresponsive_pixels_are_zero_not_nan(self):
         """Gamma == 0 outside the modal footprint must not produce NaN."""
-        g = jnp.zeros((2, 3, 3), dtype=complex).at[:, 1, 1].set(1.0 + 0.0j)
-        eta = np.asarray(self._mono(g).moments().impropriety())
+        eta = np.asarray(self._mono(*self._spot()).moments().impropriety())
         assert np.isfinite(eta).all()
         assert eta[0, 0] == 0.0
         np.testing.assert_allclose(eta[1, 1], 1.0, rtol=0, atol=1e-12)
 
     def test_gradient_is_finite_through_dead_pixels(self):
         """The double-where guard keeps grad NaN-free where Gamma == 0."""
-        g = jnp.zeros((2, 3, 3), dtype=complex).at[:, 1, 1].set(1.0 + 0.0j)
 
-        def total(rms):
-            return jnp.sum(self._mono(g, rms=rms).moments().impropriety())
+        @jax.jit
+        @jax.grad
+        def slope(rms):
+            return jnp.sum(self._mono(*self._spot(), rms=rms).moments().impropriety())
 
-        assert np.isfinite(float(jax.grad(total)(1.0)))
+        assert np.isfinite(float(slope(1.0)))
+
+    @staticmethod
+    def _spot():
+        """Two modes that move one pixel."""
+        g = np.zeros((2, 3, 5), complex)
+        g[:, 1, 1] = 1.0
+        return g
 
     def test_jit_compatible(self):
-        """Budget both three-mode complex sums, squares and division at one."""
-        key = jax.random.PRNGKey(0)
-        g = jax.random.normal(key, (3, 4, 4, 2)) @ jnp.array([1.0, 1j])
-        proc = self._mono(g)
+        """Budget both four-mode complex sums, squares and division at one."""
+        proc = self._mono(*_noise(4, 3, 5))
         got = jax.jit(lambda p: p.moments().impropriety())(proc)
         np.testing.assert_allclose(
             got,
             proc.moments().impropriety(),
             rtol=0,
-            atol=ulps(2 * (2 * g.shape[0] + 8), got.dtype.type(1)),
+            atol=ulps(2 * (2 * 4 + 8), got.dtype.type(1)),
         )
 
 
@@ -822,10 +749,9 @@ class TestPhotometryReport:
 
     @staticmethod
     def _proc(e_nom=None, input_energy=None, du=0.25, ny=4, nx=4):
-        key = jax.random.PRNGKey(0)
-        g = jax.random.normal(key, (2, ny, nx, 2)) @ jnp.array([1.0, 1j])
+        g = _noise(2, ny, nx)
         if e_nom is None:
-            e_nom = jnp.zeros((ny, nx), dtype=complex)
+            e_nom = np.zeros((ny, nx), dtype=complex)
         if input_energy is None:
             input_energy = 1.0
         return _process(
@@ -833,8 +759,8 @@ class TestPhotometryReport:
                 e_nom[None],
                 g[None],
                 speckle_grid((e_nom).shape[-2:], du, 1000.0),
-                jnp.asarray([input_energy]),
-                wavelengths_nm=jnp.asarray([1000.0]),
+                np.array([input_energy]),
+                wavelengths_nm=np.array([1000.0]),
                 wavelength_law="opd",
             ),
             1.0,
@@ -858,14 +784,14 @@ class TestPhotometryReport:
         )
 
     def test_e_nom_flux_fraction_matches_parseval(self):
-        e_nom = jnp.full((4, 4), 0.1 + 0.0j)
+        e_nom = np.full((4, 4), 0.1 + 0.0j)
         rep = self._proc(e_nom=e_nom, input_energy=1.0, du=0.25).photometry()
-        expected = float(jnp.sum(jnp.abs(e_nom) ** 2) * 0.25**2 / 1.0)
+        expected = np.sum(np.abs(e_nom) ** 2) * 0.25**2 / 1.0
         np.testing.assert_allclose(float(rep.e_nom_flux_fraction), expected, rtol=1e-12)
 
     def test_warns_when_nominal_field_exceeds_the_input_energy(self):
         """More energy out than in is unphysical: input_energy is not an energy."""
-        e_nom = jnp.full((4, 4), 1.0 + 0.0j)
+        e_nom = np.full((4, 4), 1.0 + 0.0j)
         rep = self._proc(e_nom=e_nom, input_energy=0.9).photometry()
         assert any("input_energy" in w for w in rep.warnings)
 
@@ -883,16 +809,15 @@ class TestPhotometryReport:
         assert rep.warnings == ()
 
     def test_chromatic_reports_per_band(self):
-        wls = jnp.array([500.0, 600.0])
-        e_stack = jnp.zeros((2, 4, 4), dtype=complex)
-        key = jax.random.PRNGKey(0)
-        g_stack = jax.random.normal(key, (2, 2, 4, 4, 2)) @ jnp.array([1.0, 1j])
+        wls = np.array([500.0, 600.0])
+        e_stack = np.zeros((2, 4, 4), dtype=complex)
+        g_stack = _noise(2, 2, 4, 4)
         proc = _process(
             FocalResponse(
                 e_stack,
                 g_stack,
                 speckle_grid((e_stack).shape[-2:], 0.25, 1000.0),
-                jnp.array([1.0, 2.0]),
+                np.array([1.0, 2.0]),
                 wavelengths_nm=wls,
                 wavelength_law=None,
             ),
@@ -907,7 +832,7 @@ class TestPhotometryReport:
 def test_dark_band_pair(view):
     """Zero light supplies no independent channels or improper component."""
     cb = _chromatic_process(coherent=False).cross_band_moments()
-    dark = jax.tree.map(jnp.zeros_like, cb)
+    dark = jax.tree.map(np.zeros_like, cb)
     np.testing.assert_array_equal(getattr(dark, view)(), 0.0)
 
 
@@ -917,9 +842,9 @@ def test_faint_light_in_32_bits_has_the_same_ratios(view):
     cb = _chromatic_process(coherent=False).cross_band_moments()
 
     def narrow(size):
-        single = {False: jnp.float32, True: jnp.complex64}
+        single = {False: np.float32, True: np.complex64}
         return jax.tree.map(
-            lambda x: (size * x).astype(single[jnp.iscomplexobj(x)]), cb
+            lambda x: (size * np.asarray(x)).astype(single[np.iscomplexobj(x)]), cb
         )
 
     bright, faint = (getattr(narrow(size), view)() for size in (1.0, 1e-24))

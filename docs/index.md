@@ -42,7 +42,7 @@ telescope at 550 nm.
 - **Not a scene or an image simulator.** Stars, planets, disks and zodi are
   [skyscapes](https://skyscapes.readthedocs.io/en/latest/explanation/the_scene.html); images and count rates are
   [coronagraphoto](https://coronagraphoto.readthedocs.io/en/latest/tutorials/count_rates_and_exposure_time.html); exposure times are
-  [jaxedith](https://jaxedith.readthedocs.io/en/latest/tutorials/exposure_time.html).
+  [jaxedith](https://jaxedith.readthedocs.io/en/latest/).
 
 ## Where physicaloptix sits in the stack
 
@@ -53,7 +53,7 @@ flowchart LR
     yip["<b>yippy</b><br/>sampled YIP tables"]
     tip["<b>tiptilt</b><br/>wavefront control"]
     cor["<b>coronagraphoto</b><br/>2D image sim"]
-    jed["<b>jaxedith</b><br/>ETC / yield"]
+    jed["<b>jaxedith</b><br/>exposure times"]
 
     opt --> po
     opt --> yip
@@ -66,6 +66,7 @@ flowchart LR
 
 physicaloptix and yippy are interchangeable coronagraph backends: one propagates on demand, the other
 interpolates a precomputed table. A camera reads either.
+
 ## Quickstart
 
 ```python
@@ -105,7 +106,8 @@ coronagraph that nulls an on-axis star.
   Each uses only ideas introduced before it. If a term is unfamiliar, the
   [glossary](reference/glossary) defines it, and the [conventions](reference/conventions) page states the units and
   grid choices they all assume.
-- **Doing a task:** the how-to guides cover [splitting a beam](how-to/split_the_beam),
+- **Doing a task:** the how-to guides cover [a gray mask for your own mirror](how-to/find_a_gray_mask),
+  [splitting a beam](how-to/split_the_beam),
   [reading out a detector](how-to/read_out_a_detector), [IFS template packs](how-to/build_a_psflet_pack), and the three figure guides:
   [a boiling dark hole](how-to/draw_a_boiling_dark_hole),
   [a field along its path](how-to/draw_a_field_along_its_path) and [a ray train](how-to/draw_a_ray_train).
@@ -145,6 +147,7 @@ tutorials/cross_band_in_code
 :caption: How-to guides
 :hidden:
 
+how-to/find_a_gray_mask
 how-to/split_the_beam
 how-to/read_out_a_detector
 how-to/build_a_psflet_pack

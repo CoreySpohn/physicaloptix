@@ -18,15 +18,15 @@ hardware description into point-spread functions by wave-optics propagation.
 It is a downstream consumer of optixstuff -- parallel to
 [coronagraphoto](https://github.com/CoreySpohn/coronagraphoto) (2D image
 simulation) and [jaxEDITH](https://github.com/CoreySpohn/jaxedith)
-(exposure-time and yield calculations) -- so optixstuff itself stays free of
+(exposure times from published curves) -- so optixstuff itself stays free of
 diffraction code.
 
 The propagation core combines a plane-aware `Field` subclass of
 `optixstuff.grids.GridArray` with shared `PixelGrid` geometry, the continuous-FT MFT pair, the
 multi-scale vortex, and the `OpticalPath` fold with construction-time
 sampling gates, validated against the HWO Coronagraph Design Survey
-(cds_pipeline) EAC-1 AAVC to an on-axis null of 3.05e-11 (0.2 percent of the
-reference; the acceptance gates live in `tests/validation/`).
+(cds_pipeline) EAC-1 AAVC, whose on-axis null of 3.05e-11 it reproduces to 0.2 percent
+(the acceptance gates live in `tests/validation/`).
 
 The key piece for a camera is `LiveOptics`: give it the entrance field and the
 `OpticalPath` of the pupil relay, and it propagates the light of an observation
@@ -76,7 +76,7 @@ flowchart TB
     physopt["<b>physicaloptix</b><br/>Owned propagation core / diffraction<br/>OpticalPath / LiveOptics"]
     yippy["<b>yippy</b><br/>Sampled-YIP PSF interpolation"]
     corono["<b>coronagraphoto</b><br/>2D image simulation"]
-    jaxedith["<b>jaxEDITH</b><br/>Exposure-time / yield"]
+    jaxedith["<b>jaxEDITH</b><br/>Exposure times"]
 
     optix --> physopt
     optix --> yippy
@@ -95,8 +95,8 @@ pip install physicaloptix
 Early development. The owned core propagates a full apodized vortex
 coronagraph chain (see `tests/validation/`), and `LiveOptics` gives a camera
 its light. The optical
-model is scalar; the chain propagates broadband on a fixed angular grid, and
-the yield-input-package emitter freezes it to tables.
+model is scalar. The chain propagates broadband on a fixed angular grid, and
+`yippy.write_optics` writes it as a yield input package.
 
 ## Verification and validation
 

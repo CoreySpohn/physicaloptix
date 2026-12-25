@@ -14,6 +14,7 @@ node's, however many nodes the band has.
 """
 
 from dataclasses import replace
+from functools import partial
 
 import equinox as eqx
 import jax
@@ -124,8 +125,8 @@ class PolychromaticPath(eqx.Module):
             entrance: Monochromatic field before the source tilt.
             row: SpectralRow supplying the node wavelengths and quadrature.
             pupil_diameter_m: Pupil diameter for the angular scale in meters.
-            *legacy_diameter: Final positional diameter when passing the old
-                node and weight tuples in place of a row.
+            *legacy_diameter: The diameter in meters, when ``row`` and
+                ``pupil_diameter_m`` hold tuples of nodes in nm and of weights.
             entrance_from_detector: Orthonormal map into the pupil frame.
             checkpoint: Rematerialize node intermediates during the backward pass.
             save_names: Stage outputs to retain while checkpointing.
@@ -294,7 +295,9 @@ class PolychromaticPath(eqx.Module):
         positions = self._entrance_offsets(
             jnp.stack([jnp.asarray(source.position_arcsec) for source in sources])
         )
-        path = path.prepare()
+        return _node_fractions(self, path.prepare(), positions, chunk)
+
+    def _node_fractions(self, path, positions, chunk):
         inverse_power = 1.0 / illuminated_energy(path, self.entrance)
         n_sources = positions.shape[0]
         batch = chunk if n_sources > chunk else None
@@ -402,7 +405,10 @@ class PolychromaticPath(eqx.Module):
             for source in sources
         )
         # Check the plan once outside the node and source fold.
-        path = self.path.prepare()
+        return _image(self, self.path.prepare(), sources)
+
+    def _image(self, path, sources):
+        n_nodes = len(self.row.wavelengths_nm)
         weights = self.row.relative_weights
         shortest_nm = min(self.row.wavelengths_nm)
 
@@ -500,3 +506,10 @@ class PolychromaticPath(eqx.Module):
         if self._evaluator() is not None:
             require_band_limit(image)
         return image
+
+
+# A loop with a function made inside of the call is a new program at each call by hand.
+# Inside of another program nothing changes.
+_compiled = partial(eqx.filter_jit, inline=jax.Inline.JAX_EARLY)
+_image = _compiled(PolychromaticPath._image)
+_node_fractions = _compiled(PolychromaticPath._node_fractions)

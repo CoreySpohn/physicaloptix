@@ -22,8 +22,6 @@ def _built_wavelength_nm(op):
     """
     if isinstance(op, FocalPlaneMask):
         op = op.transform
-    if isinstance(op, Fresnel):
-        return op.wavelength_nm
     if not isinstance(op, (Fraunhofer, FullBandFraunhofer, WindowedFraunhofer)):
         return None
     if getattr(op, "reference_wavelength_nm", None) is not None:
@@ -39,11 +37,15 @@ def _check_focal_stage(name, op, diameter_m, band):
             _check_focal_stage(name, entry, diameter_m, band)
         return
 
+    if isinstance(op, Fresnel):
+        op.check_sampling(band.high_nm)
+
     built_nm = _built_wavelength_nm(op)
     if built_nm is not None:
         advice = (
-            "use AngularMask to sample the profile at each wavelength, or WindowMask "
-            "to keep these pixels"
+            "Prescription.draw(plan).over_band() has the occulter of a design for "
+            "every wavelength. In a path of your own use AngularMask to sample the "
+            "profile at each wavelength, or WindowMask to keep these pixels"
             if isinstance(op, FocalPlaneMask)
             else "use a stage that accepts a traced wavelength"
         )

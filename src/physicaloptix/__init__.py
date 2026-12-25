@@ -73,6 +73,7 @@ from physicaloptix.linearize import (
     measure_remainder,
     remainder_bound,
 )
+from physicaloptix.live import LiveOptics
 from physicaloptix.multichannel import (
     ChannelLinearization,
     MultiChannelLinearization,
@@ -132,6 +133,7 @@ __all__ = [
     "LinearRemainder",
     "LinearStage",
     "Linearization",
+    "LiveOptics",
     "MirrorSpec",
     "ModeBasis",
     "MultiChannelLinearization",

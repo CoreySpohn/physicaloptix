@@ -5,10 +5,8 @@ focal plane and forms a micro-pupil (a demagnified image of the telescope
 pupil) at its back focal plane, which the spectrograph relays onto the
 detector. The PSFlet is therefore the pupil image convolved with the Fourier
 transform of the lenslet aperture -- broad sinc^2 wings for a square lenslet
--- optionally truncated by a pinhole at the micro-pupil plane (the BIGRE
-design of Antichi et al. 2009, used by SPHERE/CHARIS/Roman CGI) and by the
-spectrograph stop. Rizzo et al. 2017 (the WFIRST IFS simulator) is the
-template-level precedent.
+-- optionally truncated by a pinhole at the micro-pupil plane and by the
+spectrograph stop, as in the instrument that Rizzo et al. 2017 simulate.
 
 ``LensletChain`` composes three continuous-FT MFTs in normalized units:
 
@@ -42,7 +40,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.leaves import as_float_leaf, is_traced
+from hwoutils.leaves import as_float_leaf, is_traced, require_range
 from hwoutils.numerics import same
 from hwoutils.precision import like, precision_of
 from jax import lax
@@ -90,7 +88,7 @@ class LensletChain(eqx.Module):
             geometric lenslet-image beam spans [-1/2, 1/2]; 0.5 passes it
             exactly.
         stop_kind: Stop shape, ``"square"`` or ``"circular"``.
-        pinhole_radius: BIGRE pinhole radius at the micro-pupil
+        pinhole_radius: Radius of the pinhole at the micro-pupil
             [diffraction units]; ``None`` for no pinhole.
         fill_factor: Transmissive fraction of the lenslet pitch per axis.
         illumination: Canonical template illumination: ``"psf"`` (the
@@ -193,6 +191,11 @@ class LensletChain(eqx.Module):
                 f"pupil_field shape {self.pupil_field.shape} does not match "
                 f"pupil_grid ({npix}, {npix})"
             )
+        sizes = ["pitch_lod_ref", "lam_ref_nm", "micropupil_px"]
+        sizes += ["mp_half_extent", "stop_halfwidth"]
+        sizes += [] if self.pinhole_radius is None else ["pinhole_radius"]
+        for name in sizes:
+            require_range(name, getattr(self, name), 0.0, open_low=True)
         if not 0.0 < self.fill_factor <= 1.0:
             raise ValueError(f"fill_factor must be in (0, 1], got {self.fill_factor}")
         if self.stop_opd_nm is not None and self.stop_opd_nm.shape != (
@@ -526,7 +529,7 @@ class LensletChain(eqx.Module):
 
 
 def pixel_integrate(intensity, n_quad, stride):
-    """Use optixstuff.grids.integrate_footprints for detector windows.
+    """Average fine samples of an intensity over windows one detector pixel wide.
 
     Args:
         intensity: Fine samples of an intensity density.

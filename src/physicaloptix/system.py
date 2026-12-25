@@ -25,7 +25,7 @@ import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.interpolation import interp_linear
-from hwoutils.leaves import as_float_leaf
+from hwoutils.leaves import as_float_leaf, require_increasing, require_range
 from hwoutils.numerics import same_tolerance
 from jaxtyping import Array
 from optixstuff.grids import PixelGrid
@@ -272,7 +272,13 @@ class BeamSplitter(eqx.Module):
 
         Returns:
             A ready ``BeamSplitter``.
+
+        Raises:
+            ValueError: If the wavelengths do not increase, or a transmittance lies
+                outside [0, 1], such as one in percent.
         """
+        require_increasing("wavelengths_nm", wavelengths_nm)
+        require_range("transmittance", transmittance, 0.0, 1.0)
         return cls(
             wavelengths_nm=wavelengths_nm,
             transmit_table=jnp.clip(jnp.asarray(transmittance), 0.0, 1.0),

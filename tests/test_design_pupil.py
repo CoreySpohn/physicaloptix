@@ -2,6 +2,7 @@
 
 import dataclasses
 import math
+import re
 
 import ineedvalidation as vv
 import numpy as np
@@ -258,7 +259,13 @@ def test_lyot_resolution_and_mask_axis():
     assert resolution_gate(design, 512, 32) is None
     # The 0.12 m strut is narrower than the hat. Remove just that strut
     # to isolate the lattice threshold at 47 samples per diameter.
-    assert resolution_gate(design, 47, 32).token == "pupil_resolution"
+    unresolved = resolution_gate(design, 47, 32)
+    assert unresolved.token == "pupil_resolution"
+    # The sampling that the message asks for is one that the gate accepts.
+    message = str(MeasurementError(*unresolved))
+    asked = int(re.search(r"n_pupil of at least (\d+)", message)[1])
+    assert resolution_gate(design, asked - 1, 32) is not None
+    assert resolution_gate(design, asked, 32) is None
     lattice = Prescription(circular_outline(3.0, 0.36), stages, 500.0, 6.0)
     assert resolution_gate(lattice, 46, 32).token == "pupil_resolution"
     assert resolution_gate(lattice, 47, 32) is None

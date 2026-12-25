@@ -68,10 +68,11 @@ def noll_to_nm(j):
         The ``(n, m)`` pair as Python ints.
 
     Raises:
-        ValueError: ``j`` is less than 1.
+        ValueError: ``j`` is less than 1 or no whole number.
     """
-    if j < 1:
-        raise ValueError(f"Noll index must be >= 1, got {j}")
+    if j < 1 or j % 1:
+        raise ValueError(f"Noll index must be a whole number >= 1, got {j}")
+    j = int(j)
     n = 0
     remainder = j - 1
     while remainder > n:
@@ -326,7 +327,11 @@ def zernike_basis(grid, n_modes, *, rms_nm=1.0, diameter=1.0):
 
     Returns:
         A ``ModeBasis`` with ``B`` of shape ``(n_modes, ny, nx)`` in
-        nanometers, zero coefficients, and ``kind="opd"``.
+        nanometers, zero coefficients, and ``kind="opd"``. Its modes have no names yet,
+        and ``LiveOptics`` asks for them::
+
+            names = tuple(zernike_name(j) for j in range(1, n_modes + 1))
+            modes = dataclasses.replace(basis, names=names)
 
     Raises:
         ValueError: The diameter is not positive.

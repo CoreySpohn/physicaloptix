@@ -47,7 +47,7 @@ class PilotBeam:
 
     Attributes:
         lam_m: Wavelength.
-        n: PixelGrid size (even).
+        n: Samples across the grid (even).
         dx: Sample spacing of the field at ``z``.
         z: Position along the beam.
         z_w0: Position of the pilot waist.
@@ -79,7 +79,7 @@ class PilotBeam:
         Args:
             beam_diameter_m: Entrance beam diameter.
             lam_m: Wavelength.
-            n: PixelGrid size; must be even.
+            n: Samples across the grid; must be even.
             beam_diam_fraction: Fraction of the grid the beam diameter spans.
 
         Returns:

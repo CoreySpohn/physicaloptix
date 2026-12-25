@@ -92,8 +92,10 @@ class TestJitMatchesEager:
         )
 
     def test_vortex_coronagraph_chain(self):
-        """A separable science MFT accumulates over two pupil axes after the vortex
-        relay. Compare compiled and eager fields at the peak output scale."""
+        """The coarse level of the vortex takes all of the light through an FFT there
+        and back: log2(2N) butterfly stages per axis and way, two ramps, a mask and a
+        sum. So a pupil sample rounds against the field in front of the vortex, however
+        little is left behind it, and the image adds these roundings in squares."""
         path = _coronagraph_path(NPUP)
         field = _pupil_field(NPUP)
         eager, _ = path.propagate(field)
@@ -103,11 +105,12 @@ class TestJitMatchesEager:
             out, _ = p.propagate(f)
             return out.data
 
+        light = np.linalg.norm(field.data) * field.grid.pixel_area
         np.testing.assert_allclose(
             np.asarray(run(path, field)),
             np.asarray(eager.data),
             rtol=0,
-            atol=float(ulps(2 * NPUP, abs(eager.data).max())),
+            atol=float(ulps(4 * int(np.log2(2 * NPUP)) + 4, light)),
         )
 
 

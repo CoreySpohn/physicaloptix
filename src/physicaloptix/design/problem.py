@@ -1,7 +1,6 @@
 """What a design must achieve: regions, requirements and the problem.
 
-Regions are functions of sky angle in lambda/D. They live here provisionally;
-a shared region type belongs with the grid library.
+Regions are functions of sky angle in lambda/D.
 """
 
 import dataclasses

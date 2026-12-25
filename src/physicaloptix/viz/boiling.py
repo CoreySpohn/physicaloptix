@@ -103,8 +103,8 @@ def boiling_strip(
         bounds: Display ``(vmin, vmax)``; a delta needs symmetric bounds.
             Pin both ends to read strips of different runs against one
             absolute window.
-        vmin: Older spelling of ``bounds[0]``; give it with ``vmax``.
-        vmax: Older spelling of ``bounds[1]``; give it with ``vmin``.
+        vmin: The same as ``bounds[0]``; give it with ``vmax``.
+        vmax: The same as ``bounds[1]``; give it with ``vmin``.
         axes: Axes to draw into, one per panel. None creates a figure sized
             for that many square panels.
         cast: ``eyepiece.style.SourceCast`` passed to the renderer.
@@ -210,10 +210,8 @@ def animate_speckles(
     PHYSICAL time from the first epoch to the last; each shows the most
     recent epoch acquired at or before its time (sample-and-hold). Omitting
     ``run_time`` gives ``len(times_s) / fps``, so uniformly spaced epochs
-    still play one output frame per epoch, as before. Nonuniformly spaced
-    epochs no longer do: a long gap between two epochs now holds the
-    earlier one on screen for its share of the physical span, instead of
-    every epoch getting one frame regardless of spacing.
+    play one output frame each, and a long gap between two epochs holds the
+    earlier one on screen for its share of the physical span.
 
     Args:
         optic_or_cube: An optic, or a precomputed ``(n_t, y, x)`` cube; see

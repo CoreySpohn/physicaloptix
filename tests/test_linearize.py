@@ -14,9 +14,9 @@ from hwoutils.provenance import StampMismatchError, UnverifiedWarning, stamp_val
 from hwoutils.status import OUT_OF_LINEAR_RANGE
 from hwoutils.testbudget.compiles import compile_count, install
 from hwoutils.testing import ulps
-from jax.test_util import check_grads
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
+from slopes import check_slopes
 
 from physicaloptix import check_linearization, command_response
 from physicaloptix.core import Field, PlaneKind
@@ -44,7 +44,7 @@ def test_command_response_jvp_has_correct_tangent_derivative(mono_field, opd_bas
     screen = screen.with_command(jnp.zeros_like(screen.command, dtype=int))
     path = OpticalPath(stages=(Stage("screen", screen),))
     response = command_response(path, mono_field, "screen")
-    check_grads(
+    check_slopes(
         response.jvp,
         (jnp.array([0.5, -1.0, 0.75, 1.5]),),
         order=2,

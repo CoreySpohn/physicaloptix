@@ -1,7 +1,7 @@
 """The optical path: named, plane-tagged stages folded once.
 
 ``OpticalPath.propagate`` is one Python fold over a static tuple of stages, so
-plane validation, tapped intermediates, and (later) linearization are views
+plane validation and tapped intermediates are views
 of the same fold rather than separate code paths. The fold is unrolled at
 trace time by construction -- each stage retags the field's static plane and
 grid, so the pytree structure changes stage to stage and a ``lax.scan`` over
@@ -443,10 +443,7 @@ class OpticalPath(eqx.Module):
             raise ValueError("expected one (x, y) offset and a scalar wavelength")
 
         frame = Frame(band.low_nm, diameter_m, "circumscribed")
-        shift = (0.0, 0.0) if shift_arcsec is None else shift_arcsec
-        science = AffineFraunhofer(
-            pupil, grid, frame.diameter_m, shift, clock=clock_rad
-        )
+        science = AffineFraunhofer(pupil, grid, frame.diameter_m, clock=clock_rad)
         if abs(math.remainder(science.clock_rad - clock_rad, math.tau)) > SAME_CLOCK:
             raise ValueError(
                 f"science grid has clock {science.clock_rad} rad but the optics "
@@ -454,11 +451,20 @@ class OpticalPath(eqx.Module):
             )
         cutoff = optical_cutoff_cycles_per_sample(grid, band.low_nm, diameter_m)
         if max(cutoff) >= 0.5:
-            raise ValueError("science grid undersamples intensity at the blue edge")
+            raise ValueError(
+                f"the samples of the grid are {max(cutoff):.3g} lambda/D apart at "
+                f"{band.low_nm:g} nm, and an image needs less than half a lambda/D"
+            )
         corners = science.clocked_corners()
         limit = frame.lod_to_arcsec(band.low_nm) * (0.5 / pupil.step)
-        if np.max(np.abs(corners)) > limit:
-            raise ValueError("science grid extends beyond the pupil Nyquist band")
+        farthest = np.max(np.abs(corners))
+        if farthest > limit:
+            raise ValueError(
+                f"the grid reaches {farthest:.4g} arcsec from the axis, and "
+                f"{pupil.shape[0]} pupil samples draw an image up to {limit:.4g} at "
+                f"{band.low_nm:g} nm, half as many lambda/D as samples. Take a smaller "
+                "grid or more pupil samples"
+            )
         nm = jnp.asarray(wavelength_nm)
         nm = eqx.error_if(
             nm,
@@ -466,12 +472,15 @@ class OpticalPath(eqx.Module):
             f"wavelength outside [{band.low_nm}, {band.high_nm}] nm",
         )
         if shift_arcsec is not None:
-            shifted = corners - science.to_clocked(shift)
-            nm = eqx.error_if(
-                nm,
+            # The check hangs on the shift alone, so that many of them, under
+            # ``jax.vmap``, share all that lies in front of the last transform.
+            shifted = corners - science.to_clocked(shift_arcsec)
+            shift = eqx.error_if(
+                shift_arcsec,
                 ~jnp.all(jnp.abs(shifted) <= limit),
                 "shifted grid extends beyond the pupil Nyquist band",
             )
+            science = dataclasses.replace(science, displacement_arcsec=shift)
         position = science.to_clocked(offset_arcsec)
         reach = lambda_d_to_arcsec(0.5 / pupil.step, nm, diameter_m)
         position = eqx.error_if(

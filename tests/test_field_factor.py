@@ -6,8 +6,8 @@ import numpy as np
 import pytest
 from hwoutils.precision import PrecisionError
 from hwoutils.testing import ulps
-from jax.test_util import check_grads
 from scipy import stats
+from slopes import check_slopes
 from test_error_budget_registry import register
 
 from physicaloptix.field_factor import (
@@ -103,7 +103,7 @@ def test_slopes_of_a_chance_in_the_field():
     def chance(threshold, e, f):
         return contract(FieldFactor(e, f), weights).law().log_chance_above(threshold)
 
-    check_grads(chance, (jnp.array(6.0), e, f), 1, eps=1e-5, atol=1e-7, rtol=1e-6)
+    check_slopes(chance, (jnp.array(6.0), e, f), eps=1e-5, atol=1e-7, rtol=1e-6)
 
 
 @pytest.mark.float32_only(reason="float64 passes")
@@ -151,10 +151,14 @@ def test_cgf_derivatives(field, record_property):
         d = 1 - 2 * s * lam
         return s * c.constant + jnp.sum(s**2 * beta**2 / d - jnp.log(d)) / 2
 
-    derivatives = []
-    for _ in range(4):
-        cgf = jax.grad(cgf)
-        derivatives.append(cgf(0.0))
-    error = np.max(np.abs(np.asarray([derivatives, cumulants(c)]) / expected - 1))
+    @jax.jit
+    def derivatives(s):
+        found = [jax.grad(cgf)]
+        for _ in range(3):
+            found.append(jax.grad(found[-1]))
+        return jnp.stack([slope(s) for slope in found])
+
+    found = np.asarray([derivatives(0.0), cumulants(c)])
+    error = np.max(np.abs(found / expected - 1))
     record_property("max_relative_error", float(error))
     assert error < 1e-10

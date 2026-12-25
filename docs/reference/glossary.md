@@ -86,9 +86,9 @@ coronagraph
 
 vortex coronagraph
   A coronagraph whose {term}`focal-plane mask` applies a spiral phase ramp that
-  winds $2\pi$ around its center some integer number of times. On-axis starlight
-  is sent entirely outside the geometric pupil, where a {term}`Lyot stop` blocks
-  it.
+  winds $2\pi$ around its center some integer number of times. If that number is
+  even and the pupil a clear circle, on-axis starlight is sent entirely outside the
+  geometric pupil, where a {term}`Lyot stop` blocks it.
 
 vortex charge
   The integer number of times a {term}`vortex coronagraph` mask winds its phase
@@ -126,10 +126,12 @@ deformable mirror
   write only the spatial frequencies its actuators resolve.
 
 quadrature
-  The real and imaginary parts of the scattered focal field. A pupil phase error
-  scatters into the imaginary quadrature; an amplitude error into the real one.
-  A single pupil deformable mirror writes only the phase quadrature, which is
-  why a full dark hole needs a second, out-of-pupil mirror.
+  The real and imaginary parts of the scattered focal field. A ripple in the
+  pupil makes two speckles, one on each side of the star. If it is an error of
+  amplitude, the field of one is the conjugate of the other's; if it is one of
+  phase, minus the conjugate. A {term}`deformable mirror` in the pupil writes a
+  phase, so it can cancel either kind on one side only, and a full dark hole
+  needs a second, out-of-pupil mirror.
 
 speckle
   A residual starlight spot in the focal plane, created when {term}`wavefront

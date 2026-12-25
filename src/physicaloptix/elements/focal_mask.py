@@ -27,7 +27,7 @@ from physicaloptix.core import (
 from physicaloptix.core.stage import is_field_linear, stage_norm_bound
 from physicaloptix.elements.base import any_by_rows, passed, stage_label
 from physicaloptix.transforms import Fraunhofer, FullBandFraunhofer
-from physicaloptix.transforms.fullband import ramps
+from physicaloptix.transforms.fullband import masked_fft, ramps
 
 __all__ = [
     "BandLimitedRoundMask",
@@ -63,15 +63,13 @@ def _pruned_core(g, mask, rows):
     """
     n = g.shape[-1]
     n_full = mask.shape[-1]
-    tall = jnp.fft.fft(g.T, n=n_full, axis=-1)
     if rows is None:
-        wide = jnp.fft.fft(tall, n=n_full, axis=0)
-        z = jnp.fft.ifft(wide * mask.T, axis=0)[:n]
-    else:
-        z = tall * mask[:, 0]
-        x_pass = jnp.fft.fft(tall[:, rows].T, n=n_full, axis=-1)
-        x_pass = jnp.fft.ifft(x_pass * mask[rows], axis=-1)[:, :n]
-        z = z.at[:, rows].set(x_pass.T, unique_indices=True, indices_are_sorted=True)
+        return masked_fft(g, mask, n_full)
+    tall = jnp.fft.fft(g.T, n=n_full, axis=-1)
+    z = tall * mask[:, 0]
+    x_pass = jnp.fft.fft(tall[:, rows].T, n=n_full, axis=-1)
+    x_pass = jnp.fft.ifft(x_pass * mask[rows], axis=-1)[:, :n]
+    z = z.at[:, rows].set(x_pass.T, unique_indices=True, indices_are_sorted=True)
     return jnp.fft.ifft(z, axis=-1)[:, :n].T
 
 

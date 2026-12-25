@@ -13,10 +13,10 @@ import numpy as np
 import pytest
 from conftest import TEST_FRAME, mask_window, select_mask_transform
 from hwoutils.testing import ulps
-from jax.test_util import check_grads
 from optixstuff import Arc, Outline, Segment
 from optixstuff.grids import Frame, PixelGrid
 from optixstuff.spectral import Band
+from slopes import check_slopes
 
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
@@ -325,7 +325,7 @@ class TestBandLimitedRoundMask:
 
     @vv.case("focal-mask-traced-profile", "code-verification", basis="exact-algebra")
     def test_gradients_in_the_traced_inputs(self):
-        """check_grads at second order in the coordinates and the region
+        """Second order in the coordinates and the region
         amplitude, away from the hard region edge and the origin. Fails if the
         profile detaches a traced input (host constant, stop_gradient) or the
         series and Bessel branches join with a kink. Tolerances: central
@@ -347,7 +347,7 @@ class TestBandLimitedRoundMask:
         # respond to it: a detached amplitude gives exactly zero.
         d_amplitude = jax.grad(loss, argnums=2)(x, y, jnp.asarray(0.3, dtype=x.dtype))
         assert abs(float(d_amplitude)) > 0.1  # 2 * 0.3 at the one inside sample
-        check_grads(
+        check_slopes(
             loss,
             (x, y, jnp.asarray(0.3, dtype=x.dtype)),
             order=2,

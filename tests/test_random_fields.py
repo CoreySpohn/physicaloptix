@@ -5,7 +5,7 @@ from dataclasses import replace
 import jax
 import numpy as np
 import pytest
-from jax.test_util import check_grads
+from slopes import check_slopes
 
 from physicaloptix.random_fields import StationaryGaussianField, radial_frequency
 
@@ -75,9 +75,7 @@ def test_field_coloring_inverse_support_and_psd_validation():
     np.testing.assert_array_equal(masked.color(white)[0], 0)
     np.testing.assert_allclose(masked.color(white)[1:], colored[1:], rtol=0, atol=0)
     assert field.sample(jax.random.key(0)).shape == field.shape
-    check_grads(
-        field.color, (white,), order=1, modes=("fwd", "rev"), atol=1e-7, rtol=1e-7
-    )
+    check_slopes(field.color, (white,), atol=1e-7, rtol=1e-7)
     for bad in (-1.0, np.inf):
         with pytest.raises(ValueError, match="psd"):
             StationaryGaussianField.from_radial_psd(lambda k, bad=bad: bad, support)

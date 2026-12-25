@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from jax.test_util import check_grads
+from slopes import check_slopes
 
 from physicaloptix.design import (
     DiscOcculter,
@@ -107,7 +107,7 @@ def test_the_worst_drawing_has_a_derivative():
         return jnp.log(jnp.max(score_at_samplings(drawn, plans, _leakage)))
 
     coeffs = design.stage("free").coeffs
-    check_grads(jax.jit(worst), (coeffs,), order=1, eps=1e-5, atol=1e-6, rtol=1e-6)
+    check_slopes(worst, (coeffs,), eps=1e-5, atol=1e-6, rtol=1e-6)
 
 
 @pytest.mark.parametrize(

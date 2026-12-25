@@ -37,11 +37,11 @@ The path is a clear circular pupil, one Fraunhofer stage, and a band-limited
 Fourier control basis with equal rms per mode. The band holds eight channels
 from 480 to 650 nm. To get a genuinely chromatic element, even-numbered modes
 respond through the plain OPD-to-phase law $i\,2\pi/\lambda$ and odd-numbered
-modes through the derivative of a quarter-wave coating's reflectance phase with
+modes through the derivative of the logarithm of a quarter-wave coating's complex reflection with
 respect to layer thickness (`physicaloptix.coatings.thickness_kernel`), scaled
-to a comparable magnitude. A single shared dispersion curve can never
-decorrelate two channels, so two different curves mixed across the modes are
-the minimum chromatic ingredient.
+to a comparable magnitude. Each channel is read at its own $\lambda/D$ here, and at a fixed place in those
+units a single shared dispersion curve can never decorrelate two channels, so two different curves mixed
+across the modes are the minimum chromatic ingredient.
 
 ```{code-cell} ipython3
 import equinox as eqx
@@ -434,8 +434,8 @@ Replacing $\mathrm{rms}_k^2$ with $\mathrm{rms}_k^2\,\rho_k(\tau)$ in both kerne
 (with $\rho_k$ the correlation of a mode with itself, `process.drift.correlation(tau)`)
 turns the same expression
 into the exact two-time covariance $\mathrm{Cov}[\delta_i(t), \delta_j(t + \tau)]$.
-The modal covariance $\mathrm{rms}_k^2\,\rho_k(\tau)$ is the only place either
-the wavelength or the time offset enters, so the argument does not care whether
+The time offset enters through the modal covariance $\mathrm{rms}_k^2\,\rho_k(\tau)$
+alone, and the wavelength through $G$ alone, so the argument does not care whether
 the two evaluation points differ in wavelength, in time, or both. The `tau_s`
 keyword of `cross_band_moments` is this substitution, with `tau_s=0.0` giving
 $\rho_k(0) = 1$. Modes that are pushed together, or that share a part, have a covariance

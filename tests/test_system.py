@@ -233,6 +233,14 @@ class TestDichroic:
             grid=grid,
             plane=PlaneKind.PUPIL,
         )
+        for table in ([100.0, 0.0], [jnp.nan, 0.0]):  # percent was cut to one
+            with pytest.raises(ValueError, match="transmittance"):
+                BeamSplitter.dichroic(
+                    wavelengths_nm=[440.0, 560.0],
+                    transmittance=table,
+                    grid=grid,
+                    plane=PlaneKind.PUPIL,
+                )
         with pytest.raises(ValueError, match="spectrum"):
             split(mono)
 
