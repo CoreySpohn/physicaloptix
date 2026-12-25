@@ -472,8 +472,8 @@ class OpticalPath(eqx.Module):
         )
         for stage in self.stages:
             _check_focal_stage(stage.name, stage.op, diameter_m, band)
-        parity = self._parity
         bound = self.at_wavelength(nm)
+        parity = bound._parity
         node = nm
         if single:
             entrance, bound, wavefront, node = canonical(

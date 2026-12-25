@@ -220,6 +220,18 @@ def test_complex_peak_and_sampling_guards():
     np.testing.assert_allclose(
         field.data[2, 7], peak, rtol=0, atol=float(ulps(32, peak))
     )
+    tabulated = OpticalPath(
+        (
+            Stage("flip", ChromaticTable((path.stage("flip"),), (BAND.low_nm,))),
+            *path.stages[1:],
+        )
+    )
+    np.testing.assert_allclose(
+        image(tabulated, offset, BAND.low_nm).data[2, 7],
+        peak,
+        rtol=0,
+        atol=float(ulps(32, peak)),
+    )
     coarse = FullBandFraunhofer(pupil, FRAME, 1)
     with pytest.raises(ValueError, match="at least 2"):
         AngularMask(mask, coarse)
