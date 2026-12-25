@@ -400,6 +400,65 @@ class FocalPlaneMask(LinearStage):
         )
 
 
+def _pass_runs(g, column, values, runs):
+    """``B[M F g]`` as in ``_pruned_core``, for a mask varying in runs of rows.
+
+    ``column`` is the first sample of every row, ``values`` are the rows in the runs.
+    """
+    n, n_full = g.shape[-1], column.size
+    tall = jnp.fft.fft(g.T, n=n_full, axis=-1)
+    x_pass = jnp.concatenate([tall[:, a:b] for a, b in runs], axis=1).T
+    x_pass = jnp.fft.ifft(jnp.fft.fft(x_pass, n=n_full, axis=-1) * values, axis=-1)
+    x_pass, z = x_pass[:, :n].T, tall * column
+    parts, done, at = [], 0, 0
+    for a, b in runs:
+        parts += [z[:, done:a], x_pass[:, at : at + b - a]]
+        done, at = b, at + b - a
+    z = jnp.concatenate([*parts, z[:, done:]], axis=1)
+    return jnp.fft.ifft(z, axis=-1)[:, :n].T
+
+
+class RowMask(LinearStage):
+    """A mask on the full band that is one number along most of its rows.
+
+    It is a ``FocalPlaneMask`` on ``FullBandFraunhofer`` with a plan of its rows, of
+    which nobody draws or transforms more than the rows that vary.
+
+    Attributes:
+        field_linear: The mask and both transforms are linear in the field.
+        preserves_spectrum: The stage keeps the incident spectrum.
+        transform: The pair of transforms, pupil grid -> full band.
+        column: Transmission in the first sample of each row, ``(n,)``.
+        runs: First and last (exclusive) row of each run in which rows may vary.
+        values: Transmission in these rows, one run after the other.
+        plane_in: Plane of the incoming field.
+        plane_out: Plane of the returned field.
+    """
+
+    field_linear = True
+    preserves_spectrum = True
+    transform: FullBandFraunhofer
+    column: Array
+    runs: tuple[tuple[int, int], ...] = eqx.field(static=True)
+    values: Array
+    plane_in: PlaneKind = eqx.field(static=True, default=PlaneKind.PUPIL)
+    plane_out: PlaneKind = eqx.field(static=True, default=PlaneKind.PUPIL)
+
+    def __call__(self, field):
+        """Return the field arriving at the Lyot plane, on the same pupil grid."""
+        validate_field(
+            field, plane=self.plane_in, grid=self.transform.grid_in, context="RowMask"
+        )
+        refuse_spectrum(field, "RowMask")
+        pre = jnp.asarray(ramps(field.data.shape[-1], self.column.size)[0])
+        pre = pre.astype(field.data.dtype)
+        g = field.data * pre[:, None] * pre
+        column, values = like(self.column, g), like(self.values, g)
+        out = _pass_runs(g, column, values, self.runs)
+        data = jnp.conj(pre)[:, None] * jnp.conj(pre) * out
+        return Field(data, field.grid, self.plane_out, field.spectrum)
+
+
 def _j1_over_s_table():
     """Chebyshev coefficients of ``J1(s) / s`` on ``[0, _J1_FIT_MAX]`` (host)."""
     from numpy.polynomial import chebyshev
@@ -607,6 +666,31 @@ class BandLimitedRoundMask(eqx.Module):
             inside = _winding(*mas, loops) > 0
             t = jnp.where(inside, region.amplitude.astype(dtype), t)
         return t
+
+    def rows_that_vary(self, y_arcsec, reach_arcsec):
+        """Say at which heights the transmission changes along x.
+
+        Elsewhere it is one number for all ``|x| <= reach_arcsec``: beyond the profile
+        and beside all regions, and inside of a box that is wider than that.
+
+        Args:
+            y_arcsec: Heights in the mask plane.
+            reach_arcsec: Farthest x that is asked for.
+        """
+        edge = 1e-9 * jnp.max(jnp.abs(y_arcsec))  # tol: algorithm, of a sample
+        y = y_arcsec - self.center_arcsec[1]
+        varies = jnp.abs(y) <= self.clip / self.sigma_per_arcsec + edge
+        for region in self.regions:
+            corners = np.asarray(region.outline.vertices.values) * mas2arcsec
+            (x0, y0), (x1, y1) = corners.min(axis=0), corners.max(axis=0)
+            box = len(corners) == 4 and all(len(set(c)) == 2 for c in corners.T)
+            wide = box & (max(x0, -x1) < -reach_arcsec - abs(self.center_arcsec[0]))
+            varies = jnp.where(
+                wide,
+                varies & ~((y > y0 + edge) & (y < y1 - edge)),
+                varies | ((y >= y0 - edge) & (y <= y1 + edge)),
+            )
+        return varies
 
     def window_extent_arcsec(self):
         """Full width of a square mask-plane window that covers every region.

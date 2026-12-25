@@ -15,15 +15,18 @@ from conftest import TEST_FRAME, mask_window, select_mask_transform
 from hwoutils.testing import ulps
 from jax.test_util import check_grads
 from optixstuff import Outline, Segment
-from optixstuff.grids import PixelGrid
+from optixstuff.grids import Frame, PixelGrid
+from optixstuff.spectral import Band
 
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements import (
+    AngularMask,
     BandLimitedRoundMask,
     FocalPlaneMask,
     MaskRegion,
 )
+from physicaloptix.elements.focal_mask import RowMask
 from physicaloptix.transforms import Fraunhofer, FullBandFraunhofer
 
 CASES = [(15, 2), (16, 2), (16, 3)]
@@ -551,3 +554,39 @@ class TestFullBandStageIsTheTransformPair:
             np.testing.assert_allclose(
                 g, w, rtol=0, atol=float(ulps(512, np.abs(w).max()))
             )
+
+
+def test_a_mask_by_its_rows_is_the_whole_mask():
+    """Fails if a row that varies is left out, or if a row of one number is wrong.
+
+    A box that leaves the field on one side only varies along x; one across it does not.
+    The slopes are those in the amplitudes of the boxes, inside and outside of the rows.
+    """
+    pupil = PixelGrid.pupil(64)
+    lens = FullBandFraunhofer(pupil, Frame(550.0, 2.4, "circumscribed"), 4)
+    far = 1e6
+    boxes = (
+        (-far, far, 900.0, far, 0.0),
+        (-far, far, -far, -850.0, 0.9),
+        (-400.0, far, -700.0, -600.0, 0.2),
+    )
+    band = Band(520.0, 580.0)
+    field = Field(_pupil_field(64), pupil, PlaneKind.PUPIL)
+
+    def light(amplitudes, planned, nm):
+        regions = tuple(
+            MaskRegion.box(*box[:4], a)
+            for box, a in zip(boxes, amplitudes, strict=True)
+        )
+        mask = AngularMask(BandLimitedRoundMask(40.0, regions=regions), lens)
+        stage = (mask.planned(band) if planned else mask).at_wavelength(nm)
+        assert isinstance(stage, RowMask) == planned
+        out = stage(field).data
+        return jnp.sum(jnp.abs(out) ** 2 * jnp.arange(64)), out
+
+    amplitudes = jnp.array([box[4] for box in boxes])
+    for nm in (520.0, 551.7, 580.0):
+        slope = jax.jit(jax.grad(light, has_aux=True), static_argnums=1)
+        (got, out), (want, whole) = (slope(amplitudes, p, nm) for p in (True, False))
+        assert float(jnp.max(jnp.abs(out - whole))) < ulps(64, jnp.max(jnp.abs(whole)))
+        assert float(jnp.max(jnp.abs(got - want))) < ulps(512, jnp.max(jnp.abs(want)))

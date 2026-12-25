@@ -43,7 +43,7 @@ from physicaloptix.elements import (
     TabulatedPhaseScreen,
 )
 from physicaloptix.elements.base import Element
-from physicaloptix.path import OpticalPath, _check_entrance, _planes
+from physicaloptix.path import OpticalPath, Stage, _check_entrance, _planes
 from physicaloptix.transforms import AffineFraunhofer
 from physicaloptix.transforms.affine import SAME_CLOCK
 
@@ -420,8 +420,18 @@ class LiveOptics(AbstractOptics):
         return jnp.tensordot(coeffs, self.modes.B, axes=1)
 
     def _ready(self) -> "LiveOptics":
-        """Return the optic with every stop drawn, which no wavelength changes."""
-        return replace(self, path=self.path.prepare())
+        """Return the optic with all done that no wavelength changes.
+
+        Every stop is drawn, and every mask knows the rows in which it varies.
+        """
+        path = self.path.prepare()
+        stages = tuple(
+            Stage(stage.name, stage.op.planned(self.band))
+            if isinstance(stage.op, AngularMask)
+            else stage
+            for stage in path.stages
+        )
+        return replace(self, path=replace(path, stages=stages))
 
     def _exit_field(self, path, entrance, offset, nm, grid, opd_nm, shift, bound=None):
         # A traced surface can change after construction. Never let its
@@ -714,7 +724,8 @@ class LiveOptics(AbstractOptics):
     ) -> tuple[Callable[[Array], Image], int]:
         """Return :meth:`columns` of one source as a function of the nodes alone.
 
-        The modes are added up here and the stops are drawn. That holds for all nodes.
+        The modes are added up here, the stops are drawn, and the rows are found in
+        which a mask varies. That holds for all nodes.
         """
         offset = as_float_leaf(offset_arcsec)
         require_float64("LiveOptics.columns", self, offset, wavefront, pose)
