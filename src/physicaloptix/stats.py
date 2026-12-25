@@ -9,7 +9,7 @@ of arrays in 64 bits, usable on live propagations and frozen exports alike.
 """
 
 import jax.numpy as jnp
-from hwoutils.leaves import as_complex_leaf, as_float_leaf
+from hwoutils.leaves import as_complex_leaf, as_float_leaf, is_concrete
 from hwoutils.numerics import safe_hypot
 from hwoutils.precision import require_float64
 from priorities import QuadraticLight
@@ -28,6 +28,7 @@ def dark_zone_mask(grid, *, inner_working_angle_lod, outer_working_angle_lod):
 
     Raises:
         PrecisionError: If float64 is unavailable or an owner has narrower precision.
+        ValueError: If no pixel lies between known angles.
     """
     require_float64(
         "physicaloptix.stats.dark_zone_mask",
@@ -36,7 +37,13 @@ def dark_zone_mask(grid, *, inner_working_angle_lod, outer_working_angle_lod):
         outer_working_angle_lod,
     )
     radius = grid.radius()
-    return (radius >= inner_working_angle_lod) & (radius <= outer_working_angle_lod)
+    mask = (radius >= inner_working_angle_lod) & (radius <= outer_working_angle_lod)
+    if is_concrete(mask) and not mask.any():
+        raise ValueError(
+            f"no pixel lies between {inner_working_angle_lod} and "
+            f"{outer_working_angle_lod} lambda/D"
+        )
+    return mask
 
 
 def coherent_intensity(e_nom):
