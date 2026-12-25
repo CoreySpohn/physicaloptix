@@ -7,6 +7,8 @@ ImportError without the viz extra; the side-view ray tracers
 (``physicaloptix.viz.raytrace``) need only NumPy and SciPy.
 """
 
+from hwoutils.lazy import lazy_names
+
 _LAZY = {
     "plot_field": "fields",
     "contrast_row": "fields",
@@ -45,23 +47,4 @@ _LAZY_PLAIN = {
 
 __all__ = sorted([*_LAZY, *_LAZY_PLAIN])
 
-
-def __getattr__(name):
-    if name in _LAZY or name in _LAZY_PLAIN:
-        import importlib
-
-        if name in _LAZY:
-            from physicaloptix.viz import _require
-
-            _require.eyepiece()
-            module_name = _LAZY[name]
-        else:
-            module_name = _LAZY_PLAIN[name]
-        module = importlib.import_module(f"physicaloptix.viz.{module_name}")
-        return getattr(module, name)
-    msg = f"module 'physicaloptix.viz' has no attribute '{name}'"
-    raise AttributeError(msg)
-
-
-def __dir__():
-    return sorted(set(globals()) | set(__all__))
+__getattr__, __dir__ = lazy_names(__name__, _LAZY, needs="eyepiece", plain=_LAZY_PLAIN)

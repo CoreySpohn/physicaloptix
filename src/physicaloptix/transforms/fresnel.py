@@ -17,20 +17,18 @@ sampling gate (:func:`physicaloptix.diagnostics.fresnel_sampling_parameter`,
 adopted from abcdLux) flags an undersampled chirp.
 """
 
-import warnings
-
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.constants import m2nm, nm2m
-from hwoutils.numerics import COARSEST
+from hwoutils.numerics import COARSEST, split_host
 from hwoutils.precision import complex_of
 from optixstuff.grids import PixelGrid
 
 from physicaloptix.core import Field, LinearStage, PlaneKind, validate_field
-from physicaloptix.diagnostics import fresnel_sampling_parameter
-from physicaloptix.transforms._phase import _spatial_cycles, _split_host
+from physicaloptix.diagnostics import check_sampling, fresnel_sampling_parameter
+from physicaloptix.transforms._phase import _spatial_cycles
 
 
 class Fresnel(LinearStage):
@@ -127,10 +125,6 @@ class Fresnel(LinearStage):
             raise ValueError(f"method must be fresnel/exact, got {method!r}")
         if int(npad) < 1:
             raise ValueError(f"npad must be a positive integer, got {npad}")
-        if on_undersampled not in ("raise", "warn", "record"):
-            raise ValueError(
-                f"on_undersampled must be raise/warn/record, got {on_undersampled!r}"
-            )
         self.method = method
         self.npad = int(npad)
         self.grid = grid
@@ -154,16 +148,11 @@ class Fresnel(LinearStage):
         gate_wavelength = high_nm if high_nm else wavelength_nm
         alpha = abs(self._alpha(gate_wavelength))
         self.sampling_parameter = fresnel_sampling_parameter(grid, alpha)
-        if self.sampling_parameter < 1.0:
-            message = (
-                f"Fresnel transfer function undersampled: sampling parameter "
-                f"{self.sampling_parameter:.3g} < 1 for grid {grid} at "
-                f"alpha={alpha:.3g}"
-            )
-            if on_undersampled == "raise":
-                raise ValueError(message)
-            if on_undersampled == "warn":
-                warnings.warn(message, stacklevel=2)
+        check_sampling(
+            on_undersampled,
+            self.sampling_parameter,
+            f"Fresnel transfer function for grid {grid} at alpha={alpha:.3g}",
+        )
 
     def spectral_breaks_nm(self) -> np.ndarray:
         """Evanescent cutoffs [nm] of the exact propagator; Fresnel is smooth.
@@ -252,11 +241,11 @@ class Fresnel(LinearStage):
             # scaled by the same exact power of two before differencing.
             cutoff_mantissa, cutoff_exponent = np.frexp(cutoff)
             cutoff_pair = tuple(
-                jnp.asarray(x, wavelength.dtype) for x in _split_host(cutoff_mantissa)
+                jnp.asarray(x, wavelength.dtype) for x in split_host(cutoff_mantissa)
             )
             path_pair = tuple(
                 jnp.asarray(x, wavelength.dtype)
-                for x in _split_host(distance / (cutoff * scale))
+                for x in split_host(distance / (cutoff * scale))
             )
             spatial, radicand, propagating, evanescent = _spatial_cycles(
                 jnp.ldexp(wavelength_nm, -jnp.asarray(cutoff_exponent)),

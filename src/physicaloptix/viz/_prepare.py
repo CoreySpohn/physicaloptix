@@ -38,6 +38,7 @@ from eyepiece.prepared import (
     resolve_bounds,
 )
 from hwoutils.constants import d2s
+from hwoutils.leaves import require_increasing
 from hwoutils.status import is_unknown
 from optixstuff.grids import PixelGrid
 from optixstuff.optics import AbstractOptics
@@ -260,15 +261,7 @@ def _check_times(times_s):
     """
     if times_s is None:
         raise ValueError("times_s is required: one acquisition time per frame")
-    times = np.asarray(times_s, dtype=float)
-    if times.ndim != 1 or times.size == 0:
-        msg = f"times_s must be a nonempty 1D array, got shape {times.shape}"
-        raise ValueError(msg)
-    if not np.all(np.isfinite(times)):
-        raise ValueError("times_s must be finite")
-    if times.size > 1 and not np.all(np.diff(times) > 0):
-        raise ValueError("times_s must be strictly increasing")
-    return times
+    return require_increasing("times_s", times_s)
 
 
 def _time_unit(times_s):

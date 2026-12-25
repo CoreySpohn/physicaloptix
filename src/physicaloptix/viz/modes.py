@@ -1,10 +1,9 @@
 """The Zernike pyramid: the modes by radial order and azimuthal frequency."""
 
+import eyepiece as ep
 import hwostyle
 import matplotlib
 import numpy as np
-
-from physicaloptix.viz import _require
 
 
 def _mode_stack(modes):
@@ -68,7 +67,6 @@ def plot_zernike_pyramid(
     """
     from physicaloptix.elements.modes import noll_to_nm, zernike_name
 
-    ep = _require.eyepiece()
     if labels not in ("name", "nm", None):
         msg = (
             f"plot_zernike_pyramid: labels must be 'name', 'nm' or None, got {labels!r}"

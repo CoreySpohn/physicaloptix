@@ -9,6 +9,7 @@ panel's pixels 1:1 at a given inch height) that used to be copy-pasted in an
 analysis script.
 """
 
+import eyepiece as ep
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.figure import Figure, SubFigure
@@ -16,7 +17,6 @@ from matplotlib.figure import Figure, SubFigure
 from physicaloptix.elements import MultiScaleVortex, SampledOptic
 from physicaloptix.system import OpticalSystem
 from physicaloptix.transforms import Fraunhofer
-from physicaloptix.viz import _require
 from physicaloptix.viz.fields import (
     _draw_panel,
     _intensity_from,
@@ -141,7 +141,7 @@ def _rail_positions(n, rail_kw):
     return list((np.arange(n) + 0.5) / n)
 
 
-def _draw_rail(ep, target, gs, stages, rail_kw, highlight):
+def _draw_rail(target, gs, stages, rail_kw, highlight):
     """Draw the rail spanning the top gridspec row, with plane sublabels.
 
     ``eyepiece.plot.rail`` owns the glyph + label; the ``PlaneKind.value`` text
@@ -193,11 +193,10 @@ def _phase_channel(item, channel):
     return channel
 
 
-def _draw_stage_panel(ep, ax, item, kind_of_panel, override, imshow_kw, channel=None):
+def _draw_stage_panel(ax, item, kind_of_panel, override, imshow_kw, channel=None):
     """Draw one panel (intensity or phase) for a tapped Field, via fields.py.
 
     Args:
-        ep: The eyepiece module.
         ax: Axes to draw into.
         item: The tapped ``Field``.
         kind_of_panel: "intensity" or "phase".
@@ -231,7 +230,6 @@ def _draw_stage_panel(ep, ax, item, kind_of_panel, override, imshow_kw, channel=
         else:
             floor = default_floor
     result, _, _ = _draw_panel(
-        ep,
         ax,
         data,
         kind_of_panel,
@@ -247,12 +245,11 @@ def _draw_stage_panel(ep, ax, item, kind_of_panel, override, imshow_kw, channel=
     )
     ax.set_xticks([])
     ax.set_yticks([])
-    _label_plane(ep, result.ax, plane)
+    _label_plane(result.ax, plane)
     return result.artists["image"]
 
 
 def _draw_block(
-    ep,
     target,
     stages,
     *,
@@ -275,7 +272,6 @@ def _draw_block(
     or a caller-supplied ``SubFigure`` -- see ``gs``.
 
     Args:
-        ep: The eyepiece module.
         target: The Figure or SubFigure every axes is added to.
         stages: ``(name, kind, Field)`` triples, input first, in draw order.
         rail: Whether to draw the schematic rail spanning the top row.
@@ -324,7 +320,7 @@ def _draw_block(
     row = 0
     label_ax = None
     if rail:
-        rail_ax, rail_artists = _draw_rail(ep, target, gs, stages, rail_kw, highlight)
+        rail_ax, rail_artists = _draw_rail(target, gs, stages, rail_kw, highlight)
         axes.append(rail_ax)
         artists["rail"] = rail_artists
         row = 1
@@ -336,7 +332,7 @@ def _draw_block(
     for col, (_, _, item) in enumerate(stages):
         ax = target.add_subplot(gs[row, col])
         override = panel_norms[col] if col < len(panel_norms) else None
-        images.append(_draw_stage_panel(ep, ax, item, "intensity", override, imshow_kw))
+        images.append(_draw_stage_panel(ax, item, "intensity", override, imshow_kw))
         panel_axes.append(ax)
     axes.extend(panel_axes)
 
@@ -353,7 +349,7 @@ def _draw_block(
         for col, (_, _, item) in enumerate(stages):
             ax = target.add_subplot(gs[row + 1, col])
             images.append(
-                _draw_stage_panel(ep, ax, item, "phase", None, imshow_kw, channel)
+                _draw_stage_panel(ax, item, "phase", None, imshow_kw, channel)
             )
             phase_axes.append(ax)
         axes.extend(phase_axes)
@@ -367,17 +363,20 @@ def _collect_path_stages(path, field, taps, kinds):
 
     ``taps=None`` means every stage; ``taps=()`` means the input panel only.
     """
-    names = tuple(stage.name for stage in path.stages)
     if taps is None:
-        taps = names
+        taps = tuple(stage.name for stage in path.stages)
     _, tapped = path.propagate(field, taps=taps)
-    overrides = kinds or {}
-    stages = [("input", "source", field)]
-    for stage in path.stages:
-        if stage.name in taps:
-            kind = overrides.get(stage.name, _infer_kind(stage.op, stage.name))
-            stages.append((stage.name, kind, tapped[stage.name]))
-    return stages
+    return [("input", "source", field), *_tapped_stages(path, tapped, kinds)]
+
+
+def _tapped_stages(path, tapped, kinds, prefix=""):
+    """``(name, kind, Field)`` of the stages of a path that were tapped, in order."""
+    named = [(prefix + stage.name, stage) for stage in path.stages]
+    return [
+        (s.name, (kinds or {}).get(tap, _infer_kind(s.op, s.name)), tapped[tap])
+        for tap, s in named
+        if tap in tapped
+    ]
 
 
 def _collect_system_stages(system, field, taps, kinds):
@@ -391,47 +390,22 @@ def _collect_system_stages(system, field, taps, kinds):
         A dict mapping branch name to its stage list, in ``system.branches``
         order.
     """
-    trunk_names = tuple(stage.name for stage in system.trunk.stages)
-    branch_stage_names = {
-        branch.name: tuple(s.name for s in branch.path.stages)
-        for branch in system.branches
-    }
+    paths = {"trunk": system.trunk} | {b.name: b.path for b in system.branches}
     if taps is None:
-        taps = tuple(f"trunk/{n}" for n in trunk_names) + tuple(
-            f"{b}/{n}" for b, names in branch_stage_names.items() for n in names
-        )
+        taps = tuple(f"{n}/{s.name}" for n, path in paths.items() for s in path.stages)
     _, tapped = system.propagate(field, taps=taps)
-    overrides = kinds or {}
-
-    trunk_ops = {stage.name: stage.op for stage in system.trunk.stages}
-    branch_ops = {
-        branch.name: {stage.name: stage.op for stage in branch.path.stages}
-        for branch in system.branches
+    trunk, *branches = (
+        _tapped_stages(path, tapped, kinds, f"{name}/") for name, path in paths.items()
+    )
+    per_branch = {
+        branch.name: [("input", "source", field), *trunk, *stages]
+        for branch, stages in zip(system.branches, branches, strict=True)
     }
-
-    trunk_stages = [("input", "source", field)]
-    for name in trunk_names:
-        tap = f"trunk/{name}"
-        if tap in taps:
-            kind = overrides.get(tap, _infer_kind(trunk_ops[name], name))
-            trunk_stages.append((name, kind, tapped[tap]))
-
-    per_branch = {}
-    for branch in system.branches:
-        stages = list(trunk_stages)
-        for name in branch_stage_names[branch.name]:
-            tap = f"{branch.name}/{name}"
-            if tap in taps:
-                kind = overrides.get(
-                    tap, _infer_kind(branch_ops[branch.name][name], name)
-                )
-                stages.append((name, kind, tapped[tap]))
-        per_branch[branch.name] = stages
-    return per_branch, (trunk_names[-1] if trunk_names else None)
+    last = system.trunk.stages[-1].name if system.trunk.stages else None
+    return per_branch, last
 
 
 def _plot_system(
-    ep,
     system,
     field,
     fig,
@@ -483,7 +457,6 @@ def _plot_system(
             rows, max(len(stages), 1), height_ratios=height_ratios
         )
         block = _draw_block(
-            ep,
             fig,
             stages,
             rail=rail,
@@ -598,12 +571,10 @@ def plot_path(
     Raises:
         TypeError: ``fig`` is neither ``None`` nor a ``Figure``/``SubFigure``.
     """
-    ep = _require.eyepiece()
     _validate_fig(fig)
 
     if isinstance(path_or_system, OpticalSystem):
         return _plot_system(
-            ep,
             path_or_system,
             field,
             fig,
@@ -625,7 +596,6 @@ def plot_path(
             layout="constrained", figsize=_owned_figsize(len(stages), height_ratios)
         )
     return _draw_block(
-        ep,
         fig,
         stages,
         rail=rail,

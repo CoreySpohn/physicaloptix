@@ -21,10 +21,11 @@ from physicaloptix.core import (
     Field,
     LinearStage,
     PlaneKind,
+    refuse_spectrum,
     validate_field,
 )
 from physicaloptix.core.stage import is_field_linear, stage_norm_bound
-from physicaloptix.elements.base import any_by_rows, stage_label
+from physicaloptix.elements.base import any_by_rows, passed, stage_label
 from physicaloptix.transforms import Fraunhofer, FullBandFraunhofer
 from physicaloptix.transforms.fullband import ramps
 
@@ -156,14 +157,8 @@ class FocalPlaneMask(LinearStage):
 
     def _field_linearity_valid(self):
         """Both directions of the built-in Fourier pair are field-linear."""
-        return type(self.transform) in (Fraunhofer, FullBandFraunhofer) and (
-            self.guard is None
-            or (
-                not isinstance(self.guard, jax.core.Tracer)
-                and self.guard.shape == ()
-                and self.guard.item() == 0
-            )
-        )
+        known = type(self.transform) in (Fraunhofer, FullBandFraunhofer)
+        return known and passed(self.guard)
 
     @property
     def norm_bound(self):
@@ -234,13 +229,6 @@ class FocalPlaneMask(LinearStage):
             raise ValueError(
                 "a row plan needs the full-band FFT transform, "
                 f"got {type(self.transform).__name__}"
-            )
-
-    def _check_mono(self, field):
-        if field.spectrum is not None:
-            raise ValueError(
-                "FocalPlaneMask is sampled at one wavelength; propagate each "
-                "wavelength through its own path"
             )
 
     def varying_rows(self):
@@ -325,7 +313,7 @@ class FocalPlaneMask(LinearStage):
             Field on the mask-plane window, in the focal plane, multiplied by the
             transmission.
         """
-        self._check_mono(field)
+        refuse_spectrum(field, "FocalPlaneMask")
         focal = self.transform.forward(field)
         return Field(
             data=focal.data * self.transmission,
@@ -377,7 +365,7 @@ class FocalPlaneMask(LinearStage):
         Returns:
             Field at the Lyot plane on the same pupil grid, in the plane_out plane.
         """
-        self._check_mono(field)
+        refuse_spectrum(field, "FocalPlaneMask")
         if type(self.transform) is FullBandFraunhofer:
             return self._direct(field)
         focal = self.transform.forward(field)

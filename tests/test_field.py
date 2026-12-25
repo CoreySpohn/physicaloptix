@@ -10,7 +10,7 @@ from hwoutils.testing import ulps
 from optixstuff.grids import GridArray, Image, Measure, PixelGrid
 from optixstuff.spectral import Band, Quadrature
 
-from physicaloptix._sky import entrance_energy, unit_energy
+from physicaloptix._sky import entrance_energy
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements import CoordinateInversion
@@ -194,7 +194,7 @@ class TestFieldPhysics:
         # Test-only copy of the former band-mean scaling. Independent
         # plane references should instead remove both amplitude factors.
         old = data / jnp.sqrt(mean_power * expected_area)
-        common = unit_energy(field)
+        common = field.normalized(entrance_energy(field))
         np.testing.assert_allclose(
             common.data, old, rtol=0, atol=ulps(3, abs(old).max())
         )

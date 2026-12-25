@@ -24,10 +24,11 @@ intensity takes a log scale; a delta (``quantity="delta"``) takes a symmetric
 diverging scale about zero, whether or not its values happen to go negative.
 """
 
+import eyepiece.mpl as mpl
 import matplotlib.pyplot as plt
 import numpy as np
+from eyepiece.prepared import PanelGroup, Sequence, find_element
 
-from physicaloptix.viz import _require
 from physicaloptix.viz._prepare import (
     ANNULUS_ID,
     IMAGE_ID,
@@ -122,10 +123,6 @@ def boiling_strip(
             arguments given with a prepared sequence; or any condition
             :func:`prepare_speckles` refuses.
     """
-    _require.eyepiece()
-    import eyepiece.mpl as mpl
-    from eyepiece.prepared import PanelGroup, Sequence, find_element
-
     if isinstance(optic_or_cube, Sequence):
         _check_prepared_only(
             times_s=times_s, bounds=bounds, vmin=vmin, vmax=vmax, **preparation
@@ -242,9 +239,6 @@ def animate_speckles(
     Raises:
         ValueError: Any condition :func:`prepare_speckles` refuses.
     """
-    _require.eyepiece()
-    import eyepiece.mpl as mpl
-
     sequence = prepare_speckles(
         optic_or_cube, times_s=times_s, trace=trace, **preparation
     )

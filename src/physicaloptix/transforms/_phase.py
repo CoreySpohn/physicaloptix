@@ -10,12 +10,6 @@ import jax.numpy as jnp
 import numpy as np
 
 
-def _split_host(value):
-    """Split a static binary64 value into two binary32-compatible parts."""
-    high = np.asarray(value, dtype=np.float32).astype(np.float64)
-    return high, value - high
-
-
 def _add(a, b):
     """Renormalize a sum with its rounding residual (TwoSum)."""
     a_hi, a_lo = a

@@ -97,7 +97,9 @@ class PlacedStop(Element):
             self.edge_offset_m,
             pupil_diameter_m=self.pupil_diameter_m,
         )
-        out = jnp.pad(shares, 1)
+        # What would leave the grid stays in its last sample, so the light is that of
+        # the open area.
+        out = jnp.pad(shares, 1, mode="edge")
         beside = out[1:-1, 2:] + out[1:-1, :-2] + out[2:, 1:-1] + out[:-2, 1:-1]
         return shares - (beside - 4 * shares) / 24
 

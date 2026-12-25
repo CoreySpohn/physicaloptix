@@ -11,7 +11,8 @@ from optixstuff.grids import PixelGrid
 from optixstuff.light import Wavefront
 from optixstuff.wavefront_error import fit_contrast
 
-from physicaloptix.path import OpticalPath
+from physicaloptix.elements import CoordinateInversion
+from physicaloptix.path import OpticalPath, Stage
 from tests.test_live import LOD, D, _optic
 
 pytestmark = pytest.mark.float64_only(reason="fields of picometers of path")
@@ -64,15 +65,21 @@ def test_a_ripple_of_path_is_two_faint_copies(clock):
 
 
 @pytest.mark.medium(reason="fields with errors of both signs, and their transpose")
-@pytest.mark.parametrize("kind", ("vortex", "lyot"))
+@pytest.mark.parametrize("kind", ("vortex", "lyot", "upside down"))
 def test_the_answer_of_the_pupil_is_the_change_of_the_field(kind):
     """Fails if the transpose loses a phase, a mask, a turn of the grid or a drift.
+
+    One optic turns the pupil over in front of its mask, as NIRCam does. Path and
+    amplitude of a sample then still belong to that sample of the entrance.
 
     Rough errors of path and amplitude go through the whole optic with both signs, so
     that what is left is of third order. The star's light turned as a whole is no change
     that a camera sees, so that part of the difference is taken out.
     """
-    optic, clock = _optic(kind, 0.3), 0.3
+    optic, clock = _optic("vortex" if kind == "vortex" else "lyot", 0.3), 0.3
+    if kind == "upside down":
+        flip = Stage("flip", CoordinateInversion(optic.entrance.grid, "y"))
+        optic = replace(optic, path=OpticalPath((flip, *optic.path.stages)))
     grid, drift = _grid(clock, at=(2.0, 1.0)), Wavefront(("focus",), [7.0])
     rows, columns = np.array([0, 1, 2, 4]), np.array([1, 3, 2, 0])
     star = np.array([0.02, -0.01]) * LOD

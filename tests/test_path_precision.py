@@ -10,7 +10,7 @@ from hwoutils.testing import assert_precision_closed, precision_pair, ulps
 from optixstuff import SimplePupil
 from optixstuff.grids import PixelGrid
 
-from physicaloptix._sky import entrance_energy, unit_energy
+from physicaloptix._sky import entrance_energy
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements import MultiScaleVortex, PhaseScreen, SampledOptic
@@ -30,7 +30,7 @@ from physicaloptix.transforms import Fraunhofer
         lambda s, f: SplitterPort(s.split, "reflect")(f),
         lambda s, f: s.propagate(f),
         lambda s, f: entrance_energy(f),
-        lambda s, f: unit_energy(f),
+        lambda s, f: f.normalized(entrance_energy(f)),
     ],
     ids=[
         "path",

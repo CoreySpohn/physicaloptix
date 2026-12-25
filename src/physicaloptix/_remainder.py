@@ -6,6 +6,7 @@ from math import frexp, inf, isfinite, prod
 import jax
 import jax.numpy as jnp
 from hwoutils.leaves import as_float_leaf, is_concrete
+from hwoutils.numerics import safe_norm
 from hwoutils.provenance import (
     UNKNOWN,
     build_stamps,
@@ -14,10 +15,7 @@ from hwoutils.provenance import (
     stamp_tree,
     stamp_words,
 )
-from optixstuff import (
-    LinearRemainder,
-    l2_norm,
-)
+from optixstuff import LinearRemainder
 from optixstuff.grids import PixelGrid
 from optixstuff.linear_remainder import peak_row_norm
 
@@ -277,8 +275,8 @@ def _stage_record(path, field, response, wavelength_nm, wavelengths_nm=None):
     ):
         # The fixed prefix acts on this illumination. Normalize per node
         # because a derived response may select just one wavelength.
-        incident = l2_norm(field.data, axis=(-2, -1))
-        local = l2_norm(response.field.data, axis=(-2, -1))
+        incident = safe_norm(field.data, axis=(-2, -1))
+        local = safe_norm(response.field.data, axis=(-2, -1))
         ratio = jnp.where(incident > 0, local / incident, inf)
         if not bool(jnp.any((local > 0) & (ratio == 0))):
             bounded, gain = _path_gain(

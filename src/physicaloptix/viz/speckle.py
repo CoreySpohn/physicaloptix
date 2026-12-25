@@ -23,13 +23,13 @@ top-level ``physicaloptix.speckle`` it draws. The dependency runs one way:
 the viz module imports the library module, never the reverse.
 """
 
+import eyepiece as ep
 import hwostyle
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.patches import Circle, Ellipse, FancyArrowPatch
 
 from physicaloptix.stats import modified_rician_pdf, pixel_pdf
-from physicaloptix.viz import _require
 
 
 def _exact_delta_pdf(x_grid, params):
@@ -238,7 +238,6 @@ def plot_speckle_ensemble(
         ValueError: An unknown law name; ``process=``/``moments=`` without
             ``pixel=``; or a required law parameter supplied by no source.
     """
-    ep = _require.eyepiece()
     entries = _law_entries(laws)
     params = _resolve_params(
         {
@@ -417,7 +416,6 @@ def plot_field_ellipse(
             input with no ``pixel``; ``threshold`` without
             ``normalization``; or an axes ARRAY passed as ``ax``.
     """
-    ep = _require.eyepiece()
     if moments is None and draws is None:
         msg = "plot_field_ellipse: pass moments= or draws= (or both)"
         raise ValueError(msg)
