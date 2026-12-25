@@ -55,11 +55,9 @@ _mark_source = eqx.filter_jit(AbstractOptics.mark_source)
 # 0.04 to 0.13 for a vortex.
 _READ = 0.5  # tol: algorithm, propagations
 
-# The lattice of extended light: points a quarter of the shortest lambda/D apart, and a
-# read from 10 of them on each side of a place, which is right to 2e-7 for any wave that
-# the pupil passes.
+# The lattice of extended light: points a quarter of the shortest lambda/D apart. A read
+# between them is right to 6e-8 for any wave that the pupil passes.
 _STEP_LOD = 0.25  # tol: algorithm, lambda/D
-_HALF = 10  # tol: algorithm, points
 
 
 # Points on a star of unit diameter, and their weights. A central one and six on a ring
@@ -376,7 +374,7 @@ class LiveOptics(AbstractOptics):
 
         They are a quarter of a lambda/D apart at the blue edge. Their room is a square
         that covers the grid and the sky around it that every optic draws
-        (:meth:`~optixstuff.light.Lattice.room_for`), and 9 more points lie on each side
+        (:meth:`~optixstuff.light.Lattice.room_for`), and 7 more points lie on each side
         of it. All points lie inside the reach, so the room is smaller where the pupil
         has few samples. They do not follow a pose. The light from beyond the room is
         for the caller to add, with :class:`~optixstuff.far_sky.FarSky`.
@@ -389,18 +387,18 @@ class LiveOptics(AbstractOptics):
         square = Lattice.room_for(farthest, self.lod_arcsec(self.band.high_nm))
         room = min(
             math.ceil(square / step),
-            math.floor(self.reach_arcsec / (math.sqrt(2) * step)) - (_HALF - 1),
+            math.floor(self.reach_arcsec / (math.sqrt(2) * step)) - Lattice.margin,
         )
         if room < 1:
             raise ValueError(
                 "the reach of this optic holds no lattice: sample the pupil finer"
             )
-        extent = room + _HALF - 1
+        extent = room + Lattice.margin
         c, s = step * math.cos(self.clock_rad), step * math.sin(self.clock_rad)
         points = PixelGrid(
             (2 * extent + 1,) * 2, extent, extent, ((c, -s), (s, c)), "arcsec"
         )
-        return Lattice(points, self._cutoff, _HALF)
+        return Lattice(points, self._cutoff)
 
     def _exit_field(self, path, entrance, offset, nm, grid, modes, shift):
         # A traced surface can change after construction. Never let its
