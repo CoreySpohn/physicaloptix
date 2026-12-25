@@ -191,7 +191,11 @@ class LiveOptics(AbstractOptics):
             )
         pupil = self.entrance.grid
         if self.modes is not None and self.modes.names is None:
-            raise ValueError("the entrance modes require names on the basis")
+            raise ValueError(
+                "the entrance modes need names, by which a drift, a history or a "
+                "command calls them: dataclasses.replace(modes, names=('focus', ...)), "
+                "one for each map"
+            )
         if self.modes is not None and (
             self.modes.grid_shape != pupil.shape or self.modes.kind != "opd"
         ):
@@ -200,7 +204,10 @@ class LiveOptics(AbstractOptics):
         if self.amplitude_modes is not None:
             amplitude = self.amplitude_modes
             if amplitude.names is None:
-                raise ValueError("the amplitude modes require names on the basis")
+                raise ValueError(
+                    "the amplitude modes need names, by which a prior calls them: "
+                    "dataclasses.replace(modes, names=('gray', ...)), one for each map"
+                )
             if amplitude.grid_shape != pupil.shape or amplitude.kind != "amplitude":
                 raise ValueError("expected amplitude modes on the entrance pupil")
             names = names + amplitude.names
