@@ -329,11 +329,11 @@ plt.show()
 The nulled perfect field is far below the other two, and the total is the scattered field. That is the sense in
 which a coronagraph does not remove speckles: it removes the term it was designed for.
 
-## Step 5: two quadratures, two mirrors
+## Step 5: phase, amplitude and two mirrors
 
-The scattered field has a phase relative to the perfect one. A pure phase ripple scatters into the part of the
-field that is $90^\circ$ out of phase with the star, the imaginary quadrature, and a pure amplitude ripple
-scatters into the part in phase with it, the real quadrature. In the intensity the two look identical, so the
+The scattered field has a phase relative to the perfect one. A phase ripple with a crest on the axis scatters into
+the part of the field that is $90^\circ$ out of phase with the star, the imaginary quadrature, and an amplitude ripple
+with a crest there into the part in phase with it, the real quadrature. In the intensity the two look identical, so the
 difference only shows in the complex field. Let's draw the scattered field $E - E_0$ for both kinds of
 ripple, real and imaginary parts, on one symmetric color scale.
 
@@ -362,14 +362,26 @@ fig.colorbar(im, ax=axes, shrink=0.7, label="scattered amplitude (units of the p
 plt.show()
 ```
 
-The phase ripple fills only the imaginary part, and the amplitude ripple only the real part. A deformable mirror
-in a pupil plane writes a phase, so it makes light in the imaginary quadrature only, and it can cancel the
-scattered light at a pixel only where the star's scattered speckle sits in that quadrature. Treating the field at
-a pixel as a complex number, one mirror can null one side of the hole at the price of brightening the other,
-and a full 360 degree dark hole needs a second mirror, out of the pupil, to reach the
-amplitude quadrature (Pueyo et al. 2009).
+The phase ripple fills only the imaginary part, and the amplitude ripple only the real part. That holds for a crest on
+the axis. Let's shift both ripples by a quarter of a period and print the field at the two speckles of the pair.
 
-Propagation couples the two quadratures. A pure phase ripple carried a short distance grows an amplitude
+```{code-cell} ipython3
+right = np.arange(NFOC) >= NFOC // 2
+row, col = np.unravel_index(np.argmax(np.abs(scattered["phase ripple (0.02 rad)"]) * right), (NFOC, NFOC))
+for label, wave in (("crest on the axis", np.cos), ("shifted by a quarter", np.sin)):
+    for kind, factor in (("phase", 1j), ("amplitude", 1.0)):
+        e = focal_field(aperture * (1 + factor * 0.02 * wave(2 * np.pi * k_demo * xg))) - e_perfect
+        print(f"{kind:9s} {label:20s}: {e[row, col]:.4f} on the right, {e[-1 - row, -1 - col]:.4f} on the left")
+```
+
+The shifted ripples swap the two parts. What stays is how the two speckles go together. Under an amplitude error one is
+the complex conjugate of the other, and under a phase error it is minus the conjugate. A deformable mirror in a pupil
+plane writes a phase. With a cosine and a sine it can put any complex number on one speckle, and so cancel an error of
+either kind there. The other speckle then has no choice left: where the error is one of amplitude, its field doubles.
+So one mirror clears one side of the star at the price of brightening the other, and a full 360 degree dark hole needs a
+second mirror, out of the pupil (Pueyo et al. 2009).
+
+Propagation turns one kind of error into the other. A pure phase ripple carried a short distance grows an amplitude
 component (the Talbot effect, shown quantitatively in the [propagators tutorial](propagators_and_sampling)), and
 that phase-to-amplitude conversion is the physical lever the out-of-pupil mirror uses.
 
@@ -588,7 +600,7 @@ integral-field spectrograph exploits.
 ## What you can do now, and the next page
 
 You can write the field behind a coronagraph as a perfect term plus a scattered term, predict the contrast of a
-speckle from the size of a wavefront ripple, tell which quadrature a phase or amplitude error scatters into, and
+speckle from the size of a wavefront ripple, tell a phase error from one of amplitude by the two speckles of a pair, and
 see why pinning and quasi-static drift make speckles worse than photon noise. The wavelength dependence is what
 spectral differential imaging uses to pull planets out.
 
