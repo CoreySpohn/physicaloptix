@@ -314,6 +314,9 @@ def test_terminal_masks_and_unsupported_paths():
         repeated.check_terminal_support()
     assert missing.value.token == "terminal_support"
     assert terminal_support_gate(repeated)[1]["last_focal_index"] == 2
+    # Without a stop between masks the raster itself cuts the first relay.
+    missing_middle = Prescription(opening, (mask, stages[2], stages[1]), 500.0, 1.0)
+    assert terminal_support_gate(missing_middle)[1]["last_focal_index"] == 0
 
     vortex = Prescription(
         opening, (("vortex", VortexMask(2)), ("stop", opening)), 500.0, 1.0

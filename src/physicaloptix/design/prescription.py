@@ -252,21 +252,29 @@ class Prescription(eqx.Module):
         """Require a finite physical opening after focal propagation.
 
         Raises:
-            MeasurementError: A path with a focal drawing ends without a hard stop.
-                The finite pupil raster would truncate the inverse transform.
+            MeasurementError: A focal relay lacks a hard stop before the
+                next relay, or the path ends without a final hard stop.
         """
-        if self.stages and isinstance(self.stages[-1][1], Outline):
-            return
+        end = len(self.stages)
         for index in reversed(range(len(self.stages))):
             if isinstance(self.stages[index][1], AbstractFocalDrawing):
+                if isinstance(self.stages[end - 1][1], Outline) or (
+                    end < len(self.stages)
+                    and any(
+                        isinstance(op, Outline)
+                        for _, op in self.stages[index + 1 : end]
+                    )
+                ):
+                    end = index
+                    continue
                 error = MeasurementError(
                     TERMINAL_SUPPORT,
                     {
                         "last_focal_index": index,
-                        "last_stage_index": len(self.stages) - 1,
+                        "last_stage_index": end - 1,
                     },
                 )
-                error.add_note("a path with a focal drawing must end in a hard stop")
+                error.add_note("each focal relay must end in a hard stop")
                 raise error
 
     def draw(self, plan, *, omit=()) -> Drawn:
