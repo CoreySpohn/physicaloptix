@@ -93,6 +93,9 @@ class CommandResponse(eqx.Module):
         """
         if chunk_size is not None and chunk_size < 1:
             raise ValueError("chunk_size must be positive")
+        return _materialize(self, chunk_size)
+
+    def _materialize(self, chunk_size):
         command = self.element.command
         indices = jnp.arange(command.size)
 
@@ -106,6 +109,11 @@ class CommandResponse(eqx.Module):
         if chunk_size is None or chunk_size >= command.size:
             return jax.vmap(column)(indices)
         return jax.lax.map(column, indices, batch_size=chunk_size)
+
+
+# A loop with a function made inside of the call is a new program at each call by hand.
+# Inside of another program nothing changes.
+_materialize = eqx.filter_jit(CommandResponse._materialize, inline=jax.Inline.JAX_EARLY)
 
 
 def command_response(
