@@ -1,6 +1,7 @@
 """Tests for the wave-optics lenslet IFS chain and PSFlet pack emission."""
 
 import json
+from dataclasses import replace
 from typing import NamedTuple
 
 import jax
@@ -541,11 +542,51 @@ class TestPack:
 
 
 class TestArrayScene:
+    def test_complete_relay_conserves_tile_power(self):
+        """Fails if pitch or detector area is lost between Fourier planes.
+
+        An axial impulse of unit power gives a constant density of 1/25.
+        The tile covers 1/4 square lambda/D. Three full conjugate bands
+        conserve that energy, within 128 roundings for the sums and squares.
+        """
+        pupil = jnp.zeros((5, 5)).at[2, 2].set(5)
+        chain = LensletChain(
+            pupil,
+            PixelGrid.pupil(5),
+            pitch_lod_ref=0.5,
+            lam_ref_nm=LAM_REF,
+            micropupil_px=1.5,
+            n_tile=8,
+            n_mp=8,
+            n_stop=8,
+            mp_half_extent=4,
+            stop_halfwidth=0.5,
+        )
+        scene = detector_scene(
+            chain,
+            [[0, 0]],
+            [[11.5]],
+            [[11.5]],
+            [LAM_REF],
+            det_shape=(24, 24),
+            oversample=2,
+            patch_half_px=12,
+        )
+        energies = (*chain.energies(LAM_REF), scene.sum())
+        np.testing.assert_allclose(
+            energies, 0.01, rtol=0, atol=ulps(128, pupil.dtype.type(0.01))
+        )
+
     def test_null_field_curvature(self):
         """A single complex detector sample has Hessian 2I even at zero."""
 
         class IdentityChain(NamedTuple):
             pupil_field: jax.Array
+            n_stop, stop_halfwidth = 4, 1.0
+            _pupils = LensletChain._pupils
+
+            def px_per_diffraction(self, lam):
+                return 1.0
 
             def tile_fields(self, lam, centers, pupil):
                 return self.pupil_field[None]
@@ -697,6 +738,44 @@ class TestArrayScene:
         # (1.0, -0.5) lambda/D at 0.5 lambda/D pitch = lenslet (2, -1)
         expected = np.argmin((centers[:, 0] - 2.0) ** 2 + (centers[:, 1] + 1.0) ** 2)
         assert int(np.argmax(energies)) == int(expected)
+
+    def test_patch_center_for_an_even_pixel_rule(self):
+        """Fails if an even-sized patch is centered on a fine sample.
+
+        A symmetric spot centered on a pixel has equal flux in opposite pixels
+        up to the rounding of three pairs of Fourier sums.
+        """
+        chain = make_chain(
+            n_tile=8, n_mp=8, n_stop=8, mp_half_extent=4, stop_halfwidth=0.5
+        )
+        image = detector_scene(
+            chain,
+            [[0, 0]],
+            [[4]],
+            [[4]],
+            [LAM_REF],
+            det_shape=(9, 9),
+            oversample=2,
+            patch_half_px=2,
+        )
+        np.testing.assert_allclose(
+            image, image[::-1], atol=ulps(256, image.max()), rtol=0
+        )
+
+    def test_a_patch_wider_than_the_period_is_refused(self):
+        """Fails if light that a coarse stop repeats is counted more than once."""
+        chain = make_chain(n_stop=16, stop_halfwidth=0.5)
+        at, size = [[100.0]], dict(det_shape=(200, 200), patch_half_px=95)
+        with pytest.raises(ValueError, match="smaller patch"):
+            detector_scene(chain, [[0, 0]], at, at, [LAM_REF], **size)
+
+    def test_a_missing_pupil_slice_is_refused(self):
+        """Fails if the last slice serves the wavelengths that have none."""
+        chain = make_chain()
+        chain = replace(chain, pupil_field=chain.pupil_field[None])
+        at, lams = [[12.0, 12.0]], [LAM_REF, 1.1 * LAM_REF]
+        with pytest.raises(ValueError, match="1 slices"):
+            detector_scene(chain, [[0, 0]], at, at, lams, det_shape=(24, 24))
 
     def test_window_exit_raises(self):
         chain = make_chain()

@@ -264,6 +264,25 @@ class LensletChain(eqx.Module):
         """
         return self.micropupil_px / self.pitch_lod(wavelength_nm)
 
+    def _pupils(self, count):
+        """Return the pupil field of each wavelength, or None where one serves all.
+
+        Args:
+            count: Number of wavelengths.
+
+        Raises:
+            ValueError: The chain holds another number of them.
+        """
+        field = self.pupil_field
+        if field.ndim < 3:
+            return (None,) * count
+        if len(field) != count:
+            raise ValueError(
+                f"chromatic pupil_field has {len(field)} slices "
+                f"but {count} wavelengths were requested"
+            )
+        return tuple(field)
+
     def _axis(self, grid):
         return like(grid_axis(grid), self)
 
@@ -391,14 +410,15 @@ class LensletChain(eqx.Module):
         def one(center):
             uy = (tile + center[1]) * p_lod
             ux = (tile + center[0]) * p_lod
-            return cmft_fwd(pupil, xp, uy, ux) * window
+            # Convert amplitude per lambda/D to amplitude per pitch.
+            return p_lod * cmft_fwd(pupil, xp, uy, ux) * window
 
         return jax.vmap(one)(like(centers_pitch, tile))
 
     def detector_patch(
         self, tile_field, wavelength_nm, off_y, off_x, shift_diffraction=(0.0, 0.0)
     ):
-        """Complex detector field of one lenslet at the given pixel offsets.
+        """Complex field per detector pixel at the given offsets.
 
         ``off_y`` / ``off_x`` are 1D offsets [px] from the lenslet's PSFlet
         centroid; fractional offsets are evaluated exactly by the MFT (no
@@ -420,8 +440,11 @@ class LensletChain(eqx.Module):
         stop = self._to_stop(mp, wavelength_nm, shift_diffraction)
         ppd = like(self.px_per_diffraction(wavelength_nm), stop)
         x_s = self._axis(self.stop_grid)
-        return cmft_fwd(
-            stop, x_s, like(off_y, tile_field) / ppd, like(off_x, tile_field) / ppd
+        return (
+            cmft_fwd(
+                stop, x_s, like(off_y, tile_field) / ppd, like(off_x, tile_field) / ppd
+            )
+            / ppd
         )
 
     def detector_field(
@@ -463,8 +486,7 @@ class LensletChain(eqx.Module):
                 detector image.
 
         Returns:
-            Squared magnitude of the detector field, (y, x), in the field power units of
-            the pupil field.
+            Power per unit detector pixel area, shape (y, x).
         """
         field = self.detector_field(wavelength_nm, px_coords, pupil, shift_diffraction)
         return field.real**2 + field.imag**2
@@ -602,7 +624,7 @@ def _check_stop_band(chain, wavelength_nm, fine, cx, cy, ppd):
         raise ValueError(
             f"shifted render at {wavelength_nm:g} nm samples out to {u_max:.2f} "
             "diffraction units, beyond the stop grid's Nyquist half-band "
-            f"{u_nyquist:.2f}. Raise n_stop or shrink half_extent."
+            f"{u_nyquist:.2f}. Raise n_stop or take a smaller patch."
         )
 
 
@@ -646,7 +668,7 @@ def _template_from_stop(chain, stop, wavelength_nm, offsets, n_quad):
     cx = cy = 0.0
     for render in range(5):
         _check_stop_band(chain, wavelength_nm, host_fine, cx, cy, host_ppd)
-        field = cmft_fwd(stop, x_stop, (fine + cy) / ppd, (fine + cx) / ppd)
+        field = cmft_fwd(stop, x_stop, (fine + cy) / ppd, (fine + cx) / ppd) / ppd
         template = _lenslet_windows(field.real**2 + field.imag**2, n_quad, stride)
         # Measure on the stored pixel integrals in their local coordinates.
         moment = (
@@ -697,11 +719,7 @@ def psflet_pack(chain, wavelengths_nm, *, half_extent=6.0, step=0.125, n_quad=8)
     lams = np.atleast_1d(np.asarray(wavelengths_nm, dtype=float))
     if lams.ndim != 1 or (len(lams) > 1 and not np.all(np.diff(lams) > 0)):
         raise ValueError("wavelengths_nm must be 1D ascending")
-    if chain.pupil_field.ndim == 3 and chain.pupil_field.shape[0] != len(lams):
-        raise ValueError(
-            f"chromatic pupil_field has {chain.pupil_field.shape[0]} slices "
-            f"but {len(lams)} wavelengths were requested"
-        )
+    pupils = chain._pupils(len(lams))
     # The shortest wavelength has the fewest pixels per diffraction unit,
     # so the full pixel extent spans the most diffraction units there.
     shortest_wavelength_nm = lams.min()
@@ -720,8 +738,7 @@ def psflet_pack(chain, wavelengths_nm, *, half_extent=6.0, step=0.125, n_quad=8)
 
     planes, cents, capture = [], [], []
     for i, lam in enumerate(lams):
-        pupil = chain.pupil_field[i] if chain.pupil_field.ndim == 3 else None
-        fields = chain._planes(lam, pupil)
+        fields = chain._planes(lam, pupils[i])
         template, (cx, cy) = _template_from_stop(
             chain, fields[-1], lam, offsets, n_quad
         )
@@ -829,9 +846,10 @@ def detector_scene(
     w = row.relative_weights
 
     # fine index f covers pixel i = f // ovs at coordinate (f + 0.5)/ovs - 0.5;
-    # a patch starts at the fine index putting its window center on the centroid.
-    fy0 = np.round((yc + 0.5) * ovs - 0.5).astype(int) - n_win // 2
-    fx0 = np.round((xc + 0.5) * ovs - 0.5).astype(int) - n_win // 2
+    # An even patch is centered on a fine cell boundary. Choose the nearest
+    # boundary and break ties toward the lower index at every pixel.
+    fy0 = np.ceil((yc + 0.5) * ovs - 0.5).astype(int) - n_win // 2
+    fx0 = np.ceil((xc + 0.5) * ovs - 0.5).astype(int) - n_win // 2
     if (
         fy0.min() < 0
         or fx0.min() < 0
@@ -853,8 +871,12 @@ def detector_scene(
     first_x = first_offset(fx0, xc)
     total = jnp.zeros((ny, nx), dtype=precision_of(chain))
     ramp = jnp.arange(n_win, dtype=total.dtype) / ovs
+    pupils = chain._pupils(len(lams))
     for i, lam in enumerate(lams):
-        pupil = chain.pupil_field[i] if chain.pupil_field.ndim == 3 else None
+        first = np.stack((first_y[:, i], first_x[:, i]))
+        ends = first.min(), first.max() + (n_win - 1) / ovs
+        _check_stop_band(chain, lam, ends, 0.0, 0.0, chain.px_per_diffraction(lam))
+        pupil = pupils[i]
         tiles = chain.tile_fields(lam, centers_pitch, pupil)
 
         def add_patch(canvas, per_lenslet, lam=lam):
