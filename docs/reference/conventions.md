@@ -307,12 +307,15 @@ magnitude and its argument is the phase. Intensity is `field.intensity().data`
 ($|\,\text{data}\,|^2$), and energy is the intensity integrated with the grid's
 cell-area weight $\mathrm{d}x^2$.
 
-Deep results are quoted as {term}`contrast`, but three normalizations
+Deep results are quoted as {term}`contrast`, but four normalizations
 coexist in the stack and must not be mixed:
 
-- **Per-pixel flux fraction** (the convention at the boundary between libraries: the
-  images of {class}`~physicaloptix.LiveOptics`,
-  the YIP packages table readers consume, and the maps of `SpeckleProcess.moments`): the fraction of
+- **Density on the sky** (what a camera takes from any optic, and so the images of
+  {class}`~physicaloptix.live.LiveOptics`): light per square arcsec for unit power on the
+  entrance pupil, sampled at the middle of each cell. The detector integrates it over its
+  own pixels. A sample times the area of its cell in square arcsec is a fraction of the light.
+- **Per-pixel flux fraction** (the YIP packages that table readers consume, and the maps of
+  `SpeckleProcess.moments`): the fraction of
   pre-coronagraph stellar flux landing in each pixel,
   $I\,\mathrm{d}u^2/E_{\mathrm{in}}$. An image-simulation consumer
   multiplies these maps by the star's total photon rate. The stored primitives
