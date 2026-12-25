@@ -441,30 +441,29 @@ makes the pass once as well, and then reads the points for each of them.
 
 ### The choice between the sums
 
-All ways to form the sum give the same image. These are times for one wavelength, 122 by 122 samples
-and 73 by 73 points of light, without a drift.
+All ways to form the sum give the same image. For a stop alone, 122 by 122 samples and 73 by 73 points
+of light took 5.4 s with one propagation per point and 6 to 12 ms with one product.
 
-| Relay | One propagation per point | One backward propagation per sample | One product |
-|---|---:|---:|---:|
-| Stop alone | 5.4 s | | 6 to 12 ms |
-| Occulter and stop | 9 to 16 s | 20 to 27 s | |
+Behind a mask there are two ways, and the optic compares their counts. One takes a propagation for each
+point of light. The other takes one backward propagation for each sample of the image. Two short Fourier
+transforms of its result give how much light the sample takes from every direction, at steps of half
+$\lambda/D$, and those steps hold all of it. The sum over these directions is the read. A drift of $R$
+columns needs $1 + 2R$ reads and no further propagation.
 
-Behind a mask the optic compares counts, and takes the read of all points as half a propagation. These
-are the times of the sum that runs backward from each sample, over its time with 73 by 73 points, for
-128 and 256 pupil samples.
+A read takes the same time for any number of points: 64 samples and four columns of drift took 0.81 s
+with 115 by 115 points and 0.78 s with 271 by 271. These are times for one sample, on two threads of a
+server.
 
-| Points | Occulter | Occulter, ten columns of drift | Vortex | Vortex, ten columns |
-|---:|---:|---:|---:|---:|
-| 146 by 146 | 1.1 to 1.2 | 1.7 to 1.9 | 1.0 | 1.1 to 1.6 |
-| 292 by 292 | 1.3 to 1.8 | 2.9 to 6.3 | 1.1 | 1.9 to 2.4 |
+| Pupil samples | Propagation, occulter | Propagation, vortex | Read |
+|---:|---:|---:|---:|
+| 128 | 4.2 ms | 3.2 ms | 0.9 ms |
+| 256 | 27 ms | 10 ms | 3.9 ms |
 
-For 146 by 146 points and 128 and 256 pupil samples the read of all points was 0.4 to 1.2 of a
-propagation behind an occulter and 0.04 to 0.13 for a vortex. So for a vortex, for few points or in
-32 bits the choice can cost a few times more than the other sum would.
+The optic takes a read as 0.3 of a propagation.
 
 ### An even sky
 
-An even sky behind a mask took 16 to 23 s at that size. It holds light from outside the lattice that
+An even sky behind a mask took 16 to 23 s for 122 by 122 samples. It holds light from outside the lattice that
 the mask scatters into the image. Without that light an even sky loses, on the axis behind a vortex
 of charge six, 40 percent with 24 pupil samples and 19 percent with 48. Behind an occulter it loses 4
 and 1.6 percent.
