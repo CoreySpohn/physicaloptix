@@ -296,8 +296,8 @@ larger drift with an average over more wavefronts.
 
 The star and the drift are averaged together, because their joint terms matter near a deep null. For
 a star of 1 mas behind a vortex of charge six at 500 nm and 6 m, with ten modes of 2 pm each and a
-mean contrast of 1e-10, adding the two changes separately errs by 1.8e-14 in contrast. At 20 pm and a
-mean contrast of 1e-7 it errs by 1.8e-12.
+mean contrast of 1e-10, adding the two changes separately errs by up to 2e-13 in contrast at 3 to 6
+$\lambda/D$. At 20 pm and a mean contrast of 1e-7 it errs by up to 2e-11.
 
 ## Propagation in 32 bits
 
