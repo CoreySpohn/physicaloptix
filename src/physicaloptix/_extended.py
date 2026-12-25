@@ -78,6 +78,10 @@ def weighted_sum(image, points, weights, batch=1):
         return total + jnp.tensordot(part[1], images, axes=1), None
 
     count = len(weights)
+    if count == 1:
+        # The caller keeps nothing of one image, and to compute it twice more is all
+        # that another checkpoint would do.
+        return weights[0] * image(points[0])
     full = count - count % batch
     parts = points, jnp.asarray(weights)
     blocks = [leaf[:full].reshape(-1, batch, *leaf.shape[1:]) for leaf in parts]

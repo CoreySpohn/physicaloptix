@@ -455,7 +455,9 @@ def _winding(x, y, loops):
     total = jnp.zeros(x.shape, jnp.int32)
     for loop in loops:
         loop = loop.astype(wide)
-        total, _ = jax.lax.scan(step, total, (loop, jnp.roll(loop, -1, axis=0)))
+        # Unrolled, the few edges of a box are one pass over the points on a GPU.
+        edges = loop, jnp.roll(loop, -1, axis=0)
+        total, _ = jax.lax.scan(step, total, edges, unroll=8)
     return total
 
 
