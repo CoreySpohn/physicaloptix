@@ -19,7 +19,7 @@ Drawing is left to eyepiece's renderer, `eyepiece.mpl`, for figures and
 movies. The `viz` extra (`pip install 'physicaloptix[viz]'`) installs eyepiece
 with its Matplotlib renderer. The records, scales, and sample-and-hold time rules
 are described in eyepiece's
-[prepared views guide](https://eyepiece.readthedocs.io/en/latest/prepared-views.html).
+[prepared views guide](https://eyepiece.readthedocs.io/en/latest/explanation/prepared-views.html).
 
 ```{code-cell} python
 :tags: [remove-cell]

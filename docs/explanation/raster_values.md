@@ -327,8 +327,8 @@ Two things are worth knowing:
 - **A raster that counts points is not a pixel mean.** A count of k by k points places a
   straight edge to within 1/k of a pixel, and the misplacement is the same all along a
   straight edge, so it does not average out along the edge the way it does around a
-  curve. Nothing in the library counts points, and a pupil that was made elsewhere may
-  have been drawn that way.
+  curve. In the library only `proper.ellipse_mask` counts points, 11 by 11 as PROPER does.
+  A pupil that was made elsewhere may have been drawn that way.
 - **A delivered design is exempt from all of this.** Its optimizer cancelled the
   field of the raster it was given, edge pixels included. That raster is the right
   model of that design at that sampling, and no drawing rule should be applied on
