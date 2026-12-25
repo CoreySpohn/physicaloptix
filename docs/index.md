@@ -9,7 +9,7 @@ whole path is a JAX function it can be differentiated, compiled, and mapped over
 
 It owns a plane-aware `PixelGrid` / `Field` data model, the continuous-Fourier matrix-DFT pair, the
 multi-scale vortex, and the `OpticalPath` fold with construction-time sampling gates. For a camera,
-{class}`~physicaloptix.LiveOptics` takes the entrance field and the
+{class}`~physicaloptix.live.LiveOptics` takes the entrance field and the
 {class}`~physicaloptix.OpticalPath` of the pupil relay and propagates the light of an observation through
 them. The [verification and validation page](explanation/validation) lists the
 analytic anchors and cross-code comparisons behind the numbers.
@@ -22,7 +22,7 @@ telescope at 550 nm.
 
 - **A propagation engine.** Wavefronts through pupil and focal planes via the continuous-FT MFT pair, with
   the sampling checked at construction rather than trusted at runtime.
-- **Optics for a camera.** {class}`~physicaloptix.LiveOptics` is the live-propagation counterpart to
+- **Optics for a camera.** {class}`~physicaloptix.live.LiveOptics` is the live-propagation counterpart to
   [yippy](https://yippy.readthedocs.io/en/latest/examples/Basics.html)'s sampled tables; a camera reads either.
 - **A speckle model.** {func}`~physicaloptix.linearize.linearize` reduces any path to the linear `(E_nom, G)`
   speckle generator that feeds {class}`~physicaloptix.SpeckleProcess` and `physicaloptix.stats`. The same

@@ -176,7 +176,7 @@ focal-grid ladder the mask uses to stay sampled through its central phase singul
 
 ## The data model: `PixelGrid`, `Field`, `PlaneKind`
 
-In the instance above, the table printed one grid per plane. In the instance above, the table printed one grid per plane. A `PixelGrid` is an all-static sampling of a plane. It carries its pixel count and
+In the instance above, the table printed one grid per plane. A `PixelGrid` is an all-static sampling of a plane. It carries its pixel count and
 pitch and the coordinate weights the propagators need; nothing about it is
 traced, so it can be compared and validated at construction time. Two
 factories cover the common cases: a pupil-plane grid spanning the aperture,
@@ -242,7 +242,7 @@ named branches, with energy-conservation checks at the split. The
 this through; the [detector readout](../how-to/read_out_a_detector) and
 [lenslet pack](../how-to/build_a_psflet_pack) how-tos cover the other subsystems.
 
-{class}`~physicaloptix.LiveOptics` is what a camera reads. It takes an entrance
+{class}`~physicaloptix.live.LiveOptics` is what a camera reads. It takes an entrance
 field and the `OpticalPath` of the pupil relay, and each read propagates through
 the current path, so there is no snapshot to refresh after an edit.
 [Live optics](live_optics) has its measured errors.

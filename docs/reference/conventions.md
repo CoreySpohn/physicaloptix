@@ -311,7 +311,7 @@ Deep results are quoted as {term}`contrast`, but three normalizations
 coexist in the stack and must not be mixed:
 
 - **Per-pixel flux fraction** (the convention at the boundary between libraries: the
-  images of {class}`~physicaloptix.LiveOptics`,
+  images of {class}`~physicaloptix.live.LiveOptics`,
   the YIP packages table readers consume, and the maps of `SpeckleProcess.moments`): the fraction of
   pre-coronagraph stellar flux landing in each pixel,
   $I\,\mathrm{d}u^2/E_{\mathrm{in}}$. An image-simulation consumer
