@@ -779,6 +779,22 @@ def psflet_pack(chain, wavelengths_nm, *, half_extent=6.0, step=0.125, n_quad=8)
     )
 
 
+@eqx.filter_jit(inline=jax.Inline.JAX_EARLY)
+def _add_patches(chain, wavelength_nm, canvas, ramp, lenslets):
+    """Add the field of each lenslet to a fine canvas.
+
+    A loop with a function made inside of the call would be compiled again at each call.
+    """
+
+    def add_patch(canvas, lenslet):
+        tile, y0, x0, dy, dx = lenslet
+        patch = chain.detector_patch(tile, wavelength_nm, dy + ramp, dx + ramp)
+        block = lax.dynamic_slice(canvas, (y0, x0), patch.shape)
+        return lax.dynamic_update_slice(canvas, block + patch, (y0, x0)), None
+
+    return lax.scan(add_patch, canvas, lenslets)[0]
+
+
 def detector_scene(
     chain,
     centers_pitch,
@@ -879,16 +895,11 @@ def detector_scene(
         pupil = pupils[i]
         tiles = chain.tile_fields(lam, centers_pitch, pupil)
 
-        def add_patch(canvas, per_lenslet, lam=lam):
-            tile, y0, x0, dy, dx = per_lenslet
-            patch = chain.detector_patch(tile, lam, dy + ramp, dx + ramp)
-            block = lax.dynamic_slice(canvas, (y0, x0), (n_win, n_win))
-            return lax.dynamic_update_slice(canvas, block + patch, (y0, x0)), None
-
-        canvas = jnp.zeros((ny * ovs, nx * ovs), dtype=tiles.dtype)
-        canvas, _ = lax.scan(
-            add_patch,
-            canvas,
+        canvas = _add_patches(
+            chain,
+            lam,
+            jnp.zeros((ny * ovs, nx * ovs), dtype=tiles.dtype),
+            ramp,
             (
                 tiles,
                 jnp.asarray(fy0[:, i], dtype=jnp.int32),
