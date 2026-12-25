@@ -23,7 +23,7 @@ from optixstuff.starlight import turned_grid
 
 from physicaloptix._extended import (
     bound_stages,
-    extended_image,
+    extended_images,
     is_pointwise,
     is_shift_invariant,
     power,
@@ -396,6 +396,19 @@ class LiveOptics(AbstractOptics):
         )
         return Lattice(points, self._cutoff)
 
+    def accept_lattice(
+        self, grid: PixelGrid, lattice: Lattice | None = None
+    ) -> Lattice:
+        """Return the lattice for light on the sky, which has to be on the clocked axes.
+
+        See :meth:`~optixstuff.optics.AbstractOptics.accept_lattice`.
+        """
+        lattice = super().accept_lattice(grid, lattice)
+        turned = self._focus(lattice.grid).clock_rad
+        if abs(math.remainder(turned - self.clock_rad, math.tau)) > SAME_CLOCK:
+            raise ValueError("expected a lattice on the clocked axes")
+        return lattice
+
     def _exit_field(self, path, entrance, offset, nm, grid, modes, shift):
         # A traced surface can change after construction. Never let its
         # interpolator silently clamp wavelengths outside its table.
@@ -478,8 +491,11 @@ class LiveOptics(AbstractOptics):
         """
         if wavefront is None or not wavefront.names:
             return self, None, np.ones(1)
-        wavefront = wavefront.match(self._mode_names)
+        names, wavefront = wavefront.names, wavefront.match(self._mode_names)
         optic = self._move(wavefront.mean_nm)
+        if self.modes is not None and set(names) <= set(self.modes.names):
+            # The path has not moved, and nothing should have to find that out.
+            optic = replace(optic, path=self.path)
         spread = wavefront.spread_nm
         if spread is None or not spread.shape[1]:
             return optic, None, np.ones(1)
@@ -550,9 +566,6 @@ class LiveOptics(AbstractOptics):
         draws = 1 if spread is None else 1 + 2 * spread.shape[1]
         lattice = self.accept_lattice(grid, lattice)
         points = lattice.grid
-        turned = self._focus(points).clock_rad
-        if abs(math.remainder(turned - self.clock_rad, math.tau)) > SAME_CLOCK:
-            raise ValueError("expected a lattice on the clocked axes")
         forward = draws * math.prod(points.shape)
         backward = (1 + _READ * draws) * math.prod(grid.shape)
         invariant = is_shift_invariant(self.path)
@@ -560,9 +573,9 @@ class LiveOptics(AbstractOptics):
         if inside or (forward <= backward and not invariant):
             return super().apply(light, nodes_nm, grid, wavefront, pose, lattice)
         light, nodes = as_float_leaf(light), as_float_leaf(nodes_nm)
-        return extended_image(
-            self, light, nodes, grid, wavefront, pose, points, invariant
-        )
+        return extended_images(
+            self, light, None, nodes, grid, wavefront, pose, points, invariant
+        )[0]
 
     def uniform(
         self,
@@ -584,8 +597,45 @@ class LiveOptics(AbstractOptics):
         """
         invariant = is_shift_invariant(self.path)
         light, nodes = as_float_leaf(light), as_float_leaf(nodes_nm)
-        return extended_image(
-            self, light, nodes, grid, wavefront, pose, None, invariant
+        return extended_images(
+            self, None, light, nodes, grid, wavefront, pose, None, invariant
+        )[1]
+
+    def apply_together(
+        self,
+        light: ArrayLike,
+        even: ArrayLike,
+        nodes_nm: ArrayLike,
+        grid: PixelGrid,
+        wavefront: Wavefront | None = None,
+        pose: Pose | None = None,
+        lattice: Lattice | None = None,
+    ) -> tuple[Image, Image]:
+        """Image some maps of light and some even skies, for the price of one map.
+
+        See :meth:`~optixstuff.optics.AbstractOptics.apply_together`. Behind a mask one
+        propagation backward from each sample serves all of them.
+        """
+        lattice, rest = self.accept_lattice(grid, lattice), (grid, wavefront, pose)
+        # A few points beside many samples go forward for less than the reads of a row.
+        few = math.prod(lattice.grid.shape) <= _READ * math.prod(grid.shape)
+        if few or is_shift_invariant(self.path) or self._varies_inside(wavefront):
+            return super().apply_together(light, even, nodes_nm, *rest, lattice)
+        light, even, nodes = map(as_float_leaf, (light, even, nodes_nm))
+        count = max(len(light), len(even))
+
+        def filled(stack):
+            dark = jnp.zeros((count - len(stack), *stack.shape[1:]))
+            return jnp.concatenate((stack, dark))
+
+        def both(light, even):
+            return extended_images(self, light, even, nodes, *rest, lattice.grid, False)
+
+        # What does not depend on the light is worked out once for all.
+        disks, skies = jax.vmap(both)(filled(light), filled(even))
+        return (
+            jax.tree.map(lambda x: x[: len(light)], disks),
+            jax.tree.map(lambda x: x[: len(even)], skies),
         )
 
     def columns(
