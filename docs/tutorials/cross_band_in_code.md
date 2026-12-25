@@ -177,8 +177,8 @@ py, px = int(py), int(px)
 print(f"sample pixel {(py, px)}, rho(lam_0, lam):\n{np.round(rho2[0, :, py, px], 5).tolist()}")
 ```
 
-Mixing the two dispersion curves genuinely decorrelates the band pair, a few
-tenths of a percent at this modest scale, and it is non-stationary: the drop
+Mixing the two dispersion curves genuinely decorrelates the bands, by up to a
+tenth of a percent at this pixel, and it is non-stationary: the drop
 from $\lambda_0$ is not a function of $|\lambda - \lambda_0|$ alone. The
 matrix on the left is $\rho(\lambda_i, \lambda_j)$ at the sample pixel; the
 curve on the right is one row of it.
