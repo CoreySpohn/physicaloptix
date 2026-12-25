@@ -46,10 +46,6 @@ from physicaloptix.path import OpticalPath, _check_entrance, _planes
 from physicaloptix.transforms import AffineFraunhofer
 from physicaloptix.transforms.affine import SAME_CLOCK
 
-# Marking needs only the radius. Let JAX discard the edge propagation
-# even for an eager call to columns.
-_mark_source = eqx.filter_jit(AbstractOptics.mark_source)
-
 # The time of one read of 146 by 146 points of light over that of one propagation, for
 # 128 or 256 pupil samples on one CPU thread. It was 0.4 to 1.2 behind an occulter and
 # 0.04 to 0.13 for a vortex.
@@ -563,8 +559,9 @@ class LiveOptics(AbstractOptics):
         inside = self._varies_inside(wavefront)
         if inside or (forward <= backward and not invariant):
             return super().apply(light, nodes_nm, grid, wavefront, pose, lattice)
+        light, nodes = as_float_leaf(light), as_float_leaf(nodes_nm)
         return extended_image(
-            self, light, nodes_nm, grid, wavefront, pose, points, invariant
+            self, light, nodes, grid, wavefront, pose, points, invariant
         )
 
     def uniform(
@@ -586,8 +583,9 @@ class LiveOptics(AbstractOptics):
         polarization, carries PIXEL_UNKNOWN.
         """
         invariant = is_shift_invariant(self.path)
+        light, nodes = as_float_leaf(light), as_float_leaf(nodes_nm)
         return extended_image(
-            self, light, nodes_nm, grid, wavefront, pose, None, invariant
+            self, light, nodes, grid, wavefront, pose, None, invariant
         )
 
     def columns(
@@ -625,6 +623,18 @@ class LiveOptics(AbstractOptics):
         require_float64("LiveOptics.columns", self, offset, nodes, wavefront, pose)
         if offset.shape != (2,) or nodes.ndim != 1 or not nodes.size:
             raise ValueError("expected one (x, y) offset and a nonempty node vector")
+        return _columns(
+            self,
+            offset,
+            optional(as_float_leaf)(diameter_arcsec),
+            nodes,
+            grid,
+            wavefront,
+            pose,
+        )
+
+    def _columns(self, offset, diameter_arcsec, nodes, grid, wavefront, pose):
+        # A loop outside of a compiled function is a new program at every call.
         diameter, ring, shares = self._star(diameter_arcsec)
         # The place decides and marks, and has no slope: hypot has none at the axis.
         place, width = jax.lax.stop_gradient((offset, diameter))
@@ -674,7 +684,7 @@ class LiveOptics(AbstractOptics):
         data = jnp.where(placed, data, 0.0)
         source = self._focus(grid).to_clocked(positions)
         unknown = negative | self._unknown(grid, shift, nodes, source)
-        status = _mark_source(self, placed, place, diameter_arcsec, grid, pose)
+        status = self.mark_source(placed, place, diameter_arcsec, grid, pose)
         status = status | jnp.where(placed & unknown, PIXEL_UNKNOWN, 0)
         return Image(data, status, grid, ("node",), "density", self._cutoff)
 
@@ -699,6 +709,17 @@ class LiveOptics(AbstractOptics):
             raise ValueError("a field belongs to one wavefront, without a spread")
         offset, nodes = as_float_leaf(offset_arcsec), as_float_leaf(nodes_nm)
         require_float64("LiveOptics.fields", self, offset, nodes, wavefront, pose)
+        return _fields(
+            self,
+            offset,
+            optional(as_float_leaf)(diameter_arcsec),
+            nodes,
+            grid,
+            wavefront,
+            pose,
+        )
+
+    def _fields(self, offset, diameter_arcsec, nodes, grid, wavefront, pose):
         width, ring, shares = self._star(diameter_arcsec)
         offset = eqx.error_if(
             offset,
@@ -939,3 +960,7 @@ class LiveOptics(AbstractOptics):
         )
         modes = ModeBasis(maps, coeffs, names=names)
         return replace(self, modes=modes, amplitude_modes=amplitude)
+
+
+_columns = eqx.filter_jit(LiveOptics._columns)
+_fields = eqx.filter_jit(LiveOptics._fields)

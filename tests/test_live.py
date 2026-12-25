@@ -1082,7 +1082,7 @@ def test_the_light_of_a_mirror_is_its_open_area():
 
     At the middle of the image all light is in phase, so an area of A gives A over the
     square of the wavelength for each unit of light. The area is that of the hexagons.
-    A stop around the whole mirror passes all of its light.
+    A stop around the whole mirror passes all of its light, and all of an even sky.
     """
     mirror = SegmentedPupil(
         n_rings=1, segment_point_to_point_m=0.3 * D, segment_gap_m=0.004 * D
@@ -1100,6 +1100,8 @@ def test_the_light_of_a_mirror_is_its_open_area():
     area = mirror.collecting_area_m2 / D**2
     np.testing.assert_allclose(peak, area / LOD**2, rtol=1e-12)
     np.testing.assert_allclose(optic.passed_share(here), 1.0, rtol=1e-12)
+    sky = optic.uniform([1.0], [BAND.low_nm], middle).data.item()
+    np.testing.assert_allclose(sky, arcsec_to_rad(1.0) ** 2, rtol=1e-12)
     # The corners of this one lie on the edge of the grid.
     wide = SegmentedPupil(n_rings=1, segment_point_to_point_m=2.0, segment_gap_m=0.02)
     width = wide.circumscribed_diameter_m

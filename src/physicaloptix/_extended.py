@@ -52,6 +52,13 @@ def power(field):
     return real**2 + imag**2
 
 
+def light_of(one, other):
+    """The light of two fields of one phase, in the precision of :func:`power`."""
+    wide = float_dtype()
+    real, imag = one.real.astype(wide), one.imag.astype(wide)
+    return real * other.real + imag * other.imag
+
+
 def weighted_sum(image, points, weights, batch=1):
     """Sum the images of points with their weights, and hold only a batch of them.
 
@@ -75,6 +82,7 @@ def weighted_sum(image, points, weights, batch=1):
     return block(total, [leaf[full:] for leaf in parts])[0] if full < count else total
 
 
+@eqx.filter_jit
 def extended_image(optic, light, nodes_nm, grid, wavefront, pose, points, invariant):
     """Image a map of light or an even sky, one node at a time.
 
@@ -111,8 +119,10 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, points, invari
     drift = None
     if steps is not None and points is not None:
         drift = jnp.tensordot(steps[:, : modes.n_modes], modes.B, axes=1)
-    entrance, _ = optic._incident()
+    entrance, whole = optic._incident()
     pupil = entrance.grid
+    # The waves of an even sky average out, and a sample counts with its open share.
+    falls = light_of(whole.data, entrance.data)
     sources, lost = np.zeros((1, 2)), np.zeros((0, 2))
     if points is not None:
         frame = AffineFraunhofer(pupil, points, optic.diameter_m, clock=optic.clock_rad)
@@ -176,8 +186,9 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, points, invari
         even = arcsec_to_rad(1.0) ** 2 * pupil.pixel_area / grown**2
         if invariant:
             if points is None:
-                passed = values * even * jnp.sum(power(exit_field))
-                return jnp.broadcast_to(passed, grid.shape), False
+                other, _ = relay(whole.data)
+                passed = jnp.sum(light_of(other, exit_field))
+                return jnp.broadcast_to(values * even * passed, grid.shape), False
             return invariant_disk(exit_field.astype(entrance.data.dtype), nm, values)
 
         xy = pupil.coordinates()
@@ -188,9 +199,10 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, points, invari
 
         def sample(point):
             wave = tilt_phasor(xy, -point / lod).astype(exit_field.dtype)
-            row = (pull(wave)[0] * entrance.data)[::flip_y, ::flip_x]
+            (back,) = pull(wave)
             if points is None:
-                return values * even * jnp.sum(power(row)), False
+                return values * even * jnp.sum(power(back) * falls), False
+            row = (back * entrance.data)[::flip_y, ::flip_x]
             # The conjugate turns the forward transform into the one of a source.
             response = average(
                 lambda f: power(fourier(f, pupil, points, nm)), row.conj(), nm
