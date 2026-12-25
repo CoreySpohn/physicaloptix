@@ -295,7 +295,9 @@ class PolychromaticPath(eqx.Module):
         positions = self._entrance_offsets(
             jnp.stack([jnp.asarray(source.position_arcsec) for source in sources])
         )
-        path = path.prepare()
+        return _node_fractions(self, path.prepare(), positions, chunk)
+
+    def _node_fractions(self, path, positions, chunk):
         inverse_power = 1.0 / illuminated_energy(path, self.entrance)
         n_sources = positions.shape[0]
         batch = chunk if n_sources > chunk else None
@@ -510,3 +512,4 @@ class PolychromaticPath(eqx.Module):
 # Inside of another program nothing changes.
 _compiled = partial(eqx.filter_jit, inline=jax.Inline.JAX_EARLY)
 _image = _compiled(PolychromaticPath._image)
+_node_fractions = _compiled(PolychromaticPath._node_fractions)
