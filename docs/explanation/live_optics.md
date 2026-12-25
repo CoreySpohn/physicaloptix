@@ -22,7 +22,8 @@ clear 6 m pupil of 256 samples with a stop of nine tenths.
 Seven points are seven propagations. A star that the coronagraph cannot tell from a point needs one, and the
 optic says up to which diameter that is so:
 
-```python
+% Not run: it is one setting of an optic of yours.
+```python notest
 import dataclasses
 
 optic = dataclasses.replace(optic, point_star_arcsec=1e-3)
@@ -221,7 +222,7 @@ grid from the exact share of each sample that is open, so a gap that is a quarte
 takes a quarter of its light. As the `entrance` of `LiveOptics` it is the mirror under even light, and as
 a stage of the path it is a stop:
 
-```python
+```python continuation
 from dataclasses import replace
 
 from optixstuff import Placement
