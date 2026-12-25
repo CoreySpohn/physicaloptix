@@ -704,6 +704,49 @@ class TestSingleBandImpropriety:
             rms,
         )
 
+    @pytest.mark.float64_only(reason="the mode process requires float64 parameters")
+    def test_variance_slope_at_null(self):
+        """Fails if the phase of a zero field enters the variance derivative.
+
+        One real normal deviate with response 1+2j gives 50 + 4*x**2.
+        """
+
+        def variance(x):
+            nominal = jnp.ones((1, 1)) * x
+            proc = self._mono(jnp.full((1, 1, 1), 1 + 2j), e_nom=nominal)
+            return proc.moments().var_map[0, 0]
+
+        assert jax.grad(variance)(0.0) == 0
+
+    @pytest.mark.float64_only(reason="the mode process requires float64 parameters")
+    def test_weak_quadrature(self):
+        """Fails if subtracting nearly equal powers loses the pinning term.
+
+        For one standard normal the variance of a*z+b*z**2 is a**2+2*b**2.
+        Allow 64 roundings including covariance construction.
+        """
+        gain = 1e-14 + 1e-9j
+        proc = self._mono(jnp.full((1, 1, 1), gain), e_nom=jnp.ones((1, 1)))
+        expected = 4 * gain.real**2 + 2 * abs(gain) ** 4
+        value = proc.moments().var_map
+        np.testing.assert_allclose(
+            value, expected, rtol=0, atol=ulps(64, value.dtype.type(expected))
+        )
+
+        response = replace(
+            proc.response,
+            e_nom=jnp.ones((2, 1, 1)),
+            G=jnp.full((2, 1, 1, 1), gain),
+            input_energy=jnp.full(2, _e_in(1.0)),
+            wavelengths_nm=jnp.array([1000.0, 1100.0]),
+            wavelength_law=None,
+        )
+        pair = SpeckleProcess(response, proc.drift)
+        for cov in (pair.cross_band_moments().cov_map, pair.joint_covariance([[True]])):
+            np.testing.assert_allclose(
+                cov, expected, rtol=0, atol=ulps(64, cov.dtype.type(expected))
+            )
+
     def test_matches_kernels(self):
         """Magnitude and division use four roundings on each path."""
         key = jax.random.PRNGKey(0)

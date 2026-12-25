@@ -486,12 +486,18 @@ class SpeckleProcess(eqx.Module):
         moved = jnp.einsum("kl,lyx->kyx", self._modal_covariance(), g_pixel)
         gamma = jnp.real(jnp.sum(moved * jnp.conj(g_pixel), axis=0))
         p = jnp.sum(moved * g_pixel, axis=0)
-        i_c = jnp.abs(e_pixel) ** 2
-        phi_c = jnp.angle(e_pixel)
-        var_x = 0.5 * (gamma + jnp.real(p * jnp.exp(-2j * phi_c)))
+        # Project before squaring to retain a weak quadrature. At a null
+        # report the real quadrature, as for zero nominal phase.
+        reference = jnp.where(e_pixel == 0, 1.0, e_pixel)
+        direction = jnp.conj(reference) / jnp.abs(reference)
+        var_x = jnp.sum((direction * g_pixel).real * (direction * moved).real, axis=0)
+        pinning = jnp.sum(
+            (jnp.conj(e_pixel) * g_pixel).real * (jnp.conj(e_pixel) * moved).real,
+            axis=0,
+        )
         norm = self.response.input_energy[0]
         mean_map = gamma / norm
-        var_map = (4.0 * i_c * var_x + gamma**2 + jnp.abs(p) ** 2) / norm**2
+        var_map = (4.0 * pinning + gamma**2 + jnp.abs(p) ** 2) / norm**2
         annulus_mean = annulus_var = None
         if mask is not None:
             w = like(mask, mean_map)
@@ -547,9 +553,13 @@ class SpeckleProcess(eqx.Module):
         w = self.wavelengths_nm.shape[0]
         norms = jnp.broadcast_to(self.response.input_energy, (w,))
         denom = norms[:, None, None, None] * norms[None, :, None, None]
-        a_i, a_j = jnp.conj(e_pixel)[:, None], e_pixel[None, :]
+        # Contract the real interference coefficients directly. The two
+        # complex covariance terms can cancel almost completely.
+        reference = jnp.conj(e_pixel)[:, None]
         cov = jnp.abs(gamma) ** 2 + jnp.abs(p) ** 2
-        cov = cov + 2.0 * jnp.real(a_i * a_j * gamma + a_i * jnp.conj(a_j) * p)
+        cov += 4.0 * jnp.einsum(
+            "ikyx,jkyx->ijyx", (reference * g_pixel).real, (reference * later).real
+        )
         cov = cov / denom
         now = jnp.einsum("kl,wlyx->wkyx", self._modal_covariance(), g_pixel)
         mean = jnp.real(jnp.sum(now * jnp.conj(g_pixel), axis=1))
@@ -618,8 +628,10 @@ class SpeckleProcess(eqx.Module):
         later = jnp.einsum("kl,jlq->jkq", self._modal_covariance(tau_s), g)
         gamma = jnp.einsum("ikp,jkq->ipjq", g, jnp.conj(later))
         p_kern = jnp.einsum("ikp,jkq->ipjq", g, later)
-        a_i, a_j = jnp.conj(e)[:, :, None, None], e[None, None, :, :]
+        reference = jnp.conj(e)[:, None]
         cov = jnp.abs(gamma) ** 2 + jnp.abs(p_kern) ** 2
-        cov = cov + 2.0 * jnp.real(a_i * a_j * gamma + a_i * jnp.conj(a_j) * p_kern)
+        cov += 4.0 * jnp.einsum(
+            "ikp,jkq->ipjq", (reference * g).real, (reference * later).real
+        )
         norms = jnp.broadcast_to(self.response.input_energy, (w,))
         return cov / (norms[:, None, None, None] * norms[None, None, :, None])
