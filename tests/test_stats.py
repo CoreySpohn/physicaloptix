@@ -22,7 +22,10 @@ from physicaloptix.stats import (
 @pytest.mark.float64_only(reason="physicaloptix.stats requires float64")
 class TestDarkZoneMask:
     def test_annulus_geometry(self):
-        """Fails if the mask assumes a centered square or ignores the basis."""
+        """Fails if the mask assumes a centered square or ignores the basis.
+
+        Fails also if angles in mas pass for a zone, whose mean light is then NaN.
+        """
         grid = PixelGrid((3, 5), 1, 0, ((1, 0.5), (0, 2)), "lod", TEST_FRAME)
         mask = np.asarray(
             dark_zone_mask(
@@ -35,7 +38,10 @@ class TestDarkZoneMask:
             [False, False, False, False, False],
         ]
         np.testing.assert_array_equal(mask, expected)
-        assert mask.any() and not mask.all()
+        with pytest.raises(ValueError, match="no pixel"):
+            dark_zone_mask(
+                grid, inner_working_angle_lod=60.0, outer_working_angle_lod=200.0
+            )
 
 
 @pytest.mark.float64_only(reason="physicaloptix.stats requires float64")

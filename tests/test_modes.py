@@ -548,8 +548,9 @@ class TestNollIndexing:
     def test_invalid_index_raises(self):
         from physicaloptix.elements.modes import noll_to_nm
 
-        with pytest.raises(ValueError, match="Noll index"):
-            noll_to_nm(0)
+        for j in (0, 2.5):  # half an index gave a complex order
+            with pytest.raises(ValueError, match="Noll index"):
+                noll_to_nm(j)
 
 
 class TestNollZernike:

@@ -5,7 +5,7 @@ from typing import Self
 
 import equinox as eqx
 import numpy as np
-from hwoutils.leaves import as_float_leaf, is_concrete
+from hwoutils.leaves import as_float_leaf, is_concrete, require_range
 from hwoutils.precision import like
 from jaxtyping import Array
 from optixstuff.grids import PixelGrid
@@ -201,12 +201,13 @@ class SampledPhaseScreen(Element, AbstractChromaticOp):
     pointwise = True
 
     def __check_init__(self):
-        """Validate that the OPD map matches the grid."""
+        """Validate that the OPD map matches the grid and has no NaN beside a pupil."""
         if self.opd_nm.shape != self.grid.shape:
             raise ValueError(
                 f"opd_nm shape {self.opd_nm.shape} does not match grid "
                 f"{self.grid.shape}"
             )
+        require_range("opd_nm", self.opd_nm)
 
     def spectral_breaks_nm(self) -> np.ndarray:
         """The OPD phase varies smoothly with wavelength.

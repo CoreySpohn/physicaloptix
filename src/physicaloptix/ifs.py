@@ -40,7 +40,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.leaves import as_float_leaf, is_traced
+from hwoutils.leaves import as_float_leaf, is_traced, require_range
 from hwoutils.numerics import same
 from hwoutils.precision import like, precision_of
 from jax import lax
@@ -191,6 +191,11 @@ class LensletChain(eqx.Module):
                 f"pupil_field shape {self.pupil_field.shape} does not match "
                 f"pupil_grid ({npix}, {npix})"
             )
+        sizes = ["pitch_lod_ref", "lam_ref_nm", "micropupil_px"]
+        sizes += ["mp_half_extent", "stop_halfwidth"]
+        sizes += [] if self.pinhole_radius is None else ["pinhole_radius"]
+        for name in sizes:
+            require_range(name, getattr(self, name), 0.0, open_low=True)
         if not 0.0 < self.fill_factor <= 1.0:
             raise ValueError(f"fill_factor must be in (0, 1], got {self.fill_factor}")
         if self.stop_opd_nm is not None and self.stop_opd_nm.shape != (
