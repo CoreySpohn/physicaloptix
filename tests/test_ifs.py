@@ -538,6 +538,12 @@ class TestPack:
         with pytest.raises(ValueError, match="Nyquist"):
             psflet_pack(chain, [1000.0], half_extent=8.0, step=0.25, n_quad=4)
 
+    def test_a_length_that_is_none_is_refused(self):
+        """Fails if NaN passes a budget because no comparison with it is true."""
+        for name in ("mp_half_extent", "pinhole_radius"):
+            with pytest.raises(ValueError, match=name):
+                make_chain(**{name: float("nan")})
+
     def test_pack_nyquist_preflight_uses_shortest_wavelength(self):
         chain = make_chain(n_stop=8)
         # The full 7.5 px extent exceeds the 7.2 px blue limit and fits the
