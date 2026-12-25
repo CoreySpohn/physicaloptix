@@ -399,8 +399,8 @@ point there. A pupil of width $D$ passes nothing finer than one cycle per $\lamb
 response to the sky, so points closer than half of the shortest wave hold everything that the telescope
 can see. Light from any place between them goes onto them with
 `lattice.deposit`, or in cells with `lattice.deposit_cells`, and the image is that of the light at its
-own places. The points are $\lambda/4D$ apart at the blue edge, a read uses 10 of them on each side,
-and `lattice.error` is 2e-7 of what a clear pupil gives at most.
+own places. The points are $\lambda/4D$ apart at the blue edge, and `lattice.error` is 6e-8 of what a
+clear pupil gives at most.
 
 `skyscapes.light.lattice_flux` puts a disk on the lattice from cells of $\lambda/8D$. The errors below
 are shares of the peak of the disk's image behind a charge six vortex, against cells of
@@ -416,7 +416,7 @@ $0.045\,\lambda/D$ over the same square.
 A lattice that was laid for a smaller mirror, or a redder band, cannot hold what a sharper optic sees.
 `apply` compares its cutoff with its own and refuses a lower one.
 
-The points also lie around the square that the light comes from, 9 on each side, and all of them
+The points also lie around the square that the light comes from, 7 on each side, and all of them
 inside `reach_arcsec`. A pupil with few samples therefore has a small square: `lattice.room_arcsec` is
 half of its width.
 
