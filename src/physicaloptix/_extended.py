@@ -83,31 +83,41 @@ def weighted_sum(image, points, weights, batch=1):
 
 
 @eqx.filter_jit
-def extended_image(optic, light, nodes_nm, grid, wavefront, pose, points, invariant):
-    """Image a map of light or an even sky, one node at a time.
+def extended_images(
+    optic, light, even, nodes_nm, grid, wavefront, pose, points, invariant
+):
+    """Image a map of light and an even sky, one node at a time.
+
+    Both take the same propagations, so together they cost as much as the map alone.
 
     Args:
         optic: The ``LiveOptics``.
-        light: Light on each point, shape (Q, y, x), or per steradian, shape (Q,).
+        light: Light on each point, shape (Q, y, x), or None.
+        even: Light per steradian of an even sky, shape (Q,), or None.
         nodes_nm: Wavelengths in nm, shape (Q,).
         grid: Points on which to sample the image.
         wavefront: Wavefront to add, or None. An even sky sees only what lies behind
             the entrance.
         pose: Displacement of the detector, or None.
-        points: The points of the light, on the clocked axes, or None for an even sky.
+        points: The points of the map, on the clocked axes, or None without one.
         invariant: Whether the common path is shift invariant.
 
     Returns:
-        The density per square arcsec. A sample is unknown where the average over the
-        spread makes the image of a point of light, or of an even sky, negative. If
+        The image of the map and that of the even sky, as densities per square arcsec,
+        or None for the one without light. A sample is unknown where the average over
+        the spread makes the image of a point of light, or of an even sky, negative. If
         the relay is shift invariant, one such value of the image of a point marks
         every sample.
     """
-    light, nodes = as_float_leaf(light), as_float_leaf(nodes_nm)
-    require_float64("extended light", optic, light, nodes, wavefront, pose)
+    nodes, given = as_float_leaf(nodes_nm), (light, even)
     shape = nodes.shape if points is None else (*nodes.shape, *points.shape)
+    light = jnp.zeros(shape) if light is None else as_float_leaf(light)
+    even = jnp.zeros(nodes.shape) if even is None else as_float_leaf(even)
+    require_float64("extended light", optic, light, even, nodes, wavefront, pose)
     if nodes.ndim != 1 or not nodes.size or light.shape != shape:
         raise ValueError(f"light must have shape {shape}, got {light.shape}")
+    if even.shape != nodes.shape:
+        raise ValueError(f"an even sky needs shape {nodes.shape}, got {even.shape}")
     shift = None if pose is None else pose.shift_arcsec
     optic, steps, weights = optic._drift(wavefront)
     modes = optic.modes
@@ -172,7 +182,9 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, points, invari
         dips = weights[0] < 0 and jnp.all(values >= 0) & (image < 0)
         return image, jnp.any(point < 0) | dips
 
-    def at_node(path, nm, values):
+    def at_node(path, nm, values, even):
+        """Return the image of the map, its marks, and the image of the sky."""
+
         def relay(data):
             field = Field(data, pupil, PlaneKind.PUPIL)
             at = jnp.zeros(2)
@@ -183,13 +195,15 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, points, invari
 
         exit_field, pull, (science, nm) = jax.vjp(relay, entrance.data, has_aux=True)
         grown = optic._magnification(nm)
-        even = arcsec_to_rad(1.0) ** 2 * pupil.pixel_area / grown**2
+        even = even * arcsec_to_rad(1.0) ** 2 * pupil.pixel_area / grown**2
         if invariant:
+            other, _ = relay(whole.data)
+            sky = even * jnp.sum(light_of(other, exit_field))
+            sky = jnp.broadcast_to(sky, grid.shape)
             if points is None:
-                other, _ = relay(whole.data)
-                passed = jnp.sum(light_of(other, exit_field))
-                return jnp.broadcast_to(values * even * passed, grid.shape), False
-            return invariant_disk(exit_field.astype(entrance.data.dtype), nm, values)
+                return 0.0, False, sky
+            exit_field = exit_field.astype(entrance.data.dtype)
+            return *invariant_disk(exit_field, nm, values), sky
 
         xy = pupil.coordinates()
         lod = lambda_d_to_arcsec(1.0, nm * grown, optic.diameter_m)
@@ -200,43 +214,54 @@ def extended_image(optic, light, nodes_nm, grid, wavefront, pose, points, invari
         def sample(point):
             wave = tilt_phasor(xy, -point / lod).astype(exit_field.dtype)
             (back,) = pull(wave)
+            sky = even * jnp.sum(power(back) * falls)
             if points is None:
-                return values * even * jnp.sum(power(back) * falls), False
+                return 0.0, False, sky
             row = (back * entrance.data)[::flip_y, ::flip_x]
             # The conjugate turns the forward transform into the one of a source.
             response = average(
                 lambda f: power(fourier(f, pupil, points, nm)), row.conj(), nm
             )
-            return jnp.sum(response * values) / grown**2, jnp.any(response < 0)
+            disk = jnp.sum(response * values) / grown**2
+            return disk, jnp.any(response < 0), sky
 
         batch = optic.batch_size if optic.batch_size > 1 else None
-        data, bad = jax.lax.map(jax.checkpoint(sample), samples, batch_size=batch)
-        return data.reshape(grid.shape), bad.reshape(grid.shape)
+        parts = jax.lax.map(jax.checkpoint(sample), samples, batch_size=batch)
+        return tuple(part.reshape(grid.shape) for part in parts)
 
     def add_node(total, item):
-        data, unknown = total
+        (disk, unknown), (sky, dips) = total
         for i, path in enumerate(optic._paths):
             if inside:
 
-                def sky(step, i=i):
-                    return at_node(optic._move(step)._paths[i], *item)[0]
+                def moved(step, i=i):
+                    return at_node(optic._move(step)._paths[i], *item)[2]
 
-                part = weighted_sum(sky, steps, weights)
-                bad = part < 0
+                here, bad, even = 0.0, False, weighted_sum(moved, steps, weights)
+                dips = dips | (even < 0)
             else:
-                part, bad = at_node(path, *item)
-            data = data + optic._share * part
-            unknown = unknown | bad
-        return (data, unknown), None
+                here, bad, even = at_node(path, *item)
+            disk, unknown = disk + optic._share * here, unknown | bad
+            sky = sky + optic._share * even
+        return ((disk, unknown), (sky, dips)), None
 
     dark = jnp.zeros(grid.shape), jnp.zeros(grid.shape, bool)
-    (data, unknown), _ = jax.lax.scan(jax.checkpoint(add_node), dark, (nodes, light))
-    outside = optic._unknown(grid, shift, nodes, sources).any(axis=0)
-    status = jnp.where(unknown | outside, PIXEL_UNKNOWN, 0)
-    if len(lost):
+    items = nodes, light, even
+    images, _ = jax.lax.scan(jax.checkpoint(add_node), (dark, dark), items)
 
-        def mark(words, at):
-            return words | optic.mark_source(False, at, None, grid, pose), None
+    def finish(data, unknown, sources, lost):
+        outside = optic._unknown(grid, shift, nodes, sources).any(axis=0)
+        status = jnp.where(unknown | outside, PIXEL_UNKNOWN, 0)
+        if len(lost):
 
-        status, _ = jax.lax.scan(mark, status, jnp.asarray(lost))
-    return Image(data, status, grid, (), "density", optic._cutoff)
+            def mark(words, at):
+                return words | optic.mark_source(False, at, None, grid, pose), None
+
+            status, _ = jax.lax.scan(mark, status, jnp.asarray(lost))
+        return Image(data, status, grid, (), "density", optic._cutoff)
+
+    ends = (sources, lost), (np.zeros((1, 2)), ())
+    return tuple(
+        None if one is None else finish(*image, *end)
+        for one, image, end in zip(given, images, ends, strict=True)
+    )

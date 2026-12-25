@@ -668,7 +668,8 @@ def test_extended_light(kind, single):
     The disk is compared with the sum over its points, with signed light and a drift.
     The even sky is compared with all tilts of one angular period of the pupil. The
     detector is rolled, sheared, off center and displaced, and the optic holds a
-    wavefront of its own. The tolerances are the ones that apply states.
+    wavefront of its own. The tolerances are the ones that apply states. The images are
+    made together with another map and two more even skies, one of them dark.
     """
     optic = replace(_optic(kind, 0.3), single=single)
     optic = eqx.tree_at(lambda o: o.modes.coeffs, optic, jnp.array([12.0, -9.0]))
@@ -683,7 +684,13 @@ def test_extended_light(kind, single):
     points = PixelGrid((13, 13), 6, 6, ((a, -b), (b, a)), "arcsec")
     coarse = Lattice(points, 1 / LOD, points=None)
     light = jnp.asarray(rng.uniform(-0.3, 1.0, (2, *points.shape)))
-    disk = eqx.filter_jit(LiveOptics.apply)(optic, light, *rest, coarse)
+    radiance = jnp.array([1.0, 0.7])
+    maps = jnp.stack([-2 * light[::-1], light])
+    evens = jnp.array([[2.0], [0.0], [1.0]]) * radiance
+    together = eqx.filter_jit(LiveOptics.apply_together)
+    disks, skies = together(optic, maps, evens, *rest, coarse)
+    assert len(disks.data) == 2 and len(skies.data) == 3
+    disk, sky = (jax.tree.map(lambda x: x[-1], images) for images in (disks, skies))
     double = replace(optic, single=False)
     summed = AbstractOptics.apply(double, light, *rest, coarse)
     np.testing.assert_array_equal(disk.status, summed.status)
@@ -691,12 +698,12 @@ def test_extended_light(kind, single):
     np.testing.assert_allclose(
         disk.data, summed.data, rtol=0, atol=rtol * abs(summed.data).max()
     )
-    radiance = jnp.array([1.0, 0.7])
-    sky = eqx.filter_jit(LiveOptics.uniform)(optic, radiance, *rest)
     expected = _full_sky(optic, radiance, nodes, grid, pose)
     np.testing.assert_allclose(
         sky.data, expected, rtol=0, atol=rtol * float(expected.max())
     )
+    np.testing.assert_allclose(skies.data[0], 2 * sky.data, rtol=1e-14)
+    assert not np.any(skies.data[1])
 
 
 @pytest.mark.medium(reason="forward and reverse products of two backward sums")
@@ -727,8 +734,9 @@ def test_extended_slopes(masked):
         wave = Wavefront(optic.modes.names, jnp.array([1.0, 3.0]) + z[1:3], root)
         pose = Pose(LOD * (jnp.array([0.1, -0.25]) + z[4:6]))
         rest = jnp.array([519.0, 542.0]) + z[6], grid, wave, pose
-        disk = trial.apply(light.at[0, 13, 15].add(9 * z[7]), *rest).data
-        sky = trial.uniform(jnp.array([1.0, 0.4]) + z[7], *rest).data
+        moved = light.at[0, 13, 15].add(9 * z[7])[None]
+        even = jnp.array([[1.0, 0.4]]) + z[7]
+        disk, sky = (x.data[0] for x in trial.apply_together(moved, even, *rest))
         return jnp.stack([disk, sky / arcsec_to_rad(1.0) ** 2])
 
     along = jnp.asarray(rng.normal(size=8))
@@ -749,17 +757,18 @@ def test_cheapest_sum(monkeypatch):
 
     The lattice has 2601 points for the small grid of 25 samples and for the large one
     of 2025. Three columns of drift take seven propagations per point and no more per
-    sample.
+    sample. Beside an even sky the maps share its pass, unless they have fewer points
+    than half of the samples.
     """
     optic = _optic("lyot")
     backward = []
-    extended = live.extended_image
+    extended = live.extended_images
 
     def spy(*args):
-        backward.append(True)
+        backward.append(all(light is not None for light in args[1:3]))
         return extended(*args)
 
-    monkeypatch.setattr(live, "extended_image", spy)
+    monkeypatch.setattr(live, "extended_images", spy)
 
     def runs_backward(optic, size, wavefront=None):
         backward.clear()
@@ -774,6 +783,18 @@ def test_cheapest_sum(monkeypatch):
     assert not runs_backward(optic, 45)
     assert runs_backward(optic, 45, drift)
     assert runs_backward(_optic("open"), 45)
+
+    def shares_a_pass(size):
+        """Whether two maps and an even sky take one pass of samples over 9 lambda/D."""
+        backward.clear()
+        grid = PixelGrid.regular((size, size), 9 / size * LOD, "arcsec")
+        light = jnp.zeros((2, 1, *optic.lattice(grid).grid.shape))
+        rest = jnp.zeros((1, 1)), jnp.array([530.0]), grid
+        eqx.filter_eval_shape(optic.apply_together, light, *rest)
+        return any(backward)
+
+    # The even sky needs a pass by itself, so the maps add only their reads to it.
+    assert shares_a_pass(45) and shares_a_pass(71) and not shares_a_pass(73)
 
 
 @vv.case("airy-fraunhofer", "code-verification", basis="floating-point")
@@ -1072,6 +1093,33 @@ def test_the_entrance_may_be_a_mirror_whose_gaps_move():
     other = PlacedStop(outline, here, pupil, pupil_diameter_m=2 * D)
     with pytest.raises(ValueError, match="diameter_m"):
         replace(optic, entrance=other)
+
+
+@vv.case("airy-fraunhofer", "code-verification", basis="exact-algebra")
+def test_a_clear_mask_passes_the_even_sky_of_a_mirror():
+    """Fails if a gap in the mirror counts otherwise behind a mask than behind a stop.
+
+    An even sky of one photon per steradian gives its solid angle, whatever the mirror
+    is, when neither the mask nor a stop around the whole mirror takes light away.
+    """
+
+    class Clear(eqx.Module):
+        """A profile that blocks nothing."""
+
+        def transmission(self, x_arcsec, y_arcsec):
+            return jnp.ones(jnp.broadcast_shapes(x_arcsec.shape, y_arcsec.shape))
+
+    mirror = SegmentedPupil(
+        n_rings=1, segment_point_to_point_m=0.3 * D, segment_gap_m=0.02 * D
+    )
+    pupil, here = PixelGrid.pupil(32), Placement(frame="pupil")
+    drawn = PlacedStop(mirror.outline, here, pupil, pupil_diameter_m=D)
+    frame = Frame(BAND.low_nm, D, "circumscribed")
+    mask = Stage("mask", AngularMask(Clear(), FullBandFraunhofer(pupil, frame, 2)))
+    optic = LiveOptics(drawn, OpticalPath((mask,)), BAND, D)
+    grid = PixelGrid.regular((1, 2), 0.4 * LOD, "arcsec")
+    sky = optic.uniform([1.0], [530.0], grid)
+    np.testing.assert_allclose(sky.data, arcsec_to_rad(1.0) ** 2, rtol=1e-12)
 
 
 @vv.case("airy-fraunhofer", "code-verification", basis="exact-algebra")
