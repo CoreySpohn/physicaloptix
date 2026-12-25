@@ -82,6 +82,7 @@ def weighted_sum(image, points, weights, batch=1):
     return block(total, [leaf[full:] for leaf in parts])[0] if full < count else total
 
 
+@eqx.filter_jit
 def extended_image(optic, light, nodes_nm, grid, wavefront, pose, points, invariant):
     """Image a map of light or an even sky, one node at a time.
 
