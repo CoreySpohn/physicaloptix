@@ -1,5 +1,7 @@
 """Complex fields and optical derivatives across one angular band."""
 
+from functools import partial
+
 import equinox as eqx
 import ineedvalidation as vv
 import jax
@@ -45,7 +47,7 @@ def relay(request):
     entrance = Field((x**2 + y**2 < 0.25) * (1 + x * y), pupil, PlaneKind.PUPIL)
     stop = SampledOptic((x**2 + y**2 < 0.18) * (0.8 - y / 4), pupil, PlaneKind.PUPIL)
     modes = ModeBasis(jnp.stack([x * y, x**2 - y**2]), jnp.array([60.0, -90.0]))
-    grid = PixelGrid.regular((9, 9), 0.013, "arcsec")
+    grid = PixelGrid.regular((7, 11), 0.013, "arcsec")
     if request.param == "lyot":
         region = MaskRegion.box(10, 90, -80, -15, 0.37)
         mask = BandLimitedRoundMask(38.0, regions=(region,))
@@ -67,6 +69,8 @@ def test_mapped_fields_match_monochromatic_paths(relay):
     path, base, grid, modes, offset = relay
     pupil = base.grid
     source = PointSource(offset)
+    # The reference needs a square. The rows of the grid are its middle ones.
+    square = PixelGrid.regular((11, 11), 0.013, "arcsec")
     expected = []
     for nm in NODES:
         frame = Frame(nm, DIAMETER_M, "circumscribed")
@@ -78,7 +82,7 @@ def test_mapped_fields_match_monochromatic_paths(relay):
             mask = FocalPlaneMask(
                 Fraunhofer(pupil, window), mask.profile.transmission(x, y)
             )
-        science = Fraunhofer(pupil, grid.to_lod(nm, frame))
+        science = Fraunhofer(pupil, square.to_lod(nm, frame))
         mono = OpticalPath(
             (
                 Stage("wavefront", PhaseScreen(modes, pupil, wavelength_nm=nm)),
@@ -88,7 +92,7 @@ def test_mapped_fields_match_monochromatic_paths(relay):
             )
         )
         out, _ = mono.propagate(entrance)
-        expected.append(out.data / frame.lod_to_arcsec(nm))
+        expected.append(out.data[2:9] / frame.lod_to_arcsec(nm))
     reference = np.stack(expected)
     tol = float(ulps(128, abs(reference).max()))
 
@@ -98,12 +102,10 @@ def test_mapped_fields_match_monochromatic_paths(relay):
         ).data
 
     nodes = jnp.asarray(NODES)
-    eager = jnp.stack([field(nm) for nm in NODES])
-    mapped = jax.vmap(field)(nodes)
-    compiled = eqx.filter_jit(lambda waves: jax.lax.map(jax.checkpoint(field), waves))(
-        nodes
-    )
-    for data in (eager, mapped, compiled):
+    eager = np.stack([field(nm) for nm in NODES])
+    mapped = jax.jit(jax.vmap(field))(nodes)
+    looped = jax.jit(lambda waves: jax.lax.map(jax.checkpoint(field), waves))(nodes)
+    for data in (eager, mapped, looped):
         np.testing.assert_allclose(data, reference, atol=tol, rtol=0)
 
 
@@ -154,23 +156,25 @@ def test_field_products(relay):
         data = jax.vmap(one)(jnp.asarray(NODES))
         return jnp.stack([data.real, data.imag])
 
-    origin = jnp.zeros(9)
-    directions = jnp.eye(9)
-    evaluate = eqx.filter_jit(images)
-    step = 1e-5
-    differences = jnp.stack(
-        [(evaluate(h) - evaluate(-h)) / (2 * step) for h in step * directions]
-    )
-    _, push = jax.linearize(images, origin)
-    columns = jax.vmap(push)(directions)
-    for actual, target in zip(columns, differences, strict=True):
-        assert jnp.linalg.norm(actual - target) < 1e-8 * jnp.linalg.norm(target)
+    origin, step = jnp.zeros(9), 1e-5
+    weights = np.random.default_rng(0).normal(size=(2, len(NODES), *grid.shape))
 
-    _, pull = jax.vjp(evaluate, origin)
-    weights = jax.random.normal(jax.random.key(0), columns.shape[1:])
-    expected = columns.reshape((9, -1)) @ weights.ravel()
+    @jax.jit
+    def products(ends):
+        """Images at the ends, and every product at the origin, as one program."""
+        _, push = jax.linearize(images, origin)
+        _, pull = jax.vjp(images, origin)
+        columns = jax.vmap(push)(jnp.eye(9))
+        return jax.lax.map(images, ends), columns, pull(weights)[0]
+
+    ends = step * np.concatenate([np.eye(9), -np.eye(9)])
+    values, columns, pulled = map(np.asarray, products(ends))
+    differences = (values[:9] - values[9:]) / (2 * step)
+    for actual, target in zip(columns, differences, strict=True):
+        assert np.linalg.norm(actual - target) < 1e-8 * np.linalg.norm(target)
+    expected = columns.reshape((9, -1)) @ np.ravel(weights)
     np.testing.assert_allclose(
-        pull(weights)[0], expected, rtol=0, atol=float(ulps(256, abs(expected).max()))
+        pulled, expected, rtol=0, atol=float(ulps(256, abs(expected).max()))
     )
 
 
@@ -181,7 +185,7 @@ def test_complex_peak_and_sampling_guards():
     A uniform pupil, constant mask and quarter-wave piston give an imaginary
     peak at the source, with amplitude set by the two transmissions.
     """
-    pupil = PixelGrid.pupil(8)
+    pupil = PixelGrid.pupil(10)
     flat = jnp.ones(pupil.shape)
     entrance = Field(flat, pupil, PlaneKind.PUPIL)
     mask = BandLimitedRoundMask(
@@ -243,7 +247,7 @@ def test_complex_peak_and_sampling_guards():
             path, offset, BAND.high_nm, PixelGrid.regular(grid.shape, lod / 2, "arcsec")
         )
     with pytest.raises(ValueError, match="Nyquist"):
-        image(path, offset, BAND.high_nm, PixelGrid.regular((7, 25), lod / 3, "arcsec"))
+        image(path, offset, BAND.high_nm, PixelGrid.regular((7, 31), lod / 3, "arcsec"))
     with pytest.raises(eqx.EquinoxRuntimeError, match="wavelength outside"):
         image(path, offset, BAND.low_nm - 1)
 
@@ -258,7 +262,7 @@ def test_complex_peak_and_sampling_guards():
         batch(jnp.asarray(NODES[:2]), offset * 10).block_until_ready()
     with pytest.raises(eqx.EquinoxRuntimeError, match="shifted grid"):
         batch(
-            jnp.asarray(NODES[:2]), offset, jnp.array([3 * lod, 0.0])
+            jnp.asarray(NODES[:2]), offset, jnp.array([4 * lod, 0.0])
         ).block_until_ready()
 
 
@@ -324,9 +328,16 @@ def test_incompatible_stage_sampling(case, message, mapped):
             one(BAND.high_nm)
 
 
-class _Square:
+class _RoundOrSquare(eqx.Module):
+    """Two profiles behind a traced switch, so that one program serves both."""
+
+    smooth: BandLimitedRoundMask
+    square: jax.Array
+
     def transmission(self, x_arcsec, y_arcsec):
-        return jnp.maximum(abs(x_arcsec), abs(y_arcsec)) >= 0.12
+        hard = jnp.maximum(abs(x_arcsec), abs(y_arcsec)) >= 0.12
+        soft = self.smooth.transmission(x_arcsec, y_arcsec)
+        return jnp.where(self.square, hard, soft)
 
 
 @vv.case(
@@ -354,7 +365,9 @@ def test_mask_sampling_at_band_edges(record_property):
     lyot = SampledOptic(stop, pupil, PlaneKind.PUPIL)
     grid = PixelGrid.regular((61, 61), FRAME.lod_to_arcsec(BAND.low_nm) / 3, "arcsec")
 
-    def leak(profile, samples):
+    @partial(jax.jit, static_argnames="samples")
+    def leaks(square, samples):
+        profile = _RoundOrSquare(BandLimitedRoundMask(38.0), square)
         mask = AngularMask(profile, FullBandFraunhofer(pupil, FRAME, samples))
         path = OpticalPath((Stage("mask", mask), Stage("lyot", lyot)))
 
@@ -364,19 +377,20 @@ def test_mask_sampling_at_band_edges(record_property):
             )
             return field.energy()
 
-        return np.asarray(jax.lax.map(one, jnp.array([BAND.low_nm, BAND.high_nm])))
+        return jax.lax.map(one, jnp.array([BAND.low_nm, BAND.high_nm]))
 
-    smooth = BandLimitedRoundMask(38.0)
-    reference = leak(smooth, 48)
-    errors = np.abs([leak(smooth, k) / reference - 1 for k in (2, 4, 8)])
+    def leak(square, samples):
+        return np.asarray(leaks(jnp.array(square), samples=samples))
+
+    reference = leak(False, 48)
+    errors = np.abs([leak(False, k) / reference - 1 for k in (2, 4, 8)])
     record_property("smooth_order", (np.log2(errors[0] / errors[-1]) / 2).tolist())
     assert np.all(errors[0] < 2e-5)
     assert np.all(np.diff(errors, axis=0) < 0)
-    square = _Square()
-    reference = leak(square, 48)
-    blue, red = abs(leak(square, 4) / reference - 1)
+    reference = leak(True, 48)
+    blue, red = abs(leak(True, 4) / reference - 1)
     record_property("square_relative_errors", [float(blue), float(red)])
-    np.testing.assert_allclose(leak(square, 16), reference, rtol=0.03, atol=0)
+    np.testing.assert_allclose(leak(True, 16), reference, rtol=0.03, atol=0)
 
 
 @vv.case("focal-mask-traced-profile", "code-verification", basis="exact-algebra")
