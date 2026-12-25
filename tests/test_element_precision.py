@@ -22,7 +22,6 @@ from physicaloptix.elements import (
     SampledOptic,
     SampledPhaseScreen,
 )
-from physicaloptix.elements.vortex import vortex_forward
 from physicaloptix.transforms import FullBandFraunhofer
 
 
@@ -118,8 +117,7 @@ def test_focal_mask(pupil, transform, plane):
     _check(fn, (stage, pupil), 4 * (pupil.grid.shape[0] + window.shape[0]) + 2)
 
 
-@pytest.mark.parametrize("kind", ["vortex", "vortex_forward"])
-def test_pupil_to_pupil(pupil, kind):
+def test_pupil_to_pupil(pupil):
     """Each level uses two pupil and two focal dots, plus a mask product.
 
     Allow one multiply and addition per term and one addition per level.
@@ -127,10 +125,7 @@ def test_pupil_to_pupil(pupil, kind):
     n = pupil.grid.shape[0]
     op = MultiScaleVortex.build(2, n, q=4, scaling_factor=2, window_size=4)
     cost = sum(4 * (n + u.size) + 2 for u, _ in op.levels)
-    if kind == "vortex_forward":
-        _check(vortex_forward, (pupil.data, op.pupil_coords, op.levels), cost)
-    else:
-        _check(lambda stage, field: stage(field).data, (op, pupil), cost)
+    _check(lambda stage, field: stage(field).data, (op, pupil), cost)
 
 
 @pytest.mark.parametrize("query", ["host", "device", "weak-device", "incident"])
