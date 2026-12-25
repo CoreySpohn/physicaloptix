@@ -292,8 +292,9 @@ class LensletChain(eqx.Module):
         if self.illumination == "flat":
             field = jnp.ones((self.n_tile, self.n_tile), dtype=pupil.dtype)
         else:
-            u_tile = tile * like(self.pitch_lod(wavelength_nm), tile)
-            field = cmft_fwd(pupil, self._axis(self.pupil_grid), u_tile)
+            # From the amplitude in each lambda/D to that in each pitch.
+            p_lod = like(self.pitch_lod(wavelength_nm), tile)
+            field = p_lod * cmft_fwd(pupil, self._axis(self.pupil_grid), tile * p_lod)
         return field * self._window()
 
     def micropupil_field(self, wavelength_nm, pupil=None):
@@ -399,7 +400,8 @@ class LensletChain(eqx.Module):
         def one(center):
             uy = (tile + center[1]) * p_lod
             ux = (tile + center[0]) * p_lod
-            return cmft_fwd(pupil, xp, uy, ux) * window
+            # From the amplitude in each lambda/D to that in each pitch.
+            return p_lod * cmft_fwd(pupil, xp, uy, ux) * window
 
         return jax.vmap(one)(like(centers_pitch, tile))
 
@@ -427,9 +429,9 @@ class LensletChain(eqx.Module):
         stop = self._relay_to_stop(tile_field, wavelength_nm, shift_diffraction)
         ppd = like(self.px_per_diffraction(wavelength_nm), stop)
         x_s = self._axis(self.stop_grid)
-        return cmft_fwd(
-            stop, x_s, like(off_y, tile_field) / ppd, like(off_x, tile_field) / ppd
-        )
+        # From the amplitude in each diffraction unit to that in each pixel.
+        off_y, off_x = like(off_y, tile_field), like(off_x, tile_field)
+        return cmft_fwd(stop, x_s, off_y / ppd, off_x / ppd) / ppd
 
     def detector_field(
         self, wavelength_nm, px_coords, pupil=None, shift_diffraction=(0.0, 0.0)
@@ -452,10 +454,9 @@ class LensletChain(eqx.Module):
             Complex detector-plane field, (len(px_coords), len(px_coords)), rows y.
         """
         stop = self.stop_field(wavelength_nm, pupil, shift_diffraction)
-        u_det = like(px_coords, stop) / like(
-            self.px_per_diffraction(wavelength_nm), stop
-        )
-        return cmft_fwd(stop, self._axis(self.stop_grid), u_det)
+        ppd = like(self.px_per_diffraction(wavelength_nm), stop)
+        u_det = like(px_coords, stop) / ppd
+        return cmft_fwd(stop, self._axis(self.stop_grid), u_det) / ppd
 
     def psflet_intensity(
         self, wavelength_nm, px_coords, pupil=None, shift_diffraction=(0.0, 0.0)
@@ -471,8 +472,7 @@ class LensletChain(eqx.Module):
                 detector image.
 
         Returns:
-            Squared magnitude of the detector field, (y, x), in the field power units of
-            the pupil field.
+            Light per pixel area, (y, x), in the field power units of the pupil field.
         """
         field = self.detector_field(wavelength_nm, px_coords, pupil, shift_diffraction)
         return field.real**2 + field.imag**2
@@ -626,7 +626,7 @@ def psflet_template(chain, wavelength_nm, offsets, pupil=None, n_quad=8):
     cx = cy = 0.0
     for render in range(5):
         _check_stop_band(chain, wavelength_nm, host_fine, cx, cy, host_ppd)
-        field = cmft_fwd(stop, x_stop, (fine + cy) / ppd, (fine + cx) / ppd)
+        field = cmft_fwd(stop, x_stop, (fine + cy) / ppd, (fine + cx) / ppd) / ppd
         template = pixel_integrate(field.real**2 + field.imag**2, n_quad, stride)
         # Measure on the stored pixel integrals in their local coordinates.
         moment = (

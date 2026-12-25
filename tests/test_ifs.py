@@ -538,6 +538,33 @@ class TestPack:
 
 
 class TestArrayScene:
+    def test_the_light_of_a_lenslet_reaches_the_detector(self):
+        """Fails if pitch or pixel is lost as the unit of an amplitude.
+
+        A point of unit power in the pupil lights the focal plane evenly with 1/25 per
+        square lambda/D, and a lenslet of half a lambda/D takes a quarter of that. The
+        grids behind it hold whole periods and lose nothing.
+        """
+        chain = LensletChain(
+            pupil_field=jnp.zeros((5, 5)).at[2, 2].set(5.0),
+            pupil_grid=PixelGrid.pupil(5),
+            pitch_lod_ref=0.5,
+            lam_ref_nm=LAM_REF,
+            micropupil_px=1.5,
+            n_tile=8,
+            n_mp=8,
+            n_stop=8,
+            mp_half_extent=4.0,
+            stop_halfwidth=0.5,
+        )
+        at = np.array([[11.5]])
+        scene = detector_scene(
+            chain, np.zeros((1, 2)), at, at, [LAM_REF],
+            det_shape=(24, 24), oversample=2, patch_half_px=12.0,
+        )  # fmt: skip
+        light = (*chain.energies(LAM_REF), scene.sum())
+        np.testing.assert_allclose(light, 0.01, rtol=2e-5)
+
     @pytest.mark.parametrize("axis", [0, 1], ids=["rows", "columns"])
     def test_integer_translation_preserves_fractional_centroid(self, axis):
         """Identical lenslets at an integer separation have identical patches.
