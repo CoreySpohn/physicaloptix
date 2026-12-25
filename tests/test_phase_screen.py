@@ -7,9 +7,9 @@ import numpy as np
 import pytest
 from conftest import TEST_FRAME
 from hwoutils.testing import ulps
-from jax.test_util import check_grads
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
+from slopes import check_slopes
 
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.elements import ModeBasis, PhaseScreen, SampledPhaseScreen
@@ -194,9 +194,9 @@ class TestSampledPhaseScreen:
         with pytest.raises(ValueError, match="does not match grid"):
             SampledPhaseScreen(jnp.zeros((4, 4)), PixelGrid.pupil(self.NPIX))
 
-    @pytest.mark.float64_only(reason="finite-difference check_grads")
+    @pytest.mark.float64_only(reason="finite differences")
     def test_opd_gradient_matches_central_differences(self):
-        """``check_grads`` (order 1, reverse mode) of a real functional of the
+        """The reverse slope of a real functional of the
         output field with respect to the OPD leaf. Tolerance basis:
         finite-difference error, rtol 1e-5."""
         grid = PixelGrid.pupil(self.NPIX)
@@ -209,4 +209,4 @@ class TestSampledPhaseScreen:
             screen = eqx.tree_at(lambda s: s.opd_nm, base, opd)
             return jnp.sum(weights * jnp.real(screen(_pupil_field(self.NPIX)).data))
 
-        check_grads(loss, (base.opd_nm,), order=1, modes=["rev"], rtol=1e-5)
+        check_slopes(loss, (base.opd_nm,), modes=["rev"], rtol=1e-5)

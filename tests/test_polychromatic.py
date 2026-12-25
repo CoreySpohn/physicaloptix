@@ -11,7 +11,7 @@ a stop with a shift applied before sampling and a per-node science grid
 - Linearity of the sum: the gradient of a shared leaf through the whole fold
   equals the weight-summed gradients of the one-node folds (exact-algebra,
   with forward and reverse accumulation roundoff).
-- ``jax.test_util.check_grads`` per seam (finite-difference basis: central
+- ``jax.test_util.check_vjp`` per seam (finite-difference basis: central
   difference at eps 1e-6, truncation error about 1e-9 relative, measured
   2e-5 relative at the default eps 1e-4 for the source position; rtol 1e-6);
   the Lyot shift is checked at the non-integer shift (0.3, -0.4) because
@@ -20,6 +20,7 @@ a stop with a shift applied before sampling and a per-node science grid
 """
 
 from dataclasses import replace
+from functools import cache
 
 import equinox as eqx
 import ineedvalidation as vv
@@ -31,7 +32,7 @@ from conftest import mask_window, select_mask_transform
 from hwoutils.numerics import eps
 from hwoutils.testing import ulps
 from hwoutils.transforms import shift_image
-from jax.test_util import check_grads
+from jax.test_util import check_vjp
 from optixstuff.grids import Frame, PixelGrid
 from optixstuff.spectral import Band, SpectralRow
 
@@ -74,7 +75,7 @@ def _pupil_amplitude():
     xx, yy = np.meshgrid(x, x)
     amp = ((xx**2 + yy**2) <= 0.25).astype(float)
     amp[(np.abs(xx) < 0.05) & (yy > 0)] = 0.0
-    return jnp.asarray(amp)
+    return amp
 
 
 def _fixed_opd_basis():
@@ -91,16 +92,16 @@ def _stop():
 
 
 def _entrance():
-    amp = _pupil_amplitude()
     grid = PixelGrid.pupil(NPUP)
-    energy = jnp.sum(amp**2) * grid.pixel_area
+    energy = np.sum(_pupil_amplitude() ** 2) * grid.pixel_area
     return Field(
-        data=jnp.full((NPUP, NPUP), 1.0 / jnp.sqrt(energy), dtype=complex),
+        data=jnp.asarray(np.full((NPUP, NPUP), energy**-0.5, dtype=complex)),
         grid=grid,
         plane=PlaneKind.PUPIL,
     )
 
 
+@cache
 def _fold(
     checkpoint=True,
     nodes=NODES,
@@ -111,7 +112,8 @@ def _fold(
     pupil, focal = _grids(pitches_arcsec, nodes)
     stages = (
         Stage(
-            "entrance_pupil", SampledOptic(_pupil_amplitude(), pupil, PlaneKind.PUPIL)
+            "entrance_pupil",
+            SampledOptic(jnp.asarray(_pupil_amplitude()), pupil, PlaneKind.PUPIL),
         ),
         Stage(
             "fixed_opd", PhaseScreen(_fixed_opd_basis(), pupil, wavelength_nm=nodes[0])
@@ -175,7 +177,8 @@ def _direct_node_image(wavelength_nm, source, offset, shift, nodes=NODES):
     )
     stages = (
         Stage(
-            "entrance_pupil", SampledOptic(_pupil_amplitude(), pupil, PlaneKind.PUPIL)
+            "entrance_pupil",
+            SampledOptic(jnp.asarray(_pupil_amplitude()), pupil, PlaneKind.PUPIL),
         ),
         Stage(
             "fixed_opd",
@@ -189,8 +192,14 @@ def _direct_node_image(wavelength_nm, source, offset, shift, nodes=NODES):
         Stage("science_focal", Fraunhofer(pupil, focal[wavelength_nm])),
     )
     field = source.entrance_field(_entrance(), wavelength_nm, DIAMETER_M, (1, 1))
-    out, _ = OpticalPath(stages).propagate(field)
-    return out.intensity().data * out.grid.pixel_area
+    return (
+        np.asarray(_light(OpticalPath(stages), field)) * focal[wavelength_nm].pixel_area
+    )
+
+
+@eqx.filter_jit
+def _light(path, field):
+    return path.propagate(field)[0].intensity().data
 
 
 @vv.case("airy-fraunhofer", "code-verification", basis="floating-point")
@@ -235,9 +244,9 @@ def test_parity_polychromatic_weights(nodes, raw_weights, spectral):
         np.asarray(image),
         np.asarray(expected),
         rtol=0,
-        atol=float(ulps(4 * NPUP + 4, jnp.max(expected))),
+        atol=float(ulps(4 * NPUP + 4, np.max(expected))),
     )
-    assert float(jnp.max(image)) > 0.0
+    assert np.max(np.asarray(image)) > 0.0
 
 
 def test_nodes_are_one_scan_so_the_live_set_is_one_node():
@@ -327,12 +336,15 @@ def test_a_single_source_may_be_passed_bare():
     )
 
 
+@cache
 def _loss_fn(checkpoint, save_names=()):
-    sources = _sources()
-    weights = jnp.asarray(np.random.default_rng(1).standard_normal((NFOCAL, NFOCAL)))
+    """A loss of all four seams as one program, which the tests share."""
+    sources, folded = _sources(), _fold(checkpoint, save_names=save_names)
+    weights = np.random.default_rng(1).standard_normal((NFOCAL, NFOCAL))
 
+    @jax.jit
     def loss(offset, shift, position, flux):
-        model = _with_seams(_fold(checkpoint, save_names=save_names), offset, shift)
+        model = _with_seams(folded, offset, shift)
         src = (
             eqx.tree_at(
                 lambda s: (s.position_arcsec, s.flux), sources[0], (position, flux)
@@ -342,6 +354,12 @@ def _loss_fn(checkpoint, save_names=()):
         return jnp.sum(weights * model.image(src).data)
 
     return loss
+
+
+@cache
+def _slopes(checkpoint, save_names=()):
+    """The derivatives of the loss in all four seams as one program."""
+    return jax.jit(jax.grad(_loss_fn(checkpoint, save_names), argnums=(0, 1, 2, 3)))
 
 
 _POINT = (
@@ -364,10 +382,10 @@ def test_checkpoint_on_and_off_agree_in_value_and_gradient():
         rtol=(2 * NPUP + 2 * int(np.ceil(np.log2(NFOCAL)))) * eps(reference.dtype),
         atol=0,
     )
-    grads_on = jax.grad(on, argnums=(0, 1, 2, 3))(*_POINT)
-    grads_off = jax.grad(off, argnums=(0, 1, 2, 3))(*_POINT)
-    for g_on, g_off in zip(grads_on, grads_off, strict=True):
-        scale = jnp.max(jnp.abs(g_off))
+    for g_on, g_off in zip(
+        _slopes(True)(*_POINT), _slopes(False)(*_POINT), strict=True
+    ):
+        scale = np.max(np.abs(g_off))
         assert scale > 0.0
         np.testing.assert_allclose(
             g_on,
@@ -384,19 +402,18 @@ def test_saving_named_fields_leaves_value_and_gradient_unchanged():
     same values, so value and gradient agree with full recomputation to the same bound
     as checkpointing itself.
     """
-    saved = _loss_fn(True, ("lyot_stop", "science_focal"))
-    plain = _loss_fn(True)
-    reference = plain(*_POINT)
+    names = ("lyot_stop", "science_focal")
+    reference = _loss_fn(True)(*_POINT)
     np.testing.assert_allclose(
-        saved(*_POINT),
+        _loss_fn(True, names)(*_POINT),
         reference,
         rtol=(2 * NPUP + 2 * int(np.ceil(np.log2(NFOCAL)))) * eps(reference.dtype),
         atol=0,
     )
-    grads_saved = jax.grad(saved, argnums=(0, 1, 2, 3))(*_POINT)
-    grads_plain = jax.grad(plain, argnums=(0, 1, 2, 3))(*_POINT)
-    for g_saved, g_plain in zip(grads_saved, grads_plain, strict=True):
-        scale = jnp.max(jnp.abs(g_plain))
+    for g_saved, g_plain in zip(
+        _slopes(True, names)(*_POINT), _slopes(True)(*_POINT), strict=True
+    ):
+        scale = np.max(np.abs(g_plain))
         assert scale > 0.0
         np.testing.assert_allclose(
             g_saved,
@@ -417,22 +434,22 @@ def test_shared_leaf_gradient_is_the_sum_of_per_node_gradients():
     """
     weights = np.asarray(RAW_WEIGHTS) / np.sum(RAW_WEIGHTS)
     source = _sources()[0]
-    probe = jnp.asarray(np.random.default_rng(1).standard_normal((NFOCAL, NFOCAL)))
+    probe = np.random.default_rng(1).standard_normal((NFOCAL, NFOCAL))
     offset, shift = _POINT[0], _POINT[1]
 
-    def loss(model, offset, shift):
-        return jnp.sum(probe * _with_seams(model, offset, shift).image((source,)).data)
+    def loss(places, model):
+        return jnp.sum(probe * _with_seams(model, *places).image((source,)).data)
 
-    full = jax.grad(loss, argnums=(1, 2))(_fold(), offset, shift)
+    slopes = eqx.filter_jit(jax.grad(loss))
+    full = slopes((offset, shift), _fold())
     parts = [
-        jax.grad(loss, argnums=(1, 2))(
-            _fold(nodes=(wl,), weights=(1.0,)), offset, shift
-        )
-        for wl in NODES
+        slopes((offset, shift), _fold(nodes=(wl,), weights=(1.0,))) for wl in NODES
     ]
     for i in range(2):
-        summed = sum(w * part[i] for w, part in zip(weights, parts, strict=True))
-        scale = jnp.max(jnp.abs(summed))
+        summed = sum(
+            w * np.asarray(part[i]) for w, part in zip(weights, parts, strict=True)
+        )
+        scale = np.max(np.abs(summed))
         assert scale > 0.0
         np.testing.assert_allclose(
             full[i],
@@ -447,18 +464,16 @@ def test_shared_leaf_gradient_is_the_sum_of_per_node_gradients():
 @pytest.mark.parametrize(
     "seam", [0, 1, 2, 3], ids=["offset", "lyot", "position", "flux"]
 )
-@pytest.mark.float64_only(reason="finite-difference check_grads")
+@pytest.mark.float64_only(reason="finite differences")
 def test_check_grads_per_seam(seam):
-    loss = _loss_fn(True)
-
     def one(x):
-        args = list(_POINT)
-        args[seam] = x
-        return loss(*args)
+        return _loss_fn(True)(*_POINT[:seam], x, *_POINT[seam + 1 :])
 
-    check_grads(
-        one, (_POINT[seam],), order=1, modes=["rev"], eps=1e-6, atol=1e-6, rtol=1e-6
-    )
+    def with_slope(x):
+        slope = _slopes(True)(*_POINT[:seam], x, *_POINT[seam + 1 :])[seam]
+        return one(x), lambda weight: (weight * slope,)
+
+    check_vjp(one, with_slope, (_POINT[seam],), eps=1e-6, atol=1e-6, rtol=1e-6)
 
 
 @pytest.mark.parametrize("kind", ["Fraunhofer", "frame", "planned", "FullBand", "mask"])
@@ -533,10 +548,15 @@ def test_forward_mode_agrees_with_reverse_mode_and_taps_are_recorded():
     loss = _loss_fn(False)
     offset = _POINT[0]
     tangent = jnp.asarray(np.random.default_rng(5).standard_normal(offset.shape))
-    _, forward = jax.jvp(lambda o: loss(o, *_POINT[1:]), (offset,), (tangent,))
-    reverse = jax.grad(lambda o: loss(o, *_POINT[1:]))(offset)
+
+    @jax.jit
+    def along(o, tangent):
+        return jax.jvp(lambda o: loss(o, *_POINT[1:]), (o,), (tangent,))[1]
+
     np.testing.assert_allclose(
-        forward, jnp.vdot(reverse, tangent), rtol=1e-10 if X64 else 1e-3
+        along(offset, tangent),
+        np.vdot(_slopes(False)(*_POINT)[0], tangent),
+        rtol=1e-10 if X64 else 1e-3,
     )
     model = _fold(checkpoint=False)
     _, taps = model.path.at_wavelength(NODES[0]).propagate(
@@ -549,21 +569,20 @@ def test_saved_fields_differentiate_on_a_single_node():
     """A one-node band with saved complex fields differentiates (no complex
     ``reduce_precision`` on the residual) and matches full recomputation.
     """
-    probe = jnp.asarray(np.random.default_rng(3).standard_normal((NFOCAL, NFOCAL)))
+    probe = np.random.default_rng(3).standard_normal((NFOCAL, NFOCAL))
 
     def grad(save_names):
-        def loss(offset):
-            model = _with_seams(
-                _fold(nodes=(NODES[0],), weights=(1.0,), save_names=save_names),
-                offset=offset,
-            )
-            return jnp.sum(probe * model.image(_sources()[:1]).data)
+        model = _fold(nodes=(NODES[0],), weights=(1.0,), save_names=save_names)
+        source = _sources()[:1]
 
-        return jax.grad(loss)(_POINT[0])
+        def loss(offset):
+            return jnp.sum(probe * _with_seams(model, offset).image(source).data)
+
+        return np.asarray(jax.jit(jax.grad(loss))(_POINT[0]))
 
     saved = grad(("lyot_stop", "science_focal"))
     plain = grad(())
-    scale = jnp.max(jnp.abs(plain))
+    scale = np.max(np.abs(plain))
     assert scale > 0.0
     np.testing.assert_allclose(
         saved, plain, rtol=0, atol=float(ulps(2 * (NPUP + NFOCAL), scale))
@@ -574,7 +593,7 @@ def test_saved_fields_differentiate_on_a_single_node():
 def test_planned_image_matches_the_plain_path_in_value_and_shift_gradient():
     """The plan, made outside the trace with a free stop and a focal mask with
     varying rows, gives the same image and shift gradient as the plain path."""
-    probe = jnp.asarray(np.random.default_rng(2).standard_normal((NFOCAL, NFOCAL)))
+    probe = np.random.default_rng(2).standard_normal((NFOCAL, NFOCAL))
     shift = jnp.asarray([0.3, -0.4])
     planned_model, plain_model = _masked(True, free=("lyot_stop",)), _masked(False)
     assert planned_model.path.stage("lyot_stop").box is None
@@ -582,14 +601,16 @@ def test_planned_image_matches_the_plain_path_in_value_and_shift_gradient():
         op.row_plan is not None for op in planned_model.path.stage("focal_mask").ops
     )
 
+    sources = _sources()
+
     def value_and_grad(model):
         def loss(s):
-            return jnp.sum(probe * _with_seams(model, shift=s).image(_sources()).data)
+            return jnp.sum(probe * _with_seams(model, shift=s).image(sources).data)
 
-        return jax.value_and_grad(loss)(shift)
+        return jax.tree.map(np.asarray, jax.jit(jax.value_and_grad(loss))(shift))
 
     planned, plain = value_and_grad(planned_model), value_and_grad(plain_model)
-    scale = float(jnp.max(jnp.abs(plain[1])))
+    scale = float(np.max(np.abs(plain[1])))
     assert scale > 0.0
     np.testing.assert_allclose(
         planned[0], plain[0], rtol=0, atol=float(ulps(256, abs(plain[0])))
@@ -646,34 +667,38 @@ def _masks(model):
     return tuple(op.transmission for op in model.path.stage("focal_mask").ops)
 
 
-def _products(make, offset, shift, tangents):
-    """Derivative products of the render of the model ``make()``: the batched forward
+def _products(model, offset, shift, tangents):
+    """Derivative products of the render of a model, as one program: the batched forward
     product (vmap of jvp over drift modes), jvp of jvp, grad of jvp (offset and stop
     shift), vmap of grad over states, and the Gauss-Newton product (linearize, then
     linear_transpose)."""
     source = _sources()[0]
 
     def render(o, s):
-        return _with_seams(make(), o, s).image(source).data
+        return _with_seams(model, o, s).image(source).data
 
     def forward(o, s, t):
         return jax.jvp(lambda x: render(x, s), (o,), (t,))[1]
 
-    batched = jax.vmap(lambda t: forward(offset, shift, t))(tangents)
-    second = jax.jvp(
-        lambda o: forward(o, shift, tangents[0]), (offset,), (tangents[1],)
-    )[1]
+    @jax.jit
+    def products(offset, shift, tangents):
+        batched = jax.vmap(lambda t: forward(offset, shift, t))(tangents)
+        second = jax.jvp(
+            lambda o: forward(o, shift, tangents[0]), (offset,), (tangents[1],)
+        )[1]
 
-    def scalar(o, s):
-        return jnp.sum(forward(o, s, tangents[0]) ** 2)
+        def scalar(o, s):
+            return jnp.sum(forward(o, s, tangents[0]) ** 2)
 
-    design = jax.grad(scalar, argnums=(0, 1))(offset, shift)
-    states = jax.vmap(jax.grad(lambda o: jnp.sum(render(o, shift) ** 2)))(
-        offset + 0.1 * tangents
-    )
-    _, lin = jax.linearize(lambda o: render(o, shift), offset)
-    gauss_newton = jax.linear_transpose(lin, offset)(lin(tangents[2]))[0]
-    return batched, second, design, states, gauss_newton
+        design = jax.grad(scalar, argnums=(0, 1))(offset, shift)
+        states = jax.vmap(jax.grad(lambda o: jnp.sum(render(o, shift) ** 2)))(
+            offset + 0.1 * tangents
+        )
+        _, lin = jax.linearize(lambda o: render(o, shift), offset)
+        gauss_newton = jax.linear_transpose(lin, offset)(lin(tangents[2]))[0]
+        return batched, second, design, states, gauss_newton
+
+    return jax.tree.map(np.asarray, products(offset, shift, tangents))
 
 
 _PRODUCT_NAMES = (
@@ -695,9 +720,8 @@ def _masked_product_tangents():
 @pytest.fixture(scope="module")
 def _unplanned_masked_products(_masked_product_tangents):
     """The unplanned checkpoint-off definition, evaluated once for both cases."""
-    return _products(
-        lambda: _masked(False, False), _POINT[0], _POINT[1], _masked_product_tangents
-    )
+    model = _masked(False, False)
+    return _products(model, _POINT[0], _POINT[1], _masked_product_tangents)
 
 
 @pytest.mark.medium(reason="six derivative products of a planned model, two cases")
@@ -716,7 +740,7 @@ def test_planned_masked_path_derivative_products_equal_the_unplanned_definition(
     """
     offset, shift = _POINT[0], _POINT[1]
     got = _products(
-        lambda: _masked(True, True, save_names, free=("lyot_stop",)),
+        _masked(True, True, save_names, free=("lyot_stop",)),
         offset,
         shift,
         _masked_product_tangents,
@@ -726,7 +750,7 @@ def test_planned_masked_path_derivative_products_equal_the_unplanned_definition(
     for name, g, w in zip(
         _PRODUCT_NAMES, jax.tree.leaves(got), jax.tree.leaves(want), strict=True
     ):
-        scale = float(jnp.max(jnp.abs(w)))
+        scale = float(np.max(np.abs(w)))
         assert scale > 0.0, name
         np.testing.assert_allclose(g, w, rtol=0, atol=scale * tol, err_msg=name)
 
@@ -766,7 +790,10 @@ def test_planned_guards_keep_compiled_temp_memory_flat_in_the_node_count():
 
 def _fit_loss(model_planned, model_plain, leaf):
     """Value and gradient of one loss in a free leaf, planned and unplanned."""
-    probe = jnp.asarray(np.random.default_rng(2).standard_normal((NFOCAL, NFOCAL)))
+    probe, sources = (
+        np.random.default_rng(2).standard_normal((NFOCAL, NFOCAL)),
+        _sources(),
+    )
 
     def loss(model, value):
         model = (
@@ -776,11 +803,11 @@ def _fit_loss(model_planned, model_plain, leaf):
                 lambda m: m.path.stage("lyot_stop").transmission, model, value
             )
         )
-        return jnp.sum(probe * model.image(_sources()).data)
+        return jnp.sum(probe * model.image(sources).data)
 
     return (
-        jax.value_and_grad(lambda v: loss(model_planned, v)),
-        jax.value_and_grad(lambda v: loss(model_plain, v)),
+        eqx.filter_jit(jax.value_and_grad(lambda v: loss(model_planned, v))),
+        eqx.filter_jit(jax.value_and_grad(lambda v: loss(model_plain, v))),
     )
 
 
@@ -802,14 +829,14 @@ def test_a_mask_declared_free_can_be_fitted_for_two_steps():
         got, want = vg_free(value), vg_plain(value)
         np.testing.assert_allclose(got[0], want[0], rtol=1e-10 if X64 else 1e-4, atol=0)
         for g, w in zip(got[1], want[1], strict=True):
-            scale = float(jnp.max(jnp.abs(w)))
+            scale = float(np.max(np.abs(w)))
             assert scale > 0.0
             np.testing.assert_allclose(
                 g, w, rtol=0, atol=scale * (1e-9 if X64 else 1e-3)
             )
         value = tuple(
-            v - 0.05 * g / jnp.max(jnp.abs(g)) * (1 + 0.1 * rng.random(g.shape))
-            for v, g in zip(value, want[1], strict=True)
+            np.asarray(v - 0.05 * g / np.abs(g).max() * (1 + 0.1 * rng.random(g.shape)))
+            for v, g in zip(*jax.tree.map(np.asarray, (value, want[1])), strict=True)
         )
     vg_declared, _ = _fit_loss(declared, plain, "mask")
     with pytest.raises(RuntimeError, match="declared free"):
@@ -831,7 +858,7 @@ def test_a_stop_declared_free_can_be_fitted_and_an_undeclared_one_refuses():
     for value in (stop, stop + 0.2):
         got, want = vg_free(value), vg_plain(value)
         np.testing.assert_allclose(got[0], want[0], rtol=1e-10 if X64 else 1e-4, atol=0)
-        scale = float(jnp.max(jnp.abs(want[1])))
+        scale = float(np.max(np.abs(want[1])))
         assert scale > 0.0
         np.testing.assert_allclose(
             got[1], want[1], rtol=0, atol=scale * (1e-9 if X64 else 1e-3)
@@ -860,9 +887,9 @@ def test_planning_under_a_trace_falls_back_to_the_unplanned_path():
         return planned.image(sources).data, jnp.asarray(unplanned)
 
     got, unplanned = jax.jit(run)(model)
-    assert bool(jnp.all(unplanned))
+    assert np.all(unplanned)
     want = model.image(sources).data
-    scale = float(jnp.max(jnp.abs(want)))
+    scale = float(np.max(np.abs(want)))
     np.testing.assert_allclose(got, want, rtol=0, atol=scale * (1e-12 if X64 else 1e-5))
     concrete = model.plan(domain)
     assert any(op.row_plan is not None for op in concrete.path.stage("focal_mask").ops)

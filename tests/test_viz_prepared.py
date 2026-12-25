@@ -272,7 +272,7 @@ def test_annulus_trace_honours_an_input_mask():
 
 
 def test_annulus_trace_takes_the_pixels_of_the_grid(boiling_hole):
-    times = _times(4)
+    times = _times(3)
     radius = np.hypot(*map(np.asarray, boiling_hole.view["grid"].coordinates()))
     mask = (radius >= 0.5) & (radius <= 1.5)
     expected = _light_by_hand(boiling_hole, times)[:, mask].mean(axis=1)

@@ -238,22 +238,18 @@ def test_reflected_tilts(axes):
     )
     relay = replace(optic, path=OpticalPath(stages), modes=modes)
 
-    def tilt(direction):
-        wave = Wavefront(("x", "y"), direction * BAND.low_nm)
-        return relay.columns(jnp.zeros(2), None, [BAND.low_nm], grid, wave).data
+    def image(source, ramp):
+        wave = Wavefront(("x", "y"), ramp * BAND.low_nm)
+        return relay.columns(source * LOD, None, [BAND.low_nm], grid, wave).data
 
-    def move(direction):
-        return relay.columns(direction * LOD, None, [BAND.low_nm], grid).data
-
-    expected = jax.vmap(move)(jnp.eye(2))
+    one, no = np.eye(2), np.zeros((2, 2))
+    images = jax.vmap(image)(np.concatenate([one, no]), np.concatenate([no, one]))
+    expected, tilted = np.split(np.asarray(images), 2)
     np.testing.assert_array_equal(
         expected.reshape(2, -1).argmax(axis=1), [5 * 11 + 9, 9 * 11 + 5]
     )
     np.testing.assert_allclose(
-        jax.vmap(tilt)(jnp.eye(2)),
-        expected,
-        rtol=0,
-        atol=float(ulps(256, expected.max())),
+        tilted, expected, rtol=0, atol=float(ulps(256, expected.max()))
     )
 
 
@@ -274,23 +270,20 @@ def test_named_modes_behind_the_mask():
     relay = _with_rear(front, maps, ("rear x", "rear y"), (flip,))
     grid = PixelGrid.regular((9, 9), 0.4 * LOD, "arcsec")
     node, at = jnp.array([BAND.low_nm]), jnp.array([0.7, 0.2]) * LOD
-    move = jnp.array([0.5, -0.8])
-    size = move * BAND.low_nm
+    move, no = jnp.array([0.5, -0.8]), jnp.zeros(2)
 
-    def read(at, names=(), nm=(), pose=None):
-        return relay.columns(at, None, node, grid, Wavefront(names, nm), pose).data
+    def read(at, front=no, rear=no, shift=no):
+        # The names decide which mode a coefficient belongs to, and not the order.
+        nm = jnp.array([rear[1], front[1], front[0], rear[0]]) * BAND.low_nm
+        wave = Wavefront(("rear y", "y", "x", "rear x"), nm)
+        return relay.columns(at, None, node, grid, wave, Pose(shift * LOD)).data
 
     pointed = read(at + move * LOD)
-    shifted = read(at, pose=Pose(move * LOD))
+    shifted = read(at, shift=move)
     atol = float(ulps(256, 1 / LOD**2))
     assert abs(pointed - shifted).max() > 0.02 * pointed.max()
-    # The names decide which mode a coefficient belongs to, and not the order.
-    np.testing.assert_allclose(
-        read(at, ("y", "x"), size[::-1]), pointed, rtol=0, atol=atol
-    )
-    np.testing.assert_allclose(
-        read(at, ("rear y", "rear x"), size[::-1]), shifted, rtol=0, atol=atol
-    )
+    np.testing.assert_allclose(read(at, front=move), pointed, rtol=0, atol=atol)
+    np.testing.assert_allclose(read(at, rear=move), shifted, rtol=0, atol=atol)
 
     few = PixelGrid.regular((2, 3), 0.4 * LOD, "arcsec")
     waves = [Wavefront(("rear x",), [400.0 * k]) for k in (0, np.sqrt(3), -np.sqrt(3))]
@@ -438,20 +431,23 @@ def test_joint_derivatives():
             wave,
         ).data
 
-    evaluate = eqx.filter_jit(image)
-    z = jnp.zeros(12)
-    h = 1e-4
-    differences = jnp.stack(
-        [(evaluate(d) - evaluate(-d)) / (2 * h) for d in h * jnp.eye(12)]
-    )
-    slopes = eqx.filter_jit(jax.jacfwd(image))(z)
-    for actual, target in zip(jnp.moveaxis(slopes, -1, 0), differences, strict=True):
-        assert jnp.linalg.norm(actual - target) < 1e-6 * jnp.linalg.norm(target)
-    data, pull = jax.vjp(evaluate, z)
-    weights = jax.random.normal(jax.random.key(0), data.shape)
-    target = jnp.tensordot(weights, slopes, axes=data.ndim)
+    z, h = jnp.zeros(12), 1e-4
+    weights = np.random.default_rng(0).normal(size=(2, *grid.shape))
+
+    @jax.jit
+    def products(ends):
+        """Images at the ends, and both products at the origin, as one program."""
+        _, pull = jax.vjp(image, z)
+        return jax.lax.map(image, ends), jax.jacfwd(image)(z), pull(weights)[0]
+
+    ends = h * np.concatenate([np.eye(12), -np.eye(12)])
+    values, slopes, pulled = map(np.asarray, products(ends))
+    differences = (values[:12] - values[12:]) / (2 * h)
+    for actual, target in zip(np.moveaxis(slopes, -1, 0), differences, strict=True):
+        assert np.linalg.norm(actual - target) < 1e-6 * np.linalg.norm(target)
+    target = np.tensordot(weights, slopes, axes=weights.ndim)
     np.testing.assert_allclose(
-        pull(weights)[0], target, atol=float(ulps(512, abs(target).max())), rtol=0
+        pulled, target, atol=float(ulps(512, abs(target).max())), rtol=0
     )
 
 
@@ -773,7 +769,7 @@ def test_extended_light(kind, single):
     np.testing.assert_allclose(
         disk.data, summed.data, rtol=0, atol=rtol * abs(summed.data).max()
     )
-    expected = _full_sky(optic, radiance, nodes, grid, pose)
+    expected = _full_sky(double, radiance, nodes, grid, pose)
     np.testing.assert_allclose(
         sky.data, expected, rtol=0, atol=rtol * float(expected.max())
     )
@@ -815,14 +811,19 @@ def test_extended_slopes(masked):
         return jnp.stack([disk, sky / arcsec_to_rad(1.0) ** 2])
 
     along = jnp.asarray(rng.normal(size=8))
-    evaluate = eqx.filter_jit(images)
     zero = jnp.zeros(8)
-    _, slope = eqx.filter_jit(lambda z: jax.jvp(images, (z,), (along,)))(zero)
-    ends = [evaluate(sign * 1e-5 * along) for sign in (1, -1)]
+    weights = jnp.asarray(rng.normal(size=jax.eval_shape(images, zero).shape))
+
+    @jax.jit
+    def products(ends):
+        """Images at the ends, and both products at the origin, as one program."""
+        _, pull = jax.vjp(images, zero)
+        slope = jax.jvp(images, (zero,), (along,))[1]
+        return jax.lax.map(images, ends), slope, pull(weights)[0]
+
+    ends, slope, back = products(1e-5 * jnp.stack([along, -along]))
     for actual, target in zip(slope, (ends[0] - ends[1]) / 2e-5, strict=True):
         assert jnp.linalg.norm(actual - target) < 1e-6 * jnp.linalg.norm(target)
-    weights = jnp.asarray(rng.normal(size=slope.shape))
-    back = eqx.filter_jit(lambda z: jax.vjp(images, z)[1](weights)[0])(zero)
     size = jnp.sum(abs(weights * slope))
     assert abs(back @ along - jnp.sum(weights * slope)) <= ulps(512, size)
 
@@ -987,18 +988,18 @@ def test_rotated_polarization():
     small = PixelGrid.regular((2, 2), 0.4 * LOD, "arcsec")
     node = jnp.array([BAND.low_nm])
 
-    def light(optic):
-        star = optic.columns(AT / 4, None, node, period).data
-        return jnp.sum(star) * period.pixel_area, optic.uniform([1.0], node, small).data
+    def star_of(optic):
+        light = optic.columns(AT / 4, None, node, period).data
+        return jnp.sum(light) * period.pixel_area
 
-    star, sky = light(full)
-    open_star, open_sky = light(optic)
+    star, open_star = star_of(full), star_of(optic)
+    sky, open_sky = (o.uniform([1.0], node, small).data for o in (full, optic))
     np.testing.assert_allclose(open_star, 1, rtol=0, atol=float(ulps(512, 1.0)))
     np.testing.assert_allclose(star, 1, rtol=0, atol=float(ulps(512, 1.0)))
     np.testing.assert_allclose(sky, open_sky, rtol=0, atol=ulps(512, open_sky.max()))
     kept = jnp.sum(abs(optic.entrance.data * cosine) ** 2) * pupil.pixel_area
     kept = kept / optic.entrance.energy()
-    star, _ = light(replace(optic, polarizations=jones[:2]))
+    star = star_of(replace(optic, polarizations=jones[:2]))
     np.testing.assert_allclose(star, kept, rtol=0, atol=float(ulps(512, 1.0)))
 
 
@@ -1021,9 +1022,10 @@ def test_the_square_of_the_fields_is_the_image_of_a_source():
     nodes = jnp.array([BAND.low_nm, BAND.high_nm])
     grid = PixelGrid.regular((6, 8), 0.45 * LOD, "arcsec")
     wave = Wavefront(("tip", "focus"), jnp.array([3.0, -2.0]))
+    here = Pose(jnp.array([0.2, -0.1]) * LOD)
     for size, copies in ((None, 2), (0.001, 14)):
-        fields = pair.fields(AT, size, nodes, grid, wave)
-        image = pair.columns(AT, size, nodes, grid, wave).data
+        fields = pair.fields(AT, size, nodes, grid, wave, here)
+        image = pair.columns(AT, size, nodes, grid, wave, here).data
         assert fields.shape == (2, copies, 6, 8)
         np.testing.assert_allclose(
             jnp.sum(abs(fields) ** 2, axis=1),
@@ -1034,12 +1036,12 @@ def test_the_square_of_the_fields_is_the_image_of_a_source():
     spread = Wavefront(("tip",), jnp.zeros(1), jnp.eye(1))
     with pytest.raises(ValueError, match="without a spread"):
         pair.fields(AT, None, nodes, grid, spread)
-    aside = jnp.array([-2 * LOD, 0.0]), None, nodes, grid, None
+    aside = jnp.array([-2 * LOD, 0.0]), None, nodes, grid, wave
     pose = Pose(jnp.array([-6 * LOD, 0.0]))
     marked = pair.columns(*aside, pose).status & PIXEL_UNKNOWN != 0
     assert 0 < jnp.mean(marked) < 1
     with pytest.raises(RuntimeError, match="too far from the source"):
-        eqx.filter_jit(pair.fields)(*aside, pose)
+        pair.fields(*aside, pose)
 
 
 @vv.case("sampled-light", "code-verification")
@@ -1074,7 +1076,7 @@ def test_a_small_star_is_drawn_as_one_point():
     for read in (small.columns, small.fields):
         for wrong, why in ((0.011, "this one is larger"), (-0.009, "nonnegative")):
             with pytest.raises(RuntimeError, match=why):
-                eqx.filter_jit(read)(AT, jnp.array(wrong * LOD), nm, grid)
+                read(AT, wrong * LOD, nm, grid)
     for derivative in (jax.jacfwd, jax.jacrev):
         with pytest.raises(ValueError, match="one point"):
             jax.jit(derivative(image, argnums=1))(AT, size)
@@ -1160,10 +1162,13 @@ def test_the_entrance_may_be_a_mirror_whose_gaps_move():
     slope = jax.grad(lambda d: camera(d).open_share)(0.0) * np.pi / 4 * D**2
     np.testing.assert_allclose(slope, 24 * 0.18 * D, rtol=1e-12)
 
+    def with_slope(offset):
+        return jax.jvp(image, (offset,), (jnp.asarray(1.0),))
+
     offset = jnp.asarray(-5e-4)
-    seen, slope = jax.jvp(image, (offset,), (jnp.asarray(1.0),))
+    seen, slope = with_slope(offset)
     np.testing.assert_allclose(seen, image(offset, drawn=True), rtol=1e-12)
-    want = (image(offset + 1e-5) - image(offset - 1e-5)) / 2e-5
+    want = (with_slope(offset + 1e-5)[0] - with_slope(offset - 1e-5)[0]) / 2e-5
     size = float(jnp.max(jnp.abs(want)))
     np.testing.assert_allclose(slope, want, atol=1e-6 * size)
     other = PlacedStop(outline, here, pupil, pupil_diameter_m=2 * D)
@@ -1308,7 +1313,10 @@ def test_modes_of_the_amplitude():
 
     at = jnp.array([0.01, -0.02, 0.015])
     step = jnp.array([0.3, -0.5, 0.8])
-    image = eqx.filter_jit(lambda c: having(c).columns(AT, None, node, grid).data)
+
+    def image(coeffs):
+        return having(coeffs).columns(AT, None, node, grid).data
+
     _, slope = jax.jvp(image, (at,), (step,))
     h = 1e-5
     numeric = (image(at + h * step) - image(at - h * step)) / (2 * h)
@@ -1559,34 +1567,31 @@ def test_a_source_on_the_lattice(kind, n):
     """
     optic = _obscured(kind, n)
     centers = np.array([[2.4, 0.8], [4.6, 1.3], [8.5, -4.2]]) * LOD
-    # Three patches of 2 by 2 samples, 0.45 lambda/D apart.
-    grids = [
-        PixelGrid.regular(
-            (2, 2), 0.45 * LOD, "arcsec", center=tuple(0.5 - at / (0.45 * LOD))
-        )
-        for at in centers
-    ]
     # Extended light has the image, and 8 lambda/D of the red edge around it.
-    farthest = np.max(np.abs(grids[0].coordinates()))
-    assert optic.lattice(grids[0]).room_arcsec > farthest + 8 * 1.12 * LOD
+    aside = PixelGrid.regular(
+        (2, 2), 0.45 * LOD, "arcsec", center=tuple(0.5 - centers[0] / (0.45 * LOD))
+    )
+    farthest = np.max(np.abs(aside.coordinates()))
+    lattice = optic.lattice(aside)
+    assert lattice.room_arcsec > farthest + 8 * 1.12 * LOD
+    # One patch of 2 by 2 samples, 0.45 lambda/D apart, looks at three places.
+    grid = PixelGrid.regular((2, 2), 0.45 * LOD, "arcsec")
     opened = replace(optic, path=OpticalPath(optic.path.stages[1:]))
     node = jnp.array([500.0])
-    peak = opened.columns(jnp.asarray(centers[1]), None, node, grids[1]).data.max()
+    peak = opened.columns(jnp.zeros(2), None, node, grid).data.max()
     rng = np.random.default_rng(11)
-    columns = eqx.filter_jit(LiveOptics.columns)
-    apply = eqx.filter_jit(LiveOptics.apply)
-    for which, grid in enumerate(grids):
-        lattice = optic.lattice(grid)
+    for center in centers:
+        rest = node, grid, None, Pose(jnp.asarray(-center))
         # Near the image, where most of its light falls, and anywhere near the star.
-        near = centers[which] + rng.normal(0, 0.6 * LOD, (4, 2))
+        near = center + rng.normal(0, 0.6 * LOD, (4, 2))
         radius = 9 * LOD * np.sqrt(rng.random(4))
         angle = 2 * np.pi * rng.random(4)
         far = radius[:, None] * np.stack([np.cos(angle), np.sin(angle)], axis=1)
         for at in np.concatenate([near, far]):
             light, word = lattice.deposit(jnp.ones((1, 1)), at[None])
             assert not word.any()
-            read = apply(optic, light, node, grid).data
-            truth = columns(optic, jnp.asarray(at), None, node, grid).data[0]
+            read = optic.apply(light, *rest, lattice).data
+            truth = optic.columns(jnp.asarray(at), None, *rest).data[0]
             np.testing.assert_allclose(read, truth, rtol=0, atol=1e-6 * float(peak))
 
 

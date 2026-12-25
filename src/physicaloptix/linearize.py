@@ -438,11 +438,9 @@ def _analytic(path, field, basis, plan):
     if size is not None and size < 1:
         raise ValueError("chunk_size must be positive")
     inputs = (basis.B, plan.factors)
-    if size is None or size >= basis.n_modes:
-        g = jax.vmap(_column, in_axes=(None, None, 0))(path, field, inputs)
-    else:
-        g = _chunked_columns(path, field, inputs, size)
-    return g, basis.kind
+    if size is not None and size >= basis.n_modes:
+        size = None
+    return _columns(path, field, inputs, size), basis.kind
 
 
 def _column(path, field, pair):
@@ -452,9 +450,11 @@ def _column(path, field, pair):
     return path.propagate(_replace_data(field, data))[0].data
 
 
-@eqx.filter_jit
-def _chunked_columns(path, field, inputs, size):
-    """Keep the optics dynamic and compile the bounded map once per batch size."""
+@eqx.filter_jit(inline=jax.Inline.JAX_EARLY)
+def _columns(path, field, inputs, size):
+    """All modes at once, or a loop over batches of ``size``, as one program."""
+    if size is None:
+        return jax.vmap(_column, in_axes=(None, None, 0))(path, field, inputs)
     return jax.lax.map(lambda pair: _column(path, field, pair), inputs, batch_size=size)
 
 

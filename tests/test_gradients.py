@@ -3,7 +3,7 @@
 The library's stated value is being differentiable, but before this file the
 suite verified gradient EXISTENCE (finite and nonzero) nearly everywhere and
 correctness only for the detector and the linearize cross-method agreement on
-a mask-only chain. Here ``jax.test_util.check_grads`` compares forward- AND
+a mask-only chain. Here ``check_slopes`` compares forward- AND
 reverse-mode autodiff against second-order finite differences through every
 propagator family (Fraunhofer, multi-scale vortex, Fresnel relay), a
 dark-zone-masked intensity loss standing in for the EFC/dark-hole objectives
@@ -26,9 +26,9 @@ import pytest
 from conftest import TEST_FRAME
 from hwoutils.numerics import roundoff
 from hwoutils.testing import ulps
-from jax.test_util import check_grads
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
+from slopes import check_slopes
 
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.elements import (
@@ -179,7 +179,7 @@ def _fresnel_relay_path(npix, alpha=3e-3):
     )
 
 
-@pytest.mark.float64_only(reason="finite-difference check_grads")
+@pytest.mark.float64_only(reason="finite differences of the second order")
 class TestCheckGrads:
     """Autodiff (fwd and rev) vs second-order finite differences."""
 
@@ -189,7 +189,7 @@ class TestCheckGrads:
         mask = _focal_mask(64, 0.25)
         loss = _masked_loss(path, field, mask, "dm")
         c0 = jnp.asarray(np.random.default_rng(0).standard_normal(6) * 0.5)
-        check_grads(loss, (c0,), order=2, modes=("fwd", "rev"), atol=1e-6, rtol=1e-6)
+        check_slopes(loss, (c0,), order=2, atol=1e-6, rtol=1e-6)
 
     def test_vortex_lyot_chain(self):
         """The headline: reverse-mode gradients through the multi-scale
@@ -200,7 +200,7 @@ class TestCheckGrads:
         mask = _focal_mask(64, 0.25)
         loss = _masked_loss(path, field, mask, "dm")
         c0 = jnp.asarray(np.random.default_rng(0).standard_normal(6) * 0.5)
-        check_grads(loss, (c0,), order=2, modes=("fwd", "rev"), atol=1e-6, rtol=1e-6)
+        check_slopes(loss, (c0,), order=2, atol=1e-6, rtol=1e-6)
 
     def test_fresnel_two_dm_relay(self):
         """Gradients w.r.t. the out-of-pupil DM cross two Fresnel hops."""
@@ -209,7 +209,7 @@ class TestCheckGrads:
         mask = _focal_mask(64, 0.25)
         loss = _masked_loss(path, field, mask, "dm2")
         c0 = jnp.asarray(np.random.default_rng(0).standard_normal(6) * 0.3)
-        check_grads(loss, (c0,), order=2, modes=("fwd", "rev"), atol=1e-6, rtol=1e-6)
+        check_slopes(loss, (c0,), order=2, atol=1e-6, rtol=1e-6)
 
     def test_amplitude_mode_map(self):
         """The fractional-amplitude perturbation map differentiates cleanly
@@ -239,7 +239,7 @@ class TestCheckGrads:
             return jnp.sum(jnp.abs(run(eps)) ** 2 * mask)
 
         c0 = jnp.asarray(np.random.default_rng(0).standard_normal(6) * 0.1)
-        check_grads(loss, (c0,), order=2, modes=("fwd", "rev"), atol=1e-6, rtol=1e-6)
+        check_slopes(loss, (c0,), order=2, atol=1e-6, rtol=1e-6)
 
 
 class TestLinearizeAnchors:

@@ -24,10 +24,10 @@ import numpy as np
 import pytest
 from conftest import TEST_FRAME
 from hwoutils.testing import ulps
-from jax.test_util import check_grads
 from optixstuff import Placement
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
+from slopes import check_slopes
 from test_support_outline import FRAME, D, N, demo_outline
 
 from physicaloptix.core import Field, PlaneKind
@@ -256,7 +256,7 @@ def _state_fractions(parts, shift, clock, flip=False, lopsided=False):
 @pytest.mark.medium
 @vv.case("reference-fraction", "code-verification", basis="spike")
 def test_the_fraction_is_traced_in_shift_and_clock_off_nominal(parts, record_property):
-    """Fails if ``jax.test_util.check_grads`` disagrees with finite differences of the
+    """Fails if the reverse slope disagrees with finite differences of the
     fraction in the stop shift and clock at the off-nominal science state, if the
     autodiff derivative differs from the autodiff derivative of the conjugate-grid
     oracle by more than ``GRAD_TOL`` of the oracle derivative, or if that oracle
@@ -268,10 +268,9 @@ def test_the_fraction_is_traced_in_shift_and_clock_off_nominal(parts, record_pro
     def fractions(shift, clock):
         return _state_fractions(parts, shift, clock)
 
-    check_grads(
+    check_slopes(
         fractions,
         (shift, clock),
-        order=1,
         modes=("rev",),
         eps=GRAD_EPS,
         atol=GRAD_TOL,

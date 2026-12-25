@@ -14,9 +14,11 @@ An observatory with this star as its optic and this history on its telescope mak
 images and frames of the hole. ``star_of`` is that of ``optixstuff.delivered_star``.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.precision import like
@@ -481,6 +483,9 @@ class SpeckleProcess(eqx.Module):
                 "first, or use cross_band_moments for the joint band "
                 "statistics"
             )
+        return _moments(self, mask)
+
+    def _moments(self, mask):
         e_pixel, g_pixel = self.response.per_pixel()
         e_pixel, g_pixel = e_pixel[0], g_pixel[0]
         moved = jnp.einsum("kl,lyx->kyx", self._modal_covariance(), g_pixel)
@@ -546,6 +551,10 @@ class SpeckleProcess(eqx.Module):
                 "cross_band_moments needs a chromatic process (wavelengths_nm "
                 "set); use moments for a monochromatic one"
             )
+        lag = like(tau_s, self.drift.sigma)
+        return replace(_cross_band_moments(self, mask, lag), tau_s=float(tau_s))
+
+    def _cross_band_moments(self, mask, tau_s):
         e_pixel, g_pixel = self.response.per_pixel()
         later = jnp.einsum("kl,jlyx->jkyx", self._modal_covariance(tau_s), g_pixel)
         gamma = jnp.einsum("ikyx,jkyx->ijyx", g_pixel, jnp.conj(later))
@@ -576,7 +585,7 @@ class SpeckleProcess(eqx.Module):
             cov_map=cov,
             gamma_pixel_map=gamma,
             p_pixel_map=p,
-            tau_s=float(tau_s),
+            tau_s=0.0,
             annulus_mean=annulus_mean,
             annulus_cov=annulus_cov,
         )
@@ -624,7 +633,12 @@ class SpeckleProcess(eqx.Module):
                 f"mask shape {tuple(np.shape(mask))} does not match the focal "
                 f"grid {tuple(self.response.G.shape[-2:])}"
             )
-        e, g = self.response.per_pixel(pixels=(rows, cols))
+        lag = like(tau_s, self.drift.sigma)
+        return _joint_covariance(self, (rows, cols), lag)
+
+    def _joint_covariance(self, pixels, tau_s):
+        w = self.wavelengths_nm.shape[0]
+        e, g = self.response.per_pixel(pixels=pixels)
         later = jnp.einsum("kl,jlq->jkq", self._modal_covariance(tau_s), g)
         gamma = jnp.einsum("ikp,jkq->ipjq", g, jnp.conj(later))
         p_kern = jnp.einsum("ikp,jkq->ipjq", g, later)
@@ -635,3 +649,11 @@ class SpeckleProcess(eqx.Module):
         )
         norms = jnp.broadcast_to(self.response.input_energy, (w,))
         return cov / (norms[:, None, None, None] * norms[None, None, :, None])
+
+
+# By hand each operation is a program of its own for every shape, a hundred in all.
+# Inside of another program nothing changes.
+_compiled = partial(eqx.filter_jit, inline=jax.Inline.JAX_EARLY)
+_moments = _compiled(SpeckleProcess._moments)
+_cross_band_moments = _compiled(SpeckleProcess._cross_band_moments)
+_joint_covariance = _compiled(SpeckleProcess._joint_covariance)
