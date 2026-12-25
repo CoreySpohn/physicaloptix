@@ -47,10 +47,9 @@ from physicaloptix.path import OpticalPath, Stage, _check_entrance, _planes
 from physicaloptix.transforms import AffineFraunhofer
 from physicaloptix.transforms.affine import SAME_CLOCK
 
-# The time of one read of 146 by 146 points of light over that of one propagation, for
-# 128 or 256 pupil samples on one CPU thread. It was 0.4 to 1.2 behind an occulter and
-# 0.04 to 0.13 for a vortex.
-_READ = 0.5  # tol: algorithm, propagations
+# The time of one read of a sample over that of one propagation. It was 0.15 to 0.4 for
+# an occulter and a vortex on 128 and 256 pupil samples, for any number of points.
+_READ = 0.3  # tol: algorithm, propagations
 
 # The lattice of extended light: points a quarter of the shortest lambda/D apart. A read
 # between them is right to 6e-8 for any wave that the pupil passes.
