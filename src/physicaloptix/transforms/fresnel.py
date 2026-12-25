@@ -22,22 +22,33 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.constants import m2nm, nm2m
+from hwoutils.leaves import as_float_leaf, is_concrete
 from hwoutils.numerics import COARSEST, split_host
 from hwoutils.precision import complex_of
 from optixstuff.grids import PixelGrid
 
-from physicaloptix.core import Field, LinearStage, PlaneKind, validate_field
+from physicaloptix.core import (
+    AbstractChromaticOp,
+    Field,
+    LinearStage,
+    PlaneKind,
+    validate_field,
+)
 from physicaloptix.diagnostics import check_sampling, fresnel_sampling_parameter
 from physicaloptix.transforms._phase import _spatial_cycles
 
 
-class Fresnel(LinearStage):
+class Fresnel(LinearStage, AbstractChromaticOp):
     """Same-grid near-field propagation by the angular-spectrum transfer function.
 
     ``forward`` maps a ``plane_in`` field on ``grid`` to ``plane_out`` on the
     same grid; ``backward`` is the adjoint (propagation by ``-z``). The chirp's
     Nyquist ratio is evaluated once at construction on the static grid and
     handled per ``on_undersampled`` ("raise", "warn", or "record").
+
+    One hop serves every wavelength: ``at_wavelength`` binds another one than that of
+    the design. A mirror out of the pupil is a hop to ``PlaneKind.INTERMEDIATE``, its
+    ``PhaseScreen`` in that plane, and a hop back over the opposite distance.
 
     Attributes:
         field_linear: The transfer function multiplies the Fourier field.
@@ -56,6 +67,8 @@ class Fresnel(LinearStage):
             below 1: 'raise', 'warn' or 'record'.
         sampling_parameter: Chirp Nyquist ratio evaluated at construction; values below
             1 mean the transfer function is undersampled.
+        bound_nm: Wavelength that ``at_wavelength`` has bound for a monochromatic
+            field, or None for ``wavelength_nm``.
     """
 
     field_linear = True
@@ -72,6 +85,7 @@ class Fresnel(LinearStage):
     npad: int = eqx.field(static=True)
     on_undersampled: str = eqx.field(static=True)
     sampling_parameter: float = eqx.field(static=True)
+    bound_nm: jax.Array | None
 
     def __init__(
         self,
@@ -145,15 +159,47 @@ class Fresnel(LinearStage):
                 "spectral_nodes_nm requires positive finite nodes and method='exact'"
             )
         self.on_undersampled = on_undersampled
-        gate_wavelength = high_nm if high_nm else wavelength_nm
-        alpha = abs(self._alpha(gate_wavelength))
-        self.sampling_parameter = (
-            fresnel_sampling_parameter(grid, alpha) * self.npad**0.5
+        self.bound_nm = None
+        self.sampling_parameter = self.check_sampling(
+            high_nm if high_nm else wavelength_nm
         )
+
+    def check_sampling(self, wavelength_nm) -> float:
+        """Apply ``on_undersampled`` at one wavelength.
+
+        Args:
+            wavelength_nm: Concrete wavelength in nanometers. The red end of a band
+                is the hardest to sample.
+
+        Returns:
+            The chirp's Nyquist ratio there.
+        """
+        alpha = abs(self._alpha(float(wavelength_nm)))
+        parameter = fresnel_sampling_parameter(self.grid, alpha) * self.npad**0.5
         check_sampling(
-            on_undersampled,
-            self.sampling_parameter,
-            f"Fresnel transfer function for grid {grid} at alpha={alpha:.3g}",
+            self.on_undersampled,
+            parameter,
+            f"Fresnel transfer function for grid {self.grid} at alpha={alpha:.3g}",
+        )
+        return parameter
+
+    def at_wavelength(self, wavelength_nm):
+        """The same hop for monochromatic light of another wavelength.
+
+        Args:
+            wavelength_nm: Wavelength in nanometers, may be traced. A concrete one is
+                held to ``on_undersampled``.
+
+        Returns:
+            The hop bound to it.
+        """
+        if is_concrete(wavelength_nm):
+            self.check_sampling(wavelength_nm)
+        return eqx.tree_at(
+            lambda hop: hop.bound_nm,
+            self,
+            as_float_leaf(wavelength_nm),
+            is_leaf=lambda leaf: leaf is None,
         )
 
     def spectral_breaks_nm(self) -> np.ndarray:
@@ -304,7 +350,8 @@ class Fresnel(LinearStage):
         """Apply the (optionally conjugated) transfer function per wavelength."""
         n = self.grid.shape[0] * self.npad
         if field.spectrum is None:
-            transfer = self._transfer(self.wavelength_nm, n, field.data.real.dtype)
+            nm = self.wavelength_nm if self.bound_nm is None else self.bound_nm
+            transfer = self._transfer(nm, n, field.data.real.dtype)
             if conjugate:
                 transfer = jnp.conj(transfer)
             return self._apply_data(field.data, transfer)
