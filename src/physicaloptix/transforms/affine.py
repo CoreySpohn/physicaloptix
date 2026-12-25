@@ -31,6 +31,7 @@ import dataclasses
 import math
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.conversions import lambda_d_to_arcsec
@@ -88,6 +89,24 @@ def _clocked_basis(basis, clock):
     if abs(math.remainder(-mirrored - clock, math.tau)) <= SAME_CLOCK:
         return -mirrored, swapped, True
     return first, tri, False
+
+
+def _waves_on(u, x, data):
+    """Return ``exp(-2 pi i u x) @ data`` for an axis x that is centred on zero.
+
+    Two samples on opposite sides share a cosine, and a sine but for its sign. So half
+    of the rows are left, and the two matrices are real, which halves the work.
+    """
+    n = len(x)
+    far, near = data[: n // 2][::-1], data[n // 2 :]
+    if n % 2:
+        far = jnp.concatenate((jnp.zeros_like(near[:1]), far))
+    angle = 2 * jnp.pi * u[:, None] * x[n // 2 :]
+    even, odd = near + far, near - far
+    apart = lambda z: jnp.concatenate((z.real, z.imag), axis=1)  # noqa: E731
+    even_real, even_imag = jnp.split(jnp.cos(angle) @ apart(even), 2, axis=1)
+    odd_real, odd_imag = jnp.split(jnp.sin(angle) @ apart(odd), 2, axis=1)
+    return jax.lax.complex(even_real + odd_imag, even_imag - odd_real)
 
 
 class AffineFraunhofer(AbstractChromaticOp):
@@ -268,11 +287,9 @@ class AffineFraunhofer(AbstractChromaticOp):
         u_y = (tri[1, 1] * drow - dy_c) / lod  # row frequency (lambda/D)
         shear = (tri[0, 1] * drow - dx_c) / lod  # row-dependent column frequency
         u_x = tri[0, 0] * dcol / lod
-        ky = jnp.exp(-2j * jnp.pi * u_y[:, None] * x[None, :])  # (ny, npup)
-        kx = jnp.exp(-2j * jnp.pi * u_x[:, None] * x[None, :])  # (nx, npup)
-        stage_one = ky @ data  # (ny, npup columns)
+        stage_one = _waves_on(u_y, x, data)  # (ny, npup columns)
         stage_one = stage_one * jnp.exp(-2j * jnp.pi * shear[:, None] * x[None, :])
-        out = (self.grid_in.pixel_area / lod) * (stage_one @ kx.T)
+        out = (self.grid_in.pixel_area / lod) * _waves_on(u_x, x, stage_one.T).T
         out = out.T if second else out
         return Field(data=out, grid=self.grid_out, plane=self.plane_out)
 
