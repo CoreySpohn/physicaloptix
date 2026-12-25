@@ -14,6 +14,7 @@ node's, however many nodes the band has.
 """
 
 from dataclasses import replace
+from functools import partial
 
 import equinox as eqx
 import jax
@@ -402,7 +403,10 @@ class PolychromaticPath(eqx.Module):
             for source in sources
         )
         # Check the plan once outside the node and source fold.
-        path = self.path.prepare()
+        return _image(self, self.path.prepare(), sources)
+
+    def _image(self, path, sources):
+        n_nodes = len(self.row.wavelengths_nm)
         weights = self.row.relative_weights
         shortest_nm = min(self.row.wavelengths_nm)
 
@@ -500,3 +504,9 @@ class PolychromaticPath(eqx.Module):
         if self._evaluator() is not None:
             require_band_limit(image)
         return image
+
+
+# A loop with a function made inside of the call is a new program at each call by hand.
+# Inside of another program nothing changes.
+_compiled = partial(eqx.filter_jit, inline=jax.Inline.JAX_EARLY)
+_image = _compiled(PolychromaticPath._image)
