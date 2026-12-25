@@ -11,7 +11,7 @@ from optixstuff.grids import PixelGrid
 from optixstuff.light import Wavefront
 from optixstuff.wavefront_error import fit_contrast
 
-from physicaloptix.elements import CoordinateInversion
+from physicaloptix.elements import CoordinateInversion, ModeBasis
 from physicaloptix.path import OpticalPath, Stage
 from tests.test_live import LOD, D, _optic
 
@@ -157,7 +157,8 @@ def test_errors_of_amplitude_keep_the_light_of_the_star():
     """Fails if an amplitude error adds light instead of moving it.
 
     The peak of the star is the square of the summed field over the light of the pupil,
-    written out here. An even sky keeps all of its light.
+    written out here. An even sky keeps all of its light. An error of the amplitude that
+    the optic has by itself stays.
     """
     optic = _optic("open")
     x, _ = optic.entrance.grid.coordinates()
@@ -173,6 +174,12 @@ def test_errors_of_amplitude_keep_the_light_of_the_star():
     pupil = np.asarray(optic.entrance.data)
     peaks = [np.sum(f) ** 2 / np.sum(f**2) for f in (pupil, pupil * np.exp(waves))]
     np.testing.assert_allclose(stars[1] / stars[0], peaks[1] / peaks[0], rtol=1e-12)
+    dust = ModeBasis(x[None] ** 2, jnp.array([2.0]), "amplitude", names=("dust",))
+    dusty = replace(optic, amplitude_modes=dust).with_errors(np.zeros(x.shape), waves)
+    star = dusty.columns(np.zeros(2), None, NODES[:1], grid).data[0, 2, 2]
+    field = pupil * np.exp(waves)
+    seen = np.sum(field * (1 + 2 * np.asarray(x) ** 2)) / np.sum(field)
+    np.testing.assert_allclose(star / stars[1], seen**2, rtol=1e-12)
 
 
 def test_contrast_of_duplicate_polarizations():
