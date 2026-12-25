@@ -434,8 +434,8 @@ Replacing $\mathrm{rms}_k^2$ with $\mathrm{rms}_k^2\,\rho_k(\tau)$ in both kerne
 (with $\rho_k$ the correlation of a mode with itself, `process.drift.correlation(tau)`)
 turns the same expression
 into the exact two-time covariance $\mathrm{Cov}[\delta_i(t), \delta_j(t + \tau)]$.
-The modal covariance $\mathrm{rms}_k^2\,\rho_k(\tau)$ is the only place either
-the wavelength or the time offset enters, so the argument does not care whether
+The time offset enters through the modal covariance $\mathrm{rms}_k^2\,\rho_k(\tau)$
+alone, and the wavelength through $G$ alone, so the argument does not care whether
 the two evaluation points differ in wavelength, in time, or both. The `tau_s`
 keyword of `cross_band_moments` is this substitution, with `tau_s=0.0` giving
 $\rho_k(0) = 1$. Modes that are pushed together, or that share a part, have a covariance
