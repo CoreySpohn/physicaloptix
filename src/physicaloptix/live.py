@@ -933,6 +933,10 @@ class LiveOptics(AbstractOptics):
 
         return np.sqrt(self._share) * jax.lax.map(at_node, nodes)
 
+    def quick(self) -> "LiveOptics":
+        """Return the optic with its light propagated in 32 bits (``single``)."""
+        return replace(self, single=True)
+
     def without_mask(self) -> "LiveOptics":
         """Return the optic with its focal masks taken out, and every stop left in."""
         stages = tuple(
