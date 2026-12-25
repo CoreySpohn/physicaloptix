@@ -326,7 +326,11 @@ def zernike_basis(grid, n_modes, *, rms_nm=1.0, diameter=1.0):
 
     Returns:
         A ``ModeBasis`` with ``B`` of shape ``(n_modes, ny, nx)`` in
-        nanometers, zero coefficients, and ``kind="opd"``.
+        nanometers, zero coefficients, and ``kind="opd"``. Its modes have no names yet,
+        and ``LiveOptics`` asks for them::
+
+            names = tuple(zernike_name(j) for j in range(1, n_modes + 1))
+            modes = dataclasses.replace(basis, names=names)
 
     Raises:
         ValueError: The diameter is not positive.
