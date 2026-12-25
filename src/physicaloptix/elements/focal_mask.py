@@ -84,9 +84,24 @@ def _pruned_apply(g, mask, rows):
     (every row, no constant-row shortcut) on the ``mask`` tangent. The shortcut
     reads only the first column of a constant row, so differentiating through it
     would drop the other entries of those rows. The unpruned term is built only
-    when the mask is a differentiated input.
+    when the mask is a differentiated input. For the same reason the first tangent
+    cannot be differentiated again with respect to the mask, and it says so.
     """
     return _pruned_core(g, mask, rows)
+
+
+@jax.custom_jvp
+def _fixed(mask):
+    """Return a mask that nothing may differentiate."""
+    return mask
+
+
+@_fixed.defjvp
+def _fixed_jvp(primals, tangents):
+    raise NotImplementedError(
+        "a second derivative in the field and in the mask needs every row of the mask: "
+        "leave out the plan of the path"
+    )
 
 
 def _pruned_apply_jvp(primals, tangents):
@@ -95,7 +110,8 @@ def _pruned_apply_jvp(primals, tangents):
     out = _pruned_core(g, mask, rows)
     tangent = jnp.zeros_like(out)
     if not isinstance(dg, SymbolicZero):
-        tangent = tangent + _pruned_core(dg, mask, rows)
+        held = mask if rows is None else _fixed(mask)
+        tangent = tangent + _pruned_core(dg, held, rows)
     if not isinstance(dmask, SymbolicZero):
         tangent = tangent + _pruned_core(g, dmask, None)
     return out, tangent
@@ -571,7 +587,7 @@ class BandLimitedRoundMask(eqx.Module):
         # Near the centre the profile is a smooth series in s**2 = sigma**2 r2
         # (no square root), so value, gradient and Hessian are exact there,
         # including the Hessian sigma**2 / 2 times the identity at the centre.
-        s2 = (self.sigma_per_arcsec * self.sigma_per_arcsec) * r2
+        s2 = jnp.minimum(self.sigma_per_arcsec**2 * r2, self.clip**2)
         series = s2 * (
             0.25
             - s2
@@ -580,7 +596,7 @@ class BandLimitedRoundMask(eqx.Module):
                 - s2 * (7.0 / 4608.0 - s2 * (7.0 / 122880.0 - s2 * (11.0 / 7372800.0)))
             )
         )
-        small = s2 < min(_SERIES_MAX_S, self.clip) ** 2
+        small = s2 < _SERIES_MAX_S**2
         t = jnp.where(small, series, bessel)
         for region in self.regions:
             loops = region.outline.boundary()

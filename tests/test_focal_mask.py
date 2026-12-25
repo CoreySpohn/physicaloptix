@@ -142,6 +142,30 @@ class TestFullBandMaskStage:
             atol=float(ulps(4 * (15 + 45), np.abs(grads["mft"]).max())),
         )
 
+    def test_a_planned_mask_refuses_a_mixed_second_derivative(self):
+        """Fails if the slope in the field, taken on in the mask, reads one column only.
+
+        Every sample of a mask on the full band adds ``1 / n^2`` of the light at one
+        frequency to a sample of the pupil.
+        """
+        pupil = PixelGrid.pupil(4)
+        fft = FullBandFraunhofer(pupil, TEST_FRAME, 1)
+        data = jnp.zeros(pupil.shape).at[0, 0].set(1)
+
+        def slope(amplitude, rows):
+            mask = jnp.ones_like(data).at[0, 1].set(amplitude)
+            stage = FocalPlaneMask(fft, mask, row_plan=rows)
+
+            def out(gain):
+                field = Field(data * gain, pupil, PlaneKind.PUPIL)
+                return stage(field).data[0, 0].real
+
+            return jax.grad(out)(1.0)
+
+        np.testing.assert_allclose(jax.grad(slope)(1.0, None), 1 / 16, rtol=1e-5)
+        with pytest.raises(NotImplementedError, match="leave out the plan"):
+            jax.grad(slope)(1.0, [1])
+
     def test_row_plan_guard_of_an_integer_mask_is_a_float_scalar(self):
         """A binary mask given as integers still gets a float guard, the only kind the
         NaN error mode can poison."""
@@ -188,6 +212,21 @@ class TestFullBandMaskStage:
         pupil = PixelGrid.regular((16, 16), 1 / 8, "pupil_diameter")
         assert FullBandFraunhofer(pupil, TEST_FRAME, 2).grid_out == PixelGrid.focal(
             32, 0.25, TEST_FRAME
+        )
+
+    def test_offset_pupil_has_flat_axial_spectrum(self):
+        """Fails if phase ramps ignore the pupil origin. Allow FFT roundoff."""
+        n = 6
+        grid = PixelGrid.regular((n, n), 1 / n, "pupil_diameter", center=(3, 2))
+        fft = FullBandFraunhofer(grid, TEST_FRAME, 2)
+        data = jnp.zeros(grid.shape).at[2, 3].set(n**2)
+        field = Field(data, grid, PlaneKind.PUPIL)
+        out = fft.forward(field)
+        tol = float(ulps(64, data.dtype.type(1)))
+        np.testing.assert_allclose(out.data, 1, rtol=0, atol=tol)
+        flat = Field(jnp.ones_like(out.data), out.grid, out.plane)
+        np.testing.assert_allclose(
+            fft.backward(flat).data, data, rtol=0, atol=tol * n**2
         )
 
     def test_fft_refuses_what_it_cannot_transform(self):
@@ -272,6 +311,14 @@ class TestBandLimitedRoundMask:
         want[0] = 0.0
         np.testing.assert_allclose(got, want, rtol=0, atol=float(ulps(64, 1.0)))
         assert got[-1] == got[-2]
+        # Fails if the clipped tail drops the small-argument series.
+        # At 1e-4 the first two terms are accurate beyond double precision.
+        clip = 1e-4
+        tail = BandLimitedRoundMask(sigma, clip).transmission(1.0, 0.0)
+        exact = clip**2 / 4 - 5 * clip**4 / 192
+        np.testing.assert_allclose(
+            tail, exact, atol=ulps(8, tail.dtype.type(exact)), rtol=0
+        )
 
     @vv.case("focal-mask-traced-profile", "code-verification", basis="exact-algebra")
     def test_gradients_in_the_traced_inputs(self):

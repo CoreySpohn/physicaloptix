@@ -177,6 +177,19 @@ class FullBandFraunhofer(LinearStage):
         """
         return np.empty(0)
 
+    def _origin_phase(self, data, sign):
+        """Shift the Fourier origin from the geometric center to the optical axis."""
+        center = (self.grid_in.shape[0] - 1) / 2
+        dx = self.grid_in.center_x - center
+        dy = self.grid_in.center_y - center
+        if dx == dy == 0:
+            return data
+        n = self.grid_out.shape[0]
+        cycles = (np.arange(n) - (n - 1) / 2) / n
+        x = jnp.asarray(np.exp(sign * 2j * np.pi * dx * cycles), dtype=data.dtype)
+        y = jnp.asarray(np.exp(sign * 2j * np.pi * dy * cycles), dtype=data.dtype)
+        return data * y[:, None] * x[None, :]
+
     def forward(self, field):
         """Propagate ``plane_in`` -> ``plane_out``; equals ``cmft_fwd`` on the band.
 
@@ -192,6 +205,7 @@ class FullBandFraunhofer(LinearStage):
         refuse_spectrum(field, "FullBandFraunhofer")
         grid_out = self.grid_out
         data = self.grid_in.pixel_area * fft_fwd(field.data, grid_out.shape[0])
+        data = self._origin_phase(data, 1)
         return Field(
             data=data, grid=grid_out, plane=self.plane_out, spectrum=field.spectrum
         )
@@ -210,7 +224,9 @@ class FullBandFraunhofer(LinearStage):
             field, plane=self.plane_out, grid=grid_out, context="FullBandFraunhofer"
         )
         refuse_spectrum(field, "FullBandFraunhofer")
-        data = grid_out.pixel_area * fft_bwd(field.data, self.grid_in.shape[0])
+        data = grid_out.pixel_area * fft_bwd(
+            self._origin_phase(field.data, -1), self.grid_in.shape[0]
+        )
         return Field(
             data=data,
             grid=self.grid_in,
