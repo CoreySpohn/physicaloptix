@@ -124,6 +124,9 @@ class TestFresnelSamplingGate:
         )  # 4x points, same pitch
         p4 = fresnel_sampling_parameter(padded, alpha)
         np.testing.assert_allclose(p4 / p1, 2.0, rtol=1e-12)
+        # Fails if the construction gate checks the unpadded frequency spacing.
+        hop = _fresnel(PixelGrid.pupil(128), alpha, npad=4)
+        np.testing.assert_array_max_ulp(hop.sampling_parameter, p4, maxulp=4)
 
 
 class TestFresnelParaxial:

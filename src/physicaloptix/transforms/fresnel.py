@@ -147,7 +147,9 @@ class Fresnel(LinearStage):
         self.on_undersampled = on_undersampled
         gate_wavelength = high_nm if high_nm else wavelength_nm
         alpha = abs(self._alpha(gate_wavelength))
-        self.sampling_parameter = fresnel_sampling_parameter(grid, alpha)
+        self.sampling_parameter = (
+            fresnel_sampling_parameter(grid, alpha) * self.npad**0.5
+        )
         check_sampling(
             on_undersampled,
             self.sampling_parameter,
