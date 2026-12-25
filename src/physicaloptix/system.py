@@ -379,6 +379,11 @@ class SplitterPort(eqx.Module):
     split: BeamSplitter
     port: str = eqx.field(static=True)
 
+    @property
+    def pointwise(self):
+        """A built-in port only multiplies the incident field at each sample."""
+        return type(self.split) is BeamSplitter
+
     def _field_linearity_valid(self):
         """A port projection preserves the splitter's declared field linearity."""
         return is_field_linear(self.split) and preserves_spectrum(self.split)

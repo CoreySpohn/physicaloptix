@@ -47,6 +47,7 @@ from physicaloptix.elements import (
 from physicaloptix.live import LiveOptics
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.sources import PointSource
+from physicaloptix.system import BeamSplitter, Branch, OpticalSystem
 from physicaloptix.transforms import AffineFraunhofer, FullBandFraunhofer
 
 pytestmark = pytest.mark.float64_only(reason="sampled light requires double precision")
@@ -80,6 +81,16 @@ def _optic(kind, clock=0.0, n=24):
             mask = MultiScaleVortex.build(6, n, q=8, window_size=4)
         stages = (Stage("mask", mask), Stage("stop", stop))
     return LiveOptics(entrance, OpticalPath(stages), BAND, D, modes, clock)
+
+
+def test_splitter_loss_survives_mask_removal():
+    """Fails if removing a focal mask also restores the light of another arm."""
+    optic = _optic("open", n=8)
+    split = BeamSplitter.energy(0.75, grid=optic.entrance.grid, plane=PlaneKind.PUPIL)
+    fork = OpticalSystem(optic.path, split, (Branch("a", "transmit", optic.path),))
+    channel = replace(optic, path=fork.as_channel_path("a")[0])
+    out, _ = channel.without_mask().path.propagate(optic.entrance)
+    np.testing.assert_array_equal(out.data, optic.entrance.data / 2)
 
 
 def _with_rear(optic, maps, names, before=()):
