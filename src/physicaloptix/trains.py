@@ -8,6 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 import yaml
 from hwoutils.constants import nm2m
+from hwoutils.leaves import require_range
 
 from physicaloptix.core import PlaneKind
 from physicaloptix.elements import ModeBasis, PhaseScreen
@@ -113,8 +114,11 @@ def build_mirror_train(
         The assembled ``OpticalPath``.
     """
     ordered = sorted(specs, key=lambda s: s.alpha)
-    if any(s.alpha < 0 for s in ordered):
-        raise ValueError("mirror alpha must be non-negative")
+    for spec in ordered:
+        require_range(f"alpha of mirror {spec.name}", spec.alpha, 0.0)
+        if spec.surface_nm is not None:
+            require_range(f"surface_nm of mirror {spec.name}", spec.surface_nm)
+    require_range("wavelength_nm", wavelength_nm, 0.0, open_low=True)
     z_unit = beam_diameter_m**2 / (wavelength_nm * nm2m)
 
     def hop(name, d_alpha, plane_in, plane_out):

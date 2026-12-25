@@ -17,11 +17,14 @@ sampling gate (:func:`physicaloptix.diagnostics.fresnel_sampling_parameter`,
 adopted from abcdLux) flags an undersampled chirp.
 """
 
+from operator import index
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.constants import m2nm, nm2m
+from hwoutils.leaves import require_range
 from hwoutils.numerics import COARSEST, split_host
 from hwoutils.precision import complex_of
 from optixstuff.grids import PixelGrid
@@ -123,10 +126,13 @@ class Fresnel(LinearStage):
         """
         if method not in ("fresnel", "exact"):
             raise ValueError(f"method must be fresnel/exact, got {method!r}")
-        if int(npad) < 1:
+        if index(npad) < 1:
             raise ValueError(f"npad must be a positive integer, got {npad}")
+        require_range("distance_m", distance_m)
+        require_range("beam_diameter_m", beam_diameter_m, 0.0, open_low=True)
+        require_range("wavelength_nm", wavelength_nm, 0.0, open_low=True)
         self.method = method
-        self.npad = int(npad)
+        self.npad = index(npad)
         self.grid = grid
         self.plane_in = plane_in
         self.plane_out = plane_out
