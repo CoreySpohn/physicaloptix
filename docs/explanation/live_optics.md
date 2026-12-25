@@ -325,7 +325,7 @@ clear pupil gives at most.
 
 `skyscapes.light.lattice_flux` puts a disk on the lattice from cells of $\lambda/8D$. The errors below
 are shares of the peak of the disk's image behind a charge six vortex, against cells of
-$0.045\,\lambda/D$ over the same square.
+$0.045\,\lambda/D$ over the same square. The width of a belt is the standard deviation of its profile.
 
 | Disk | Largest error |
 |---|---:|
