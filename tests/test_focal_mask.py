@@ -14,7 +14,7 @@ import pytest
 from conftest import TEST_FRAME, mask_window, select_mask_transform
 from hwoutils.testing import ulps
 from jax.test_util import check_grads
-from optixstuff import Outline, Segment
+from optixstuff import Arc, Outline, Segment
 from optixstuff.grids import Frame, PixelGrid
 from optixstuff.spectral import Band
 
@@ -560,6 +560,7 @@ def test_a_mask_by_its_rows_is_the_whole_mask():
     """Fails if a row that varies is left out, or if a row of one number is wrong.
 
     A box that leaves the field on one side only varies along x; one across it does not.
+    A round spot is wider than its one vertex.
     The slopes are those in the amplitudes of the boxes, inside and outside of the rows.
     """
     pupil = PixelGrid.pupil(64)
@@ -572,12 +573,15 @@ def test_a_mask_by_its_rows_is_the_whole_mask():
     )
     band = Band(520.0, 580.0)
     field = Field(_pupil_field(64), pupil, PlaneKind.PUPIL)
+    circle = Arc((100.0, 500.0), (100.0, 500.0), (0.0, 500.0))
+    spot = Outline.from_loops([[circle]], unit="mas", frame="focal_mask")
 
     def light(amplitudes, planned, nm):
         regions = tuple(
             MaskRegion.box(*box[:4], a)
             for box, a in zip(boxes, amplitudes, strict=True)
         )
+        regions += (MaskRegion(spot, 0.3),)
         mask = AngularMask(BandLimitedRoundMask(40.0, regions=regions), lens)
         stage = (mask.planned(band) if planned else mask).at_wavelength(nm)
         assert isinstance(stage, RowMask) == planned

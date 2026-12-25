@@ -681,9 +681,12 @@ class BandLimitedRoundMask(eqx.Module):
         y = y_arcsec - self.center_arcsec[1]
         varies = jnp.abs(y) <= self.clip / self.sigma_per_arcsec + edge
         for region in self.regions:
-            corners = np.asarray(region.outline.vertices.values) * mas2arcsec
-            (x0, y0), (x1, y1) = corners.min(axis=0), corners.max(axis=0)
+            outline = region.outline
+            corners = np.asarray(outline.vertices.values)
+            # An arc reaches beyond its two ends.
+            (x0, x1), (y0, y1) = outline._bounding_box() * mas2arcsec
             box = len(corners) == 4 and all(len(set(c)) == 2 for c in corners.T)
+            box = box and not any(outline.kinds)
             wide = box & (max(x0, -x1) < -reach_arcsec - abs(self.center_arcsec[0]))
             varies = jnp.where(
                 wide,
