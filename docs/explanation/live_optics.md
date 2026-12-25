@@ -9,20 +9,21 @@ one CPU thread of a shared computer and moved by up to 70 percent with its load.
 
 A star is the average of seven points. The rule is exact through degree five, and captures 8/9 of
 a leak of sixth order. The error is in contrast, the largest at 2 to 5 $\lambda/D$ at 500 nm on a
-6 m pupil.
+clear 6 m pupil of 256 samples with a stop of nine tenths.
 
 | Diameter | Vortex charge | Mean contrast | Largest error |
 |---:|---:|---:|---:|
-| 1 mas | 4 | 3.6e-10 | 5e-14 |
-| 1 mas | 6 | 7.6e-12 | 5e-14 |
-| 2 mas | 6 | 1.1e-11 | 3e-12 |
+| 1 mas | 4 | 3.4e-10 | 1.1e-13 |
+| 1 mas | 6 | 2.3e-12 | 7e-14 |
+| 2 mas | 6 | 6.8e-12 | 4.5e-12 |
 
 ### A star that is small enough to be a point
 
 Seven points are seven propagations. A star that the coronagraph cannot tell from a point needs one, and the
 optic says up to which diameter that is so:
 
-```python
+% Not run: it is one setting of an optic of yours.
+```python notest
 import dataclasses
 
 optic = dataclasses.replace(optic, point_star_arcsec=1e-3)
@@ -65,7 +66,7 @@ nine tenths of the pupil and cells that hold their open area:
 | 32 | 1.5e-7 | 2.4e-7 |
 | 64 | 5e-9 | 9e-9 |
 | 128 | 1.3e-10 | 1.9e-10 |
-| 256 | 8e-12 | 9e-12 |
+| 256 | 1.6e-12 | 3.4e-12 |
 
 A planet like Earth has 1e-10 to 3e-10 of the light of its star. So 64 samples bury it, 128 make a second
 one, and 256 are enough. Another pupil or stop moves these numbers by a factor of three. Ask for your own
@@ -100,9 +101,9 @@ assert 3e-9 < coarse.grid_contrast(finer) < 1e-8  # not for an Earth twin
 ```
 
 The difference is what the coarser of the two leaks, to a few percent. Where the wavefront has a real error,
-that light is in both drawings and drops out, but not its product with the false wave. An error of 5 nm rms gave
-2e-5 of real starlight, and 64 samples changed it by 1e-7 rms, half a percent, against 1.4e-9 for the same
-design without an error.
+that light is in both drawings and drops out, but not its product with the false wave. In this design an error of
+5 nm rms gives 3e-5 of real starlight, and 64 samples change it by 4e-7 rms, 1.5 percent, against 5e-9 without
+an error.
 
 ### A mask that fits the grid
 
@@ -221,7 +222,7 @@ grid from the exact share of each sample that is open, so a gap that is a quarte
 takes a quarter of its light. As the `entrance` of `LiveOptics` it is the mirror under even light, and as
 a stage of the path it is a stop:
 
-```python
+```python continuation
 from dataclasses import replace
 
 from optixstuff import Placement
@@ -278,105 +279,25 @@ included. A source at an angle appears at that angle times the factor. The check
 use lambda/D without it. A magnification is close to degenerate with the width of the pupil and with a
 constant growth of the mask, so give it a prior.
 
-### Coefficients stored with earlier versions
-
-Before version 5 a mode was divided by the rms of its own samples inside the rim. **Multiply a stored
-coefficient by the factor of its mode and of its grid** to get the same wavefront inside the rim. The first
-three columns are for a disk as wide as the grid, which is the default. The others are for a disk through the
-outermost centers of the cells, `diameter=(n - 1) / n`, which is that of STPSF.
-
-| Noll mode | 64 samples | 128 | 256 | 64, STPSF | 128, STPSF | 256, STPSF |
-|---:|---:|---:|---:|---:|---:|---:|
-| 4 | 0.9966 | 0.9982 | 1.0001 | 1.0068 | 1.0019 | 1.0006 |
-| 5 | 0.9979 | 0.9982 | 1.0006 | 1.0027 | 1.0001 | 0.9996 |
-| 6 | 0.9953 | 0.9981 | 0.9996 | 1.0111 | 1.0036 | 1.0016 |
-| 7 | 0.9950 | 0.9973 | 1.0001 | 1.0102 | 1.0028 | 1.0009 |
-| 8 | 0.9950 | 0.9973 | 1.0001 | 1.0102 | 1.0028 | 1.0009 |
-| 9 | 0.9949 | 0.9972 | 1.0001 | 1.0103 | 1.0028 | 1.0009 |
-| 10 | 0.9949 | 0.9972 | 1.0001 | 1.0103 | 1.0028 | 1.0009 |
-| 11 | 0.9933 | 0.9964 | 1.0002 | 1.0134 | 1.0037 | 1.0012 |
-| 12 | 0.9915 | 0.9964 | 0.9994 | 1.0202 | 1.0066 | 1.0029 |
-| 13 | 0.9951 | 0.9964 | 1.0009 | 1.0070 | 1.0009 | 0.9995 |
-| 14 | 0.9879 | 0.9959 | 0.9997 | 1.0197 | 1.0091 | 1.0022 |
-| 15 | 0.9988 | 0.9968 | 1.0006 | 1.0080 | 0.9985 | 1.0001 |
-| 16 | 0.9918 | 0.9956 | 1.0002 | 1.0166 | 1.0046 | 1.0015 |
-| 17 | 0.9918 | 0.9956 | 1.0002 | 1.0166 | 1.0046 | 1.0015 |
-| 18 | 0.9917 | 0.9955 | 1.0002 | 1.0168 | 1.0046 | 1.0015 |
-| 19 | 0.9917 | 0.9955 | 1.0002 | 1.0168 | 1.0046 | 1.0015 |
-| 20 | 0.9916 | 0.9954 | 1.0002 | 1.0173 | 1.0047 | 1.0015 |
-| 21 | 0.9916 | 0.9954 | 1.0002 | 1.0173 | 1.0047 | 1.0015 |
-| 22 | 0.9903 | 0.9948 | 1.0002 | 1.0194 | 1.0055 | 1.0017 |
-| 23 | 0.9919 | 0.9947 | 1.0013 | 1.0117 | 1.0017 | 0.9994 |
-| 24 | 0.9886 | 0.9949 | 0.9992 | 1.0278 | 1.0093 | 1.0041 |
-| 25 | 0.9969 | 0.9952 | 1.0009 | 1.0127 | 0.9984 | 1.0003 |
-| 26 | 0.9835 | 0.9942 | 0.9996 | 1.0277 | 1.0129 | 1.0032 |
-| 27 | 0.9833 | 0.9946 | 1.0003 | 1.0009 | 1.0041 | 1.0002 |
-| 28 | 0.9968 | 0.9945 | 1.0002 | 1.0421 | 1.0072 | 1.0033 |
-| 29 | 0.9890 | 0.9941 | 1.0003 | 1.0221 | 1.0063 | 1.0020 |
-| 30 | 0.9890 | 0.9941 | 1.0003 | 1.0221 | 1.0063 | 1.0020 |
-| 31 | 0.9888 | 0.9940 | 1.0003 | 1.0225 | 1.0064 | 1.0020 |
-| 32 | 0.9888 | 0.9940 | 1.0003 | 1.0225 | 1.0064 | 1.0020 |
-| 33 | 0.9886 | 0.9939 | 1.0003 | 1.0233 | 1.0065 | 1.0020 |
-| 34 | 0.9886 | 0.9939 | 1.0003 | 1.0233 | 1.0065 | 1.0020 |
-| 35 | 0.9884 | 0.9937 | 1.0003 | 1.0244 | 1.0066 | 1.0021 |
-| 36 | 0.9884 | 0.9937 | 1.0003 | 1.0244 | 1.0066 | 1.0021 |
-| 37 | 0.9878 | 0.9935 | 1.0003 | 1.0244 | 1.0071 | 1.0023 |
-
-This is the factor for other grids and disks:
-
-```python
-import numpy as np
-from optixstuff.grids import PixelGrid
-from physicaloptix import zernike_basis
-
-
-def new_over_old(n_samples, last_mode, diameter=1.0):
-    """What to multiply stored coefficients of Noll modes 1 to last_mode by."""
-    grid = PixelGrid.pupil(n_samples)
-    inside = np.hypot(*np.meshgrid(*grid.regular_axes())) <= diameter / 2
-    modes = np.asarray(zernike_basis(grid, last_mode, diameter=diameter).B)
-    return 1 / np.sqrt(np.mean(modes[:, inside] ** 2, axis=1))
-
-
-factors = new_over_old(128, 37)
-np.testing.assert_allclose(factors[[3, 36]], [0.9982, 0.9935], atol=5e-5)
-```
-
-- **Fourier modes** of up to 10 cycles across the pupil changed by at most 0.17, 0.05 and 0.01 percent at 64, 128
-  and 256 samples.
-- **Pistons of segments** did not change if cells were in or out, the old default. With 8 by 8 points in each
-  cell the factor is 1.022 to 1.030, 1.012 to 1.015 and 1.006 to 1.007 at 64, 128 and 256 samples on the EAC1
-  pupil.
-- **Tilts of segments** changed by up to 5, 2.3 and 1.4 percent with cells in or out, and by up to 6.5, 3.7 and
-  1.6 percent with 8 by 8 points, another factor for each segment.
-- **Coefficients of a tilt-free basis** belong to mixtures of modes. With the two bases `old` and `new`, made
-  by `tilt_free_basis` from the old and the new modes, and the factors `f` of those modes, they are
-  `new.retained @ (f * (old.retained.T @ c_old))`.
-- **A covariance** $\Sigma$ of coefficients becomes $D \Sigma D$, with the factors on the diagonal of $D$.
-- **When this holds.** All lit cells lie inside of `diameter`, because the old modes were zero beyond it. The disk
-  of STPSF is one sample narrower than its pupil. There the formula for a tilt-free basis errs by up to 30 percent of
-  a map at 32 samples and 6 percent at 128. All of it inside the disk is piston and tilt, which belong to the pointing.
-- **What has to be done again:** a fit with a prior on the coefficients, unless the prior is carried over in the same
-  way, and a hole or a fit that used the step of the old modes in the cells on the rim.
-
 ## A drift during the exposure
 
-The spread of a wavefront is averaged with two points per column of its root. The error is that of
-the worst pixel, as a share of the starlight in it, for ten modes at 3 to 6 $\lambda/D$. The
-occulter is at 2100 nm with a static error of 70 nm.
+The spread of a wavefront is averaged with two points per column of its root. The error is a share of the
+starlight in a pixel at 2 to 9 $\lambda/D$, for ten modes at 3 to 6 $\lambda/D$, against the mean of 16,000
+wavefronts. The occulter has a radius of 4 $\lambda/D$ at 2100 nm and a static error of 70 nm.
 
-| Mask | Spread | Error |
-|---|---|---:|
-| Occulter | 7.5 nm in total | 0.04 percent |
-| Occulter | 7.5 nm per mode | 1.2 percent |
-| Vortex of charge six, 500 nm | 100 pm per mode | 1.4 percent |
+| Mask | Spread | Median pixel | Worst pixel |
+|---|---|---:|---:|
+| Occulter | 7.5 nm in total | below 0.01 percent | 0.9 percent |
+| Occulter | 7.5 nm per mode | 0.1 percent | 6 percent |
+| Vortex of charge six, 500 nm | 100 pm per mode | below 0.01 percent | 0.06 percent |
 
-Compare a larger drift with an average over more wavefronts.
+The worst pixels behind the occulter are dark ones, with less than 2 percent of the median light. Compare a
+larger drift with an average over more wavefronts.
 
 The star and the drift are averaged together, because their joint terms matter near a deep null. For
 a star of 1 mas behind a vortex of charge six at 500 nm and 6 m, with ten modes of 2 pm each and a
-mean contrast of 1e-10, adding the two changes separately errs by 1.8e-14 in contrast. At 20 pm and a
-mean contrast of 1e-7 it errs by 1.8e-12.
+mean contrast of 1e-10, adding the two changes separately errs by up to 2e-13 in contrast at 3 to 6
+$\lambda/D$. At 20 pm and a mean contrast of 1e-7 it errs by up to 2e-11.
 
 ## Propagation in 32 bits
 
@@ -404,7 +325,7 @@ clear pupil gives at most.
 
 `skyscapes.light.lattice_flux` puts a disk on the lattice from cells of $\lambda/8D$. The errors below
 are shares of the peak of the disk's image behind a charge six vortex, against cells of
-$0.045\,\lambda/D$ over the same square.
+$0.045\,\lambda/D$ over the same square. The width of a belt is the standard deviation of its profile.
 
 | Disk | Largest error |
 |---|---:|
@@ -471,13 +392,16 @@ and 1.6 percent.
 ### Fewer wavelengths
 
 Behind a mask the way to a faster image is a coarse wavelength rule. These are the largest errors
-over the maximum of the image, against 68 wavelengths and for a spectrum with a line.
+over the maximum of the image, for a band 2 percent wide, against nine wavelengths. The spectrum has a
+line and is integrated exactly, so the error is that of the optics alone.
 
 | Wavelengths | Disk, occulter | Sky, occulter | Disk, vortex | Sky, vortex |
 |---:|---:|---:|---:|---:|
-| 1 | 1.3e-5 | 4.3e-5 | 1.5e-4 | 2.5e-4 |
-| 2 | 6.6e-7 | 9.8e-7 | 1.1e-6 | 1.1e-6 |
-| 3 | 1.7e-7 | 2.3e-7 | 2.8e-8 | 2.3e-8 |
+| 1 | 3.0e-4 | 1.1e-4 | 2.4e-4 | 1.3e-4 |
+| 2 | 9e-7 | 4e-7 | 6e-7 | 5e-7 |
+| 3 | 3e-8 | 1e-8 | 4e-8 | 2e-8 |
+
+In a band 10 percent wide the errors behind the vortex are 1e-3, 6e-6 and 4e-6 at most.
 
 ## A package for yield codes
 

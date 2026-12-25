@@ -5,10 +5,8 @@ focal plane and forms a micro-pupil (a demagnified image of the telescope
 pupil) at its back focal plane, which the spectrograph relays onto the
 detector. The PSFlet is therefore the pupil image convolved with the Fourier
 transform of the lenslet aperture -- broad sinc^2 wings for a square lenslet
--- optionally truncated by a pinhole at the micro-pupil plane (the BIGRE
-design of Antichi et al. 2009, used by SPHERE/CHARIS/Roman CGI) and by the
-spectrograph stop. Rizzo et al. 2017 (the WFIRST IFS simulator) is the
-template-level precedent.
+-- optionally truncated by a pinhole at the micro-pupil plane and by the
+spectrograph stop, as in the instrument that Rizzo et al. 2017 simulate.
 
 ``LensletChain`` composes three continuous-FT MFTs in normalized units:
 
@@ -90,7 +88,7 @@ class LensletChain(eqx.Module):
             geometric lenslet-image beam spans [-1/2, 1/2]; 0.5 passes it
             exactly.
         stop_kind: Stop shape, ``"square"`` or ``"circular"``.
-        pinhole_radius: BIGRE pinhole radius at the micro-pupil
+        pinhole_radius: Radius of the pinhole at the micro-pupil
             [diffraction units]; ``None`` for no pinhole.
         fill_factor: Transmissive fraction of the lenslet pitch per axis.
         illumination: Canonical template illumination: ``"psf"`` (the
@@ -526,7 +524,7 @@ class LensletChain(eqx.Module):
 
 
 def pixel_integrate(intensity, n_quad, stride):
-    """Use optixstuff.grids.integrate_footprints for detector windows.
+    """Average fine samples of an intensity over windows one detector pixel wide.
 
     Args:
         intensity: Fine samples of an intensity density.

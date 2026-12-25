@@ -185,7 +185,7 @@ ax.set(xlabel=r"$\lambda/D$", ylabel=r"$\lambda/D$", title="bare telescope, plan
 fig.colorbar(im, ax=ax, label="contrast to the star's peak");
 ```
 
-Every point of the dashed orbit lies on a ring of the star's diffraction pattern at a million times the
+Every point of the dashed orbit lies on a ring of the star's diffraction pattern at more than a million times the
 planet's brightness. Removing that pattern is the coronagraph's job.
 
 ## A vortex coronagraph, stage by stage
@@ -370,7 +370,7 @@ for label, s in (("near end", sep_near), ("far end", sep_far)):
 ```
 
 The signal-to-noise ratio that decides it also needs the collecting area, the detector and the exposure time, which
-[jaxedith](https://jaxedith.readthedocs.io/en/latest/tutorials/exposure_time.html) takes.
+[jaxedith](https://jaxedith.readthedocs.io/en/latest/) takes.
 
 ## What a segmented aperture adds
 
@@ -450,9 +450,9 @@ for ax, img, title in (
 fig.colorbar(im, ax=[ax_b, ax_c], label="contrast to the bare peak", shrink=0.8);
 ```
 
-The segmented aperture leaves a residual that follows the segment edges. The vortex null is exact for a circular
-aperture, because the integral of a symmetric field times the winding phase vanishes; segments and gaps break that
-symmetry, and the starlight they diffract lands inside the Lyot stop. The 192-pixel grid resolves the gaps only
+The segmented aperture leaves a residual that follows the segment edges. The vortex null is exact for a clear circular
+aperture and an even charge ([Building a coronagraph](building_a_coronagraph) says why). Segments and gaps are another pupil, and
+starlight that they diffract lands inside the Lyot stop. The 192-pixel grid resolves the gaps only
 coarsely, so the printed ratio is an order of magnitude, not a converged value. The radial profiles below put the two
 residuals on one axis.
 

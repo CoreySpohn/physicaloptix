@@ -158,7 +158,7 @@ error budget, and the total wavefront error adds in quadrature,
 
 $$\sigma = \sqrt{\textstyle\sum_m a_m^2}.$$
 
-Let's draw random coefficients, drop piston and tilt (which move the image but do not blur it), scale the vector
+Let's draw random coefficients, drop piston and tilt (which do not blur the image), scale the vector
 to a 30 nm total, and check the sum rule against the rms of the map itself.
 
 ```{code-cell} ipython3
@@ -408,8 +408,8 @@ print(f"ratio {aberr[band].mean() / perfect[band].mean():.0f}")
 The flat wavefront is nulled to about $10^{-9}$ of the peak, which is the floor of this grid and not of the
 coronagraph (a finer grid goes deeper). The aberrated field sits more than three decades above it. We can
 estimate that without the propagation. A wavefront of rms $\sigma$ scatters a fraction $(2\pi\sigma/\lambda)^2$
-of the starlight out of the core. The perfect image carries $4/\pi$ of its peak per $(\lambda/D)^2$ summed over
-the plane, and the scattered light lands in the annulus the basis spans.
+of the starlight out of the core. The light of the whole perfect image is its peak times $4/\pi\,(\lambda/D)^2$,
+and the scattered light lands in the annulus the basis spans.
 
 ```{code-cell} ipython3
 scattered_fraction = (2 * np.pi * SIGMA_NM / WL) ** 2

@@ -1,7 +1,7 @@
 """The optical path: named, plane-tagged stages folded once.
 
 ``OpticalPath.propagate`` is one Python fold over a static tuple of stages, so
-plane validation, tapped intermediates, and (later) linearization are views
+plane validation and tapped intermediates are views
 of the same fold rather than separate code paths. The fold is unrolled at
 trace time by construction -- each stage retags the field's static plane and
 grid, so the pytree structure changes stage to stage and a ``lax.scan`` over

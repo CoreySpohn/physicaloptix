@@ -189,8 +189,7 @@ def plot_speckle_ensemble(
     **Data only.** With an ensemble and no model, moment-match the Rician:
     for the ensemble mean ``m`` and variance ``v`` of the TOTAL INTENSITY,
     ``i_s = m - sqrt(m^2 - v)`` and ``i_c = sqrt(m^2 - v)``; pass the result
-    as ``i_c=`` and ``gamma=``. That estimator is the 12_apriori use, and it
-    is deliberately left to the caller rather than run silently: a fit is a
+    as ``i_c=`` and ``gamma=``. That is left to the caller: a fit is a
     claim about the data, not a plotting default.
 
     Args:
@@ -364,10 +363,9 @@ def plot_field_ellipse(
     color with the rest of the document: the analytic ellipse takes
     ``roles.model``, the empirical cloud ``roles.measured``.
 
-    At the reference wavelength, build complex increments from the public
-    coefficients as ``np.einsum("tm,myx->tyx", field.coefficients(elapsed_s=times_s),
-    field.response.per_pixel()[1][0])``. For a propagated chromatic field first use
-    ``field.at_wavelength(w)`` and use its interpolated sensitivity as given.
+    The increments of a drawn history of one wavelength are
+    ``np.einsum("tm,myx->tyx", process.draw(key, times_s).nm,
+    process.response.per_pixel()[1][0])``.
 
     The false-alarm circle is origin-centered with radius
     ``sqrt(i_c + threshold * normalization)``: it is the contour of TOTAL
