@@ -281,17 +281,18 @@ constant growth of the mask, so give it a prior.
 
 ## A drift during the exposure
 
-The spread of a wavefront is averaged with two points per column of its root. The error is that of
-the worst pixel, as a share of the starlight in it, for ten modes at 3 to 6 $\lambda/D$. The
-occulter is at 2100 nm with a static error of 70 nm.
+The spread of a wavefront is averaged with two points per column of its root. The error is a share of the
+starlight in a pixel at 2 to 9 $\lambda/D$, for ten modes at 3 to 6 $\lambda/D$, against the mean of 16,000
+wavefronts. The occulter has a radius of 4 $\lambda/D$ at 2100 nm and a static error of 70 nm.
 
-| Mask | Spread | Error |
-|---|---|---:|
-| Occulter | 7.5 nm in total | 0.04 percent |
-| Occulter | 7.5 nm per mode | 1.2 percent |
-| Vortex of charge six, 500 nm | 100 pm per mode | 1.4 percent |
+| Mask | Spread | Median pixel | Worst pixel |
+|---|---|---:|---:|
+| Occulter | 7.5 nm in total | below 0.01 percent | 0.9 percent |
+| Occulter | 7.5 nm per mode | 0.1 percent | 6 percent |
+| Vortex of charge six, 500 nm | 100 pm per mode | below 0.01 percent | 0.06 percent |
 
-Compare a larger drift with an average over more wavefronts.
+The worst pixels behind the occulter are dark ones, with less than 2 percent of the median light. Compare a
+larger drift with an average over more wavefronts.
 
 The star and the drift are averaged together, because their joint terms matter near a deep null. For
 a star of 1 mas behind a vortex of charge six at 500 nm and 6 m, with ten modes of 2 pm each and a
