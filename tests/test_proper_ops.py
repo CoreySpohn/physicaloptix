@@ -21,6 +21,9 @@ from physicaloptix.proper.ops import _cubic_rows
 
 
 def test_shift_center_moves_center_to_corner_and_back():
+    """Fails if an odd axis, whose two shifts differ, is rolled the same way in both."""
+    with pytest.raises(ValueError, match="halves"):
+        shift_center(jnp.zeros((4, 7)))
     a = jnp.zeros((8, 8)).at[4, 4].set(1.0)
     assert shift_center(a)[0, 0] == 1.0
     assert jnp.array_equal(shift_center(shift_center(a)), a)

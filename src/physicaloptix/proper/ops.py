@@ -26,15 +26,20 @@ _ELLIPSE_EDGE_SLACK = 1e-10  # tol: algorithm, 1e-10 in PROPER's normalized r^2
 
 
 def shift_center(a):
-    """Roll the center sample ``n // 2`` to the corner (self-inverse for even sizes).
+    """Roll the center sample ``n // 2`` to the corner, or the corner to the center.
 
     Args:
-        a: Array whose last two axes are rolled.
+        a: Array whose last two axes, of even sizes, are rolled.
 
     Returns:
         The array rolled by half its size along each of the last two axes.
+
+    Raises:
+        ValueError: A size is odd, where the two directions differ by one sample.
     """
     s = a.shape
+    if s[-2] % 2 or s[-1] % 2:
+        raise ValueError(f"an array of {s[-2:]} pixels does not split into halves")
     return jnp.roll(a, (s[-2] // 2, s[-1] // 2), axis=(-2, -1))
 
 
