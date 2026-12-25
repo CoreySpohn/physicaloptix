@@ -124,7 +124,7 @@ entries of `G` at the dark-zone pixel.
 ```{code-cell} ipython3
 e_pix, G_pix = proc.response.per_pixel()
 G = np.asarray(G_pix)[:, :, py, px]  # (channel, mode) at the pixel
-rms = np.asarray(proc.per_mode_rms)  # equal for every mode here
+rms = np.asarray(proc.drift.sigma)  # equal for every mode here
 print(f"G at the pixel has shape {G.shape}; per-mode rms = {rms[0]:.4f} nm")
 
 
@@ -431,14 +431,18 @@ diagonal.
 ### Time enters through the modal variance
 
 Replacing $\mathrm{rms}_k^2$ with $\mathrm{rms}_k^2\,\rho_k(\tau)$ in both kernels
-(with $\rho_k$ the per-mode
-{meth}`~physicaloptix.SpeckleProcess.autocorrelation`) turns the same expression
+(with $\rho_k$ the correlation of a mode with itself, `process.drift.correlation(tau)`)
+turns the same expression
 into the exact two-time covariance $\mathrm{Cov}[\delta_i(t), \delta_j(t + \tau)]$.
 The modal covariance $\mathrm{rms}_k^2\,\rho_k(\tau)$ is the only place either
 the wavelength or the time offset enters, so the argument does not care whether
 the two evaluation points differ in wavelength, in time, or both. The `tau_s`
 keyword of `cross_band_moments` is this substitution, with `tau_s=0.0` giving
-$\rho_k(0) = 1$.
+$\rho_k(0) = 1$. Modes that are pushed together, or that share a part, have a covariance
+with each other as well. The sums then run over pairs of modes,
+$\Gamma_{ij} = \sum_{kl} C_{kl}(\tau)\,G_k(i)\,\overline{G_l(j)}$ with the covariance
+$C_{kl}(\tau)$ of mode $k$ now and mode $l$ a time $\tau$ later, and the library
+always takes them so.
 
 ## The band-pair correlation
 
@@ -643,14 +647,12 @@ the coded correlation.
 
 ## Two-time statistics and ensemble conventions
 
-`tau_s` damps both kernels by the synthesis autocorrelation $\rho_k(\tau)$,
+`tau_s` damps both kernels by the correlation $\rho_k(\tau)$ of each mode,
 giving the exact lagged covariance derived above; the mean is time-independent
-because it depends only on $\Gamma_{ii}$. The formulas describe the exact-Gaussian
-ensemble produced by `draw(renormalize=False)`. Passing `renormalized=True` adds
-the closed-form correction for the per-draw-rms-exact ensemble from
-`draw(renormalize=True)` (the default draw statistics), mirroring
-`moments(renormalized=True)`; this correction is derived for equal time only, and
-`cross_band_moments` raises if it is requested together with a nonzero `tau_s`.
+because it depends only on $\Gamma_{ii}$. The formulas describe what `draw` gives:
+modes that are normal numbers at any instant, with the rms of the budget on average over
+draws. A single short history has another rms, because most of a slow drift lies outside
+of it.
 The per-pixel maps scale as $w^2 y x$ in memory and `joint_covariance` as
 $(w p)^2$, so a wide-band process on a fine grid should go through a mask-reduced
 or per-pair workflow rather than materializing the full maps.

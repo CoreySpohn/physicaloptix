@@ -330,8 +330,10 @@ brighter than its average, which makes pinning a detection hazard rather than a 
 ## A history in time
 
 `lin.to_speckle_process(...)` packaged `(E_nom, G)` with a temporal model. Its `draw(key, times_s)` returns a
-`WavefrontHistory`: the modes at the times that we ask for, on a path that is a sum of cosines,
-$\varepsilon_k(t) = \sum_j a_{kj}\cos(2\pi f_j t + \phi_{kj})$. Between two samples the history puts the light
+`WavefrontHistory`: the modes at the times that we ask for. The temporal model is `proc.drift`, a `Process` of
+`priorities`: each mode forgets where it was with a memory of `decorr_hours`, while small random pushes keep its
+size. From one time to the next a mode keeps the share $e^{-t/\tau}$ of itself and gains fresh noise, exactly and
+at any step. Between two samples the history puts the light
 on a line, so an exposure needs them fine: a step of a thirtieth of the decorrelation time keeps the light of an
 exposure of that length to a percent. Here we look at instants, and need only those.
 `history.over(start_s, stop_s)` gives the wavefront of a window of time, or of one instant. We watch one hole boil
@@ -379,7 +381,7 @@ for seed in range(6):
     maps = np.asarray(change(jax.random.PRNGKey(100 + seed)))[:, mask]
     corr.append([np.corrcoef(maps[0], m)[0, 1] for m in maps])
 corr = np.array(corr)
-rho = np.asarray(proc.autocorrelation(lags_s, renormalized=True)).mean(axis=0)
+rho = np.asarray(proc.drift.correlation(lags_s)).mean(axis=0)
 print("lag (h)         ", np.round(lags_h[::6], 1).tolist())
 print("map correlation ", np.round(corr.mean(axis=0)[::6], 2).tolist())
 print("mean mode rho   ", np.round(rho[::6], 2).tolist())
@@ -393,7 +395,7 @@ for ax, t, later in zip(axes[:3], times_h[1:], totals[1:]):
     ax.set_xlabel(r"$\lambda/D$")
 fig.colorbar(dm, ax=axes[:3], shrink=0.8, label="change in contrast")
 axes[3].plot(lags_h, corr.mean(axis=0), "o-", color=MEASURED, ms=3, label="map correlation")
-axes[3].plot(lags_h, rho, "--", color=MODEL, label="mode autocorrelation")
+axes[3].plot(lags_h, rho, "--", color=MODEL, label="mode correlation")
 axes[3].set_xlabel("lag (h)")
 axes[3].set_ylabel("correlation with t = 0")
 axes[3].legend(fontsize=7, loc="center right")

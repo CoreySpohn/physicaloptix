@@ -62,6 +62,7 @@ from optixstuff import (
     LinearRemainder,
 )
 from optixstuff.linear_remainder import _command, peak_row_norm
+from priorities import Process
 
 from physicaloptix._remainder import (
     _center,
@@ -192,6 +193,7 @@ class Linearization(eqx.Module):
 
     def to_speckle_process(
         self,
+        drift=None,
         *,
         per_mode_rms=None,
         knee_hz=None,
@@ -202,10 +204,11 @@ class Linearization(eqx.Module):
     ):
         """Package (E_nom, G) as a ``SpeckleProcess``.
 
-        Either give the process parameters directly (``per_mode_rms`` +
-        ``knee_hz``) or the decorrelation parameterization
-        (``decorr_hours`` + ``total_rms``). The process inherits the recorded
-        photometric primitives (``input_energy``, ``grid``) and,
+        Say how the modes drift in one of three ways: a ``priorities.Process`` of
+        their names, the parameters of a spectrum with a knee (``per_mode_rms`` +
+        ``knee_hz``), or a memory and a budget (``decorr_hours`` + ``total_rms``), for
+        modes that forget with that memory and share the budget evenly. The process
+        inherits the recorded photometric primitives (``input_energy``, ``grid``) and,
         for a chromatic linearization, the recorded ``wavelengths_nm``, so
         its moments are per-pixel flux fractions (per channel, chromatic)
         with no further input; pass ``input_energy=...`` explicitly to
@@ -215,22 +218,34 @@ class Linearization(eqx.Module):
         probe measurements made with the previous normalization.
 
         Args:
-            per_mode_rms: Per-mode rms drift (with ``knee_hz``).
-            knee_hz: Temporal PSD knee frequency (with ``per_mode_rms``).
-            decorr_hours: Decorrelation time (with ``total_rms``).
-            total_rms: Total WFE budget, split evenly over modes.
+            drift: The drift of the modes, with the names of the response.
+            per_mode_rms: Standard deviation of each mode, or one for all (with
+                ``knee_hz``).
+            knee_hz: Knee of the power spectrum of each mode, or one for all (with
+                ``per_mode_rms``).
+            decorr_hours: Time in which the modes forget (with ``total_rms``). The knee
+                is ``1 / (2 pi tau)`` for the memory ``tau``.
+            total_rms: Root of the summed variances of all modes.
             tolerance: Maximum normalized field remainder that the response of
                 the process allows for a displacement. The default requires a
                 zero bound.
-            **kwargs: Forwarded to ``SpeckleProcess``.
+            **kwargs: ``slope`` and ``pieces`` of ``Process.from_knee``, and ``grid``,
+                ``input_energy`` and ``wavelengths_nm`` as above.
 
         Returns:
             The parameter object whose ``draw(key, times_s)`` yields histories of
             the wavefront, and whose ``response`` makes the star that they move.
 
         Raises:
-            ValueError: A requested wavelength list relabels the propagated nodes.
+            ValueError: A requested wavelength list relabels the propagated nodes, or
+                the drift is given in no way or in two.
         """
+        ways = (drift, knee_hz, decorr_hours), (drift, per_mode_rms, total_rms)
+        if any(sum(x is not None for x in way) != 1 for way in ways):
+            raise ValueError(
+                "say how the modes drift in one way: a drift, per_mode_rms with "
+                "knee_hz, or decorr_hours with total_rms"
+            )
         response = self.response
         nodes = response.wavelengths_nm if response.wavelength_law is None else None
         requested = kwargs.pop("wavelengths_nm", nodes)
@@ -242,10 +257,13 @@ class Linearization(eqx.Module):
             tolerance=jnp.asarray(tolerance, dtype=response.G.real.dtype),
         )
         if decorr_hours is not None:
-            return SpeckleProcess.from_decorrelation(
-                response, decorr_hours=decorr_hours, total_rms=total_rms, **kwargs
-            )
-        return SpeckleProcess(response, per_mode_rms, knee_hz, **kwargs)
+            per_mode_rms = total_rms / len(response.names) ** 0.5
+            knee_hz = 1 / (2 * np.pi * 3600 * decorr_hours)
+        if drift is None:
+            drift = Process.from_knee(response.names, per_mode_rms, knee_hz, **kwargs)
+        elif kwargs:
+            raise TypeError(f"the drift is given, and {sorted(kwargs)} would change it")
+        return SpeckleProcess(response, drift)
 
 
 def _replace_data(field, data):

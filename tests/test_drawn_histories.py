@@ -114,7 +114,7 @@ def test_the_moments_are_those_of_the_images(hole):
 
     @jax.jit
     def image(key):
-        wavefront = process.draw(key, times, renormalize=False).over(0.0, 0.0)
+        wavefront = process.draw(key, times).over(0.0, 0.0)
         return share_per_pixel(star, wavefront)
 
     images = np.asarray(jax.lax.map(image, keys)) - share_per_pixel(star, None)

@@ -729,7 +729,6 @@ def test_tiny_field_referenced_to_its_incident_energy():
         input_energy=energy,
         per_mode_rms=1,
         knee_hz=1,
-        n_freq=1,
         tolerance=0,
     )
     phase = 2 * np.pi * 25 / 500
