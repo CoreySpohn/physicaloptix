@@ -83,7 +83,7 @@ def _resolve(field_or_map, channel, kind):
         if data.ndim != 2:
             raise ValueError("an Image with leading axes requires channel=")
     else:
-        plane = field_or_map.plane.value
+        plane = "arcsec" if grid.unit == "arcsec" else field_or_map.plane.value
         if data.ndim == 3:
             if channel is not None:
                 data = data[channel]

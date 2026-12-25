@@ -57,6 +57,10 @@ def test_intensity_from_mono_field_labels_and_extent():
     res.fig.canvas.draw()
     assert "lambda" in res.ax.get_xlabel() or r"\lambda" in res.ax.get_xlabel()
     plt.close(res.fig)
+    sky = PixelGrid.regular(grid.shape, 0.01, "arcsec")
+    res = plot_field(Field(field.data, sky, PlaneKind.FOCAL))
+    assert "arcsec" in res.ax.get_xlabel()
+    plt.close(res.fig)
 
 
 def test_chromatic_intensity_sums_and_channel_selects():
