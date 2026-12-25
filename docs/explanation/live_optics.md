@@ -9,13 +9,13 @@ one CPU thread of a shared computer and moved by up to 70 percent with its load.
 
 A star is the average of seven points. The rule is exact through degree five, and captures 8/9 of
 a leak of sixth order. The error is in contrast, the largest at 2 to 5 $\lambda/D$ at 500 nm on a
-6 m pupil.
+clear 6 m pupil of 256 samples with a stop of nine tenths.
 
 | Diameter | Vortex charge | Mean contrast | Largest error |
 |---:|---:|---:|---:|
-| 1 mas | 4 | 3.6e-10 | 5e-14 |
-| 1 mas | 6 | 7.6e-12 | 5e-14 |
-| 2 mas | 6 | 1.1e-11 | 3e-12 |
+| 1 mas | 4 | 3.4e-10 | 1.1e-13 |
+| 1 mas | 6 | 2.3e-12 | 7e-14 |
+| 2 mas | 6 | 6.8e-12 | 4.5e-12 |
 
 ### A star that is small enough to be a point
 
@@ -65,7 +65,7 @@ nine tenths of the pupil and cells that hold their open area:
 | 32 | 1.5e-7 | 2.4e-7 |
 | 64 | 5e-9 | 9e-9 |
 | 128 | 1.3e-10 | 1.9e-10 |
-| 256 | 8e-12 | 9e-12 |
+| 256 | 1.6e-12 | 3.4e-12 |
 
 A planet like Earth has 1e-10 to 3e-10 of the light of its star. So 64 samples bury it, 128 make a second
 one, and 256 are enough. Another pupil or stop moves these numbers by a factor of three. Ask for your own
