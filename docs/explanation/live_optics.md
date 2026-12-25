@@ -393,13 +393,16 @@ and 1.6 percent.
 ### Fewer wavelengths
 
 Behind a mask the way to a faster image is a coarse wavelength rule. These are the largest errors
-over the maximum of the image, against 68 wavelengths and for a spectrum with a line.
+over the maximum of the image, for a band 2 percent wide, against nine wavelengths. The spectrum has a
+line and is integrated exactly, so the error is that of the optics alone.
 
 | Wavelengths | Disk, occulter | Sky, occulter | Disk, vortex | Sky, vortex |
 |---:|---:|---:|---:|---:|
-| 1 | 1.3e-5 | 4.3e-5 | 1.5e-4 | 2.5e-4 |
-| 2 | 6.6e-7 | 9.8e-7 | 1.1e-6 | 1.1e-6 |
-| 3 | 1.7e-7 | 2.3e-7 | 2.8e-8 | 2.3e-8 |
+| 1 | 3.0e-4 | 1.1e-4 | 2.4e-4 | 1.3e-4 |
+| 2 | 9e-7 | 4e-7 | 6e-7 | 5e-7 |
+| 3 | 3e-8 | 1e-8 | 4e-8 | 2e-8 |
+
+In a band 10 percent wide the errors behind the vortex are 1e-3, 6e-6 and 4e-6 at most.
 
 ## A package for yield codes
 
