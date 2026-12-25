@@ -638,7 +638,8 @@ def test_given_lattice(kind):
         np.testing.assert_allclose(disk.data, plain.data, rtol=0, atol=atol)
     assert np.unique(plain.status).size > 1
 
-    turned = PixelGrid((3, 3), 1, 1, ((0.0, -0.4 * LOD), (0.4 * LOD, 0.0)), "arcsec")
+    basis = ((0.4 * LOD, -4e-5 * LOD), (4e-5 * LOD, 0.4 * LOD))
+    turned = PixelGrid((3, 3), 1, 1, basis, "arcsec")
     with pytest.raises(ValueError, match="clocked axes"):
         lattice = Lattice(turned, 1 / LOD, points=None)
         optic.apply(jnp.ones((1, 3, 3)), [500.0], grid, lattice=lattice)
@@ -1008,8 +1009,9 @@ def test_a_small_star_is_drawn_as_one_point():
     )
 
     for read in (small.columns, small.fields):
-        with pytest.raises(RuntimeError, match="this one is larger"):
-            eqx.filter_jit(read)(AT, 0.011 * LOD, nm, grid)
+        for wrong, why in ((0.011, "this one is larger"), (-0.009, "nonnegative")):
+            with pytest.raises(RuntimeError, match=why):
+                eqx.filter_jit(read)(AT, jnp.array(wrong * LOD), nm, grid)
     for derivative in (jax.jacfwd, jax.jacrev):
         with pytest.raises(ValueError, match="one point"):
             jax.jit(derivative(image, argnums=1))(AT, size)
@@ -1501,6 +1503,9 @@ def test_a_source_on_the_lattice(kind, n):
         )
         for at in centers
     ]
+    # Extended light has the image, and 8 lambda/D of the red edge around it.
+    farthest = np.max(np.abs(grids[0].coordinates()))
+    assert optic.lattice(grids[0]).room_arcsec > farthest + 8 * 1.12 * LOD
     opened = replace(optic, path=OpticalPath(optic.path.stages[1:]))
     node = jnp.array([500.0])
     peak = opened.columns(jnp.asarray(centers[1]), None, node, grids[1]).data.max()

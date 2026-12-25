@@ -272,6 +272,24 @@ class TestFraunhofer:
         ).sampling_parameter
         np.testing.assert_allclose(p_blue, p_ref / 2.0, rtol=1e-12)
 
+    def test_the_gain_over_a_band_is_that_of_its_worst_wavelength(self):
+        """Fails if the scale of a wavelength is inverted, or a node is left out. A
+        window wider than one period of the pupil gains light, the more the bluer.
+        """
+        nodes = jnp.array([400.0, 500.0, 700.0])
+        window = PixelGrid.focal(12, 1.0, TEST_FRAME)
+        prop = Fraunhofer(
+            PixelGrid.pupil(8),
+            window,
+            reference_wavelength_nm=500.0,
+            on_undersampled="record",
+        )
+        band = Quadrature((Band(400, 700),), nodes[None], jnp.full((1, 3), 100.0))
+        x, u = grid_axis(prop.grid_in), grid_axis(window)
+        gains = [cmft_norm_bound(x, u * 500.0 / nm) for nm in nodes]
+        assert gains[0] == max(gains) > min(gains)
+        np.testing.assert_allclose(prop.norm_bound_at(band), max(gains), rtol=1e-12)
+
 
 REF_NM = 500.0
 OFF_REFERENCE_NM = (500.0, 750.0, 1000.0)

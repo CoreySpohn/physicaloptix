@@ -217,6 +217,15 @@ class TestLinearity:
         r2 = linearity_residual(lin, path, field, basis, eps2)
         assert r1 < 1e-4
         np.testing.assert_allclose(r2 / r1, 4.0, rtol=0.05)
+        # The norms are roots of energy, each on the samples of its own plane.
+        eps = 40 * eps1
+        turned = jnp.exp(2j * np.pi / WL_NM * jnp.tensordot(eps, basis.B, 1))
+        moved = path.propagate(Field(field.data * turned, field.grid, field.plane))[0]
+        missed = moved.data - lin.response.e_nom[0]
+        missed = missed - jnp.tensordot(eps, lin.response.G[0], 1)
+        expected = Field(missed, moved.grid, moved.plane).energy() / field.energy()
+        stated = linearity_residual(lin, path, field, basis, eps)
+        np.testing.assert_allclose(stated, expected**0.5, rtol=1e-6)
 
 
 class TestLinearityPairing:
@@ -240,19 +249,18 @@ class TestLinearityPairing:
             linearity_residual(path, field, basis, built, jnp.full(4, 1e-3))
 
     def test_mismatched_path_raises(self, setup, built):
-        """Fails if a path with another stop is accepted."""
+        """Fails if a path with another stop is accepted, or one a little changed."""
         path, field, basis = setup
-        grid = path.stages[0].op.grid
-        x = np.asarray(grid_axis(grid))
+        own = path.stages[0].op
+        x = np.asarray(grid_axis(own.grid))
         xx, yy = np.meshgrid(x, x)
-        other = SampledOptic(
-            transmission=jnp.asarray(((xx**2 + yy**2) <= 0.16).astype(float)),
-            grid=grid,
-            plane=PlaneKind.PUPIL,
-        )
-        wrong = OpticalPath(stages=(Stage("stop", other), path.stages[1]))
-        with pytest.raises(ValueError, match="nominal focal field"):
-            linearity_residual(built, wrong, field, basis, jnp.full(4, 1e-3))
+        smaller = jnp.asarray(((xx**2 + yy**2) <= 0.16).astype(float))
+        slack = 1e4 * float(jnp.finfo(field.data.dtype).eps)
+        for stop in (smaller, own.transmission * (1 + slack)):
+            other = replace(own, transmission=stop)
+            wrong = OpticalPath(stages=(Stage("stop", other), path.stages[1]))
+            with pytest.raises(ValueError, match="nominal focal field"):
+                linearity_residual(built, wrong, field, basis, jnp.full(4, 1e-3))
 
     def test_mismatched_field_energy_raises(self, setup, built):
         """Fails if a field with another energy is accepted."""

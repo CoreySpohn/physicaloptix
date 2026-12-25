@@ -427,9 +427,9 @@ class TestBandLimitedRoundMask:
         covers the outline support about the mask center. Truth source:
         construction of the loops and the support box."""
         outer = [
-            Segment((-800.0, -600.0), (800.0, -600.0)),
-            Segment((800.0, -600.0), (800.0, 600.0)),
-            Segment((800.0, 600.0), (-800.0, 600.0)),
+            Segment((-800.0, -600.0), (900.0, -600.0)),
+            Segment((900.0, -600.0), (900.0, 600.0)),
+            Segment((900.0, 600.0), (-800.0, 600.0)),
             Segment((-800.0, 600.0), (-800.0, -600.0)),
         ]
         inner = [
@@ -451,7 +451,7 @@ class TestBandLimitedRoundMask:
         np.testing.assert_allclose(
             t[1:], [0.1, float(bare.transmission(x, y)[2])], atol=1e-6
         )
-        assert mask.window_extent_arcsec() == pytest.approx(2.0 * 1.0)
+        assert mask.window_extent_arcsec() == pytest.approx(2.0 * 1.1)
         lod = 0.05
         window = mask_window(
             PixelGrid.regular((8, 8), 1, "pupil_diameter"),

@@ -274,7 +274,7 @@ def _norm_cases(grid):
     shape = grid.shape
     n = shape[0]
     yy, xx = jnp.indices(shape)
-    mode = ModeBasis(jnp.ones((1, *shape)), jnp.array([1.0]))
+    mode = ModeBasis(jnp.ones((1, *shape)), jnp.array([1.5]))
     split = BeamSplitter.energy(0.25, plane=plane, grid=grid)
 
     def focus(size, pitch, **kwargs):
@@ -331,7 +331,7 @@ def _norm_cases(grid):
         ),
         DispersiveScreen: lambda: (
             DispersiveScreen(
-                mode, [[0.2 + 0.1j, -0.1 + 0.2j]], [400, 600], grid, wavelength_nm=500
+                mode, [[0.2 + 0.1j, -0.1 + 0.2j]], [400, 600], grid, wavelength_nm=400
             ),
         ),
         Fraunhofer: lambda: tuple(
@@ -485,6 +485,31 @@ def test_two_stop_gain(case):
         assert float(model.response.remainder.path_gain) == maximum
     else:
         assert 1 <= float(model.response.remainder.path_gain) <= 1 + eps(field.data)
+
+
+@pytest.mark.parametrize(("port", "power"), [("transmit", 0.81), ("reflect", 0.96)])
+def test_gain_behind_a_filter_is_that_of_its_brightest_wavelength(port, power):
+    """Fails if a bound that holds for every wavelength is that of a darker one."""
+    grid, nodes = PixelGrid.pupil(4), jnp.array([500.0, 600.0])
+    rule = Quadrature((Band(500, 600),), nodes[None], jnp.full((1, 2), 50.0))
+    field = Field(jnp.ones((2, *grid.shape)), grid, PlaneKind.PUPIL, rule)
+    split = BeamSplitter.dichroic(
+        wavelengths_nm=nodes,
+        transmittance=[0.04, 0.81],
+        grid=grid,
+        plane=PlaneKind.PUPIL,
+    )
+    side = SplitterPort(split, port)
+    np.testing.assert_allclose(side.norm_bound, power**0.5, rtol=1e-12)
+    screen = PhaseScreen(
+        ModeBasis(jnp.ones((1, *grid.shape)), jnp.zeros(1)), grid, wavelength_nm=500.0
+    )
+    path = OpticalPath((Stage("filter", side), Stage("command", screen)))
+    model = path.linearize(field, wavelengths_nm=nodes, perturbation_stage="command")
+    assert model.response.remainder.bounded
+    np.testing.assert_allclose(
+        model.response.remainder.path_gain, power**0.5, rtol=1e-12
+    )
 
 
 def test_reordered_wavelength_planes_are_unbounded():

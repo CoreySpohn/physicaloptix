@@ -15,6 +15,7 @@ from jax.scipy.special import erf
 from optixstuff import PsfletPack, load_psflet_pack, save_psflet_pack
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, SpectralRow
+from scipy.special import j1
 
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.ifs import (
@@ -101,6 +102,21 @@ class TestFlatSinc:
             errs.append(np.max(np.abs(through - direct)))
         assert errs[2] < errs[1] < errs[0]
         assert errs[2] < 5e-3
+
+    def test_a_round_stop_draws_an_airy_pattern(self):
+        """Fails if a round stop passes the light of a square one, or is of another
+        size. The stop lies inside the image of the lenslet, so its edge shapes the
+        spot, with an error of one percent from the steps of its samples.
+        """
+        chain = make_chain(
+            illumination="flat", stop_kind="circular", stop_halfwidth=0.4, n_stop=192
+        )
+        px = jnp.linspace(-4.0, 4.0, 33)
+        spot = np.asarray(chain.psflet_intensity(LAM_REF, px))
+        u = np.asarray(px / chain.px_per_diffraction(LAM_REF))
+        r = 2 * np.pi * 0.4 * np.hypot(*np.meshgrid(u, u))
+        airy = np.where(r == 0, 1.0, 2 * j1(r) / np.where(r == 0, 1.0, r)) ** 2
+        np.testing.assert_allclose(spot / spot.max(), airy, rtol=0, atol=0.01)
 
     def test_first_zero_scales_with_wavelength(self):
         """The window-sinc first zero sits at px_per_diffraction(lambda)."""

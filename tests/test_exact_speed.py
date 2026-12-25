@@ -296,7 +296,8 @@ class TestStamps:
         assert float(jnp.abs(got - want).max()) <= ROUNDOFF * float(jnp.abs(want).max())
 
     def test_a_stop_that_leaves_the_window_is_refused(self):
-        """A stop with support outside the window raises; new values inside do not."""
+        """A stop with support outside the window raises, even one sample outside on any
+        side; new values inside do not."""
         path, grid, domain = _case_window_mft(np.random.default_rng(3))
         planned = plan(path, domain)
         stop = np.asarray(planned.stage("stop").transmission)
@@ -306,8 +307,16 @@ class TestStamps:
         )
         with pytest.raises(RuntimeError, match="outside the support box"):
             _apply(wide, grid)(data)
-        with pytest.raises(RuntimeError, match="outside the support box"):
-            eqx.filter_jit(_apply(wide, grid))(data)
+
+        @eqx.filter_jit
+        def run(stop):
+            moved = eqx.tree_at(lambda p: p.stage("stop").transmission, planned, stop)
+            return _apply(moved, grid)(data)
+
+        (r0, r1), (c0, c1) = planned.stage("stop").box
+        for sample in ((r0 - 1, c0), (r1, c0), (r0, c0 - 1), (r0, c1)):
+            with pytest.raises(RuntimeError, match="outside the support box"):
+                run(jnp.asarray(stop).at[sample].set(1.0))
         scaled = eqx.tree_at(
             lambda p: p.stage("stop").transmission, planned, jnp.asarray(stop * 0.5)
         )

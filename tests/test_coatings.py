@@ -104,13 +104,14 @@ class TestThicknessKernel:
     def test_matches_finite_differences(self):
         wl = jnp.linspace(500.0, 600.0, 5)
         layers, thicknesses = [2.35, 1.38], [60.0, 95.0]
-        kern = thickness_kernel(wl, layers, thicknesses, layer=0, n_substrate=1.5)
+        media = dict(n_incident=1.33, n_substrate=1.5)
+        kern = thickness_kernel(wl, layers, thicknesses, layer=0, **media)
         h = 1e-3
         r_plus, _ = multilayer_response(
-            wl, layers, [thicknesses[0] + h, thicknesses[1]], n_substrate=1.5
+            wl, layers, [thicknesses[0] + h, thicknesses[1]], **media
         )
         r_minus, _ = multilayer_response(
-            wl, layers, [thicknesses[0] - h, thicknesses[1]], n_substrate=1.5
+            wl, layers, [thicknesses[0] - h, thicknesses[1]], **media
         )
         fd = (jnp.log(r_plus) - jnp.log(r_minus)) / (2.0 * h)
         np.testing.assert_allclose(kern, fd, rtol=1e-5)

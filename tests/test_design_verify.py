@@ -402,7 +402,9 @@ def test_scoped_camera_failures_and_exceptions():
         assert absent == set(expected)
         assert all(detail for _, _, detail in measurement.failures)
     one = Problem(problem.requirements[:1])
-    for value, reason in ((1.0, "probe_exceeded"), (math.nan, "nonfinite")):
+    camera = dict(evaluate(design, one, plan).statistics)["small"].camera
+    over = 1.01 * (camera.pad_field / 10 + camera.remainder_field)
+    for value, reason in ((over, "probe_exceeded"), (math.nan, "nonfinite")):
         with patch(MEASURE + "probe_residual", return_value=value):
             measurement = evaluate(design, one, plan)
         assert measurement.statistics == (("small", None),)
