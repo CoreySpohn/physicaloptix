@@ -105,7 +105,8 @@ coronagraph that nulls an on-axis star.
   Each uses only ideas introduced before it. If a term is unfamiliar, the
   [glossary](reference/glossary) defines it, and the [conventions](reference/conventions) page states the units and
   grid choices they all assume.
-- **Doing a task:** the how-to guides cover [splitting a beam](how-to/split_the_beam),
+- **Doing a task:** the how-to guides cover [a gray mask for your own mirror](how-to/find_a_gray_mask),
+  [splitting a beam](how-to/split_the_beam),
   [reading out a detector](how-to/read_out_a_detector), [IFS template packs](how-to/build_a_psflet_pack), and the three figure guides:
   [a boiling dark hole](how-to/draw_a_boiling_dark_hole),
   [a field along its path](how-to/draw_a_field_along_its_path) and [a ray train](how-to/draw_a_ray_train).
@@ -145,6 +146,7 @@ tutorials/cross_band_in_code
 :caption: How-to guides
 :hidden:
 
+how-to/find_a_gray_mask
 how-to/split_the_beam
 how-to/read_out_a_detector
 how-to/build_a_psflet_pack
