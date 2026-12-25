@@ -240,9 +240,10 @@ class MultiScaleVortex(LinearStage):
         self.pupil_coords, self.levels = pupil_coords, tuple(levels)
         self.grid, self.outer_taper = grid, outer_taper
         self.plane_in, self.plane_out = plane_in, plane_out
-        # Even steps, or the rounding of an axis in 32 bits would look like waves.
+        # Even steps, or the rounding of an axis in 32 bits would look like waves. The
+        # axes are fixed numbers, also where a compiled function draws the masks.
         x, *axes = (
-            np.linspace(float(at[0]), float(at[-1]), len(at))
+            np.linspace(*np.asarray(at, float)[[0, -1]], len(at))
             for at in (pupil_coords, *(u for u, _ in self.levels))
         )
         dx, *steps = ((at[-1] - at[0]) / (at.size - 1) for at in (x, *axes))
@@ -307,14 +308,14 @@ class MultiScaleVortex(LinearStage):
             x, levels = build_multiscale_vortex(
                 charge, npup, outer_taper=outer_taper, **kwargs
             )
-        return cls(
-            pupil_coords=x,
-            levels=tuple((u, mask) for u, mask in levels),
-            grid=PixelGrid.pupil(npup),
-            plane_in=PlaneKind.PUPIL,
-            plane_out=PlaneKind.PUPIL,
-            outer_taper=outer_taper,
-        )
+            return cls(
+                pupil_coords=x,
+                levels=tuple((u, mask) for u, mask in levels),
+                grid=PixelGrid.pupil(npup),
+                plane_in=PlaneKind.PUPIL,
+                plane_out=PlaneKind.PUPIL,
+                outer_taper=outer_taper,
+            )
 
     def __call__(self, field):
         """Apply the vortex (validates the pupil plane and grid).
