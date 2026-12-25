@@ -1120,6 +1120,17 @@ def test_a_clear_mask_passes_the_even_sky_of_a_mirror():
     grid = PixelGrid.regular((1, 2), 0.4 * LOD, "arcsec")
     sky = optic.uniform([1.0], [530.0], grid)
     np.testing.assert_allclose(sky.data, arcsec_to_rad(1.0) ** 2, rtol=1e-12)
+    # A stop that cuts samples passes its open share, also beside a map of light.
+    edge = 0.305 * D
+    corners = [(-edge, -edge), (edge, -edge), (edge, edge), (-edge, edge)]
+    ends = zip(corners, corners[1:] + corners[:1], strict=True)
+    inner = Outline.from_loops([[Segment(*e) for e in ends]], unit="m", frame="pupil")
+    stop = Stage("stop", PlacedStop(inner, here, pupil, pupil_diameter_m=D))
+    optic = replace(optic, path=OpticalPath((mask, stop)))
+    light = jnp.ones((1, 1, *optic.lattice(grid).grid.shape))
+    _, sky = optic.apply_together(light, jnp.ones((1, 1)), [530.0], grid)
+    share = optic.passed_share(here) * arcsec_to_rad(1.0) ** 2
+    np.testing.assert_allclose(sky.data, jnp.full((1, 1, 2), share), rtol=1e-12)
 
 
 @vv.case("airy-fraunhofer", "code-verification", basis="exact-algebra")
@@ -1128,7 +1139,8 @@ def test_the_light_of_a_mirror_is_its_open_area():
 
     At the middle of the image all light is in phase, so an area of A gives A over the
     square of the wavelength for each unit of light. The area is that of the hexagons.
-    A stop around the whole mirror passes all of its light, and all of an even sky.
+    A stop around the whole mirror passes all of its light, and all of an even sky. One
+    that cuts samples passes the same share of both.
     """
     mirror = SegmentedPupil(
         n_rings=1, segment_point_to_point_m=0.3 * D, segment_gap_m=0.004 * D
@@ -1148,6 +1160,15 @@ def test_the_light_of_a_mirror_is_its_open_area():
     np.testing.assert_allclose(optic.passed_share(here), 1.0, rtol=1e-12)
     sky = optic.uniform([1.0], [BAND.low_nm], middle).data.item()
     np.testing.assert_allclose(sky, arcsec_to_rad(1.0) ** 2, rtol=1e-12)
+    # A stop whose edges cut samples passes its open share of an even sky too.
+    corners = [(0.61 * x, 0.61 * y) for x, y in corners]
+    ends = zip(corners, corners[1:] + corners[:1], strict=True)
+    inner = Outline.from_loops([[Segment(*e) for e in ends]], unit="m", frame="pupil")
+    stop = Stage("stop", PlacedStop(inner, here, pupil, pupil_diameter_m=D))
+    optic = replace(optic, path=OpticalPath((stop,)))
+    sky = optic.uniform([1.0], [BAND.low_nm], middle).data.item()
+    share = optic.passed_share(here) * arcsec_to_rad(1.0) ** 2
+    np.testing.assert_allclose(sky, share, rtol=1e-12)
     # The corners of this one lie on the edge of the grid.
     wide = SegmentedPupil(n_rings=1, segment_point_to_point_m=2.0, segment_gap_m=0.02)
     width = wide.circumscribed_diameter_m

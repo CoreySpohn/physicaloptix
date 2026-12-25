@@ -4,7 +4,8 @@ Run backward from one sample of the image, a relay gives one row: how much each 
 of the entrance pupil adds to the field there. A source at angle s adds
 ``abs(sum_p row[p] * exp(2 pi i p.s))**2`` to the sample, so a row holds the response of
 the sample to the whole sky. Over an even sky the waves average out, and what is left
-is ``sum_p abs(row[p])**2``.
+is ``sum_p abs(row[p])**2``. A sample that the edge of a stop cuts passes its open share
+of that light, so what the squares lack is added.
 
 A wavefront at the entrance multiplies the row by phases, so its drift, or many of them
 under ``jax.vmap``, take no further propagation.
@@ -12,6 +13,8 @@ under ``jax.vmap``, take no further propagation.
 A relay that only multiplies and reflects the pupil has the same row at every sample,
 apart from a tilt. A disk is then a product in the plane of pupil separations.
 """
+
+from dataclasses import replace
 
 import equinox as eqx
 import jax
@@ -24,7 +27,7 @@ from optixstuff.grids import PixelGrid
 from optixstuff.light import PIXEL_UNKNOWN, Image
 
 from physicaloptix.core import Field, PlaneKind
-from physicaloptix.elements import CoordinateInversion
+from physicaloptix.elements import CoordinateInversion, PlacedStop
 from physicaloptix.phasors import opd_phasor, tilt_phasor
 from physicaloptix.transforms import AffineFraunhofer
 
@@ -134,6 +137,8 @@ def extended_images(
     pupil = entrance.grid
     # The waves of an even sky average out, and a sample counts with its open share.
     falls = light_of(whole.data, entrance.data)
+    # The way without its masks, along which the stops cut the light of an even sky.
+    clear = () if given[1] is None else optic.without_mask()._paths
     sources, lost = np.zeros((1, 2)), np.zeros((0, 2))
     if points is not None:
         frame = AffineFraunhofer(pupil, points, optic.diameter_m, clock=optic.clock_rad)
@@ -182,6 +187,24 @@ def extended_images(
         # The point is known at steps of half lambda/D, and may dip between them.
         dips = weights[0] < 0 and jnp.all(values >= 0) & (image < 0)
         return image, jnp.any(point < 0) | dips
+
+    def beside_the_edges(path, nm):
+        """Return the light that the samples cut by a stop pass beyond their squares.
+
+        A sample passes its open share of the light, and its field that times the field
+        in front. So the squares of the fields lack a part. It spreads over the image.
+        """
+        open_ways = [s for s in path.stages if not isinstance(s.op, PlacedStop)]
+        if len(open_ways) == len(path.stages):
+            return 0.0
+
+        def behind(stages, data):
+            bound = replace(path, stages=tuple(stages)).prepare().at_wavelength(nm)
+            return bound.propagate(Field(data, pupil, PlaneKind.PUPIL))[0].data
+
+        passed = behind(path.stages, entrance.data)
+        front = behind(open_ways, whole.data) - behind(path.stages, whole.data)
+        return jnp.sum(light_of(front, passed))
 
     def at_node(path, nm, values, even):
         """Return the image of the map, its marks, and the image of the sky."""
@@ -242,6 +265,11 @@ def extended_images(
                 dips = dips | (even < 0)
             else:
                 here, bad, even = at_node(path, *item)
+            if given[1] is not None:
+                nm, _, per_sr = item
+                unit = arcsec_to_rad(1.0) ** 2 * pupil.pixel_area
+                missed = per_sr * unit * beside_the_edges(clear[i], nm)
+                even = even + missed / optic._magnification(nm) ** 2
             disk, unknown = disk + optic._share * here, unknown | bad
             sky = sky + optic._share * even
         return ((disk, unknown), (sky, dips)), None
