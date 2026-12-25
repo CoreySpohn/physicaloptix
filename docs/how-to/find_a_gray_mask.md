@@ -197,8 +197,10 @@ print(record.outcome)
 report("fitted on 359 samples", better)
 ```
 
-Read the last row from left to right. Where it stays, the hole is real. Where it still grows, fit again with more samples, or keep a
-larger reserve with a smaller `field_margin`.
+Read the last row from left to right. On 180 samples the hole is above the limit, because so few samples draw the gaps badly. On the 359
+of the fit it is below. The number that counts is the last one: the fit never saw 503 samples, and the hole is still below 1e-9
+there. It is half as bright again as on 359 samples, so the reserve of `field_margin` was needed. If your last number is above
+your limit, fit again with more samples, or keep a larger reserve with a smaller `field_margin`.
 
 ```{code-cell} ipython3
 half = 50.5 * 0.2
