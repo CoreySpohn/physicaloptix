@@ -172,22 +172,36 @@ def extended_images(
         )
         return focus.evaluate(Field(data, plane, PlaneKind.PUPIL), nm).data
 
-    def invariant_disk(exit_field, nm, values):
-        # Twice the width keeps positive and negative separations apart.
-        n = pupil.shape[0]
-        wide = (2 * n, 2 * n)
-        point = average(lambda f: power(jnp.fft.fft2(f, s=wide)), exit_field, nm)
-        overlap = jnp.fft.fftshift(jnp.fft.ifft2(point))[1:, 1:]
-        apart = PixelGrid.regular(overlap.shape, pupil.step, "pupil_diameter")
+    # Twice the width keeps positive and negative separations of the pupil apart, and
+    # samples the light of a field at steps of half lambda/D, which hold all of it.
+    n = pupil.shape[0]
+    apart = PixelGrid.regular((2 * n - 1,) * 2, pupil.step, "pupil_diameter")
+
+    def directions(field, nm):
+        """Return the light of a field in each direction, at steps of half lambda/D."""
+
+        def square(field):
+            along = jnp.fft.fft(field, n=2 * n)
+            return power(jnp.fft.fft(along, n=2 * n, axis=0))
+
+        return average(square, field, nm)
+
+    def on_separations(values, nm):
+        """Return what the light on the points weighs each separation with."""
+        layout = 0j * jnp.zeros(apart.shape)
         to_points = jax.linear_transpose(
-            lambda data: fourier(data, apart, points, nm), overlap
+            lambda data: fourier(data, apart, points, nm), layout
         )
-        (sky,) = to_points(values.astype(overlap.dtype))
+        return to_points(values.astype(layout.dtype))[0].conj()
+
+    def invariant_disk(exit_field, nm, values):
+        point = directions(exit_field, nm)
+        overlap = jnp.fft.fftshift(jnp.fft.ifft2(point))[1:, 1:]
         moved = (0.0, 0.0) if shift is None else shift
         # The light stays on its points; the detector sees their image magnified.
         grown = optic._magnification(nm)
-        image = fourier(overlap * sky.conj(), apart, grid, nm * grown, moved).real
-        image = image / grown
+        image = overlap * on_separations(values, nm)
+        image = fourier(image, apart, grid, nm * grown, moved).real / grown
         # The point is known at steps of half lambda/D, and may dip between them.
         dips = weights[0] < 0 and jnp.all(values >= 0) & (image < 0)
         return image, jnp.any(point < 0) | dips
@@ -238,6 +252,14 @@ def extended_images(
         samples = jnp.stack(grid.coordinates(), axis=-1).reshape(-1, 2)
         samples = science.to_clocked(samples if shift is None else samples - shift)
         flip_x, flip_y = path._parity
+        if points is not None:
+            # The light on the points, as the directions of a row weigh it.
+            held = jnp.pad(on_separations(values, nm), ((1, 0), (1, 0)))
+            held = jnp.fft.ifft2(jnp.fft.ifftshift(held)).real
+            scale = lambda_d_to_arcsec(1.0, nm, optic.diameter_m)
+            held = held * pupil.pixel_area / (scale * grown**2)
+            ways = -jnp.fft.fftfreq(2 * n, pupil.step)[:, None] * scale
+            near = (sources[0] <= ways) & (ways <= sources[1])
 
         def sample(point):
             wave = tilt_phasor(xy, -point / lod).astype(exit_field.dtype)
@@ -246,12 +268,12 @@ def extended_images(
             if points is None:
                 return 0.0, False, sky
             row = (back * entrance.data)[::flip_y, ::flip_x]
-            # The conjugate turns the forward transform into the one of a source.
-            response = average(
-                lambda f: power(fourier(f.conj(), pupil, points, nm)), row, nm
-            )
-            disk = jnp.sum(response * values) / grown**2
-            return disk, jnp.any(response < 0), sky
+            response = directions(row, nm)
+            disk, unknown = jnp.sum(response * held), False
+            if weights[0] < 0:
+                unknown = jnp.any((response < 0) & near[:, 1:] & near[:, 0])
+                unknown = unknown | (jnp.all(values >= 0) & (disk < 0))
+            return disk, unknown, sky
 
         batch = optic.batch_size if optic.batch_size > 1 else None
         parts = jax.lax.map(jax.checkpoint(sample), samples, batch_size=batch)
