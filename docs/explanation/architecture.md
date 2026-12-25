@@ -99,7 +99,7 @@ flowchart LR
     C -->|forward| D["4 science<br/>focal plane"]
 ```
 
-The path below is that coronagraph, on the 64-pixel pupil defined above and the same Lyot radius, 0.4 of the aperture,
+The path below is that coronagraph, on the 64-pixel pupil defined above and the same Lyot radius, 0.4 of the aperture's diameter,
 as the tutorials, on a coarser grid so that the page builds quickly. A coronagraph `OpticalPath` lists only three stages,
 `vortex`, `lyot` and a final `Fraunhofer`, even though four planes are involved, because the mask stage hides the
 hop through the focal plane.
@@ -176,7 +176,7 @@ focal-grid ladder the mask uses to stay sampled through its central phase singul
 
 ## The data model: `PixelGrid`, `Field`, `PlaneKind`
 
-In the instance above, the table printed one grid per plane. In the instance above, the table printed one grid per plane. A `PixelGrid` is an all-static sampling of a plane. It carries its pixel count and
+In the instance above, the table printed one grid per plane. A `PixelGrid` is an all-static sampling of a plane. It carries its pixel count and
 pitch and the coordinate weights the propagators need; nothing about it is
 traced, so it can be compared and validated at construction time. Two
 factories cover the common cases: a pupil-plane grid spanning the aperture,
@@ -223,8 +223,8 @@ Everything that sits in a path between propagators is an element:
 - {class}`~physicaloptix.MultiScaleVortex`: a charge-`n` vortex focal-plane
   mask, evaluated on a multi-resolution grid ladder so the sharp phase ramp at
   its center is well sampled.
-- {class}`~physicaloptix.PhaseScreen` over a {class}`~physicaloptix.ModeBasis`
-; wavefront error and wavefront control both enter this way. A basis is a
+- {class}`~physicaloptix.PhaseScreen` over a {class}`~physicaloptix.ModeBasis`:
+  wavefront error and wavefront control both enter this way. A basis is a
   stack of modes (Zernike, band-limited Fourier / deformable-mirror,
   segment piston-tip-tilt) plus a coefficient vector. Because the coefficients
   are ordinary PyTree leaves, a screen is differentiable and swappable with
@@ -279,7 +279,7 @@ physicaloptix is deliberately narrow. It does the diffraction and nothing else:
 - **Image simulation** (assembling a scene onto a detector) is
   [coronagraphoto](https://coronagraphoto.readthedocs.io/en/latest/tutorials/count_rates_and_exposure_time.html), and
   **exposure-time and yield** calculations are
-  [jaxedith](https://jaxedith.readthedocs.io/en/latest/tutorials/exposure_time.html).
+  [jaxedith](https://jaxedith.readthedocs.io/en/latest/).
 - **Scenes**, stars, planets, disks, zodiacal light, live in
   [skyscapes](https://skyscapes.readthedocs.io/en/latest/explanation/the_scene.html).
 - **Wavefront control and aberration generation** live in

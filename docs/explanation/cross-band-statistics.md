@@ -37,11 +37,11 @@ The path is a clear circular pupil, one Fraunhofer stage, and a band-limited
 Fourier control basis with equal rms per mode. The band holds eight channels
 from 480 to 650 nm. To get a genuinely chromatic element, even-numbered modes
 respond through the plain OPD-to-phase law $i\,2\pi/\lambda$ and odd-numbered
-modes through the derivative of a quarter-wave coating's reflectance phase with
+modes through the derivative of the logarithm of a quarter-wave coating's complex reflection with
 respect to layer thickness (`physicaloptix.coatings.thickness_kernel`), scaled
-to a comparable magnitude. A single shared dispersion curve can never
-decorrelate two channels, so two different curves mixed across the modes are
-the minimum chromatic ingredient.
+to a comparable magnitude. Each channel is read at its own $\lambda/D$ here, and at a fixed place in those
+units a single shared dispersion curve can never decorrelate two channels, so two different curves mixed
+across the modes are the minimum chromatic ingredient.
 
 ```{code-cell} ipython3
 import equinox as eqx

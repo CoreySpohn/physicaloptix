@@ -207,8 +207,8 @@ print(f"median leakage I_c {np.median(Ic[mask]):.2e}, median halo I_s {np.median
 ```
 
 Here is a back-of-envelope estimate of the halo. A wavefront of rms $\sigma$ scatters a fraction
-$(2\pi\sigma/\lambda)^2$ of the light out of the core, the perfect image holds $4/\pi$ of its peak per
-$(\lambda/D)^2$ summed over the plane, and the 2 to 9 $\lambda/D$ control annulus receives the light.
+$(2\pi\sigma/\lambda)^2$ of the light out of the core, the light of the whole perfect image is its peak times
+$4/\pi\,(\lambda/D)^2$, and the 2 to 9 $\lambda/D$ control annulus receives the light.
 
 ```{code-cell} ipython3
 fraction = (2 * np.pi * TOTAL_RMS / WL) ** 2

@@ -224,13 +224,16 @@ def _kernel_taps(weights, dtype):
 def integrate_detector_pixels(
     image, oversample, *, kernel=None, shift_px=None
 ) -> Image:
-    """Use optixstuff.grids.integrate_footprints with footprint_overlap.
+    """Sum a cell-integrated image over the detector pixels that it tiles.
+
+    ``optixstuff.grids.integrate_footprints`` does the same between any two grids.
 
     Args:
         image: Square cell-integrated energy image.
         oversample: Fine samples per side of a detector pixel.
         kernel: Optional pair of unit-sum correlation vectors (y, x).
-        shift_px: Legacy detector displacement (dy, dx) in pixels.
+        shift_px: Displacement of the content (dy, dx) in detector pixels, toward
+            higher rows and columns.
 
     Returns:
         Summed energy on the nominal coarser grid.

@@ -98,8 +98,8 @@ _ = plot_near_to_far(
 
 On the left, the near field keeps the slit's shadow with ripples at its
 edges, the ripples merge near $N_F = 1$, and well below it the pattern only
-widens. On the right the same propagation is read against angle,
-$\sin\theta = X/z$ in units of $\lambda/b$, each distance scaled to its
+widens. On the right the same propagation is read at $X = z\tan\theta$, against
+$\sin\theta$ in units of $\lambda/b$, each distance scaled to its
 brightest point: the far-field pattern, fixed in angle, is the set of
 horizontal bands at the right, and the near field's fixed width closes in.
 
