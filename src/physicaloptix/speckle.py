@@ -351,9 +351,9 @@ class SpeckleProcess(eqx.Module):
         **How fine the times have to be.** Between two of them the history puts the
         light on a line. That is right on average at any step, and one exposure errs
         by chance. For a slope of -2, and ``tau = 1 / (2 pi knee_hz)`` of the
-        mode with the shortest memory, a step of ``tau / 30`` keeps the mean light of
+        mode with the shortest memory, a step of ``tau / 80`` keeps the mean light of
         an exposure that lasts one ``tau`` to 1 percent (rms, for one mode alone). An
-        exposure of ten ``tau`` allows ``tau / 20``. A coarse step ``h`` errs by
+        exposure of ten ``tau`` allows ``tau / 26``. A coarse step ``h`` errs by
         ``sqrt(2 / (3 tau T)) h`` over an exposure ``T``: 8 percent at ``tau / 10`` for
         one ``tau``.
 
