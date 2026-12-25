@@ -304,8 +304,8 @@ intensity error, where it adds to nothing brighter, proportional to $1/n^4$.
 
 This is not a small effect at coronagraph contrast. In a study of one apodized
 Lyot design built from geometry (a smooth apodizer, a hard occulter and a hard
-Lyot stop, all multiplied as coverage rasters), the mean field error in a dark hole
-designed for $10^{-10}$, measured against a much finer raster, was
+Lyot stop, all multiplied as coverage rasters), the light of the field error, averaged over
+a dark hole designed for $10^{-10}$ and measured against a much finer raster, was
 $1.6 \times 10^{-9}$ at 128 pixels across the pupil, $8 \times 10^{-11}$ at 256
 and $6 \times 10^{-12}$ at 512, in units of the unocculted peak. Applying the stop
 at the open centroids, with the apodizer drawn as pixel means, lowered these by
