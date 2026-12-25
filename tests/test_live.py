@@ -619,7 +619,7 @@ def test_given_lattice(kind):
     for points in (near, beyond):
         light = jnp.asarray(rng.uniform(-0.3, 1.0, (2, *points.shape)))
         rest = [500.0, 560.0], grid
-        lattice = Lattice(points, 1 / LOD, half=None)
+        lattice = Lattice(points, 1 / LOD, points=None)
         disk = optic.apply(light, *rest, lattice=lattice)
         plain = AbstractOptics.apply(optic, light, *rest, lattice=lattice)
         np.testing.assert_array_equal(disk.status, plain.status)
@@ -629,7 +629,7 @@ def test_given_lattice(kind):
 
     turned = PixelGrid((3, 3), 1, 1, ((0.0, -0.4 * LOD), (0.4 * LOD, 0.0)), "arcsec")
     with pytest.raises(ValueError, match="clocked axes"):
-        lattice = Lattice(turned, 1 / LOD, half=None)
+        lattice = Lattice(turned, 1 / LOD, points=None)
         optic.apply(jnp.ones((1, 3, 3)), [500.0], grid, lattice=lattice)
 
 
@@ -681,7 +681,7 @@ def test_extended_light(kind, single):
     rng = np.random.default_rng(0)
     a, b = 0.45 * LOD * np.cos(0.3), 0.45 * LOD * np.sin(0.3)
     points = PixelGrid((13, 13), 6, 6, ((a, -b), (b, a)), "arcsec")
-    coarse = Lattice(points, 1 / LOD, half=None)
+    coarse = Lattice(points, 1 / LOD, points=None)
     light = jnp.asarray(rng.uniform(-0.3, 1.0, (2, *points.shape)))
     disk = eqx.filter_jit(LiveOptics.apply)(optic, light, *rest, coarse)
     double = replace(optic, single=False)
@@ -1225,7 +1225,7 @@ def test_the_size_of_the_image(kind):
     rng = np.random.default_rng(0)
     a, b = 0.45 * LOD * np.cos(0.3), 0.45 * LOD * np.sin(0.3)
     points = PixelGrid((13, 13), 6, 6, ((a, -b), (b, a)), "arcsec")
-    given = Lattice(points, 1 / LOD, half=None)
+    given = Lattice(points, 1 / LOD, points=None)
     light = jnp.asarray(rng.uniform(0.1, 1.0, (1, *points.shape)))
     pose = Pose(np.array([0.5, -0.3]) * LOD)
     rest = node, grid, None, pose
