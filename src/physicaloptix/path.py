@@ -445,11 +445,20 @@ class OpticalPath(eqx.Module):
             )
         cutoff = optical_cutoff_cycles_per_sample(grid, band.low_nm, diameter_m)
         if max(cutoff) >= 0.5:
-            raise ValueError("science grid undersamples intensity at the blue edge")
+            raise ValueError(
+                f"the samples of the grid are {max(cutoff):.3g} lambda/D apart at "
+                f"{band.low_nm:g} nm, and an image needs less than half a lambda/D"
+            )
         corners = science.clocked_corners()
         limit = frame.lod_to_arcsec(band.low_nm) * (0.5 / pupil.step)
-        if np.max(np.abs(corners)) > limit:
-            raise ValueError("science grid extends beyond the pupil Nyquist band")
+        farthest = np.max(np.abs(corners))
+        if farthest > limit:
+            raise ValueError(
+                f"the grid reaches {farthest:.4g} arcsec from the axis, and "
+                f"{pupil.shape[0]} pupil samples draw an image up to {limit:.4g} at "
+                f"{band.low_nm:g} nm, half as many lambda/D as samples. Take a smaller "
+                "grid or more pupil samples"
+            )
         nm = jnp.asarray(wavelength_nm)
         nm = eqx.error_if(
             nm,
