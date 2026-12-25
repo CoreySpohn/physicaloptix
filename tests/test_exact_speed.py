@@ -488,6 +488,15 @@ class TestReplanning:
             atol=(1e-9 if X64 else 1e-4) * float(jnp.abs(want).max()),
         )
 
+    def test_explicit_window_keeps_excluded_light_out(self):
+        """Fails if planning widens a caller's crop to the full pupil."""
+        path, pupil = _mft_path(np.random.default_rng(0))
+        crop = WindowedFraunhofer(path.stage("mft"), ((1, 32), (1, 32)))
+        model = OpticalPath((Stage("mft", crop),))
+        data = jnp.zeros(pupil.shape).at[0, 0].set(1)
+        out, _ = model.plan().propagate(Field(data, pupil, PlaneKind.PUPIL))
+        np.testing.assert_array_equal(out.data, 0)
+
     def test_replanning_equals_planning_from_the_definition(self):
         """``plan(plan(p, d1), d2)`` has the modes of ``plan(p, d2)``."""
         path, _, domain = _case_window_mft(np.random.default_rng(1))

@@ -189,7 +189,9 @@ def window_mft(stages, domain):
     out = [Stage(stage.name, _each(stage.op, _unfreeze)) for stage in stages]
     for i, stage in enumerate(out):
         ops = _ops(stage.op)
-        if not all(isinstance(op, WindowedFraunhofer) for op in ops):
+        if not all(
+            isinstance(op, WindowedFraunhofer) and not op.fixed_window for op in ops
+        ):
             continue
         found = _support(out, i, domain.free)
         shape = ops[0].grid_in.shape
@@ -201,7 +203,7 @@ def window_mft(stages, domain):
                 lambda op, w=window: (
                     op
                     if op.window == w
-                    else WindowedFraunhofer(op, w, op.kernel_y.real.dtype)
+                    else WindowedFraunhofer(op, w, op.kernel_y.real.dtype, planned=True)
                 ),
             ),
         )

@@ -335,6 +335,7 @@ class WindowedFraunhofer(LinearStage):
     plane_in: PlaneKind = eqx.field(static=True)
     plane_out: PlaneKind = eqx.field(static=True)
     window: tuple = eqx.field(static=True)
+    fixed_window: bool = eqx.field(static=True)
     matmul_precision: jax.lax.Precision | None = eqx.field(static=True)
     kernel_y: jax.Array
     kernel_x: jax.Array
@@ -359,7 +360,7 @@ class WindowedFraunhofer(LinearStage):
         rows, cols = self.window
         return q * kernel_bound(self.kernel_y, rows) * kernel_bound(self.kernel_x, cols)
 
-    def __init__(self, transform, window=None, dtype=None):
+    def __init__(self, transform, window=None, dtype=None, *, planned=False):
         """Restrict an achromatic ``Fraunhofer`` to a pupil window.
 
         Args:
@@ -369,6 +370,8 @@ class WindowedFraunhofer(LinearStage):
                 the whole grid (cached kernels only).
             dtype: Real working precision of the kernels (built in float64 on the host);
                 ``None`` is the active float precision.
+            planned: True for a window derived from upstream stops that can
+                change on replanning. An explicit crop is part of the operator.
 
         Raises:
             ValueError: The transform has a reference wavelength, or the window is
@@ -395,6 +398,7 @@ class WindowedFraunhofer(LinearStage):
         self.plane_in = transform.plane_in
         self.plane_out = transform.plane_out
         self.window = (rows, cols)
+        self.fixed_window = not planned and self.window != ((0, n_rows), (0, n_cols))
         self.matmul_precision = transform.matmul_precision
         real = np.dtype(float_dtype() if dtype is None else dtype)
         complex_dtype = complex_of(real)
