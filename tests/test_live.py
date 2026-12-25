@@ -48,7 +48,7 @@ from physicaloptix.live import LiveOptics
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.sources import PointSource
 from physicaloptix.system import BeamSplitter, Branch, OpticalSystem
-from physicaloptix.transforms import AffineFraunhofer, FullBandFraunhofer
+from physicaloptix.transforms import AffineFraunhofer, Fresnel, FullBandFraunhofer
 
 pytestmark = pytest.mark.float64_only(reason="sampled light requires double precision")
 BAND = Band(500.0, 560.0)
@@ -309,6 +309,69 @@ def test_named_modes_behind_the_mask():
 
 
 @vv.case("vortex-null", "code-verification", basis="exact-algebra")
+def test_a_mirror_out_of_the_pupil():
+    """Fails if a hop through free space keeps the wavelength that it was built for.
+
+    A wave of k periods on a mirror at a distance z behind the pupil makes a speckle at
+    k lambda/D. The way back turns its phase by pi k^2 lambda z / d^2 against that of
+    the same wave on a mirror in the pupil, for a beam of width d (Talbot). The light of
+    the opposite speckle and at the edge of the samples leaves 6e-4. A hop that stays at
+    530 nm is off by 9e-3.
+    """
+    k, z_m, beam_m = 6, 5.0, 0.04
+    optic = _optic("open", n=48)
+    pupil = optic.entrance.grid
+    x, _ = pupil.coordinates()
+    wave = jnp.cos(2 * jnp.pi * k * x)[None]
+    basis = ModeBasis(wave, jnp.zeros(1), names=("second",))
+    between = PlaneKind.INTERMEDIATE
+    hop = dict(beam_diameter_m=beam_m, wavelength_nm=530.0, npad=2)
+    screen = PhaseScreen(basis, pupil, wavelength_nm=530.0, plane=between)
+    there = Stage("there", Fresnel(pupil, distance_m=z_m, **hop))
+    back = Fresnel(
+        pupil, distance_m=-z_m, plane_in=between, plane_out=PlaneKind.PUPIL, **hop
+    )
+    first = ModeBasis(wave, jnp.zeros(1), names=("first",))
+    path = OpticalPath((there, Stage("second", screen), Stage("back", back)))
+    optic = replace(optic, path=path, modes=first)
+    assert optic.without_mask().path.stages == path.stages
+
+    names = ("first", "second")
+    for nm in (505.0, 555.0):
+        at = k * lambda_d_to_arcsec(1.0, nm, D)
+        grid = PixelGrid.regular(
+            (1, 1), 0.1 * LOD, "arcsec", center=(-at / LOD / 0.1, 0)
+        )
+
+        def field(coeffs, grid=grid, nm=nm):
+            wavefront = Wavefront(names, coeffs)
+            nodes = jnp.array([nm])
+            return optic.fields(jnp.zeros(2), None, nodes, grid, wavefront)[0, 0, 0, 0]
+
+        # The field is complex and its argument real: one slope for each part.
+        parts = jax.jacfwd(lambda c: jnp.stack([field(c).real, field(c).imag]))
+        pupil_mirror, far_mirror = np.array([1, 1j]) @ parts(jnp.zeros(2))
+        turn = np.pi * k**2 * nm * 1e-9 * z_m / beam_m**2
+        np.testing.assert_allclose(
+            far_mirror / pupil_mirror, np.exp(1j * turn), rtol=2e-3
+        )
+
+    # Extended light runs backward through the hops.
+    grid = PixelGrid.regular((3, 3), 0.4 * LOD, "arcsec")
+    lattice = optic.lattice(grid)
+    row, column = 9, 12
+    light = jnp.zeros((1, *lattice.grid.shape)).at[0, row, column].set(1.0)
+    place = jnp.stack(lattice.grid.coordinates())[:, row, column]
+    nodes, push = jnp.array([555.0]), Wavefront(names, [20.0, 30.0])
+    summed = optic.apply(light, nodes, grid, push).data
+    alone = optic.columns(place, None, nodes, grid, push).data[0]
+    np.testing.assert_allclose(summed, alone, rtol=1e-6)
+
+    for stages in (path.stages[:1], path.stages[:2]):
+        with pytest.raises(ValueError, match="start and end in a pupil"):
+            replace(optic, path=OpticalPath(stages))
+
+
 def test_vortex_taper():
     """Fails if the square taper misses a shift, a rotation or a color.
 

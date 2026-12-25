@@ -48,7 +48,7 @@ from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.plan import PlanDomain
 from physicaloptix.polychromatic import PolychromaticPath
 from physicaloptix.sources import PointSource
-from physicaloptix.transforms import Fraunhofer, Fresnel, FullBandFraunhofer
+from physicaloptix.transforms import Fraunhofer, FullBandFraunhofer
 
 NPUP = 32
 NODES = (1800.0, 2400.0)
@@ -461,9 +461,7 @@ def test_check_grads_per_seam(seam):
     )
 
 
-@pytest.mark.parametrize(
-    "kind", ["Fraunhofer", "frame", "planned", "FullBand", "mask", "Fresnel"]
-)
+@pytest.mark.parametrize("kind", ["Fraunhofer", "frame", "planned", "FullBand", "mask"])
 def test_fixed_propagator_requires_per_node_binding(kind):
     """Fails if a node silently uses a propagator built for another wavelength.
 
@@ -482,9 +480,6 @@ def test_fixed_propagator_requires_per_node_binding(kind):
         "planned": lambda: Fraunhofer(pupil, first),
         "FullBand": lambda: transform,
         "mask": lambda: FocalPlaneMask(transform, jnp.ones(transform.grid_out.shape)),
-        "Fresnel": lambda: Fresnel(
-            pupil, distance_m=1.0, beam_diameter_m=1.0, wavelength_nm=NODES[0]
-        ),
     }[kind]()
     path = OpticalPath((Stage("fixed", op),))
     if kind == "planned":

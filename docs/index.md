@@ -9,7 +9,7 @@ whole path is a JAX function it can be differentiated, compiled, and mapped over
 
 It owns a plane-aware `PixelGrid` / `Field` data model, the continuous-Fourier matrix-DFT pair, the
 multi-scale vortex, and the `OpticalPath` fold with construction-time sampling gates. For a camera,
-{class}`~physicaloptix.LiveOptics` takes the entrance field and the
+{class}`~physicaloptix.live.LiveOptics` takes the entrance field and the
 {class}`~physicaloptix.OpticalPath` of the pupil relay and propagates the light of an observation through
 them. The [verification and validation page](explanation/validation) lists the
 analytic anchors and cross-code comparisons behind the numbers.
@@ -22,7 +22,7 @@ telescope at 550 nm.
 
 - **A propagation engine.** Wavefronts through pupil and focal planes via the continuous-FT MFT pair, with
   the sampling checked at construction rather than trusted at runtime.
-- **Optics for a camera.** {class}`~physicaloptix.LiveOptics` is the live-propagation counterpart to
+- **Optics for a camera.** {class}`~physicaloptix.live.LiveOptics` is the live-propagation counterpart to
   [yippy](https://yippy.readthedocs.io/en/latest/examples/Basics.html)'s sampled tables; a camera reads either.
 - **A speckle model.** {func}`~physicaloptix.linearize.linearize` reduces any path to the linear `(E_nom, G)`
   speckle generator that feeds {class}`~physicaloptix.SpeckleProcess` and `physicaloptix.stats`. The same
@@ -106,7 +106,8 @@ coronagraph that nulls an on-axis star.
   Each uses only ideas introduced before it. If a term is unfamiliar, the
   [glossary](reference/glossary) defines it, and the [conventions](reference/conventions) page states the units and
   grid choices they all assume.
-- **Doing a task:** the how-to guides cover [splitting a beam](how-to/split_the_beam),
+- **Doing a task:** the how-to guides cover [a gray mask for your own mirror](how-to/find_a_gray_mask),
+  [splitting a beam](how-to/split_the_beam),
   [reading out a detector](how-to/read_out_a_detector), [IFS template packs](how-to/build_a_psflet_pack), and the three figure guides:
   [a boiling dark hole](how-to/draw_a_boiling_dark_hole),
   [a field along its path](how-to/draw_a_field_along_its_path) and [a ray train](how-to/draw_a_ray_train).
@@ -146,6 +147,7 @@ tutorials/cross_band_in_code
 :caption: How-to guides
 :hidden:
 
+how-to/find_a_gray_mask
 how-to/split_the_beam
 how-to/read_out_a_detector
 how-to/build_a_psflet_pack

@@ -44,7 +44,7 @@ from physicaloptix.elements import (
 )
 from physicaloptix.elements.base import Element
 from physicaloptix.path import OpticalPath, Stage, _check_entrance, _planes
-from physicaloptix.transforms import AffineFraunhofer
+from physicaloptix.transforms import AffineFraunhofer, Fresnel
 from physicaloptix.transforms.affine import SAME_CLOCK
 
 # The time of one read of a sample over that of one propagation. It was 0.15 to 0.4 for
@@ -116,6 +116,9 @@ class LiveOptics(AbstractOptics):
             the reflections in front of it. A PhaseScreen with names on its basis is a
             second place of named modes, for example behind the mask. It has to follow
             every reflection, so that its modes too have the signs of the detector.
+            A deformable mirror out of the pupil is three stages: a
+            :class:`~physicaloptix.Fresnel` hop to ``PlaneKind.INTERMEDIATE``, the
+            screen in that plane, and the hop back over the opposite distance.
         band: Wavelengths that the optic accepts, in nm.
         diameter_m: Width of the pupil grid in meters.
         modes: Named OPD maps at the entrance, with the handedness of the detector and
@@ -223,7 +226,7 @@ class LiveOptics(AbstractOptics):
             _check_focal_stage(stage.name, op, self.diameter_m, self.band)
             if isinstance(op, ChromaticTable):
                 raise ValueError(f"stage {stage.name!r} needs a continuous band")
-            if _planes(op) != (PlaneKind.PUPIL, PlaneKind.PUPIL):
+            if not set(_planes(op)) <= {PlaneKind.PUPIL, PlaneKind.INTERMEDIATE}:
                 raise ValueError(f"stage {stage.name!r} must relay the pupil")
             grid = (
                 op.transform.grid_in
@@ -244,6 +247,10 @@ class LiveOptics(AbstractOptics):
                     f"stage {stage.name!r} does not cover the band; give it "
                     "wavelengths up to both edges, or make the band narrower"
                 )
+        for path in self._paths:
+            ends = [_planes(stage.op) for stage in path.stages]
+            if ends and (ends[0][0], ends[-1][1]) != (PlaneKind.PUPIL, PlaneKind.PUPIL):
+                raise ValueError("the path must start and end in a pupil")
         for stage in (stage for path in self._paths for stage in bound_stages(path)):
             if not stage.field_linear:
                 raise ValueError(f"stage {stage.name!r} must declare field_linear")
@@ -924,7 +931,8 @@ class LiveOptics(AbstractOptics):
                 self.path.stages, bound_stages(self.path), strict=True
             )
             # An element acts in one plane, and a mask is a way to the focus and back.
-            if is_pointwise(bound.op) or isinstance(bound.op, Element)
+            # A hop through free space is no mask.
+            if is_pointwise(bound.op) or isinstance(bound.op, Element | Fresnel)
         )
         return replace(self, path=OpticalPath(stages))
 
