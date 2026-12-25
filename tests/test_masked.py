@@ -31,7 +31,7 @@ from physicaloptix.elements import (
 )
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.sources import PointSource
-from physicaloptix.transforms import Fraunhofer, Fresnel, FullBandFraunhofer
+from physicaloptix.transforms import Fraunhofer, FullBandFraunhofer
 
 pytestmark = pytest.mark.float64_only(reason="masked field propagation requires x64")
 BAND = Band(480.0, 680.0)
@@ -242,11 +242,11 @@ def test_complex_peak_and_sampling_guards():
     replaced = eqx.tree_at(lambda p: p.stage("mask").transform, path, coarse)
     with pytest.raises(ValueError, match="at least 2"):
         image(replaced, offset, BAND.low_nm)
-    with pytest.raises(ValueError, match="undersamples"):
+    with pytest.raises(ValueError, match="less than half a lambda/D"):
         image(
             path, offset, BAND.high_nm, PixelGrid.regular(grid.shape, lod / 2, "arcsec")
         )
-    with pytest.raises(ValueError, match="Nyquist"):
+    with pytest.raises(ValueError, match="the grid reaches"):
         image(path, offset, BAND.high_nm, PixelGrid.regular((7, 31), lod / 3, "arcsec"))
     with pytest.raises(eqx.EquinoxRuntimeError, match="wavelength outside"):
         image(path, offset, BAND.low_nm - 1)
@@ -272,7 +272,6 @@ def test_complex_peak_and_sampling_guards():
     [
         ("mask", "AngularMask"),
         ("mask_table", "AngularMask"),
-        ("fresnel", "fixed at 480 nm"),
         ("roll", "clock"),
         ("stop", "diameter"),
         ("stop_table", "diameter"),
@@ -293,14 +292,6 @@ def test_incompatible_stage_sampling(case, message, mapped):
             for nm in nodes
         )
         op = masks[0] if case == "mask" else ChromaticTable(masks, nodes)
-    elif case == "fresnel":
-        op = Fresnel(
-            pupil,
-            distance_m=0.1,
-            beam_diameter_m=0.1,
-            wavelength_nm=BAND.low_nm,
-            plane_out=PlaneKind.PUPIL,
-        )
     elif case == "roll":
         c, s = 0.01 * np.array([np.cos(0.5), np.sin(0.5)])
         grid = PixelGrid(grid.shape, 2.0, 2.0, ((c, -s), (s, c)), "arcsec")

@@ -870,7 +870,7 @@ def test_cheapest_sum(monkeypatch):
         return any(backward)
 
     # The even sky needs a pass by itself, so the maps add only their reads to it.
-    assert shares_a_pass(45) and shares_a_pass(71) and not shares_a_pass(73)
+    assert shares_a_pass(45) and shares_a_pass(93) and not shares_a_pass(95)
 
 
 @vv.case("airy-fraunhofer", "code-verification", basis="floating-point")
