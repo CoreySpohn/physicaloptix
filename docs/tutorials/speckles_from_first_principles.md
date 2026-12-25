@@ -365,9 +365,9 @@ plt.show()
 The phase ripple fills only the imaginary part, and the amplitude ripple only the real part. A deformable mirror
 in a pupil plane writes a phase, so it makes light in the imaginary quadrature only, and it can cancel the
 scattered light at a pixel only where the star's scattered speckle sits in that quadrature. Treating the field at
-a pixel as a complex number, one mirror can null one side of the hole at the price of brightening the other
-(Give'on et al. 2011), and a full 360 degree dark hole needs a second mirror, out of the pupil, to reach the
-amplitude quadrature (two-mirror stroke-minimizing solutions: Pueyo et al. 2009).
+a pixel as a complex number, one mirror can null one side of the hole at the price of brightening the other,
+and a full 360 degree dark hole needs a second mirror, out of the pupil, to reach the
+amplitude quadrature (Pueyo et al. 2009).
 
 Propagation couples the two quadratures. A pure phase ripple carried a short distance grows an amplitude
 component (the Talbot effect, shown quantitatively in the [propagators tutorial](propagators_and_sampling)), and
@@ -469,9 +469,9 @@ cross term at work.
 
 ## Step 7: why speckle noise beats photon noise
 
-If the drift is random, the intensity at a pixel is a random number, and pinning makes its distribution lopsided.
+If the drift is random, the intensity at a pixel is a random number with a lopsided distribution, which pinning makes wider.
 Let's draw many random wavefront realizations from the same drift basis, with 0.15 nm rms per mode, and histogram
-the intensity excess at the two pixels. The law these histograms follow, the modified Rician, is derived and
+the intensity excess at the two pixels. The law these histograms follow, the modified Rician, is written out and
 tested in [The speckle layer in code](speckle_layer_in_code).
 
 ```{code-cell} ipython3
@@ -607,6 +607,5 @@ library turns it into a dark-hole loop.
 - Marois et al. 2006: Angular differential imaging.
 - Lafreniere et al. 2007: LOCI PSF subtraction.
 - Pueyo et al. 2009: Optimal dark-hole generation via two deformable mirrors.
-- Give'on et al. 2011: Pair-wise probing field estimation.
 - Pogorelyuk and Kasdin 2019: Dark-hole maintenance under speckle drift.
 - Vigan et al. 2022: Temporal stability of non-common-path aberrations on sky.
