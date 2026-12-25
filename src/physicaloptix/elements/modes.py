@@ -68,10 +68,11 @@ def noll_to_nm(j):
         The ``(n, m)`` pair as Python ints.
 
     Raises:
-        ValueError: ``j`` is less than 1.
+        ValueError: ``j`` is less than 1 or no whole number.
     """
-    if j < 1:
-        raise ValueError(f"Noll index must be >= 1, got {j}")
+    if j < 1 or j % 1:
+        raise ValueError(f"Noll index must be a whole number >= 1, got {j}")
+    j = int(j)
     n = 0
     remainder = j - 1
     while remainder > n:
