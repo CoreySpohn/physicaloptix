@@ -811,7 +811,8 @@ class LiveOptics(AbstractOptics):
 
         The C copies are the points on a star, for each element of the Jones pupil. The
         field is analytic in the wavefront, so ``jax.linearize`` in its coefficients is
-        the response that a wavefront control needs. A field has no status, so a source
+        the response that a wavefront control needs. Many poses under ``jax.vmap`` share
+        one propagation. A field has no status, so a source
         beyond the reach and a sample that :meth:`columns` marks are errors: leave such
         samples off the grid. A wavefront with a spread is refused.
         """
@@ -840,16 +841,16 @@ class LiveOptics(AbstractOptics):
         shift = None if pose is None else pose.shift_arcsec
         entrance, _ = self._incident()
         source = self._focus(grid)
-        offset = eqx.error_if(
-            offset,
-            jnp.any(
-                self._unknown(
-                    grid, shift, nodes, source.to_clocked(offset + width * ring)
-                )
-            ),
+        seen_from = source.to_clocked(offset + width * ring)
+        far = jnp.any(self._unknown(grid, shift, nodes, seen_from))
+        # On the shift, where there is one: the places of a pixel share a propagation.
+        checked = eqx.error_if(
+            offset if shift is None else shift,
+            far,
             "some samples of the grid, moved by the pose, lie too far from the source "
             "or from the axis for the sampled pupil",
         )
+        offset, shift = (checked, None) if shift is None else (offset, checked)
         roots = np.sqrt(self._share * shares)[:, None, None]
         optic, opd_nm = optic._ready(), optic._opd_nm()
 
