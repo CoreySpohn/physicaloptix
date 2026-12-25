@@ -889,13 +889,16 @@ class LiveOptics(AbstractOptics):
             raise ValueError("a field belongs to one wavefront, without a spread")
         nodes, offset = as_float_leaf(nodes_nm), as_float_leaf(offset_arcsec)
         require_float64("LiveOptics.pupil_response", self, nodes, wavefront, pose)
+        at = jnp.asarray(rows), jnp.asarray(columns)
+        return _pupil_response(self, nodes, grid, at, wavefront, pose, offset)
+
+    def _pupil_response(self, nodes, grid, at, wavefront, pose, offset) -> Array:
         optic, _, _ = self._drift(wavefront)
         shift = None if pose is None else pose.shift_arcsec
         entrance, _ = self._incident()
         # The power is that of the entrance without its amplitude modes.
         lit, whole = self._lit
         share = _light(whole, lit) * lit.grid.pixel_area
-        rows, columns = jnp.asarray(rows), jnp.asarray(columns)
         optic, opd_nm = optic._ready(), optic._opd_nm()
 
         def backward(path, nm):
@@ -904,10 +907,10 @@ class LiveOptics(AbstractOptics):
                     lambda f: f.data, entrance, entrance.data * (1 + error)
                 )
                 field = optic._wave(path, wave, offset, nm, grid, opd_nm, shift)
-                return field[rows, columns]
+                return field[at]
 
             _, pull = jax.vjp(field, jnp.zeros(share.shape, entrance.data.dtype))
-            each = jnp.eye(len(rows), dtype=entrance.data.dtype)
+            each = jnp.eye(len(at[0]), dtype=entrance.data.dtype)
             rows_of = jax.lax.map(lambda one: pull(one)[0], each, batch_size=16)
             return rows_of - jnp.sum(rows_of, (-2, -1), keepdims=True) * share
 
@@ -1077,3 +1080,6 @@ class LiveOptics(AbstractOptics):
 
 _columns = eqx.filter_jit(LiveOptics._columns)
 _fields = eqx.filter_jit(LiveOptics._fields)
+_pupil_response = eqx.filter_jit(
+    LiveOptics._pupil_response, inline=jax.Inline.JAX_EARLY
+)
