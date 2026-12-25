@@ -21,9 +21,6 @@ from physicaloptix.field_factor import FieldFactor
 from physicaloptix.linearize import linearize
 from physicaloptix.multichannel import linearize_shared
 from physicaloptix.path import OpticalPath, Stage
-from physicaloptix.speckle import (
-    SpeckleProcess,
-)
 from physicaloptix.system import BeamSplitter, Branch, OpticalSystem
 
 
@@ -39,9 +36,7 @@ def test_wavelength_status_of_a_process(
     else:
         nodes = jnp.array([500.0])
         model = linearize(small_path, mono_field, opd_basis, wavelength_nm=500.0)
-    process = model.to_speckle_process(
-        per_mode_rms=0.01, knee_hz=1.0, n_freq=2, tolerance=0.01
-    )
+    process = model.to_speckle_process(per_mode_rms=0.01, knee_hz=1.0, tolerance=0.01)
     assert process.remainder is model.response.remainder
     response, step = process.response, jnp.full(opd_basis.n_modes, 0.01)
     np.testing.assert_array_equal(
@@ -210,9 +205,7 @@ def test_piston_status(interpolated):
     else:
         field = Field(jnp.ones(grid.shape), grid, PlaneKind.FOCAL)
         model = linearize(path, field, basis, wavelength_nm=500)
-    process = model.to_speckle_process(
-        per_mode_rms=1, knee_hz=1, n_freq=2, tolerance=0.01
-    )
+    process = model.to_speckle_process(per_mode_rms=1, knee_hz=1, tolerance=0.01)
     response = process.response
     if interpolated:
         amplitude = jnp.array([0.001])
@@ -229,7 +222,9 @@ def test_piston_status(interpolated):
         # Relabeling the same tangent would interpolate the 400 nm node
         # halfway between the two rows, where its phase slope is too small.
         with pytest.raises(ValueError, match="nodes"):
-            SpeckleProcess(process.response, 1, 1, wavelengths_nm=nodes - 200)
+            model.to_speckle_process(
+                per_mode_rms=1, knee_hz=1, wavelengths_nm=nodes - 200
+            )
     else:
         moved, words = response.field(jnp.array([[0.0], [250.0]]))
         light = jnp.sum(jnp.abs(moved) ** 2, axis=(-2, -1))[:, 0] / 4
@@ -256,7 +251,6 @@ def test_interpolated_slice_keeps_query_precision():
     ).to_speckle_process(
         per_mode_rms=0.001,
         knee_hz=1,
-        n_freq=2,
         tolerance=1e-8,
     )
     midpoint = jnp.asarray(400 + 2**-16, dtype=jnp.float64)

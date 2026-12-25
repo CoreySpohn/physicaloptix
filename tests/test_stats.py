@@ -9,6 +9,7 @@ import pytest
 from conftest import TEST_FRAME, speckle_grid
 from optixstuff import FocalResponse
 from optixstuff.grids import PixelGrid
+from priorities import Process
 
 from physicaloptix.speckle import SpeckleProcess
 from physicaloptix.stats import (
@@ -106,18 +107,16 @@ class TestMonteCarloConsistency:
             rng.standard_normal((3, n, n)) + 1j * rng.standard_normal((3, n, n))
         )
         rms = 0.4
-        process = SpeckleProcess(
-            FocalResponse(
-                e_nom[None],
-                g[None],
-                speckle_grid((e_nom).shape[-2:], 0.25, 1000.0),
-                jnp.asarray([0.25**2]),
-                wavelengths_nm=jnp.asarray([1000.0]),
-                wavelength_law="opd",
-            ),
-            per_mode_rms=rms,
-            knee_hz=1e-3,
+        response = FocalResponse(
+            e_nom[None],
+            g[None],
+            speckle_grid((e_nom).shape[-2:], 0.25, 1000.0),
+            jnp.asarray([0.25**2]),
+            wavelengths_nm=jnp.asarray([1000.0]),
+            wavelength_law="opd",
         )
+        drift = Process.from_knee(response.names, rms, 1e-3)
+        process = SpeckleProcess(response, drift)
         keys = jax.random.split(jax.random.PRNGKey(0), 400)
         times = jnp.array([0.0, 1.0])
         eps = jax.vmap(lambda key: process.draw(key, times).nm[0])(keys)

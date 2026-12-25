@@ -317,7 +317,7 @@ except ValueError as err:
 The signed frames also say how fast the speckles change. The left three panels are the drift alone at the
 first epoch, at epoch 10 and at the last, on the same symmetric scale. The curve is the correlation, over the
 3 to 7 $\lambda/D$ annulus, between the first frame and each later one, against the time since the first.
-The line is the autocorrelation that the process states for its modes. It is what the mean over many histories
+The line is the correlation that the drift states for its modes. It is what the mean over many histories
 would follow. This is one history, and its curve wanders around the line.
 
 ```{code-cell} python
@@ -327,7 +327,7 @@ drift_frames = np.stack(
 annulus = (radius > 3.0) & (radius < 7.0)
 lag_h = (times_s - times_s[0]) / 3600.0
 corr = [np.corrcoef(drift_frames[0][annulus], f[annulus])[0, 1] for f in drift_frames]
-stated = process.autocorrelation(times_s, renormalized=True)[0]
+stated = process.drift.correlation(times_s)[0]
 print(f"with the first frame: {corr[10]:.2f} at {lag_h[10]:.2f} h, {corr[-1]:.2f} at {lag_h[-1]:.2f} h")
 print(f"stated for the modes: {stated[10]:.2f} and {stated[-1]:.2f}")
 

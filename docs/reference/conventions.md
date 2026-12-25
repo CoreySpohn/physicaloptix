@@ -422,26 +422,17 @@ nodes the propagated values are exact; between nodes this is a
 linear prediction without node certification. Raw moment kernels are named
 `gamma_pixel_map`, `p_pixel_map`, and `var_x_pixel_map` in energy/pixel units.
 
-The time axis is a spectral synthesis: a key fixes amplitudes and phases, so
-`draw(key, times_s)` samples one path of the modes, whatever the times are. Between
-two samples a `WavefrontHistory` puts the light on a line. The
-temporal PSD is the knee form $(1 + (f/f_{\mathrm{knee}})^2)^{s/2}$, and a
-decorrelation time $\tau$ maps to $f_{\mathrm{knee}} = 1/(2\pi\tau)$ (the
-Ornstein-Uhlenbeck identification, exact for $s = -2$). A field runs on
-its own clock: its methods take `elapsed_s`, seconds since the clock origin,
-and synthesis never reads `epoch_d`. `epoch` is the day zero the clock is counted from and `epoch_d` places the origin
-on it in days; `epoch_d` defaults to 0.0 and `epoch` is required (pass the scene epoch); `field.elapsed_s(time_d)`
-converts scene days, subtracting the static binary64 epoch, and refuses a
-float32 time at a nonzero epoch.
+The modes drift as a `priorities.Process` says, `process.drift`. For a power spectrum of
+the knee form $(1 + (f/f_{\mathrm{knee}})^2)^{s/2}$, with a slope $s$ from $-4$ to $-1$,
+`Process.from_knee` makes it, and a decorrelation time $\tau$ maps to
+$f_{\mathrm{knee}} = 1/(2\pi\tau)$: with $s = -2$ a mode forgets as $e^{-t/\tau}$.
+`draw(key, times_s)` is one history at the times given, exact at any step, and between two
+samples a `WavefrontHistory` puts the light on a line. The times are seconds from the epoch
+of the scene.
 
-Two draw statistics exist, and the defaults straddle them:
-`draw(renormalize=True)` (the default) honors the wavefront-error budget
-exactly per draw and is mildly sub-Gaussian, while `moments()` defaults to
-describing the exact-Gaussian ensemble (`renormalize=False` draws); so
-with both defaults a Monte-Carlo ensemble undershoots the predicted variance
-by the closed-form kurtosis correction. `autocorrelation()` and
-`exposure_neff()` default to the Gaussian ensemble as `moments()` does. Match
-the flags when comparing drawn ensembles against closed-form statistics.
+The modes are normal numbers at any instant, and `moments()` describes exactly the draws.
+The rms of the wavefront-error budget is that over many histories. One history that lasts
+a few memories has another.
 
 ## Precision
 

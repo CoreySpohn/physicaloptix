@@ -38,6 +38,7 @@ import numpy as np
 from optixstuff import FocalResponse, SimplePupil
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
+from priorities import Process
 
 from physicaloptix import (
     Field,
@@ -311,8 +312,8 @@ scaled = FocalResponse(
     e_scaled, g_stack, lin0.response.grid, jnp.broadcast_to(lin0.response.input_energy, WLS.shape),
     wavelengths_nm=WLS, wavelength_law=None
 )
-proc_frozen = SpeckleProcess(frozen, per_mode_rms, 1e-3)
-proc_scaled = SpeckleProcess(scaled, per_mode_rms, 1e-3)
+drift = Process.from_knee(frozen.names, per_mode_rms, 1e-3)
+proc_frozen, proc_scaled = SpeckleProcess(frozen, drift), SpeckleProcess(scaled, drift)
 rho_f = np.asarray(proc_frozen.cross_band_moments().correlation())
 rho_s = np.asarray(proc_scaled.cross_band_moments().correlation())
 

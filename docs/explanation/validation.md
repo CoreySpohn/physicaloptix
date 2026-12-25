@@ -291,35 +291,21 @@ mirror commands, the cmft leading batch axis) equals the per-item loop.
 
 `test_stats.py` verifies the modified-Rician intensity statistics against
 numerical quadrature (normalization, mean, exponential limit) and against a
-Monte-Carlo ensemble of speckle-generator draws; `test_speckle.py` pins the
-spectral-synthesis variance identity exactly and the $1/\lambda^2$ chromatic
-halo scaling.
+Monte-Carlo ensemble of speckle-generator draws.
 
 - **The generator self-oracle** (`test_speckle.py`): the speckle process
   computes its own closed-form ensemble moments (the improper, non-circular
   complex-Gaussian mean and variance of the contrast field, including the
-  speckle-pinning cross term). A $2\times10^4$-draw ensemble of the
-  Gaussian-spectrum draw matches those moments per pixel to within five times
-  the estimators' standard errors (worst-case measured $z\approx2.7$), and the
-  per-draw-renormalized draw is shown to be sub-Gaussian by exactly its
-  measured excess kurtosis, so the ensemble variance and the closed form are
-  pinned against each other rather than one being asserted from the other.
+  speckle-pinning cross term). An ensemble of $2\times10^4$ draws matches
+  those moments per pixel to within five times the estimators' standard errors.
 
-- **The temporal kernel** (`test_speckle.py`): equal-time moments do not
-  constrain how fast the field decorrelates, so the synthesized
-  autocorrelation is anchored separately against a closed form. A `slope=-2`
-  process has a Lorentzian PSD, whose transform is the Ornstein-Uhlenbeck
-  kernel $\exp(-2\pi f_\mathrm{knee}\tau)$; the synthesis reproduces it to
-  about a percent out to one decorrelation time, and an ensemble two-time
-  correlation confirms the drawn fields realize that same kernel. The anchor
-  matters because the spectral lines sit on a log grid, where weighting them
-  by the PSD ordinate alone rather than by the quadrature element
-  $S(f_j)\,\mathrm{d}f_j$ synthesizes $S(f)/f$ and decorrelates two to three
-  times too slowly: an error invisible to every equal-time gate above.
-  Beyond a few decorrelation times the finite line sum stops approximating
-  the integral and $\rho$ rings at the $10^{-2}$ level; raising `n_freq`
-  reduces this only slowly, so long-baseline temporal work wants an exact
-  trajectory, such as `ou_trajectory` of tiptilt, rather than more lines.
+- **The drift of the modes** is a `Process` of `priorities`, whose tests check it.
+  Its means over windows equal SciPy's integrals over time to $10^{-12}$, its
+  spectra with a knee follow the closed form of their correlation (a Bessel function),
+  with the variance of a mean over 0.1 to 100 memories right to $10^{-4}$, and 4,000
+  drawn histories agree with its covariance. Here `test_speckle.py` checks that a
+  history is a draw of that drift, and that the moments of modes that share a part or a
+  noise are those of the independent parts.
 
 - **Images of drawn histories** (`test_drawn_histories.py`): the closed forms are
   compared with the images of the star itself, behind a Lyot coronagraph with a
@@ -328,35 +314,6 @@ halo scaling.
   each pixel within 5 of its own. The same history moves the live optic, which
   propagates the whole wavefront, and the two images agree to 2 percent of the mean
   light.
-
-- **The realized spectrum** (`test_speckle.py`): the kernel anchor above is
-  computed from the same line weights the draw uses, so it cannot detect an
-  error in how those weights become a time series. The independent check
-  draws a realization, evaluates the coefficients on a uniform grid, and
-  compares the cumulative spectral distribution of the resulting periodogram
-  against the cumulative line weights, covering line placement, weighting,
-  the phase draw and the evaluation together. The realized distribution
-  tracks the specified one to $0.05$, a floor set by the finite record
-  length and spectral leakage. The tolerance is calibrated by mutation
-  rather than by taste: replacing the quadrature element with the bare PSD
-  ordinate moves the statistic to $0.45$, so the test demonstrably fails for
-  the error it exists to exclude.
-
-- **Exposure averaging** (`test_speckle.py`): a detector integrates, and the
-  contrast map is quadratic in the drifting coefficients, so the mean of the
-  realized maps is not the map of the mean coefficients.
-  `SpeckleProcess.exposure_neff` reports how many independent realizations a
-  mode averages over in an exposure, in closed form: each spectral line's
-  window transform integrates exactly, giving
-  $1/N_\mathrm{eff} = \sum_j w_j \operatorname{sinc}^2(f_j T) / \sum_j w_j$.
-  It is checked against quadrature of the library's own autocorrelation and
-  against a drawn ensemble, and against the exact Lorentzian factor
-  $2(u-1+e^{-u})/u^2$ at $u = T/\tau$, which it matches to a percent out to
-  one decorrelation time and to ten percent at ten. By a hundred it is about
-  twice optimistic: the same finite-line limit as above, seen in the
-  integrated kernel rather than the pointwise one. That number is the exact
-  $N_\mathrm{eff}$ of the synthesis as built, so where the two disagree it is
-  the synthesis that departs from the process it names.
 
 ### Chromatic optics
 

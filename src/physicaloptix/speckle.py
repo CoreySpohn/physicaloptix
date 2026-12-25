@@ -1,8 +1,8 @@
 """A dark hole that boils: how the modes of a wavefront wander, and the light of it.
 
-``SpeckleProcess`` holds the linear response of a path and the spectrum of each of its
-modes. It draws a ``WavefrontHistory``, and states the mean and the variance of the
-starlight in closed form::
+``SpeckleProcess`` holds the linear response of a path and the drift of its modes, a
+``priorities.Process``. It draws a ``WavefrontHistory``, and states the mean and the
+variance of the starlight in closed form::
 
     process = linearize(path, field, basis, wavelength_nm=550.0).to_speckle_process(
         decorr_hours=2.0, total_rms=0.1
@@ -15,143 +15,18 @@ images and frames of the hole. ``star_of`` is that of ``optixstuff.delivered_sta
 """
 
 from dataclasses import dataclass
-from math import factorial
 
 import equinox as eqx
-import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.leaves import as_float_leaf, is_concrete
-from hwoutils.numerics import COARSEST
-from hwoutils.precision import float_dtype, like
+from hwoutils.precision import like
 from jaxtyping import Array
 from optixstuff import FocalResponse, LinearRemainder
 from optixstuff.grids import PixelGrid
 from optixstuff.history import WavefrontHistory
-from optixstuff.spectral import trapezoid_weights
+from priorities import Process
 
 from physicaloptix.transforms.fraunhofer import Fraunhofer
-
-
-def _exposure_parts(exposure_s):
-    """Represent seconds as a normal mantissa and a binary exponent."""
-    mantissa, exponent = jnp.frexp(exposure_s)
-    # JAX frexp flushes subnormals. Decode their integer significand before
-    # any arithmetic touches the stored seconds.
-    dtype = mantissa.dtype
-    info = jnp.finfo(dtype)
-    bits = exposure_s.astype(dtype).view(np.dtype(f"u{dtype.itemsize}"))
-    fraction = bits & ((1 << info.nmant) - 1)
-    subnormal = (fraction != 0) & (((bits >> info.nmant) & ((1 << info.nexp) - 1)) == 0)
-    fraction_mantissa, fraction_exponent = jnp.frexp(fraction.astype(dtype))
-    negative = (bits >> (info.bits - 1)) != 0
-    return (
-        jnp.where(
-            subnormal,
-            jnp.where(negative, -fraction_mantissa, fraction_mantissa),
-            mantissa,
-        ),
-        jnp.where(subnormal, fraction_exponent + info.minexp - info.nmant, exponent),
-    )
-
-
-def ou_exposure_neff(timescales_s, exposure_s):
-    """Independent realizations an OU mode averages over in one exposure.
-
-    A detector integrates, so averaging a mode over a window of length ``T``
-    suppresses its variance by ``1 / N_eff``. For the exponential kernel this
-    integrates in closed form,
-
-        1 / N_eff = 2 (u - 1 + e^-u) / u^2,     u = T / tau,
-
-    with no quadrature, no ensemble, and no spectral grid -- and unlike the
-    spectral synthesis' version it is exact at EVERY exposure length, because
-    the kernel it integrates is exact at every lag. It runs from 1 for a
-    frozen field (``T`` far below ``tau``) to the familiar ``T / (2 tau)``
-    once the exposure spans many decorrelation times.
-
-    Use it to read the moments of an instant for an exposure: at ``N_eff`` near 1
-    an instant IS the exposure, and at large ``N_eff`` an instant overstates the
-    speckle fluctuation by ``sqrt(N_eff)``.
-
-    Args:
-        timescales_s: Per-mode decorrelation timescale in seconds, a scalar
-            or shape ``(m,)``.
-        exposure_s: Nonnegative exposure length in seconds, a scalar or an array
-            broadcast against the mode axis.
-
-    Returns:
-        ``N_eff`` with shape ``(m,) + jnp.shape(exposure_s)``, matching
-        ``physicaloptix.SpeckleProcess.exposure_neff``. A zero-length exposure
-        gives exactly 1 and has a slope of 1 / (3 tau).
-
-    Raises:
-        ValueError: If a timescale is not strictly positive.
-    """
-    tau = np.atleast_1d(np.asarray(timescales_s, dtype=float))
-    if not np.all(tau > 0.0):
-        raise ValueError("timescales_s must be positive")
-    tau_mantissa, tau_exponent = np.frexp(tau)
-    if isinstance(exposure_s, jax.Array) or not is_concrete(exposure_s):
-        duration = jnp.asarray(exposure_s, dtype=jnp.result_type(exposure_s, 1.0))
-        result = _ou_device_neff(
-            duration, like(tau_mantissa, duration), jnp.asarray(tau_exponent)
-        )
-        return result.reshape((tau.size, *duration.shape))
-
-    mantissa, exponent = np.frexp(np.asarray(exposure_s, dtype=np.float64))
-    mantissa = jnp.asarray(mantissa, dtype=float_dtype())
-    half = _ou_half_ratio(
-        mantissa,
-        jnp.asarray(exponent),
-        like(tau_mantissa, mantissa),
-        jnp.asarray(tau_exponent),
-    )
-    return _ou_neff_from_half_ratio(half).reshape((tau.size, *mantissa.shape))
-
-
-def _ou_half_ratio(mantissa, exponent, tau_mantissa, tau_exponent):
-    """Scale before division and keep u/2 even when u would overflow."""
-    return jnp.ldexp(
-        mantissa.reshape(-1)[None, :] / tau_mantissa[:, None],
-        exponent.reshape(-1)[None, :] - tau_exponent[:, None] - 1,
-    )
-
-
-def _ou_neff_from_half_ratio(half):
-    """Evaluate the reciprocal variance reduction from half the ratio."""
-    # Below u=1/8 the alternating series through u**10 has a remainder
-    # <= 2*(1/8)**11/13!. Guard both branches for the zero-exposure tangent.
-    small = half.astype(COARSEST) <= 0.0625
-    safe = jnp.where(small, 0.5, half)
-    twice = 2.0 * jnp.minimum(safe, jnp.finfo(safe.dtype).max / 2)
-    direct = safe / (1.0 + jnp.expm1(-twice) * (0.5 / safe))
-    tiny = 2.0 * jnp.where(small, half, 0.0)
-    series = 2.0 / factorial(12)
-    for k in reversed(range(10)):
-        series = 2.0 / factorial(k + 2) - tiny * series
-    return jnp.where(small, 1.0 / series, direct)
-
-
-@jax.custom_jvp
-def _ou_device_neff(exposure, tau_mantissa, tau_exponent):
-    """Evaluate from the bits of a device duration."""
-    mantissa, exponent = _exposure_parts(exposure)
-    half = _ou_half_ratio(mantissa, exponent, tau_mantissa, tau_exponent)
-    return _ou_neff_from_half_ratio(half)
-
-
-@_ou_device_neff.defjvp
-def _ou_device_neff_jvp(primals, tangents):
-    """Differentiate the ratio before applying its time scale."""
-    exposure, tau_mantissa, tau_exponent = primals
-    exposure_dot, _, _ = tangents
-    mantissa, exponent = _exposure_parts(exposure)
-    half = _ou_half_ratio(mantissa, exponent, tau_mantissa, tau_exponent)
-    value, slope = jax.jvp(_ou_neff_from_half_ratio, (half,), (jnp.ones_like(half),))
-    # The slope with respect to seconds can fit when 1/tau does not.
-    rate = jnp.ldexp(slope / tau_mantissa[:, None], -tau_exponent[:, None] - 1)
-    return value, rate * exposure_dot.reshape(-1)[None, :]
 
 
 def telescope_peak(field, grid_out):
@@ -189,9 +64,9 @@ class SpeckleMoments(eqx.Module):
         grid: Focal grid of the maps.
         mean_map: E[delta] per pixel, in flux-fraction units.
         var_map: Var[delta] per pixel, in flux-fraction units squared.
-        gamma_pixel_map: ``Gamma = sum_k rms_k^2 |g_k|^2`` per pixel, real and
-            nonnegative.
-        p_pixel_map: P = sum_k rms_k^2 g_k^2 per pixel, the complex pseudo-covariance.
+        gamma_pixel_map: ``Gamma`` per pixel, the mean light of the drift alone, real
+            and nonnegative.
+        p_pixel_map: ``P`` per pixel, the complex pseudo-covariance.
         var_x_pixel_map: Var(X) per pixel, the pinning-quadrature variance.
         annulus_mean: Mask-averaged E[delta], or None when no mask was given.
         annulus_var: Mask-averaged Var[delta], or None when no mask was given.
@@ -200,8 +75,8 @@ class SpeckleMoments(eqx.Module):
     grid: PixelGrid
     mean_map: Array  # E[delta] per pixel (flux-fraction units)
     var_map: Array  # Var[delta] per pixel (flux-fraction units^2)
-    gamma_pixel_map: Array  # Gamma = sum_k rms_k^2 |g_k|^2 (real, >= 0)
-    p_pixel_map: Array  # P = sum_k rms_k^2 g_k^2 (complex pseudo-covariance)
+    gamma_pixel_map: Array  # Gamma (real, >= 0)
+    p_pixel_map: Array  # P (complex pseudo-covariance)
     var_x_pixel_map: Array  # Var(X), the pinning-quadrature variance
     annulus_mean: Array | None = None  # mask-averaged E[delta]
     annulus_var: Array | None = None  # mask-averaged Var[delta]
@@ -294,8 +169,12 @@ class CrossBandMoments(eqx.Module):
     process's wavelength channels, which share one real mode trajectory. The
     field-level kernels are
 
-        Gamma_ij = sum_k rms_k^2 rho_k(tau) G_k(i) conj(G_k(j))
-        P_ij     = sum_k rms_k^2 rho_k(tau) G_k(i) G_k(j)
+        Gamma_ij = sum_kl C_kl(tau) G_k(i) conj(G_l(j))
+        P_ij     = sum_kl C_kl(tau) G_k(i) G_l(j)
+
+    where ``C_kl(tau)`` is the covariance of mode ``k`` with mode ``l`` a time ``tau``
+    later. Without noise that modes share it is ``rms_k^2 rho_k(tau)`` for ``k = l`` and
+    zero otherwise.
 
     (``P`` is the pseudo-covariance -- the phase-sensitive correlation of the
     improper complex Gaussian field; it vanishes for circular statistics but
@@ -306,9 +185,8 @@ class CrossBandMoments(eqx.Module):
             + 2 Re[conj(A_i) A_j Gamma_ij + conj(A_i) conj(A_j) P_ij]
 
     with ``A_i = e_nom[i] * sqrt(grid.pixel_area)`` and ``N_i = input_energy[i]``.
-    ``tau_s`` is the lag both kernels are damped by
-    (``rho_k`` is the synthesis autocorrelation); the equal-time container has
-    ``tau_s = 0.0`` and its band-diagonal reproduces the per-channel
+    ``tau_s`` is the lag both kernels are damped by. The equal-time container has
+    ``tau_s = 0.0``, and its band-diagonal reproduces the per-channel
     :meth:`SpeckleProcess.moments` exactly. ``mean_map`` is time-independent.
 
     Attributes:
@@ -397,93 +275,50 @@ class CrossBandMoments(eqx.Module):
         )
 
 
-def _expected_shares(weights):
-    """Mean share of each line in the power of a draw that is scaled to a fixed rms.
-
-    The share of line ``i`` is ``w_i Z_i^2 / sum_j w_j Z_j^2`` for standard normal
-    ``Z``. With ``1 / s = int_0^inf exp(-s t) dt`` its mean is
-    ``int_0^inf w_i / (1 + 2 w_i t) prod_j (1 + 2 w_j t)^(-1/2) dt``, taken here on
-    a grid in ``log t``.
-    """
-    log_t = jnp.linspace(-32.0, 48.0, 321, dtype=weights.dtype)
-    wt = (weights / weights.sum())[:, None] * jnp.exp(log_t)
-    mass = jnp.exp(-0.5 * jnp.log1p(2.0 * wt).sum(axis=0))
-    return jnp.trapezoid(wt / (1.0 + 2.0 * wt) * mass, log_t, axis=-1)
-
-
 class SpeckleProcess(eqx.Module):
-    """One parameter set for the linear speckle process; views derive from it.
+    """A dark hole whose wavefront drifts: a linear response, and the law of the modes.
 
-    Holds a density-amplitude FocalResponse together with the
-    per-mode temporal PSD specification (knee + slope + per-mode rms), so the
-    drawn histories and any future inference view (the state-space ``(A, Q)``
-    of a filter) derive from the SAME parameters and cannot drift apart ("one
-    parameter set, two views").
+    The drift is a ``priorities.Process`` with the names of the modes of the response,
+    in their order and unit. The histories, the moments here and the belief of a filter
+    all read that one object, so they cannot drift apart. ``Process.from_knee`` makes it
+    for a spectrum with a knee and any slope from -4 to -1, ``Process.from_covariance``
+    for modes that are pushed together. Ask it for what concerns the modes alone::
+
+        process.drift.correlation(lag_s)  # how alike each mode is to itself
+        process.drift.covariance([0.0], [exposure_s])  # of their means in an exposure
 
     :meth:`draw` gives the modes at the times that are asked for, as a
-    ``WavefrontHistory``: a sum of cosines with amplitudes from the PSD and random
-    phases. Ensembles are many draws with different keys. The history goes to the
-    ``Telescope`` of a camera, and ``optixstuff.delivered_star.star_of`` makes the
-    star from ``response``. The names of the modes are those of the response.
+    ``WavefrontHistory``. Ensembles are many draws with different keys. The history goes
+    to the ``Telescope`` of a camera, and ``optixstuff.delivered_star.star_of`` makes
+    the star from ``response``.
 
     **The moments are those of an instant.** They are of the light over that of the
     still optics, ``|e_nom + G eps|^2 - |e_nom|^2``, with the interference of the two.
     For the halo alone take a response with an ``e_nom`` of zeros. An exposure sees the
-    same mean and less variance: that of the interference falls by
-    :meth:`exposure_neff`, and that of the halo faster.
+    same mean and less variance: that of the interference falls as the variance of the
+    mean of the modes over it does, and that of the halo faster.
 
     All responses retain their leading wavelength axis. A response with
     no analytic law supplies its own interpolation nodes, and one history moves
     all of its channels. Use ``cross_band_moments`` for their joint statistics.
 
-    The PSD is the SCoOB-style knee form ``(1 + (f / knee)^2)^(slope / 2)``,
-    evaluated on a log-spaced frequency grid straddling the knee. ``knee_hz``
-    and ``slope`` are scalars shared by every mode (one shared grid) or
-    ``(m,)`` for per-mode timescales (one grid per mode, so the modes drift on
-    different timescales); ``per_mode_rms`` is in the same mode units as
-    ``G``'s mode coordinate.
-
-    Spectral lines carry the quadrature weight ``S(f_j) df_j`` with
-    trapezoid widths, so the synthesized autocorrelation approximates the
-    continuous PSD's transform. A ``slope=-2`` (Lorentzian) process
-    decorrelates as ``exp(-2 pi knee tau)``, matching the time requested
-    through :meth:`from_decorrelation`.
-
-    The synthesis is exact for the frequency band it truncates, not for the
-    continuous PSD. Power below ``knee * 10**-decades_below`` is dropped, so
-    the kernel stops decaying past a few decorrelation times. Equal-time
-    quantities and short lags are unaffected. Finite-exposure quantities
-    (:meth:`exposure_neff`, :meth:`autocorrelation`, :meth:`draw`, and the
-    nonzero-lag cross-band moments) need ``decades_below`` large enough for
-    the exposure length, or the analytic Ornstein-Uhlenbeck helpers such as
-    :func:`ou_exposure_neff`. With the defaults (``n_freq=64``,
-    ``decades_below=1.7``, ``decades_above=2.3``) the exposure-averaged
-    variance at ``T = 100 tau`` is understated by about 55 to 57 percent;
-    ``decades_below=9`` brings that to 1.3 to 1.6 percent, while raising
-    ``n_freq`` alone does not help. A
-    ``priorities.Process`` has no such limit: its histories cover all
-    frequencies.
-
     Attributes:
         response: Complex density amplitudes and their photometric reference.
-        per_mode_rms: RMS drift per mode, shape (m,), in the mode units of the response.
-        knee_hz: Temporal PSD knee frequency per mode in Hz, shape (m,).
-        slope: High-frequency PSD slope per mode, shape (m,).
-        n_freq: Number of spectral-synthesis frequencies.
-        decades_below: Frequency-grid extent below the knee, in decades.
-        decades_above: Frequency-grid extent above the knee, in decades.
-        per_mode_freq: True when modes have different knees or slopes, so each has its
-            own frequency grid.
+        drift: How the modes of the response move by themselves.
     """
 
     response: FocalResponse
-    per_mode_rms: Array  # float (m,): rms drift per mode
-    knee_hz: Array  # float (m,): per-mode temporal PSD knee
-    slope: Array  # float (m,): per-mode high-frequency PSD slope
-    n_freq: int = eqx.field(static=True)
-    decades_below: float = eqx.field(static=True)
-    decades_above: float = eqx.field(static=True)
-    per_mode_freq: bool = eqx.field(static=True)
+    drift: Process
+
+    def __check_init__(self):
+        """Refuse a drift of other modes, or a response on another kind of grid."""
+        if self.response.grid.unit != "lod":
+            raise ValueError("speckle ingredients require their native lod grid")
+        if self.drift.names != self.response.names:
+            raise ValueError(
+                f"the drift moves {self.drift.names}, and the response knows "
+                f"{self.response.names}: both need the same modes in the same order"
+            )
 
     @property
     def wavelengths_nm(self):
@@ -499,395 +334,39 @@ class SpeckleProcess(eqx.Module):
         """The bound on the physical command displacement, if available."""
         return self.response.remainder
 
-    def __init__(
-        self,
-        response: FocalResponse,
-        per_mode_rms,
-        knee_hz,
-        *,
-        slope=-2.0,
-        n_freq=64,
-        decades_below=1.7,
-        decades_above=2.3,
-        wavelengths_nm=None,
-    ):
-        """Build the process parameter object.
+    def _modal_covariance(self, tau_s=0.0) -> Array:
+        """Covariance of each mode now with each mode a time later, ``(m, m)``."""
+        apart = self.drift.covariance([0.0, tau_s])[0, :, 1]
+        return like(apart, self.response.G.real)
 
-        Args:
-            response: Complex density amplitudes and their photometric reference.
-            per_mode_rms: Per-mode rms drift, scalar (broadcast to every
-                mode) or shape ``(m,)``.
-            knee_hz: Temporal PSD knee frequency in Hz
-                (``1 / (2 pi tau)`` for a decorrelation time ``tau``);
-                scalar (shared by every mode) or shape ``(m,)`` for
-                per-mode timescales.
-            slope: High-frequency PSD power-law slope. Default -2; scalar
-                or shape ``(m,)`` for per-mode slopes.
-            n_freq: Number of spectral-synthesis frequencies.
-            decades_below: Frequency-grid extent below the knee (decades).
-                Default 1.7, which puts the lowest line about 50x below the
-                knee so lags out to several decorrelation times do not ring
-                off the end of the grid.
-            decades_above: Frequency-grid extent above the knee (decades).
-            wavelengths_nm: Optional check against the response's table nodes.
-        """
-        self.response = response
-        m = response.G.shape[-3]
-        dtype = jnp.result_type(response.G.real, 0.0)
-        self.per_mode_rms = jnp.broadcast_to(
-            jnp.asarray(per_mode_rms, dtype=dtype), (m,)
-        )
-        self.knee_hz = jnp.broadcast_to(jnp.asarray(knee_hz, dtype=dtype), (m,))
-        self.slope = jnp.broadcast_to(jnp.asarray(slope, dtype=dtype), (m,))
-        # Per-mode frequency grids/PSDs are only needed when the modes drift
-        # on different timescales or with different slopes; when they agree
-        # (the scalar case) keep the single shared 1D grid, so a scalar-knee
-        # process stays bit-identical to the pre-per-mode behavior.
-        self.per_mode_freq = not (
-            bool(jnp.all(self.knee_hz == self.knee_hz[0]))
-            and bool(jnp.all(self.slope == self.slope[0]))
-        )
-        if wavelengths_nm is not None:
-            if response.wavelength_law is not None:
-                raise ValueError("chromatic ingredients require a table")
-            if not np.array_equal(wavelengths_nm, response.wavelengths_nm):
-                raise ValueError("wavelengths_nm must match the linearization's nodes")
-        self.n_freq = n_freq
-        self.decades_below = decades_below
-        self.decades_above = decades_above
-
-    def __check_init__(self):
-        """Validate mode parameters, native geometry and ingredient layout."""
-        if self.response.grid.unit != "lod":
-            raise ValueError("speckle ingredients require their native lod grid")
-        m = (self.response.G.shape[-3],)
-        for name, value in (
-            ("per_mode_rms", self.per_mode_rms),
-            ("knee_hz", self.knee_hz),
-            ("slope", self.slope),
-        ):
-            if value.shape != m:
-                raise ValueError(
-                    f"{name} has shape {value.shape}; expected {m} to match "
-                    "G's mode axis"
-                )
-
-    @classmethod
-    def from_decorrelation(
-        cls,
-        response: FocalResponse,
-        *,
-        decorr_hours,
-        total_rms,
-        **kwargs,
-    ):
-        """Parameterize by decorrelation time and a total WFE budget.
-
-        The knee is ``1 / (2 pi tau)`` so the field decorrelates over roughly
-        ``decorr_hours``, and the budget is split evenly over the modes
-        (``per_mode_rms = total_rms / sqrt(m)``; rms adds in quadrature).
-
-        Args:
-            response: Complex density amplitudes and their photometric reference.
-            decorr_hours: Decorrelation time in hours.
-            total_rms: Total WFE budget, split evenly over the modes, in the mode units
-                of the response.
-            **kwargs: Forwarded to the ``SpeckleProcess`` constructor.
-
-        Returns:
-            The process parameter object.
-        """
-        tau_s = decorr_hours * 3600.0
-        m = response.G.shape[-3]
-        return cls(
-            response,
-            total_rms / jnp.sqrt(float(m)),
-            1.0 / (2.0 * jnp.pi * tau_s),
-            **kwargs,
-        )
-
-    def frequencies_hz(self) -> Array:
-        """The log-spaced spectral-synthesis frequency grid.
-
-        Shape ``(f,)`` when every mode shares one knee and slope (one grid
-        straddling the common knee, the default), or ``(m, f)`` when the
-        modes carry per-mode timescales (one grid straddling each mode's own
-        knee).
-
-        Returns:
-            Log-spaced synthesis frequencies in Hz, shape (f,) or (m, f).
-        """
-        f = self._mode_frequencies()
-        return f if self.per_mode_freq else f[0]
-
-    def _mode_frequencies(self):
-        """One grid per mode, so that a fit can move each knee by itself."""
-        base = like(10.0, self.knee_hz)
-        log_knee = jnp.log10(self.knee_hz)
-        return jax.vmap(
-            lambda lk: jnp.logspace(
-                lk - self.decades_below, lk + self.decades_above, self.n_freq, base=base
-            )
-        )(log_knee)  # (m, f)
-
-    def psd(self, frequencies_hz) -> Array:
-        """Temporal PSD (knee form) evaluated at ``frequencies_hz``.
-
-        Follows the grid rank: a ``(f,)`` grid uses the shared knee/slope
-        and returns ``(f,)``; an ``(m, f)`` grid uses each mode's own
-        knee/slope and returns ``(m, f)``.
-
-        Args:
-            frequencies_hz: Frequencies in Hz, shape (f,) or (m, f).
-
-        Returns:
-            Temporal PSD values at those frequencies, with the shape of the input.
-        """
-        f = jnp.asarray(frequencies_hz)
-        if f.ndim >= 2:
-            knee = self.knee_hz[:, None]
-            slope = self.slope[:, None]
-        else:
-            knee = self.knee_hz[0]
-            slope = self.slope[0]
-        return (1.0 + (f / knee) ** 2) ** (slope / 2.0)
-
-    def _lines(self):
-        """The frequencies and weights of the lines of each mode, both (m, f)."""
-        f = self._mode_frequencies()
-        return f, self.psd(f) * trapezoid_weights(f)
-
-    def line_weights(self) -> Array:
-        """Per-line spectral power weights, shape ``(m, f)``.
-
-        The spectral-synthesis coefficient of line ``j`` carries mean power
-        proportional to this weight, so it -- not :meth:`psd` -- is the
-        quantity the draw and the realized autocorrelation are built from.
-        The weight is the trapezoid quadrature element ``S(f_j) df_j``
-        of ``int S(f) df``.
-
-        Returned unnormalized (callers divide by the sum), and always
-        broadcast to the full ``(m, f)`` mode axis.
-
-        Returns:
-            Unnormalized per-line spectral power weights, shape (m, f).
-        """
-        return self._lines()[1]
-
-    def _line_average(self, times, kernel, renormalized):
-        """The mean of a function of frequency and time over the lines of each mode."""
-        t = like(times, self.knee_hz)
-
-        def average(line):
-            f, w = line
-            w = _expected_shares(w) if renormalized else w
-            return w @ kernel(f[:, None], t.reshape(-1)) / w.sum()
-
-        return jax.lax.map(average, self._lines()).reshape(-1, *t.shape)
-
-    def autocorrelation(self, lag_s, *, renormalized=False) -> Array:
-        """Realized modal autocorrelation ``rho(tau)`` of the synthesis.
-
-        The spectral synthesis makes each mode's realized autocorrelation
-        ``rho_k(tau) = sum_j w_kj cos(2 pi f_kj tau) / sum_j w_kj`` for the
-        line weights ``w`` of :meth:`line_weights`. This is the generator's
-        temporal kernel AS BUILT -- the quantity that sets decorrelation
-        times, ADI floors, and any two-time statistic -- so it is worth
-        checking against the continuous transform of the PSD it names rather
-        than assuming they agree.
-
-        For ``slope=-2`` (a Lorentzian PSD) the continuous target is the
-        Ornstein-Uhlenbeck kernel ``exp(-2 pi knee tau)``, which the
-        synthesis reproduces over the lags its grid
-        spans.
-
-        Args:
-            lag_s: Lag ``tau`` in seconds; scalar or array, broadcast against
-                the mode axis.
-            renormalized: False describes the Gaussian ensemble, as :meth:`moments`
-                does. True describes the draws of ``renormalize=True``, the default of
-                :meth:`draw`: their fixed rms takes power from the strong lines, so
-                ``w`` is then the mean share of each line in the power of a draw.
-
-        Returns:
-            ``rho`` with shape ``(m,) + jnp.shape(lag_s)``.
-        """
-        return self._line_average(
-            lag_s, lambda f, t: jnp.cos(2.0 * jnp.pi * f * t), renormalized
-        )
-
-    def exposure_neff(self, exposure_s, *, renormalized=False) -> Array:
-        """Independent realizations a mode averages over in one exposure.
-
-        A detector integrates, so the quantity a frame carries is the
-        exposure-averaged coefficient, not an instantaneous one. Averaging a
-        stationary process over a window of length ``T`` suppresses its
-        variance by the factor
-
-            1 / N_eff = (2 / T^2) int_0^T (T - tau) rho(tau) dtau,
-
-        which for this synthesis' line spectrum is exactly
-        ``sum_j w_kj sinc^2(f_kj T) / sum_j w_kj`` (``sinc(x) =
-        sin(pi x) / (pi x)``) -- no quadrature needed, since each line
-        integrates in closed form.
-
-        Read it as a regime test rather than a correction factor. ``N_eff``
-        near 1 means the exposure is short against the mode's decorrelation
-        time, the field is effectively frozen, and one instant IS the exposure.
-        Large ``N_eff`` means the exposure averages over many independent
-        speckle realizations, so an instant overstates the fluctuation by
-        ``sqrt(N_eff)``.
-
-        This is the exact ``N_eff`` of the synthesis AS BUILT, and it inherits
-        the same limit :meth:`autocorrelation` documents: the finite line sum
-        stops decaying past a few decorrelation times, so against the
-        Lorentzian a ``slope=-2`` process names -- exact factor
-        ``2(u - 1 + e^-u) / u^2`` at ``u = T / tau`` -- it agrees to a percent
-        out to about one ``tau``, to ten percent at ten, and is about twice
-        optimistic by a hundred. For exposures that long, generate an explicit
-        trajectory whose kernel is exact at every lag rather than trusting
-        either number.
-
-        Args:
-            exposure_s: Exposure length in seconds; scalar or array,
-                broadcast against the mode axis.
-            renormalized: The ensemble, as in :meth:`autocorrelation`.
-
-        Returns:
-            ``N_eff`` with shape ``(m,) + jnp.shape(exposure_s)``.
-        """
-        reduction = self._line_average(
-            exposure_s, lambda f, t: jnp.sinc(f * t) ** 2, renormalized
-        )
-        return 1.0 / reduction
-
-    def draw(self, key, times_s, *, renormalize=True) -> WavefrontHistory:
+    def draw(self, key, times_s) -> WavefrontHistory:
         """Draw the modes of the wavefront at some times.
 
         A history is the wavefront at these instants, so it says nothing finer than
-        they do. The path is one function of time: with the same key, other times are
-        other samples of the same path. Independent keys give independent paths.
+        they do. The step from one to the next is exact at any distance, and the modes
+        are normal numbers with the variance and the memory of the drift. Independent
+        keys give independent histories, and so do other times: ``drift.path(key)`` is
+        one history that can be read at any time and over any window.
 
         **How fine the times have to be.** Between two of them the history puts the
         light on a line. That is right on average at any step, and one exposure errs
-        by chance. For the default spectrum, and ``tau = 1 / (2 pi knee_hz)`` of the
+        by chance. For a slope of -2, and ``tau = 1 / (2 pi knee_hz)`` of the
         mode with the shortest memory, a step of ``tau / 30`` keeps the mean light of
         an exposure that lasts one ``tau`` to 1 percent (rms, for one mode alone). An
         exposure of ten ``tau`` allows ``tau / 20``. A coarse step ``h`` errs by
         ``sqrt(2 / (3 tau T)) h`` over an exposure ``T``: 8 percent at ``tau / 10`` for
         one ``tau``.
 
-        **``renormalize``** selects the statistics of the draw:
-
-        - ``True`` (default): Gaussian amplitudes with the shape of the PSD, scaled so
-          that the lines of each mode have EXACTLY ``per_mode_rms[k]`` together
-          (``0.5 sum_j a_kj^2 = rms_k^2``). This is the rms over the whole path, and
-          not over the times asked for: a table that lasts 1, 10 or 100 memories
-          has on average 0.52, 0.91 or 0.995 of it about its own mean (default
-          spectrum), and its mean square scatters by 1.0, 0.38 or 0.08 of
-          ``rms_k^2`` between draws. Forcing every short table to the same rms would
-          hide the slow part of the drift. The scaling makes the fourth moment
-          sub-Gaussian by order ``1 / N_eff`` (see :meth:`moments`).
-        - ``False``: a circularly-symmetric complex-normal spectrum (Rayleigh
-          amplitudes, PSD-weighted so the ENSEMBLE ``Var[eps_k] = rms_k^2``).
-          The equal-time modal coefficients are then exactly Gaussian, so the
-          ensemble is the exact improper-Gaussian process :meth:`moments`
-          describes -- the oracle-exact draw.
-
         Args:
             key: JAX random key; independent keys give independent realizations.
             times_s: Times in seconds from the epoch of the scene, which grow. Two or
                 more.
-            renormalize: True gives the lines of each mode exactly its rms in every
-                draw; False draws the exact improper-Gaussian ensemble.
 
         Returns:
             The modes at these times, with the names of ``response`` and in its unit.
         """
-        times = as_float_leaf(times_s)
-        shape = (self.response.G.shape[-3], self.n_freq)
-        f, weights = self._lines()
-        rms = self.per_mode_rms[:, None]
-        draw = self._draw_renormalized if renormalize else self._draw_gaussian
-
-        def path(lines):
-            hertz, amplitudes, phases = (like(x, times) for x in lines)
-            turns = hertz * times[:, None]
-            return jnp.cos(2.0 * jnp.pi * turns + phases) @ amplitudes
-
-        nm = jax.lax.map(path, (f, *draw(key, weights, rms, shape))).T
-        return WavefrontHistory(self.response.names, times, nm, held="linear")
-
-    @staticmethod
-    def _draw_renormalized(key, power, rms, shape):
-        """Amplitudes and phases of the draw that fixes each mode's rms exactly."""
-        dtype = power.dtype
-        k_amp, k_phase = jax.random.split(key)
-        amp = jnp.sqrt(power) * jax.random.normal(k_amp, shape, dtype=dtype)
-        amp = amp * (rms / jnp.sqrt(0.5 * jnp.sum(amp**2, axis=1, keepdims=True)))
-        phases = jax.random.uniform(
-            k_phase,
-            shape,
-            dtype=dtype,
-            minval=like(0.0, power),
-            maxval=like(2.0 * jnp.pi, power),
-        )
-        return amp, phases
-
-    @staticmethod
-    def _draw_gaussian(key, power, rms, shape):
-        """Amplitudes and phases of the exact improper-Gaussian ensemble draw."""
-        dtype = power.dtype
-        # weights sum to 2 over frequency, the amplitude-squared convention
-        # that gives ensemble Var[eps_k] = rms_k^2 (matches the correlated
-        # spectral draw in the tiptilt family, here for diagonal covariance).
-        weights = 2.0 * power / jnp.sum(power, axis=1, keepdims=True)
-        k_real, k_imag = jax.random.split(key)
-        z = (
-            jax.random.normal(k_real, shape, dtype=dtype)
-            + 1j * jax.random.normal(k_imag, shape, dtype=dtype)
-        ) / jnp.sqrt(like(2.0, power))
-        c = jnp.sqrt(weights) * rms * z
-        return jnp.abs(c), jnp.angle(c)
-
-    def renormalization_kurtosis(self, n_points=4000) -> Array:
-        """Closed-form excess kurtosis of the ``renormalize=True`` modal draw.
-
-        The renormalized draw of mode ``k`` is
-        ``eps_k = rms_k sqrt(2) sum_j omega_kj cos(theta_kj)`` with ``omega``
-        the unit-normalized vector of weight-shaped Gaussian amplitudes, so
-        the per-draw rms constraint makes the marginal sub-Gaussian with
-        excess kurtosis ``kappa_k = -(3/2) E[sum_j omega_kj^4]`` where, for
-        line weights ``s_j`` (:meth:`line_weights`, any overall scale),
-
-            E[sum_j omega^4] = 3 int_0^inf t prod_l (1 + 2 s_l t)^{-1/2}
-                                 sum_j s_j^2 (1 + 2 s_j t)^{-2} dt,
-
-        evaluated here as a 1D log-grid quadrature. Equal weights recover
-        the uniform-sphere value ``-9 / (2 (F + 2))`` for ``F`` frequencies.
-        The draw's odd moments vanish (the phases are symmetric), so this is
-        the only non-Gaussian correction :meth:`moments` needs for a
-        ``renormalize=True`` ensemble.
-
-        Args:
-            n_points: Quadrature points for the log-grid integral.
-
-        Returns:
-            Excess kurtosis per mode, shape ``(m,)`` (identical entries when
-            every mode shares one frequency grid).
-        """
-        _, weights = self._lines()
-
-        def kappa_of(s):
-            s = s / jnp.max(s)
-            t = jnp.logspace(-8.0, 10.0, n_points)
-            st = s[:, None] * t[None, :]
-            log_prod = -0.5 * jnp.sum(jnp.log1p(2.0 * st), axis=0)
-            inner = jnp.sum(s[:, None] ** 2 / (1.0 + 2.0 * st) ** 2, axis=0)
-            integrand = t**2 * jnp.exp(log_prod) * inner  # dt = t dlog(t)
-            return -1.5 * 3.0 * jnp.trapezoid(integrand, jnp.log(t))
-
-        return jax.lax.map(kappa_of, weights)
+        nm = self.drift.sample(key, times_s)
+        return WavefrontHistory(self.response.names, times_s, nm, held="linear")
 
     def photometry(self, *, telescope_peak=None, unity_tol=1e-6) -> "Photometry":
         """Report the photometric primitives, the derived divisor, and guards.
@@ -968,36 +447,29 @@ class SpeckleProcess(eqx.Module):
             warnings=tuple(warnings),
         )
 
-    def moments(self, *, mask=None, renormalized=False) -> "SpeckleMoments":
+    def moments(self, *, mask=None) -> "SpeckleMoments":
         """Closed-form ensemble moments of the light at an instant.
 
         The delta is the light of the star over that of the still optics, as a
         fraction of the light that entered, per pixel.
 
         Implements the improper (non-circular) complex-Gaussian moment
-        theorem for the diagonal modal covariance ``C_a = diag(rms_k^2)``:
-        per focal-plane pixel, with ``Gamma = sum_k rms_k^2 |g_pixel_k|^2``,
-        ``P = sum_k rms_k^2 g_pixel_k^2``, ``I_C = |e_nom|^2 * grid.pixel_area``,
+        theorem for the covariance ``C`` of the modes at an instant, which is
+        ``diag(rms_k^2)`` unless modes share noise or pieces:
+        per focal-plane pixel, with ``Gamma = sum_kl C_kl g_pixel_k conj(g_pixel_l)``,
+        ``P = sum_kl C_kl g_pixel_k g_pixel_l``, ``I_C = |e_nom|^2 * grid.pixel_area``,
         ``phi_C = angle(e_nom)`` and pinning-quadrature variance
         ``Var(X) = (Gamma + Re[P e^{-2 i phi_C}]) / 2``::
 
             E[delta]   = Gamma / norm
             Var[delta] = (4 I_C Var(X) + Gamma^2 + |P|^2) / norm^2
 
-        These are EXACT for a ``renormalize=False``
-        ensemble (Gaussian modal coefficients). A ``renormalize=True``
-        ensemble is sub-Gaussian; ``renormalized=True`` adds its closed-form
-        correction ``sum_k kappa_k rms_k^4 |g_k|^4 / norm^2`` to the
-        speckle-speckle term, with ``kappa_k`` from
-        :meth:`renormalization_kurtosis` (no ensemble needed).
+        These are exact, because the modes are normal numbers at any instant.
 
         Args:
             mask: Optional boolean dark-zone mask over the focal grid; when
                 given the result also carries the annulus-averaged mean and
                 variance (mask-weighted means of the maps).
-            renormalized: Predict a ``renormalize=True`` ensemble (per-draw
-                rms exact) instead of the exact-Gaussian ``renormalize=False``
-                ensemble. Default ``False``.
 
         Returns:
             A :class:`SpeckleMoments` with the per-pixel maps (and the annulus
@@ -1011,21 +483,15 @@ class SpeckleProcess(eqx.Module):
             )
         e_pixel, g_pixel = self.response.per_pixel()
         e_pixel, g_pixel = e_pixel[0], g_pixel[0]
-        rms2 = self.per_mode_rms**2
-        gamma = jnp.einsum("k,kyx->yx", rms2, jnp.abs(g_pixel) ** 2)
-        p = jnp.einsum("k,kyx->yx", rms2, g_pixel**2)
+        moved = jnp.einsum("kl,lyx->kyx", self._modal_covariance(), g_pixel)
+        gamma = jnp.real(jnp.sum(moved * jnp.conj(g_pixel), axis=0))
+        p = jnp.sum(moved * g_pixel, axis=0)
         i_c = jnp.abs(e_pixel) ** 2
         phi_c = jnp.angle(e_pixel)
         var_x = 0.5 * (gamma + jnp.real(p * jnp.exp(-2j * phi_c)))
         norm = self.response.input_energy[0]
         mean_map = gamma / norm
         var_map = (4.0 * i_c * var_x + gamma**2 + jnp.abs(p) ** 2) / norm**2
-        if renormalized:
-            kappa = self.renormalization_kurtosis()
-            var_map = var_map + (
-                jnp.einsum("k,kyx->yx", kappa * rms2**2, jnp.abs(g_pixel) ** 4)
-                / norm**2
-            )
         annulus_mean = annulus_var = None
         if mask is not None:
             w = like(mask, mean_map)
@@ -1043,9 +509,7 @@ class SpeckleProcess(eqx.Module):
             annulus_var=annulus_var,
         )
 
-    def cross_band_moments(
-        self, *, mask=None, tau_s=0.0, renormalized=False
-    ) -> "CrossBandMoments":
+    def cross_band_moments(self, *, mask=None, tau_s=0.0) -> "CrossBandMoments":
         """Exact joint band-pair moments of a chromatic process.
 
         Because every wavelength channel is driven by the SAME real mode
@@ -1061,15 +525,8 @@ class SpeckleProcess(eqx.Module):
                 given the result also carries the mask-averaged mean ``(w,)``
                 and covariance ``(w, w)``.
             tau_s: Two-time lag in seconds. The returned ``cov_map`` is then
-                ``Cov[delta_i(t), delta_j(t + tau_s)]``: both kernels carry
-                the per-mode synthesis autocorrelation ``rho_k(tau_s)``
-                (:meth:`autocorrelation`), which is exactly 1 at lag 0.
-            renormalized: Add the closed-form sub-Gaussian correction for a
-                ``renormalize=True`` ensemble (per-draw rms exact), the
-                cross-band mirror of ``moments(renormalized=True)``:
-                ``sum_k kappa_k rms_k^4 |G_k(i)|^2 |G_k(j)|^2``. Equal-time
-                only; raises with a nonzero ``tau_s``. Default ``False``
-                (the exact-Gaussian ``renormalize=False`` ensemble).
+                ``Cov[delta_i(t), delta_j(t + tau_s)]``: both kernels carry the
+                covariance of the modes now with the modes a time later.
 
         Returns:
             A :class:`CrossBandMoments` with the per-pixel maps (and the
@@ -1077,41 +534,26 @@ class SpeckleProcess(eqx.Module):
 
         Raises:
             ValueError: On a monochromatic process (use :meth:`moments`).
-            NotImplementedError: For ``renormalized=True`` with ``tau_s != 0``.
         """
         if self.wavelengths_nm is None:
             raise ValueError(
                 "cross_band_moments needs a chromatic process (wavelengths_nm "
                 "set); use moments for a monochromatic one"
             )
-        if renormalized and tau_s != 0.0:
-            raise NotImplementedError(
-                "the renormalization correction is equal-time only; pass "
-                "tau_s=0.0 or renormalized=False"
-            )
         e_pixel, g_pixel = self.response.per_pixel()
-        rms2 = self.per_mode_rms**2
-        damped = rms2 * self.autocorrelation(tau_s)
-        gamma = jnp.einsum("m,imyx,jmyx->ijyx", damped, g_pixel, jnp.conj(g_pixel))
-        p = jnp.einsum("m,imyx,jmyx->ijyx", damped, g_pixel, g_pixel)
+        later = jnp.einsum("kl,jlyx->jkyx", self._modal_covariance(tau_s), g_pixel)
+        gamma = jnp.einsum("ikyx,jkyx->ijyx", g_pixel, jnp.conj(later))
+        p = jnp.einsum("ikyx,jkyx->ijyx", g_pixel, later)
         w = self.wavelengths_nm.shape[0]
         norms = jnp.broadcast_to(self.response.input_energy, (w,))
         denom = norms[:, None, None, None] * norms[None, :, None, None]
         a_i, a_j = jnp.conj(e_pixel)[:, None], e_pixel[None, :]
         cov = jnp.abs(gamma) ** 2 + jnp.abs(p) ** 2
         cov = cov + 2.0 * jnp.real(a_i * a_j * gamma + a_i * jnp.conj(a_j) * p)
-        if renormalized:
-            cov = cov + jnp.einsum(
-                "m,imyx,jmyx->ijyx",
-                self.renormalization_kurtosis() * rms2**2,
-                jnp.abs(g_pixel) ** 2,
-                jnp.abs(g_pixel) ** 2,
-            )
         cov = cov / denom
-        mean = (
-            jnp.einsum("m,wmyx->wyx", rms2, jnp.abs(g_pixel) ** 2)
-            / norms[:, None, None]
-        )
+        now = jnp.einsum("kl,wlyx->wkyx", self._modal_covariance(), g_pixel)
+        mean = jnp.real(jnp.sum(now * jnp.conj(g_pixel), axis=1))
+        mean = mean / norms[:, None, None]
         annulus_mean = annulus_cov = None
         if mask is not None:
             weights = like(mask, mean)
@@ -1139,10 +581,7 @@ class SpeckleProcess(eqx.Module):
         ``Cov[delta(band i, pixel p, t), delta(band j, pixel q, t + tau_s)]``
         with shape ``(w, p, w, p)`` over the ``mask`` pixels in raster order.
         Memory scales as ``(w * p)^2``, so the selection is capped at
-        ``w * p <= 4096``. Like :meth:`cross_band_moments` with
-        ``renormalized=False`` (the default), this describes the exact-Gaussian
-        ``renormalize=False`` ensemble; there is no renormalized-ensemble
-        variant of this method.
+        ``w * p <= 4096``.
 
         Args:
             mask: Boolean array over the focal grid selecting the pixels;
@@ -1176,9 +615,9 @@ class SpeckleProcess(eqx.Module):
                 f"grid {tuple(self.response.G.shape[-2:])}"
             )
         e, g = self.response.per_pixel(pixels=(rows, cols))
-        damped = self.per_mode_rms**2 * self.autocorrelation(tau_s)
-        gamma = jnp.einsum("m,imp,jmq->ipjq", damped, g, jnp.conj(g))
-        p_kern = jnp.einsum("m,imp,jmq->ipjq", damped, g, g)
+        later = jnp.einsum("kl,jlq->jkq", self._modal_covariance(tau_s), g)
+        gamma = jnp.einsum("ikp,jkq->ipjq", g, jnp.conj(later))
+        p_kern = jnp.einsum("ikp,jkq->ipjq", g, later)
         a_i, a_j = jnp.conj(e)[:, :, None, None], e[None, None, :, :]
         cov = jnp.abs(gamma) ** 2 + jnp.abs(p_kern) ** 2
         cov = cov + 2.0 * jnp.real(a_i * a_j * gamma + a_i * jnp.conj(a_j) * p_kern)

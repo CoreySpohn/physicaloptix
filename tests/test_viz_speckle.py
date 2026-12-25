@@ -15,6 +15,7 @@ import pytest
 pytest.importorskip("eyepiece")
 
 from optixstuff import FocalResponse
+from priorities import Process
 
 from physicaloptix.speckle import SpeckleMoments, SpeckleProcess
 from physicaloptix.viz import plot_speckle_ensemble
@@ -51,7 +52,7 @@ _CIRCULAR_PARAMS = {
 }
 
 
-def _process(npix=8, m=3, knee_hz=1e-4, slope=-2.0, **kwargs):
+def _process(npix=8, m=3):
     rng = np.random.default_rng(3)
     e_nom = jnp.asarray(
         rng.normal(size=(npix, npix)) + 1j * rng.normal(size=(npix, npix))
@@ -60,20 +61,15 @@ def _process(npix=8, m=3, knee_hz=1e-4, slope=-2.0, **kwargs):
         0.01
         * (rng.normal(size=(m, npix, npix)) + 1j * rng.normal(size=(m, npix, npix)))
     )
-    return SpeckleProcess(
-        FocalResponse(
-            e_nom[None],
-            g[None],
-            speckle_grid((e_nom).shape[-2:], 0.25, 500.0),
-            jnp.asarray([1.0]),
-            wavelengths_nm=jnp.asarray([500.0]),
-            wavelength_law="opd",
-        ),
-        per_mode_rms=1.0,
-        knee_hz=knee_hz,
-        slope=slope,
-        **kwargs,
+    response = FocalResponse(
+        e_nom[None],
+        g[None],
+        speckle_grid((e_nom).shape[-2:], 0.25, 500.0),
+        jnp.asarray([1.0]),
+        wavelengths_nm=jnp.asarray([500.0]),
+        wavelength_law="opd",
     )
+    return SpeckleProcess(response, Process.from_knee(response.names, 1.0, 1e-4))
 
 
 def _integral(line):
