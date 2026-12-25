@@ -274,7 +274,7 @@ def _norm_cases(grid):
     shape = grid.shape
     n = shape[0]
     yy, xx = jnp.indices(shape)
-    mode = ModeBasis(jnp.ones((1, *shape)), jnp.array([1.0]))
+    mode = ModeBasis(jnp.ones((1, *shape)), jnp.array([1.5]))
     split = BeamSplitter.energy(0.25, plane=plane, grid=grid)
 
     def focus(size, pitch, **kwargs):
@@ -331,7 +331,7 @@ def _norm_cases(grid):
         ),
         DispersiveScreen: lambda: (
             DispersiveScreen(
-                mode, [[0.2 + 0.1j, -0.1 + 0.2j]], [400, 600], grid, wavelength_nm=500
+                mode, [[0.2 + 0.1j, -0.1 + 0.2j]], [400, 600], grid, wavelength_nm=400
             ),
         ),
         Fraunhofer: lambda: tuple(

@@ -278,7 +278,7 @@ def _chromatic_process(coherent, e_scale=0.5, seed=0):
         e,
         g,
         speckle_grid((e).shape[-2:], 0.25, 1000.0),
-        jnp.full((e.shape[0],), _e_in(1.0)),
+        _e_in(jnp.array([1.0, 0.5, 2.0])),
         wavelengths_nm=jnp.array(_CROSS_WLS),
         wavelength_law=None,
     )
@@ -290,8 +290,9 @@ def _cross_band_covariance_scale(proc, equal_time):
     gamma = np.real(np.einsum("iiyx->iyx", np.asarray(equal_time.gamma_pixel_map)))
     bound = np.sqrt(gamma[:, None] * gamma[None, :])
     e, _ = proc.response.per_pixel()
-    norm = proc.response.input_energy[0]
-    return (2 * bound**2 + 4 * np.abs(e[:, None] * e[None, :]) * bound) / norm**2
+    energy = proc.response.input_energy[:, None, None]
+    norm = energy[:, None] * energy[None, :]
+    return (2 * bound**2 + 4 * np.abs(e[:, None] * e[None, :]) * bound) / norm
 
 
 class TestCrossBandMoments:
@@ -319,7 +320,7 @@ class TestCrossBandMoments:
                     proc.response.e_nom[i : i + 1],
                     proc.response.G[i : i + 1],
                     speckle_grid((proc.response.e_nom[i]).shape[-2:], 0.25, 1000.0),
-                    jnp.asarray([_e_in(1.0)]),
+                    proc.response.input_energy[i : i + 1],
                     wavelengths_nm=jnp.asarray([1000.0]),
                     wavelength_law="amplitude",
                 ),

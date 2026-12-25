@@ -404,6 +404,13 @@ def test_node_fractions_place_a_companion_through_the_reflection(record_property
     miss = float(np.max(np.abs(np.asarray(wrong) - expected)))
     record_property("mirrored_miss", miss)
     assert miss > 0.1 * float(np.max(expected))
+    # A map that turns, unlike one that mirrors, is not its own inverse.
+    turned = _node_path(((0.8, -0.6), (0.6, 0.8)), False).node_fractions(forgot)
+    x, y = companion
+    there = PointSource(jnp.array([0.8 * x - 0.6 * y, 0.6 * x + 0.8 * y]))
+    right = _node_path(IDENTITY, False).node_fractions(there).data
+    atol = _tol_cells(np.asarray(right), grid.pixel_area)
+    np.testing.assert_allclose(turned.data, right, rtol=0, atol=atol)
 
 
 @vv.case("affine-direct-sum", "code-verification", basis="exact-algebra")
