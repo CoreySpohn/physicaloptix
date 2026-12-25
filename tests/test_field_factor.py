@@ -4,7 +4,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.precision import PrecisionError
 from hwoutils.testing import ulps
+from jax.test_util import check_grads
 from scipy import stats
 from test_error_budget_registry import register
 
@@ -14,7 +16,6 @@ from physicaloptix.field_factor import (
     contract,
     cumulants,
 )
-from physicaloptix.stats import genchi2_cumulants
 
 
 @pytest.fixture
@@ -25,7 +26,9 @@ def field():
     return FieldFactor(e, f), jnp.asarray(rng.uniform(-0.25, 1, 64))
 
 
+@pytest.mark.float64_only(reason="the law of a statistic requires float64")
 def test_field_draws(field, record_property):
+    """Fails if the moments or the law are not those of the light that is drawn."""
     ff, weights = field
     c = contract(ff, weights)
     mean, var, _, k4 = np.asarray(cumulants(c))
@@ -46,6 +49,15 @@ def test_field_draws(field, record_property):
     variance_test = register("field draw variance", tails=2, level=1e-4)
     assert errors[0] < stats.norm.isf(mean_test.tail_level)
     assert errors[1] < stats.norm.isf(variance_test.tail_level)
+    # Three standard deviations above the mean, where a normal law has half as much.
+    threshold = mean + 3 * np.sqrt(var)
+    chance = float(jnp.exp(c.law().log_chance_above(threshold)))
+    assert chance > 1.5 * stats.norm.sf(3)
+    share = register("field draw tail", tails=2, level=1e-4)
+    error = np.sqrt(chance * (1 - chance) / n)
+    assert (
+        abs(np.mean(t > threshold) - chance) < stats.norm.isf(share.tail_level) * error
+    )
 
 
 def test_dense_covariance(field, record_property):
@@ -76,6 +88,31 @@ def test_constant_statistic(kind):
     np.testing.assert_array_equal(cumulants(c), [expected, 0, 0, 0])
 
 
+@pytest.mark.float64_only(reason="the law of a statistic requires float64")
+def test_slopes_of_a_chance_in_the_field():
+    """Fails if a chance has a wrong slope in a field or a threshold.
+
+    The weights have both signs, and the last two modes scatter alike.
+    """
+    rng = np.random.default_rng(0)
+    e = jnp.array(rng.normal(size=5) + 1j * rng.normal(size=5))
+    f = jnp.array(rng.normal(size=(5, 3)) + 1j * rng.normal(size=(5, 3)))
+    f = f.at[:, 2].set(1j * f[:, 1])
+    weights = jnp.array([-1.0, 0.5, -0.3, 0.8, 0.2])
+
+    def chance(threshold, e, f):
+        return contract(FieldFactor(e, f), weights).law().log_chance_above(threshold)
+
+    check_grads(chance, (jnp.array(6.0), e, f), 1, eps=1e-5, atol=1e-7, rtol=1e-6)
+
+
+@pytest.mark.float32_only(reason="float64 passes")
+def test_the_law_of_a_statistic_requires_float64():
+    """Fails if single precision gives a chance of light of 1e-10."""
+    with pytest.raises(PrecisionError, match="float64"):
+        StatisticContraction(1.0, jnp.ones(2), jnp.eye(2)).law()
+
+
 @pytest.mark.parametrize("rotation_rate", [0.0, 0.5])
 def test_full_plane_flux_under_refinement(rotation_rate):
     # Rotate two orthonormal Fourier modes on the unit square. The exact
@@ -101,9 +138,14 @@ def test_cgf_derivatives(field, record_property):
     c = contract(ff, weights)
     lam, vectors = np.linalg.eigh(c.quadratic)
     beta = vectors.T @ np.asarray(c.linear)
-    expected = np.array(genchi2_cumulants(lam, beta))
-    # The reference describes Q. Translation to c + Q changes only its mean.
-    expected[0] += c.constant
+    expected = np.array(
+        [
+            c.constant + np.sum(lam),
+            np.sum(2 * lam**2 + beta**2),
+            np.sum(8 * lam**3 + 6 * lam * beta**2),
+            np.sum(48 * lam**4 + 48 * lam**2 * beta**2),
+        ]
+    )
 
     def cgf(s):
         d = 1 - 2 * s * lam

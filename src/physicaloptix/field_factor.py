@@ -3,13 +3,14 @@
 import math
 
 import equinox as eqx
-import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import as_complex_leaf, as_float_leaf
+from hwoutils.precision import require_float64
 from jaxtyping import Array
 from optixstuff import LinearRemainder
 from optixstuff.grids import PixelGrid
+from priorities import QuadraticLight
 
 
 class FieldFactor(eqx.Module):
@@ -89,7 +90,7 @@ class FieldFactor(eqx.Module):
 
 
 def _real_coefficient(value):
-    # Keep a host float32 coefficient identifiable by the tail precision guard.
+    # Keep a host float32 coefficient identifiable by the precision guard of the law.
     if getattr(value, "dtype", None) == np.float32:
         value = jnp.asarray(value)
     return as_float_leaf(value)
@@ -119,10 +120,18 @@ class StatisticContraction(eqx.Module):
         if self.quadratic.shape != (self.linear.size, self.linear.size):
             raise ValueError("expected quadratic (modes, modes)")
 
-    def _scale(self):
-        """Return the largest random coefficient, zero for a constant statistic."""
-        scale = jnp.maximum(jnp.max(abs(self.linear)), jnp.max(abs(self.quadratic)))
-        return jax.lax.stop_gradient(scale)
+    def law(self) -> QuadraticLight:
+        """Return the law of the statistic, for its density and its chances.
+
+        ``jnp.exp(contraction.law().log_chance_above(threshold))`` is the chance of a
+        value above a threshold. It can be differentiated once in the threshold and in
+        the fields behind the coefficients, also where two modes scatter alike.
+
+        Raises:
+            PrecisionError: If a coefficient has less than 64 bits.
+        """
+        require_float64("StatisticContraction.law", self)
+        return QuadraticLight.from_matrix(self.quadratic, self.linear, self.constant)
 
 
 def contract(field_factor: FieldFactor, weights: Array) -> StatisticContraction:
