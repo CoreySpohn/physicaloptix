@@ -2,21 +2,20 @@
 
 Two domain pictures over machinery that already exists. ``physicaloptix.
 speckle`` owns the process and its closed forms; ``physicaloptix.stats``
-owns the delta-referenced per-pixel laws; eyepiece owns the drawing
+owns the law of the light in a pixel; eyepiece owns the drawing
 primitives. What is added here is the domain vocabulary and, above all, the
 UNITS CONTRACT -- which is the whole reason these functions exist.
 
 The units trap, stated once because every function below is shaped by it:
 the moments of a ``SpeckleProcess`` are those of a per-pixel FLUX-FRACTION
-DELTA, the light of the star over that of the still optics. The promoted
-``pixel_pdf``/``pixel_sf`` laws are delta-referenced to match it (total
-intensity ``I = i_c + delta * normalization``). The legacy
-``modified_rician_pdf``, by contrast, is a RAW-INTENSITY law. Plotting a
-histogram of one against a density of the other is the exact failure that
-makes independent hand-rolled versions of this figure disagree, and it is
-both curves are smooth, both look plausible, and only their integrals
-disagree. ``plot_speckle_ensemble`` therefore converts explicitly and its
-tests gate on the integral, not on appearance.
+DELTA, the light of the star over that of the still optics. The law of
+``stats.pixel_light`` is one of the TOTAL INTENSITY, ``I = i_c + delta *
+normalization``. Plotting a histogram of one against a density of the other
+is the exact failure that makes independent hand-rolled versions of this
+figure disagree, and it is invisible by eye: both curves are smooth, both
+look plausible, and only their integrals disagree. ``plot_speckle_ensemble``
+therefore converts explicitly and its tests gate on the integral, not on
+appearance.
 
 Note this module is ``physicaloptix.viz.speckle``, distinct from the
 top-level ``physicaloptix.speckle`` it draws. The dependency runs one way:
@@ -28,34 +27,17 @@ import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.patches import Circle, Ellipse, FancyArrowPatch
 
-from physicaloptix.stats import modified_rician_pdf, pixel_pdf
+from physicaloptix.stats import pixel_light
 from physicaloptix.viz import _require
 
 
 def _exact_delta_pdf(x_grid, params):
-    """The delta-referenced exact per-pixel law, in delta units already.
+    """The density of a pixel's light, CONVERTED into contrast-delta units.
 
-    ``stats.pixel_pdf`` carries the ``norm *`` change-of-variables Jacobian
-    itself, so this is a straight pass-through -- the point of the
-    delta-referenced form.
-    """
-    return pixel_pdf(
-        x_grid,
-        params["i_c"],
-        params["gamma"],
-        params["p"],
-        params["phi_c"],
-        params["normalization"],
-    )
-
-
-def _rician_delta_pdf(x_grid, params):
-    """The modified Rician, CONVERTED from raw intensity into delta units.
-
-    This is the units trap in one function. ``stats.modified_rician_pdf`` is
-    a law over the total intensity ``I``, not over the contrast delta the
-    histogram is binned in. Overlaying it needs BOTH halves of the change of
-    variables ``I = i_c + x * norm``:
+    This is the units trap in one function. ``stats.pixel_light`` is a law over
+    the total intensity ``I``, not over the contrast delta that the histogram is
+    binned in. Overlaying it needs BOTH halves of the change of variables
+    ``I = i_c + x * norm``:
 
     - the ARGUMENT must be the total intensity ``i_c + x * norm``, not ``x``;
     - the VALUE must be multiplied by the Jacobian ``dI/dx = norm``.
@@ -66,9 +48,14 @@ def _rician_delta_pdf(x_grid, params):
     magnitude. Only the integral gives it away, which is why the units test
     gates on the integral rather than on appearance.
     """
-    intensity = params["i_c"] + x_grid * params["normalization"]
-    density = np.asarray(modified_rician_pdf(intensity, params["i_c"], params["gamma"]))
-    return density * params["normalization"]
+    law = pixel_light(params["i_c"], params["gamma"], params["p"], params["phi_c"])
+    norm = params["normalization"]
+    return norm * np.exp(np.asarray(law.log_prob(params["i_c"] + x_grid * norm)))
+
+
+def _rician_delta_pdf(x_grid, params):
+    """The modified Rician: the same law for a field without a preferred axis."""
+    return _exact_delta_pdf(x_grid, {**params, "p": 0.0})
 
 
 # Each named law carries its role in the line-weight hierarchy: the exact law
@@ -181,16 +168,14 @@ def plot_speckle_ensemble(
 ):
     """Histogram an ensemble of contrast deltas against one or more laws.
 
-    The flagship comparison: the exact delta-referenced per-pixel law and the
-    modified Rician it reduces to, overlaid on one panel over the SAME
-    histogram, in the SAME units.
+    The flagship comparison: the exact per-pixel law and the modified Rician it
+    reduces to, overlaid on one panel over the SAME histogram, in the SAME units.
 
     **Units.** ``draws`` are per-pixel flux-fraction contrast deltas -- the light
     of the star over that of the still optics -- and the abscissa is in
-    those units throughout. ``stats.pixel_pdf`` is already delta-referenced
-    and passes through; ``stats.modified_rician_pdf`` is a RAW-INTENSITY law
+    those units throughout. ``stats.pixel_light`` is a law of the TOTAL INTENSITY
     and is converted here, argument and Jacobian both (see
-    ``_rician_delta_pdf``). Hand-rolled versions of this figure disagree
+    ``_exact_delta_pdf``). Hand-rolled versions of this figure disagree
     because that conversion is done inconsistently or not at all, and the
     error is invisible by eye. This function exists to make it once, in one
     place, correctly.
@@ -311,7 +296,7 @@ def _ellipse_from_moments(gamma, p):
     The quadrature covariance of an improper complex Gaussian diagonalizes in
     the frame rotated by ``angle(P) / 2``, with variances
     ``(Gamma +- |P|) / 2`` along and across P's principal axis -- the same
-    rotated frame ``stats.pixel_sf`` integrates in, so the picture and the
+    halves of the field that ``stats.pixel_light`` adds, so the picture and the
     law agree by construction rather than by coincidence.
 
     The HALF-angle is the whole subtlety: ``P`` is a pseudo-covariance, a

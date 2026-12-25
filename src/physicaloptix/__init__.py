@@ -20,7 +20,7 @@ for a linearized path and states the moments of its starlight.
 
 from hwoutils.status import NO_LINEAR_BOUND, OUT_OF_LINEAR_RANGE
 
-from physicaloptix import field_factor, stats, tails
+from physicaloptix import field_factor, stats
 from physicaloptix._version import __version__
 from physicaloptix.apertures import (
     eac1_pupil,
@@ -187,7 +187,6 @@ __all__ = [
     "segment_ptt_basis",
     "stats",
     "synthesize_psd_surface",
-    "tails",
     "telescope_peak",
     "thickness_kernel",
     "tilt_free_basis",
