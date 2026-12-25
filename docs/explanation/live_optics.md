@@ -100,9 +100,9 @@ assert 3e-9 < coarse.grid_contrast(finer) < 1e-8  # not for an Earth twin
 ```
 
 The difference is what the coarser of the two leaks, to a few percent. Where the wavefront has a real error,
-that light is in both drawings and drops out, but not its product with the false wave. An error of 5 nm rms gave
-2e-5 of real starlight, and 64 samples changed it by 1e-7 rms, half a percent, against 1.4e-9 for the same
-design without an error.
+that light is in both drawings and drops out, but not its product with the false wave. In this design an error of
+5 nm rms gives 3e-5 of real starlight, and 64 samples change it by 4e-7 rms, 1.5 percent, against 5e-9 without
+an error.
 
 ### A mask that fits the grid
 
