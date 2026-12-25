@@ -84,6 +84,9 @@ def test_resample_map_keeps_rows_as_y():
     img[10, 30] = 1.0
     out = resample_map(img, 1.0, 1.0, 64)
     assert np.unravel_index(np.argmax(out), out.shape) == (22, 42)
+    # A map that is moved lies farther along the axis.
+    out = resample_map(img, 1.0, 1.0, 64, xshift_m=3.0, yshift_m=-2.0)
+    assert np.unravel_index(np.argmax(out), out.shape) == (20, 45)
 
 
 def test_szoom_is_identity_at_unit_magnification():

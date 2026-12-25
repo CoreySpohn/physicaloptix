@@ -113,7 +113,10 @@ def test_speckle_bound_changes_with_photometric_reference(
 
 @vv.case("linearization", "code-verification", basis="exact-algebra")
 def test_field_factor_preserves_physical_remainder(small_path, mono_field, opd_basis):
-    """A rank-one root selects the signed second column exactly."""
+    """A rank-one root selects the signed second column exactly.
+
+    Of a table with two wavelengths it takes the field and the light of the one asked.
+    """
     model = linearize(small_path, mono_field, opd_basis, wavelength_nm=500)
     root = jnp.zeros((model.n_modes, 1)).at[1, 0].set(-2)
     factor = FieldFactor.from_linearization(model, root)
@@ -126,6 +129,20 @@ def test_field_factor_preserves_physical_remainder(small_path, mono_field, opd_b
         factor.factor[:, 0],
         -2 * model.response.G[0, 1].ravel() * model.response.grid.step,
     )
+    one = model.response
+    table = replace(
+        one,
+        e_nom=jnp.concatenate([one.e_nom, 2 * one.e_nom]),
+        G=jnp.concatenate([one.G, 3 * one.G]),
+        input_energy=jnp.array([1.0, 0.5]),
+        wavelengths_nm=[500.0, 600.0],
+        wavelength_law=None,
+    )
+    model = replace(model, response=table)
+    second = FieldFactor.from_linearization(model, root, band=1)
+    np.testing.assert_array_equal(second.e_nom, 2 * factor.e_nom)
+    np.testing.assert_array_equal(second.factor, 3 * factor.factor)
+    assert second.input_energy == 0.5
 
 
 @vv.case("linearization", "code-verification", basis="floating-point")

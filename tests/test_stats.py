@@ -8,7 +8,7 @@ from conftest import TEST_FRAME, speckle_grid
 from optixstuff import FocalResponse
 from optixstuff.grids import PixelGrid
 from priorities import Process
-from scipy.stats import ncx2
+from scipy.stats import ncx2, norm
 
 from physicaloptix.speckle import SpeckleProcess
 from physicaloptix.stats import (
@@ -135,14 +135,17 @@ def test_pixels_of_a_map_and_their_limits():
     """Fails if a pixel of a map takes the law of another, or a limit is a NaN.
 
     Speckles without an axis give a noncentral chi square, from dark to bright pixels.
-    One mode alone gives a squared normal, and no mode at all a step.
+    One mode alone gives the square of a normal, whatever the rounding of its two
+    moments, and no mode at all a step.
     """
     ratio = np.array([0.0, 1.0, 1e3, 1e6])
     law = pixel_light(ratio, 1.0, 0j, 0.8)
     x = ratio + 1 + np.sqrt(2 * ratio + 1) * np.array([-0.5, 1.0, 4.0])[:, None]
     known = ncx2.sf(2 * x, 2, 2 * ratio)
     np.testing.assert_allclose(np.exp(law.log_chance_above(x)), known, rtol=1e-9)
-    one = pixel_light(0.0, 1.0, 1j, 0.0).log_chance_above(1.0)
-    np.testing.assert_allclose(np.exp(one), 0.317310507862914, rtol=1e-12)
+    g = np.append(1j, 1.3 * np.exp(1j * np.linspace(0.1, 3, 50)))
+    light = g.real**2 + g.imag**2
+    one = pixel_light(light, light, g**2, np.angle(g)).log_chance_above(4 * light)
+    np.testing.assert_allclose(np.exp(one), norm.sf(1) + norm.sf(3), rtol=1e-9)
     still = pixel_light(3.0, 0.0, 0j, 0.0).log_chance_above(np.array([2.9, 3.1]))
     np.testing.assert_array_equal(still, [0.0, -np.inf])

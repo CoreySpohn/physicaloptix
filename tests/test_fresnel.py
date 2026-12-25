@@ -1,5 +1,7 @@
 """Tests for the near-field Fresnel propagator and its sampling gate."""
 
+from itertools import product
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -648,7 +650,7 @@ class TestFresnelExact:
             )
 
     def test_exact_phase_at_evaluation_switch(self):
-        """Resolve a non-DC phase after millions of carrier cycles.
+        """Resolve a non-DC phase after millions of carrier cycles, in 32 bits too.
 
         The host reference reduces binary64 cycles before evaluating the
         exponential. Its budget is eight binary64 roundings of the original
@@ -700,13 +702,13 @@ class TestFresnelExact:
             switch + spacing / 16,
             float(np.nextafter(np.float32(switch), np.float32(np.inf))),
         ):
-            node = jnp.asarray(wl)
-            unit = eps(node.dtype)
-            expected, _, atol = reference(wl, unit)
+            nodes = jnp.asarray(wl), jnp.asarray(wl, jnp.float32)
+            expected, _, atol = reference(wl, eps(nodes[0].dtype))
             for static_fn in (mode, static_compiled):
                 np.testing.assert_allclose(static_fn(wl), expected, rtol=0, atol=atol)
-            expected, tangent_reference, atol = reference(float(node), unit)
-            for fn in (mode, compiled):
+            for fn, node in product((mode, compiled), nodes):
+                unit = eps(node.dtype)
+                expected, tangent_reference, atol = reference(float(node), unit)
                 actual, tangent = jax.jvp(fn, (node,), (jnp.ones_like(node),))
                 np.testing.assert_allclose(actual, expected, rtol=0, atol=atol)
                 np.testing.assert_allclose(

@@ -821,8 +821,8 @@ class TestPhotometryReport:
 
     def test_warns_when_nominal_field_exceeds_the_input_energy(self):
         """More energy out than in is unphysical: input_energy is not an energy."""
-        e_nom = jnp.full((4, 4), 5.0 + 0.0j)
-        rep = self._proc(e_nom=e_nom, input_energy=1e-6).photometry()
+        e_nom = jnp.full((4, 4), 1.0 + 0.0j)
+        rep = self._proc(e_nom=e_nom, input_energy=0.9).photometry()
         assert any("input_energy" in w for w in rep.warnings)
 
     def test_warns_when_contrast_scale_is_unity(self):

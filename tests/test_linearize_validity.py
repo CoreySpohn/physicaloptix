@@ -83,6 +83,12 @@ def test_amplitude_law(optics):
     assert not lin.response.remainder.pure_phase
     error = linearity_residual(lin, path, chrom, basis, eps)
     np.testing.assert_allclose(error, np.expm1(1) - 1, atol=ulps(4, error), rtol=0)
+    # One of two modes changes the amplitude too, so the smaller bound does not hold.
+    two = ModeBasis(jnp.ones((2, 2, 2)), jnp.zeros(2))
+    table = jnp.array([[1j, 1j], [0.5 + 1j, 0.5 + 1j]])
+    nodes = rule.nodes_nm[0]
+    lin = linearize(path, chrom, two, wavelengths_nm=nodes, dispersion=table)
+    assert lin.response.remainder.bounded and not lin.response.remainder.pure_phase
 
 
 @vv.case("linearization", "code-verification", basis="exact-algebra")

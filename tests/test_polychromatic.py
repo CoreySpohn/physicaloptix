@@ -505,6 +505,12 @@ def test_validation():
         PolychromaticPath(path, entrance, NODES, (1.0, -1.0), DIAMETER_M)
     with pytest.raises(KeyError, match="not a table node"):
         PolychromaticPath(path, entrance, (1800.0, 2399.0), (1.0, 1.0), DIAMETER_M)
+    row = SpectralRow(Band(NODES[0], NODES[0]), (NODES[0],), (1.0,))
+    larger = ((1.01, 0.0), (0.0, 1.01))
+    with pytest.raises(ValueError, match="orthonormal"):
+        PolychromaticPath(
+            path, entrance, row, DIAMETER_M, entrance_from_detector=larger
+        )
     model = _fold()
     with pytest.raises(ValueError, match="at least one source"):
         model.image(())

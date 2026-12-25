@@ -217,6 +217,15 @@ class TestLinearity:
         r2 = linearity_residual(lin, path, field, basis, eps2)
         assert r1 < 1e-4
         np.testing.assert_allclose(r2 / r1, 4.0, rtol=0.05)
+        # The norms are roots of energy, each on the samples of its own plane.
+        eps = 40 * eps1
+        turned = jnp.exp(2j * np.pi / WL_NM * jnp.tensordot(eps, basis.B, 1))
+        moved = path.propagate(Field(field.data * turned, field.grid, field.plane))[0]
+        missed = moved.data - lin.response.e_nom[0]
+        missed = missed - jnp.tensordot(eps, lin.response.G[0], 1)
+        expected = Field(missed, moved.grid, moved.plane).energy() / field.energy()
+        stated = linearity_residual(lin, path, field, basis, eps)
+        np.testing.assert_allclose(stated, expected**0.5, rtol=1e-6)
 
 
 class TestLinearityPairing:
