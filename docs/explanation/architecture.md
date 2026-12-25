@@ -169,7 +169,7 @@ for label in res.artists["text"]:  # the gap labels, kept inside the 0.64 inch g
 
 The star in plane 4 is down to the numerical floor of this 64-pixel grid, many orders below the bare Airy pattern, and
 a planet off the axis would pass through plane 2 away from the mask's center and keep its light. The mask is built with
-`MultiScaleVortex.build(charge, npup, q, scaling_factor, window_size)`: `charge` is the physical
+`MultiScaleVortex.build(charge, npup, q=..., scaling_factor=..., window_size=...)`: `charge` is the physical
 {term}`vortex charge`, while `q`, `scaling_factor` and `window_size` are numerical knobs that set the multi-resolution
 focal-grid ladder the mask uses to stay sampled through its central phase singularity. The
 [tutorial](../tutorials/building_a_coronagraph) explains the mask's phase with a figure.
