@@ -42,8 +42,9 @@ def _check_focal_stage(name, op, diameter_m, band):
     built_nm = _built_wavelength_nm(op)
     if built_nm is not None:
         advice = (
-            "use AngularMask to sample the profile at each wavelength, or WindowMask "
-            "to keep these pixels"
+            "Prescription.draw(plan).over_band() has the occulter of a design for "
+            "every wavelength. In a path of your own use AngularMask to sample the "
+            "profile at each wavelength, or WindowMask to keep these pixels"
             if isinstance(op, FocalPlaneMask)
             else "use a stage that accepts a traced wavelength"
         )

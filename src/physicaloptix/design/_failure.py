@@ -70,6 +70,11 @@ def _advice(token: str, detail: dict[str, float]) -> str | None:
             f"samples serve up to {detail['limit_lod']:.3g}, a quarter of their "
             f"number. Take an n_pupil of at least {math.ceil(4 * detail['reach_lod'])}"
         )
+    if token == TERMINAL_SUPPORT:
+        return (
+            "behind each mask, before the next one and at the end, the light needs a "
+            "hard stop: a stage that is an outline"
+        )
     if token == UNSUPPORTED_VORTEX:
         return (
             "a design with a vortex cannot be solved or judged here. Use a "

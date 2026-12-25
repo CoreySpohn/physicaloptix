@@ -133,8 +133,8 @@ def _pupil_moments(outline, grid, diameter_m, name):
             },
         )
         error.add_note(
-            f"the pupil raster clips {name}; add pupil_guard_px or remove "
-            "the pupil offset"
+            f"the pupil raster clips {name}; give a diameter_m that holds it, add "
+            "pupil_guard_px or remove the pupil offset"
         )
         raise error from exc
 
@@ -267,15 +267,13 @@ class Prescription(eqx.Module):
                 ):
                     end = index
                     continue
-                error = MeasurementError(
+                raise MeasurementError(
                     TERMINAL_SUPPORT,
                     {
                         "last_focal_index": index,
                         "last_stage_index": end - 1,
                     },
                 )
-                error.add_note("each focal relay must end in a hard stop")
-                raise error
 
     def draw(self, plan, *, omit=()) -> Drawn:
         """Bind the prescription to a sampling plan.
