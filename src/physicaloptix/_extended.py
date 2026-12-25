@@ -6,7 +6,8 @@ of the entrance pupil adds to the field there. A source at angle s adds
 the sample to the whole sky. Over an even sky the waves average out, and what is left
 is ``sum_p abs(row[p])**2``.
 
-A drift of the wavefront multiplies the row by phases and takes no further propagation.
+A wavefront at the entrance multiplies the row by phases, so its drift, or many of them
+under ``jax.vmap``, take no further propagation.
 
 A relay that only multiplies and reflects the pupil has the same row at every sample,
 apart from a tilt. A disk is then a product in the plane of pupil separations.
@@ -120,15 +121,15 @@ def extended_images(
         raise ValueError(f"an even sky needs shape {nodes.shape}, got {even.shape}")
     shift = None if pose is None else pose.shift_arcsec
     optic, steps, weights = optic._drift(wavefront)
-    modes = optic.modes
     # An even sky sees no modes of the entrance. Behind them its spread moves the path.
     inside = points is None and optic._varies_inside(wavefront)
-    if points is None:
-        modes = None
-    # Under light on points only entrance modes have a spread, and they come first.
-    drift = None
-    if steps is not None and points is not None:
-        drift = jnp.tensordot(steps[:, : modes.n_modes], modes.B, axes=1)
+    # Modes of the entrance are phases on a row, so all wavefronts share a propagation.
+    # Under light on points only they have a spread, and they come first.
+    modes, drift = optic.modes, None
+    if modes is not None and points is not None:
+        drift = modes.opd()[None]
+        if steps is not None:
+            drift = drift + jnp.tensordot(steps[:, : modes.n_modes], modes.B, axes=1)
     entrance, whole = optic._incident()
     pupil = entrance.grid
     # The waves of an even sky average out, and a sample counts with its open share.
@@ -149,7 +150,7 @@ def extended_images(
             sources = np.stack([seen.min(axis=0), seen.max(axis=0)])
 
     def average(square, field, nm):
-        """Average a square of the field over the drift."""
+        """Average a square of the field over the wavefronts at the entrance."""
         if drift is None:
             return square(field)
         return weighted_sum(
@@ -189,7 +190,7 @@ def extended_images(
             field = Field(data, pupil, PlaneKind.PUPIL)
             at = jnp.zeros(2)
             out, science, checked = optic._exit_field(
-                path, field, at, nm, grid, modes, shift
+                path, field, at, nm, grid, None, shift
             )
             return out.data, (science, checked)
 
@@ -220,7 +221,7 @@ def extended_images(
             row = (back * entrance.data)[::flip_y, ::flip_x]
             # The conjugate turns the forward transform into the one of a source.
             response = average(
-                lambda f: power(fourier(f, pupil, points, nm)), row.conj(), nm
+                lambda f: power(fourier(f.conj(), pupil, points, nm)), row, nm
             )
             disk = jnp.sum(response * values) / grown**2
             return disk, jnp.any(response < 0), sky

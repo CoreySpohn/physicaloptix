@@ -491,8 +491,11 @@ class LiveOptics(AbstractOptics):
         """
         if wavefront is None or not wavefront.names:
             return self, None, np.ones(1)
-        wavefront = wavefront.match(self._mode_names)
+        names, wavefront = wavefront.names, wavefront.match(self._mode_names)
         optic = self._move(wavefront.mean_nm)
+        if self.modes is not None and set(names) <= set(self.modes.names):
+            # The path has not moved, and nothing should have to find that out.
+            optic = replace(optic, path=self.path)
         spread = wavefront.spread_nm
         if spread is None or not spread.shape[1]:
             return optic, None, np.ones(1)

@@ -434,6 +434,11 @@ points is what an even sky beyond them gives, and `FarSky` says how bright the r
 each pixel sees it, and how far that can be wrong. `coronagraphoto` adds this light for the disk and
 the galaxies of a scene, and marks the pixels for which it is not good enough.
 
+Behind a mask `apply` and `uniform` both run backward from each sample, and the pass is the same for
+all light of the sky. `apply_together` takes any number of maps and even skies and makes that pass
+once. A wavefront at the entrance only multiplies its result by a phase. So `jax.vmap` over wavefronts
+makes the pass once as well, and then reads the points for each of them.
+
 ### The choice between the sums
 
 All ways to form the sum give the same image. These are times for one wavelength, 122 by 122 samples
