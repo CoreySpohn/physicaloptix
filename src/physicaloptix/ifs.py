@@ -284,19 +284,15 @@ class LensletChain(eqx.Module):
         Returns:
             Complex tile field, ``(n_tile, n_tile)``, aperture window applied.
         """
-        if pupil is None:
-            if self.pupil_field.ndim != 2:
-                raise ValueError(
-                    "per-wavelength pupil_field needs an explicit pupil slice"
-                )
-            pupil = self.pupil_field
-        tile = self._axis(self.tile_grid)
         if self.illumination == "flat":
-            field = jnp.ones((self.n_tile, self.n_tile), dtype=pupil.dtype)
-        else:
-            u_tile = tile * like(self.pitch_lod(wavelength_nm), tile)
-            field = cmft_fwd(pupil, self._axis(self.pupil_grid), u_tile)
-        return field * self._window()
+            return self._window().astype(self._slice(pupil).dtype)
+        return self.tile_fields(wavelength_nm, np.zeros((1, 2)), pupil)[0]
+
+    def _slice(self, pupil):
+        """The exit pupil to illuminate with: the one given, or the stored one."""
+        if pupil is None and self.pupil_field.ndim != 2:
+            raise ValueError("per-wavelength pupil_field needs an explicit pupil slice")
+        return self.pupil_field if pupil is None else pupil
 
     def micropupil_field(self, wavelength_nm, pupil=None):
         """Complex field at the micro-pupil plane, pinhole applied if any.
@@ -386,12 +382,7 @@ class LensletChain(eqx.Module):
         """
         if self.illumination != "psf":
             raise ValueError("array tile fields need illumination='psf'")
-        if pupil is None:
-            if self.pupil_field.ndim != 2:
-                raise ValueError(
-                    "per-wavelength pupil_field needs an explicit pupil slice"
-                )
-            pupil = self.pupil_field
+        pupil = self._slice(pupil)
         tile = self._axis(self.tile_grid)
         p_lod = like(self.pitch_lod(wavelength_nm), tile)
         window = self._window()
@@ -453,11 +444,10 @@ class LensletChain(eqx.Module):
         Returns:
             Complex detector-plane field, (len(px_coords), len(px_coords)), rows y.
         """
-        stop = self.stop_field(wavelength_nm, pupil, shift_diffraction)
-        u_det = like(px_coords, stop) / like(
-            self.px_per_diffraction(wavelength_nm), stop
+        tile = self.local_field(wavelength_nm, pupil)
+        return self.detector_patch(
+            tile, wavelength_nm, px_coords, px_coords, shift_diffraction
         )
-        return cmft_fwd(stop, self._axis(self.stop_grid), u_det)
 
     def psflet_intensity(
         self, wavelength_nm, px_coords, pupil=None, shift_diffraction=(0.0, 0.0)

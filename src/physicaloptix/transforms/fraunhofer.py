@@ -26,8 +26,6 @@ identity still holds. The two meanings coincide where both apply, so one
 operation serves both.
 """
 
-import warnings
-
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -38,9 +36,8 @@ from optixstuff.grids import PixelGrid
 
 from physicaloptix.core import Field, LinearStage, PlaneKind, validate_field
 from physicaloptix.core.grid import grid_axis
-from physicaloptix.diagnostics import mft_sampling_parameter
+from physicaloptix.diagnostics import check_sampling, mft_sampling_parameter
 from physicaloptix.transforms.cmft import (
-    _matmul,
     cmft_bwd,
     cmft_fwd,
     cmft_fwd_kernels,
@@ -159,10 +156,6 @@ class Fraunhofer(LinearStage):
             matmul_precision: Optional ``jax.lax.Precision`` for the matrix products
                 (default None: the backend's).
         """
-        if on_undersampled not in ("raise", "warn", "record"):
-            raise ValueError(
-                f"on_undersampled must be raise/warn/record, got {on_undersampled!r}"
-            )
         self.grid_in = grid_in
         self.grid_out = grid_out
         self.plane_in = plane_in
@@ -183,16 +176,11 @@ class Fraunhofer(LinearStage):
         self.sampling_parameter = mft_sampling_parameter(
             grid_axis(grid_in), gate_coords
         )
-        if self.sampling_parameter < 1.0:
-            message = (
-                f"MFT kernel undersampled: sampling parameter "
-                f"{self.sampling_parameter:.3g} < 1 for grids "
-                f"{grid_in} -> {grid_out}"
-            )
-            if on_undersampled == "raise":
-                raise ValueError(message)
-            if on_undersampled == "warn":
-                warnings.warn(message, stacklevel=2)
+        check_sampling(
+            on_undersampled,
+            self.sampling_parameter,
+            f"MFT kernel for grids {grid_in} -> {grid_out}",
+        )
 
     def spectral_breaks_nm(self) -> np.ndarray:
         """Fourier propagation varies smoothly with wavelength.
@@ -474,12 +462,11 @@ class WindowedFraunhofer(LinearStage):
             context="WindowedFraunhofer",
         )
         u = grid_axis(self.grid_out)
-        du = like(u[1] - u[0], field.data)
-        ky = jnp.conj(like(self.kernel_y, field.data))
-        kx = jnp.conj(like(self.kernel_x, field.data))
-        window = du**2 * _matmul(
-            _matmul(ky.T, field.data, self.matmul_precision),
-            kx,
+        window = cmft_fwd_kernels(
+            field.data,
+            self.kernel_y.conj().T,
+            self.kernel_x.conj().T,
+            u[1] - u[0],
             self.matmul_precision,
         )
         (r0, r1), (c0, c1) = self.window

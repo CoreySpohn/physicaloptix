@@ -8,8 +8,9 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.conversions import lambda_d_to_arcsec
-from hwoutils.leaves import as_float_leaf, is_concrete
+from hwoutils.constants import um2nm
+from hwoutils.conversions import arcsec_to_mas, lambda_d_to_arcsec
+from hwoutils.leaves import as_float_leaf, is_concrete, optional
 from hwoutils.precision import like, require_float64
 from hwoutils.status import is_unknown
 from jaxtyping import Array, ArrayLike
@@ -29,7 +30,6 @@ from physicaloptix._extended import (
     weighted_sum,
 )
 from physicaloptix._sampling import _check_focal_stage
-from physicaloptix._sky import unit_energy
 from physicaloptix.core import ChromaticTable, Field, PlaneKind
 from physicaloptix.elements import (
     AngularMask,
@@ -40,16 +40,11 @@ from physicaloptix.elements import (
     PhaseScreen,
     PlacedStop,
     TabulatedPhaseScreen,
-    optional_float_leaf,
 )
 from physicaloptix.elements.base import Element
-from physicaloptix.path import (
-    _CLOCK_MATCH_ATOL,
-    OpticalPath,
-    _check_entrance,
-    _planes,
-)
+from physicaloptix.path import OpticalPath, _check_entrance, _planes
 from physicaloptix.transforms import AffineFraunhofer
+from physicaloptix.transforms.affine import SAME_CLOCK
 
 # Marking needs only the radius. Let JAX discard the edge propagation
 # even for an eager call to columns.
@@ -95,6 +90,11 @@ def _refuse_slope(primals, tangents):
 _without_slope.defjvp(_refuse_slope, symbolic_zeros=True)
 
 
+def _light(whole, field):
+    """Return the light in each sample, from the field in its open part and its mean."""
+    return jnp.real(jnp.conj(whole.data) * field.data)
+
+
 def _has_names(op):
     """Whether a wavefront can reach the modes of a stage."""
     return isinstance(op, PhaseScreen) and op.basis.names is not None
@@ -112,10 +112,11 @@ class LiveOptics(AbstractOptics):
         entrance: Field at one wavelength on PixelGrid.pupil(n), or the mirror as a
             PlacedStop on that grid, which is drawn under even light at each read, so
             that a fit can move the edges of its gaps: ``optic.entrance.edge_offset_m``.
-            The power is normalized at each read, so put losses in the stages. It is
-            the sum of the squares of the samples, which counts a sample that an edge
-            cuts for too little: an image is 1 percent too bright for gaps of 7 mm in
-            samples of 26 mm. A zero point from ``passed_share`` takes this out.
+            The power is normalized at each read, so put losses in the stages. A sample
+            of a PlacedStop counts for its open share of the light. One of a Field is an
+            amplitude and counts for its square, so a mirror with gray samples is better
+            given as its outline: as a Field its image is 1 percent too bright for gaps
+            of 7 mm in samples of 26 mm.
         path: Stages that relay the pupil to the exit pupil, which must fit inside the
             circle of diameter_m. Maps in a stage are in its own coordinates, after
             the reflections in front of it. A PhaseScreen with names on its basis is a
@@ -167,7 +168,7 @@ class LiveOptics(AbstractOptics):
     batch_size: int = eqx.field(static=True, default=1)
     polarizations: tuple[OpticalPath, ...] | None = None
     amplitude_modes: ModeBasis | None = None
-    size: jax.Array | None = eqx.field(default=None, converter=optional_float_leaf)
+    size: jax.Array | None = eqx.field(default=None, converter=optional(as_float_leaf))
     size_reference_nm: float | None = eqx.field(static=True, default=None)
     point_star_arcsec: float | None = eqx.field(static=True, default=None)
 
@@ -286,40 +287,42 @@ class LiveOptics(AbstractOptics):
         return eqx.tree_at(coefficients, self, new)
 
     @property
-    def _lit(self) -> Field:
-        """The light that the mirror sends on, before its power is normalized."""
-        entrance = self.entrance
-        return entrance.lit() if isinstance(entrance, PlacedStop) else entrance
+    def _lit(self) -> tuple[Field, Field]:
+        """The field of the mirror at unit power, and the one in its open parts.
+
+        The light in a sample is the product of the two. The samples of a ``PlacedStop``
+        are open shares under even light. Those of a ``Field`` are amplitudes, and
+        count with their squares.
+        """
+        lit = whole = self.entrance
+        if isinstance(lit, PlacedStop):
+            lit = lit.lit()
+            whole = Field(jnp.ones_like(lit.data), lit.grid, lit.plane)
+        total = jnp.sum(_light(whole, lit)) * lit.grid.pixel_area
+        return lit.normalized(total), whole.normalized(total)
+
+    def _incident(self) -> tuple[Field, Field]:
+        """Return the two fields of the mirror with the modes of its amplitude."""
+        if self.amplitude_modes is None:
+            return self._lit
+        modes = self.amplitude_modes
+        x, y = self.path._parity
+        gain = 1 + jnp.tensordot(modes.coeffs, modes.B, axes=1)[::y, ::x]
+        lit, whole = self._lit
+        return tuple(
+            eqx.tree_at(lambda f: f.data, field, field.data * gain)
+            for field in (lit, whole)
+        )
 
     @property
-    def open_share(self) -> Array | float | None:
+    def open_share(self) -> Array:
         """Open area of the pupil over that of a full disk of ``diameter_m``.
 
         That of an outline is exact, and changes with the offset of its edges. A field
         gives its light over that of its brightest sample.
         """
-        if not isinstance(self.entrance, PlacedStop):
-            return super().open_share
-        cells = jnp.sum(self.entrance.transmission())
-        return cells * self.entrance.grid.step**2 / (np.pi / 4)
-
-    def open_area_m2(self) -> float | None:
-        """Return the open area of the pupil in m^2, or None where it is traced."""
-        if not isinstance(self.entrance, PlacedStop):
-            return super().open_area_m2()
-        share = self.open_share
-        full_m2 = np.pi / 4 * self.diameter_m**2
-        return float(share) * full_m2 if is_concrete(share) else None
-
-    def _incident(self) -> Field:
-        """Return the field on the entrance pupil: unit power, then its modes."""
-        field = unit_energy(self._lit)
-        if self.amplitude_modes is None:
-            return field
-        modes = self.amplitude_modes
-        x, y = self.path._parity
-        gain = 1 + jnp.tensordot(modes.coeffs, modes.B, axes=1)[::y, ::x]
-        return eqx.tree_at(lambda f: f.data, field, field.data * gain)
+        _, whole = self._lit
+        return 4 / np.pi / jnp.max(power(whole.data))
 
     def _focus(self, grid: PixelGrid) -> AffineFraunhofer:
         """Return the transform from the pupil to a grid, on the axes of the maps."""
@@ -334,9 +337,6 @@ class LiveOptics(AbstractOptics):
 
     def _covers(self, knots):
         return (knots[0] <= self.band.low_nm) & (knots[-1] >= self.band.high_nm)
-
-    def _lod_arcsec(self, nm: float) -> float:
-        return float(lambda_d_to_arcsec(1.0, nm, self.diameter_m))
 
     @property
     def _vortex_limit_lod(self) -> float:
@@ -353,15 +353,15 @@ class LiveOptics(AbstractOptics):
     def reach_arcsec(self) -> float:
         """Source radius inside the blue Fourier band and every vortex taper."""
         radius = min(0.375 / self.entrance.grid.step, self._vortex_limit_lod)
-        return radius * self._lod_arcsec(self.band.low_nm)
+        return radius * self.lod_arcsec(self.band.low_nm)
 
     @property
     def _cutoff(self) -> float:
-        return 1 / self._lod_arcsec(self.band.low_nm)
+        return 1 / self.lod_arcsec(self.band.low_nm)
 
     @property
     def _radius_arcsec(self) -> float:
-        return min(4 * self._lod_arcsec(self.band.high_nm), self.reach_arcsec / 2)
+        return min(4 * self.lod_arcsec(self.band.high_nm), self.reach_arcsec / 2)
 
     @property
     def support(self) -> Support:
@@ -383,10 +383,10 @@ class LiveOptics(AbstractOptics):
         """
         if grid.unit != "arcsec":
             raise ValueError("expected a grid in arcsec")
-        step = _STEP_LOD * self._lod_arcsec(self.band.low_nm)
+        step = _STEP_LOD * self.lod_arcsec(self.band.low_nm)
         science = self._focus(grid)
         farthest = np.max(np.abs(science.clocked_corners()))
-        square = Lattice.room_for(farthest, self._lod_arcsec(self.band.high_nm))
+        square = Lattice.room_for(farthest, self.lod_arcsec(self.band.high_nm))
         room = min(
             math.ceil(square / step),
             math.floor(self.reach_arcsec / (math.sqrt(2) * step)) - (_HALF - 1),
@@ -439,7 +439,7 @@ class LiveOptics(AbstractOptics):
         """Return the factor of size on the image at a wavelength, 1 without it."""
         if self.size is None:
             return 1.0
-        past = (nm - self.size_reference_nm) / 1000
+        past = (nm - self.size_reference_nm) / um2nm
         return 1 + jnp.polyval(self.size[::-1], past)
 
     def _point(self, *args) -> Array:
@@ -464,8 +464,8 @@ class LiveOptics(AbstractOptics):
             diameter = eqx.error_if(
                 _without_slope(diameter),
                 diameter > largest,
-                f"these optics draw a star of up to {1e3 * largest:g} mas as one "
-                "point, and this one is larger. Take "
+                f"these optics draw a star of up to {arcsec_to_mas(largest):g} mas as "
+                "one point, and this one is larger. Take "
                 "dataclasses.replace(optics, point_star_arcsec=None) to draw its disk",
             )
         diameter = eqx.error_if(
@@ -557,7 +557,7 @@ class LiveOptics(AbstractOptics):
         lattice = self.accept_lattice(grid, lattice)
         points = lattice.grid
         turned = self._focus(points).clock_rad
-        if abs(math.remainder(turned - self.clock_rad, math.tau)) > _CLOCK_MATCH_ATOL:
+        if abs(math.remainder(turned - self.clock_rad, math.tau)) > SAME_CLOCK:
             raise ValueError("expected a lattice on the clocked axes")
         forward = draws * math.prod(points.shape)
         backward = (1 + _READ * draws) * math.prod(grid.shape)
@@ -633,7 +633,7 @@ class LiveOptics(AbstractOptics):
         placed = jnp.hypot(*place) + width / 2 <= self.reach_arcsec
         at = jnp.where(placed, offset, 0.0)
         shift = None if pose is None else pose.shift_arcsec
-        entrance = self._incident()
+        entrance, _ = self._incident()
         optic, steps, weights = self._drift(wavefront)
 
         positions = at + jnp.where(placed, diameter, 0.0) * ring
@@ -709,7 +709,7 @@ class LiveOptics(AbstractOptics):
         )
         optic, _, _ = self._drift(wavefront)
         shift = None if pose is None else pose.shift_arcsec
-        entrance = self._incident()
+        entrance, _ = self._incident()
         source = self._focus(grid)
         offset = eqx.error_if(
             offset,
@@ -737,10 +737,8 @@ class LiveOptics(AbstractOptics):
 
     def pupil_axes_m(self) -> tuple[np.ndarray, np.ndarray]:
         """Return the places in meters of the columns and rows of the entrance pupil."""
-        grid = self.entrance.grid
-        step_m = grid.step * self.diameter_m
-        (ny, nx), x, y = grid.shape, grid.center_x, grid.center_y
-        return step_m * (np.arange(nx) - x), step_m * (np.arange(ny) - y)
+        x, y = self.entrance.grid.regular_axes()
+        return self.diameter_m * x, self.diameter_m * y
 
     def pupil_response(
         self,
@@ -762,10 +760,10 @@ class LiveOptics(AbstractOptics):
         require_float64("LiveOptics.pupil_response", self, nodes, wavefront, pose)
         optic, _, _ = self._drift(wavefront)
         shift = None if pose is None else pose.shift_arcsec
-        entrance = self._incident()
+        entrance, _ = self._incident()
         # The power is that of the entrance without its amplitude modes.
-        share = power(unit_energy(self._lit).data)
-        share = share / jnp.sum(share)
+        lit, whole = self._lit
+        share = _light(whole, lit) * lit.grid.pixel_area
         rows, columns = jnp.asarray(rows), jnp.asarray(columns)
 
         def backward(path, nm):
@@ -804,8 +802,8 @@ class LiveOptics(AbstractOptics):
         The mirror is that of the optic, amplitude modes included, and so is every other
         stop. The light is counted as in an image, where one is what falls on the
         entrance pupil without its amplitude modes. A sample that the edge of the stop
-        cuts passes its open share of the light, and not the square of it, which is what
-        reaches an image of so few samples. The share costs no propagation.
+        or of a ``PlacedStop`` at the entrance cuts passes its open share of the light,
+        and not the square of it. The share costs no propagation.
 
         Args:
             stop: Where to put the stop of the path, a ``PlacedStop``. That of the optic
@@ -827,18 +825,17 @@ class LiveOptics(AbstractOptics):
             )
         optic = eqx.tree_at(lambda o: o.path.stages[placed[0]].op.placement, self, stop)
         name, optic = self.path.stages[placed[0]].name, optic.without_mask()
-        entrance, nm = optic._incident(), self.band.center_nm
+        (entrance, whole), nm = optic._incident(), self.band.center_nm
 
-        def passed(stages):
+        def passed(stages, field):
             path = OpticalPath(stages).prepare().at_wavelength(nm)
-            return path.propagate(entrance)[0].data
+            return path.propagate(field)[0]
 
         light = 0.0
         for path in optic._paths:
             free = tuple(stage for stage in path.stages if stage.name != name)
-            light = light + jnp.sum(
-                jnp.real(jnp.conj(passed(free)) * passed(path.stages))
-            )
+            behind = passed(free, whole), passed(path.stages, entrance)
+            light = light + jnp.sum(_light(*behind))
         return self._share * light * entrance.grid.pixel_area
 
     def grid_contrast(
@@ -883,8 +880,8 @@ class LiveOptics(AbstractOptics):
             )
         nm = self.band.center_nm
         lod_arcsec, step = (
-            self._lod_arcsec(nm),
-            0.4 * self._lod_arcsec(self.band.low_nm),
+            self.lod_arcsec(nm),
+            0.4 * self.lod_arcsec(self.band.low_nm),
         )
         half = math.ceil(to_lod * lod_arcsec / step)
         grid = turned_grid((2 * half + 1,) * 2, (half, half), step, self.clock_rad)
@@ -913,22 +910,34 @@ class LiveOptics(AbstractOptics):
         This is for a simulation that knows the errors. Nothing is linearized, and the
         errors pass the mask and the stops as those of a telescope do.
 
+        A sample of a map is one of the entrance, as in :meth:`pupil_response`. Behind
+        a reflection the maps of ``modes`` lie the other way up.
+
         Args:
-            path_nm: Optical path to add at each sample of the pupil, in nm. A slope
-                moves the image like that of a mode.
-            log_amplitude: Logarithm of the factor on the amplitude there.
+            path_nm: Optical path to add at each sample of the pupil, in nm.
+            log_amplitude: Logarithm of the factor on the amplitude there. It moves
+                light on the pupil and adds none.
         """
-        maps, coeffs = as_float_leaf(path_nm)[None], jnp.ones(1)
+        # The maps of modes are drawn as the detector sees the pupil.
+        x, y = self.path._parity
+        maps, coeffs = as_float_leaf(path_nm)[None, ::y, ::x], jnp.ones(1)
         names = ("error that nobody names",)
         if self.modes is not None:
             maps = jnp.concatenate((self.modes.B, maps))
             coeffs = jnp.concatenate((self.modes.coeffs, coeffs))
             names = self.modes.names + names
-        lit = self._lit
-        entrance = eqx.tree_at(
-            lambda field: field.data,
-            lit,
-            lit.data * jnp.exp(as_float_leaf(log_amplitude)),
+        lit, whole = self._lit
+        gain = jnp.exp(as_float_leaf(log_amplitude))
+        light = jnp.sum(_light(whole, lit) * gain**2) * lit.grid.pixel_area
+        gain = (gain / jnp.sqrt(light))[::y, ::x]
+        if self.amplitude_modes is not None:
+            own = self.amplitude_modes
+            gain = gain * (1 + jnp.tensordot(own.coeffs, own.B, axes=1))
+        amplitude = ModeBasis(
+            (gain - 1)[None],
+            jnp.ones(1),
+            kind="amplitude",
+            names=("amplitude that nobody names",),
         )
         modes = ModeBasis(maps, coeffs, names=names)
-        return replace(self, entrance=entrance, modes=modes)
+        return replace(self, modes=modes, amplitude_modes=amplitude)

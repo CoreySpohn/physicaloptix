@@ -207,3 +207,17 @@ def validate_field(field, *, plane, grid, context):
         raise ValueError(
             f"{context} was built on grid {grid} but the field is on grid {field.grid}"
         )
+
+
+def refuse_spectrum(field, context):
+    """Reject a field with a spectrum where the operator holds one wavelength.
+
+    Args:
+        field: Field to check.
+        context: Operator name used in the error message.
+    """
+    if field.spectrum is not None:
+        raise ValueError(
+            f"{context} takes one wavelength; propagate each wavelength through "
+            "its own path"
+        )

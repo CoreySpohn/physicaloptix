@@ -9,7 +9,7 @@ import math
 
 import numpy as np
 from hwoutils.provenance import stamp_tree
-from scipy.special import roots_legendre
+from hwoutils.quadrature import gauss_legendre_rule
 
 from physicaloptix.design._failure import INVALID_WEIGHTS, NONFINITE, MeasurementError
 
@@ -126,22 +126,6 @@ def _check_degree(degree):
     return int(degree)
 
 
-def _gauss_lod(order, low_lod, high_lod):
-    """Map a Gauss-Legendre rule to a sky interval.
-
-    Args:
-        order: Number of nodes.
-        low_lod: Left endpoint.
-        high_lod: Right endpoint.
-
-    Returns:
-        Nodes and length weights in lambda/D.
-    """
-    nodes, weights = roots_legendre(order)
-    half_lod = (high_lod - low_lod) / 2
-    return low_lod + half_lod * (nodes + 1), half_lod * weights
-
-
 def _area_rule(x_lod, y_lod, weights_lod2, area_lod2):
     """Flatten a product rule and check its integral of unity.
 
@@ -239,8 +223,8 @@ class RectangleRegion:
             ValueError: Invalid degree or quadrature.
         """
         order = _check_degree(degree) + 1
-        x, wx = _gauss_lod(order, self.x_min_lod, self.x_max_lod)
-        y, wy = _gauss_lod(order, self.y_min_lod, self.y_max_lod)
+        x, wx = gauss_legendre_rule(self.x_min_lod, self.x_max_lod, order)
+        y, wy = gauss_legendre_rule(self.y_min_lod, self.y_max_lod, order)
         return _area_rule(*np.meshgrid(x, y), np.outer(wy, wx), self.area_lod2())
 
     def maximum_chart(self, degree: int) -> MaximumChart:
@@ -356,7 +340,9 @@ class AnnulusRegion:
             ValueError: Invalid degree or quadrature.
         """
         polar_degree = 2 * _check_degree(degree)
-        radii, weights = _gauss_lod(polar_degree + 1, self.inner_lod, self.outer_lod)
+        radii, weights = gauss_legendre_rule(
+            self.inner_lod, self.outer_lod, polar_degree + 1
+        )
         count = 2 * polar_degree + 1
         angles = np.linspace(0, math.tau, count, endpoint=False)
         area = np.outer(weights * radii, np.full(count, math.tau / count))

@@ -52,7 +52,6 @@ class PilotBeam:
         z: Position along the beam.
         z_w0: Position of the pilot waist.
         w0: Pilot waist radius.
-        z_rayleigh: Rayleigh distance of the pilot beam.
         reference: Reference surface the field is stored against, ``"PLANAR"``
             or ``"SPHERI"`` (spherical, centered on the waist).
         beam_type_old: Whether ``z`` was last classified ``"INSIDE_"`` or
@@ -65,13 +64,12 @@ class PilotBeam:
     z: float
     z_w0: float
     w0: float
-    z_rayleigh: float
     reference: str
     beam_type_old: str
 
     def __post_init__(self):
         """Hold plain Python floats (static data under jit, never NumPy scalars)."""
-        for name in ("lam_m", "dx", "z", "z_w0", "w0", "z_rayleigh"):
+        for name in ("lam_m", "dx", "z", "z_w0", "w0"):
             object.__setattr__(self, name, float(getattr(self, name)))
 
     @classmethod
@@ -94,26 +92,31 @@ class PilotBeam:
             raise ValueError(f"grid size n={n} must be an even integer")
         n = int(n)
         diam = float(beam_diameter_m)
-        lam = float(lam_m)
-        w0 = diam / 2.0
         return cls(
-            lam_m=lam,
+            lam_m=lam_m,
             n=n,
             dx=diam / (n * beam_diam_fraction),
             z=0.0,
             z_w0=0.0,
-            w0=w0,
-            z_rayleigh=np.pi * w0**2 / lam,
+            w0=diam / 2.0,
             reference="PLANAR",
             beam_type_old="INSIDE_",
         )
 
     @property
+    def z_rayleigh(self):
+        """Rayleigh distance of the pilot beam."""
+        return np.pi * self.w0**2 / self.lam_m
+
+    @property
     def radius(self):
         """Pilot-beam radius at ``z``."""
-        return self.w0 * np.sqrt(
-            1.0 + (self.lam_m * (self.z - self.z_w0) / (np.pi * self.w0**2)) ** 2
-        )
+        return self.w0 * np.sqrt(1.0 + ((self.z - self.z_w0) / self.z_rayleigh) ** 2)
+
+    def _regime(self, z):
+        """PROPER's word for a position inside or outside the Rayleigh range."""
+        inside = np.abs(self.z_w0 - z) < RAYLEIGH_FACTOR * self.z_rayleigh
+        return "INSIDE_" if inside else "OUTSIDE"
 
 
 class Op(NamedTuple):
@@ -181,11 +184,7 @@ def plan_propagate(beam, dz, *, to_plane=False):
         The new beam, the scheduled operations, and the propagator type
         (``"INSIDE__to_OUTSIDE"`` and so on).
     """
-    newz = beam.z + dz
-    if np.abs(beam.z_w0 - newz) < RAYLEIGH_FACTOR * beam.z_rayleigh:
-        new = "INSIDE_"
-    else:
-        new = "OUTSIDE"
+    new = beam._regime(beam.z + dz)
     ptype = beam.beam_type_old + "_to_" + new
     beam = dataclasses.replace(beam, beam_type_old=new)
     z1 = beam.z
@@ -220,12 +219,11 @@ def plan_lens(beam, lens_fl):
         Pair of the pilot beam state after the lens and the scheduled lens operation.
     """
     lam = beam.lam_m
-    z_rayleigh = np.pi * beam.w0**2 / lam
-    w_at_surface = beam.w0 * np.sqrt(1.0 + ((beam.z - beam.z_w0) / z_rayleigh) ** 2)
+    w_at_surface = beam.radius
     g_inf = False
     g_new = 0.0
     if (beam.z - beam.z_w0) != 0.0:
-        g_old = (beam.z - beam.z_w0) + z_rayleigh**2 / (beam.z - beam.z_w0)
+        g_old = (beam.z - beam.z_w0) + beam.z_rayleigh**2 / (beam.z - beam.z_w0)
         if g_old != lens_fl:
             g_new = 1.0 / (1.0 / g_old - 1.0 / lens_fl)
         else:
@@ -243,11 +241,9 @@ def plan_lens(beam, lens_fl):
         )
     else:
         z_w0, w0 = beam.z, w_at_surface
-    z_rayleigh = np.pi * w0**2 / lam
-    if np.abs(z_w0 - beam.z) < RAYLEIGH_FACTOR * z_rayleigh:
-        new, r_new = "INSIDE_", 0.0
-    else:
-        new, r_new = "OUTSIDE", beam.z - z_w0
+    beam = dataclasses.replace(beam, z_w0=z_w0, w0=w0)
+    new = beam._regime(beam.z)
+    r_new = 0.0 if new == "INSIDE_" else beam.z - z_w0
     # A radius of zero stands for a plane reference, which adds no curvature.
     phase = 1.0 / lens_fl
     if r_old != 0.0:
@@ -256,9 +252,6 @@ def plan_lens(beam, lens_fl):
         phase += 1.0 / r_new
     beam = dataclasses.replace(
         beam,
-        z_w0=z_w0,
-        w0=w0,
-        z_rayleigh=z_rayleigh,
         reference="PLANAR" if new == "INSIDE_" else "SPHERI",
         beam_type_old=new,
     )
@@ -273,18 +266,11 @@ def _ptp_array(a, lam, dz, dx, n):
     return fft_backward(a, n)
 
 
-def _qphase_array(a, lam, c, dx, n):
-    xsqr = ((jnp.arange(n, dtype=a.real.dtype) - n / 2.0) * dx) ** 2
-    rsqr = shift_center(xsqr[None, :] + xsqr[:, None])
-    return a * quadratic_phasor(rsqr, like(1 / c, a), like(lam * m2nm, a))
-
-
-def _lens_array(a, lam, lens_phase, dx, n):
-    x2 = (jnp.arange(n, dtype=a.real.dtype) - n // 2) ** 2
-    rho = jnp.sqrt(x2[None, :] + x2[:, None]) * dx
-    return a * quadratic_phasor(
-        shift_center(rho**2), like(-lens_phase, a), like(lam * m2nm, a)
-    )
+def _curve(a, lam, curvature, dx, n):
+    """Multiply by the phase of a sphere about the sample ``n // 2``."""
+    x2 = ((jnp.arange(n, dtype=a.real.dtype) - n // 2) * dx) ** 2
+    r2 = shift_center(x2[None, :] + x2[:, None])
+    return a * quadratic_phasor(r2, like(curvature, a), like(lam * m2nm, a))
 
 
 def apply_op(a, op, lam_m):
@@ -302,12 +288,12 @@ def apply_op(a, op, lam_m):
     if op.kind == "ptp":
         return _ptp_array(a, lam_m, op.value, op.dx, n)
     if op.kind == "lens":
-        return _lens_array(a, lam_m, op.value, op.dx, n)
+        return _curve(a, lam_m, -op.value, op.dx, n)
     fft = fft_forward if op.forward else fft_backward
     if op.kind == "stw":
-        return _qphase_array(fft(a, n), lam_m, op.value, op.dx, n)
+        return _curve(fft(a, n), lam_m, 1 / op.value, op.dx, n)
     if op.kind == "wts":
-        return fft(_qphase_array(a, lam_m, op.value, op.dx, n), n)
+        return fft(_curve(a, lam_m, 1 / op.value, op.dx, n), n)
     raise ValueError(f"unknown operation {op.kind!r}")
 
 

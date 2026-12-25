@@ -5,9 +5,6 @@ from physicaloptix.elements.base import (
     AbstractCommandableElement,
     Element,
     SampledOptic,
-    array_leaf,
-    optional_float_leaf,
-    optional_leaf,
 )
 from physicaloptix.elements.basis import (
     ModeBasis,
@@ -54,12 +51,9 @@ __all__ = [
     "TiltFreeBasis",
     "TiltFreeColouring",
     "WindowMask",
-    "array_leaf",
     "fourier_dm_basis",
     "noll_to_nm",
     "noll_zernike",
-    "optional_float_leaf",
-    "optional_leaf",
     "segment_ptt_basis",
     "tilt_free_basis",
     "tilt_free_colouring",

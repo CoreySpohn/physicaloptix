@@ -22,6 +22,7 @@ starlight tint, so an unlit region would read as faintly lit.
 
 import colorsys
 
+import eyepiece as ep
 import hwostyle
 import matplotlib
 import matplotlib.pyplot as plt
@@ -31,9 +32,13 @@ from matplotlib.colors import LinearSegmentedColormap, LogNorm, Normalize, to_he
 from matplotlib.patches import Rectangle
 from matplotlib.transforms import blended_transform_factory
 
-from physicaloptix.viz import _require
-from physicaloptix.viz.columns import _hatch_color, _hatch_patch
-from physicaloptix.viz.fields import _resolved_phase_cmap
+from physicaloptix.viz.columns import (
+    _PHASE_TICKLABELS,
+    _PHASE_TICKS,
+    _hatch_color,
+    _hatch_patch,
+)
+from physicaloptix.viz.fields import _intensity_from, _resolved_phase_cmap
 
 _KINDS = ("real", "intensity", "amplitude", "phase")
 _NORMS = ("linear", "log")
@@ -63,8 +68,6 @@ _PLANE_LW = 0.6
 # An odd table puts one entry exactly at the midpoint, so zero draws as the
 # background color itself rather than its nearest neighbor.
 _SIGNED_N = 257
-_PHASE_TICKS = (-np.pi, 0.0, np.pi)
-_PHASE_TICKLABELS = (r"$-\pi$", "0", r"$\pi$")
 _CBAR_LABELS = {
     "real": r"Re $E$",
     "intensity": r"$|E|^2$",
@@ -194,9 +197,7 @@ def _quantity(field, kind):
     if kind == "amplitude":
         return np.abs(field)
     if kind == "intensity":
-        if np.iscomplexobj(field):
-            return field.real**2 + field.imag**2
-        return np.asarray(field, dtype=float)
+        return _intensity_from(field)
     return np.angle(field)
 
 
@@ -262,7 +263,7 @@ def _draw_elements(ax, elements, x_edges, z_edges, z_scale, rasterized):
                     (za, lo),
                     zb - za,
                     hi - lo,
-                    facecolor=_require.eyepiece().style.neutral(_SCREEN_LEVEL),
+                    facecolor=ep.style.neutral(_SCREEN_LEVEL),
                     edgecolor="none",
                     zorder=4,
                     gid=gid,
@@ -289,7 +290,7 @@ def _draw_elements(ax, elements, x_edges, z_edges, z_scale, rasterized):
             _, z0, label = element
             line = ax.axvline(
                 float(z0),
-                color=_require.eyepiece().style.neutral(_PLANE_LEVEL),
+                color=ep.style.neutral(_PLANE_LEVEL),
                 ls="--",
                 lw=_PLANE_LW * matplotlib.rcParams["lines.linewidth"],
                 zorder=6,
@@ -452,7 +453,6 @@ def plot_propagation(
             element of unknown form. ``update`` raises on a field of a
             different shape.
     """
-    ep = _require.eyepiece()
     _validate(kind, norm, z_scale, vlim)
     data = np.asarray(field)
     x = np.asarray(x, dtype=float)
@@ -479,9 +479,7 @@ def plot_propagation(
     if cmap is not None:
         resolved = matplotlib.colormaps[cmap] if isinstance(cmap, str) else cmap
     elif kind == "real":
-        resolved = _signed_cmap(
-            ax.get_facecolor(), _require.eyepiece().style.role("star")
-        )
+        resolved = _signed_cmap(ax.get_facecolor(), ep.style.role("star"))
     elif kind == "phase":
         resolved = _resolved_phase_cmap(None, ax)
     else:

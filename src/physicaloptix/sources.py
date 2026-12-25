@@ -180,20 +180,12 @@ class PointSource(eqx.Module):
         Returns:
             The tilted entrance ``Field``.
         """
-        x = like(grid_axis(entrance.grid), entrance.data)
         lod = arcsec_to_lambda_d(
             like(self.position_arcsec, entrance.data),
             like(wavelength_nm, entrance.data),
             like(pupil_diameter_m, entrance.data),
         )
-        px, py = like(parity, entrance.data) * lod
-        phasor = tilt_phasor((x[None, :], x[:, None]), (px, py))
-        return Field(
-            data=entrance.data * phasor,
-            grid=entrance.grid,
-            plane=entrance.plane,
-            spectrum=entrance.spectrum,
-        )
+        return point_source(entrance, position_lod=like(parity, entrance.data) * lod)
 
 
 def _kernel_taps(weights, dtype):

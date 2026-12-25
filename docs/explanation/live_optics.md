@@ -249,6 +249,12 @@ in the brightest pixel, a fit to exact images from 256 samples across 6.6 m is o
 of the stop and by 0.005 mm in the gaps, where the noise allows 0.05 mm and 0.01 mm. With the bare shares it
 is off by 0.31 mm and 0.03 mm.
 
+An entrance is brought to unit power. A mirror that is a `PlacedStop` counts each sample that an edge cuts
+for its open share, so in phase at the middle of an image the light is that of the open area, to rounding.
+The samples of a `Field` are amplitudes and count for their squares: a mirror drawn that way with gray
+samples has too little power, and its images are too bright, by 1 percent for gaps of 7 mm in samples of
+26 mm. `LiveOptics.open_share` is the area that goes with either count.
+
 ### Modes of the amplitude
 
 `LiveOptics.amplitude_modes` takes maps without unit on the entrance pupil, with names, in a

@@ -25,7 +25,11 @@ from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.system import BeamSplitter, Branch, OpticalSystem
 from physicaloptix.transforms import Fraunhofer
 from physicaloptix.viz import native_dpi, plot_path
-from physicaloptix.viz.train import _GLYPH_FOR_KIND, _infer_kind
+from physicaloptix.viz.train import (
+    _GLYPH_FOR_KIND,
+    _collect_system_stages,
+    _infer_kind,
+)
 
 
 def _setup():
@@ -379,6 +383,23 @@ def test_plot_path_system_full_taps_renders_all_branches():
             rail_artists["lines"][0].get_color() != accent
         )  # "input": not highlighted
     plt.close(res.fig)
+
+
+def test_each_branch_has_its_own_stages_and_kinds():
+    """Fails if a stage takes the kind, the field or the place of another one."""
+    system, field = _system_setup()
+    lists, last = _collect_system_stages(system, field, None, {"wfs/wfscam": "lens"})
+    assert last == "stop"
+    named = {
+        name: [(s, kind) for s, kind, _ in stages] for name, stages in lists.items()
+    }
+    common = [("input", "source"), ("stop", "pupil_mask")]
+    assert named == {
+        "sci": [*common, ("science", "detector")],
+        "wfs": [*common, ("wfscam", "lens")],
+    }
+    for _, _, seen in (stages[-1] for stages in lists.values()):
+        assert seen.plane is PlaneKind.FOCAL
 
 
 def test_plot_path_system_rail_false_still_labels_branches():

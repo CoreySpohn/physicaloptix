@@ -2,13 +2,13 @@
 
 from dataclasses import replace
 
+import eyepiece as ep
 import matplotlib.pyplot as plt
 import numpy as np
 from optixstuff.grids import Image, Measure, PixelGrid
 from optixstuff.radial import radial_profile
 
 from physicaloptix.core import Field
-from physicaloptix.viz import _require
 from physicaloptix.viz.fields import _intensity_from
 
 _LOD_SEPARATION_XLABEL = r"$r$ [$\lambda/D$]"
@@ -107,7 +107,6 @@ def plot_contrast_profile(
             ``pixscale_lod``; a callable or malformed entry in ``floors``;
             or an axes ARRAY passed as ``ax``.
     """
-    ep = _require.eyepiece()
     _validate_ax(ax)
     floors = None if floors is None else tuple(floors)
     _validate_floors(floors)

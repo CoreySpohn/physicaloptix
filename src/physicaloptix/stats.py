@@ -10,7 +10,7 @@ of arrays in 64 bits, usable on live propagations and frozen exports alike.
 
 import jax.numpy as jnp
 from hwoutils.leaves import as_complex_leaf, as_float_leaf
-from hwoutils.numerics import safe_sqrt
+from hwoutils.numerics import safe_hypot
 from hwoutils.precision import require_float64
 from priorities import QuadraticLight
 
@@ -109,7 +109,7 @@ def pixel_light(i_c, gamma, p_kernel, phi_c) -> QuadraticLight:
     require_float64("physicaloptix.stats.pixel_light", i_c, gamma, p_kernel, phi_c)
     i_c, gamma, phi_c = (as_float_leaf(x) for x in (i_c, gamma, phi_c))
     p_kernel = as_complex_leaf(p_kernel)
-    length = safe_sqrt(p_kernel.real**2 + p_kernel.imag**2)
+    length = safe_hypot(p_kernel.real, p_kernel.imag)
     # Rounding must not make a scatter negative where one mode moves the pixel.
     length = jnp.minimum(length, gamma)
     turned = (jnp.exp(2j * phi_c) * p_kernel.conj()).real

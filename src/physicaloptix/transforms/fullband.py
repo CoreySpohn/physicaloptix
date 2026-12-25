@@ -23,7 +23,13 @@ import jax.numpy as jnp
 import numpy as np
 from optixstuff.grids import Frame, PixelGrid
 
-from physicaloptix.core import Field, LinearStage, PlaneKind, validate_field
+from physicaloptix.core import (
+    Field,
+    LinearStage,
+    PlaneKind,
+    refuse_spectrum,
+    validate_field,
+)
 
 
 def _cycle(num, den):
@@ -171,13 +177,6 @@ class FullBandFraunhofer(LinearStage):
         """
         return np.empty(0)
 
-    def _check_mono(self, field):
-        if field.spectrum is not None:
-            raise ValueError(
-                "FullBandFraunhofer is achromatic; propagate each wavelength "
-                "through its own path"
-            )
-
     def forward(self, field):
         """Propagate ``plane_in`` -> ``plane_out``; equals ``cmft_fwd`` on the band.
 
@@ -190,7 +189,7 @@ class FullBandFraunhofer(LinearStage):
         validate_field(
             field, plane=self.plane_in, grid=self.grid_in, context="FullBandFraunhofer"
         )
-        self._check_mono(field)
+        refuse_spectrum(field, "FullBandFraunhofer")
         grid_out = self.grid_out
         data = self.grid_in.pixel_area * fft_fwd(field.data, grid_out.shape[0])
         return Field(
@@ -210,7 +209,7 @@ class FullBandFraunhofer(LinearStage):
         validate_field(
             field, plane=self.plane_out, grid=grid_out, context="FullBandFraunhofer"
         )
-        self._check_mono(field)
+        refuse_spectrum(field, "FullBandFraunhofer")
         data = grid_out.pixel_area * fft_bwd(field.data, self.grid_in.shape[0])
         return Field(
             data=data,

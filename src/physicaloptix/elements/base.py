@@ -10,7 +10,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import (
-    as_array_leaf,
     as_complex_leaf,
     as_float_leaf,
     optional,
@@ -78,40 +77,20 @@ def _amplitude_leaf(value):
     return as_complex_leaf(value) if np.iscomplexobj(value) else as_float_leaf(value)
 
 
-def optional_float_leaf(value):
-    """Use hwoutils.leaves.optional(as_float_leaf).
+def passed(guard):
+    """Whether the check scalar that ``prepare`` sets is known to be zero.
 
     Args:
-        value: Input to the shared converter.
+        guard: The scalar, or None where nothing was checked.
 
     Returns:
-        The converted leaf.
+        True for None and for a concrete zero.
     """
-    return optional(as_float_leaf)(value)
-
-
-def array_leaf(value):
-    """Use hwoutils.leaves.as_array_leaf.
-
-    Args:
-        value: Input to the shared converter.
-
-    Returns:
-        The converted leaf.
-    """
-    return as_array_leaf(value)
-
-
-def optional_leaf(value):
-    """Use hwoutils.leaves.optional(as_array_leaf).
-
-    Args:
-        value: Input to the shared converter.
-
-    Returns:
-        The converted leaf.
-    """
-    return optional(as_array_leaf)(value)
+    return guard is None or (
+        not isinstance(guard, jax.core.Tracer)
+        and guard.shape == ()
+        and guard.item() == 0
+    )
 
 
 def any_by_rows(fn, x, block=64):
@@ -211,11 +190,7 @@ class SampledOptic(Element):
     pointwise = True
 
     def _field_linearity_valid(self):
-        return self.guard is None or (
-            not isinstance(self.guard, jax.core.Tracer)
-            and self.guard.shape == ()
-            and self.guard.item() == 0
-        )
+        return passed(self.guard)
 
     @property
     def norm_bound(self):

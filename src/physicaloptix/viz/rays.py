@@ -17,6 +17,7 @@ a width there.
 
 import numbers
 
+import eyepiece as ep
 import hwostyle
 import matplotlib
 import matplotlib.pyplot as plt
@@ -24,7 +25,6 @@ from matplotlib.collections import PolyCollection
 from matplotlib.colors import is_color_like, to_rgba
 from matplotlib.patches import Ellipse
 
-from physicaloptix.viz import _require
 from physicaloptix.viz.raytrace import (
     beam_polygons,
     strip_polygons,
@@ -217,7 +217,6 @@ def ray_train(
             per-lens style of the wrong length; ``update`` with a different
             number of rays or beams.
     """
-    ep = _require.eyepiece()
     owner = "ray-train"
     lenses = [(float(z), float(f)) for z, f in lenses]
     rays = [tuple(r) for r in rays]
@@ -273,10 +272,10 @@ def ray_train(
                 width,
                 2.0 * float(half),
                 facecolor=to_rgba(
-                    _require.eyepiece().style.neutral(_LENS_FACE_LEVEL),
+                    ep.style.neutral(_LENS_FACE_LEVEL),
                     _LENS_FACE_ALPHA,
                 ),
-                edgecolor=_require.eyepiece().style.neutral(_LENS_EDGE_LEVEL),
+                edgecolor=ep.style.neutral(_LENS_EDGE_LEVEL),
                 lw=lw,
                 zorder=_LENS_Z,
                 gid=f"{owner}/lens/{i}",
@@ -344,7 +343,6 @@ def plot_mirror(
         A ``PlotResult``. ``artists["lines"]`` is ``[used]`` or ``[used,
         parent]``.
     """
-    ep = _require.eyepiece()
     if ax is None:
         _, ax = plt.subplots(layout="constrained")
     base = float(matplotlib.rcParams["lines.linewidth"])
@@ -353,9 +351,7 @@ def plot_mirror(
     (piece,) = ax.plot(
         uc[:, 0],
         uc[:, 1],
-        color=_require.eyepiece().style.neutral(_MIRROR_LEVEL)
-        if color is None
-        else color,
+        color=ep.style.neutral(_MIRROR_LEVEL) if color is None else color,
         lw=_MIRROR_LW * base if linewidth is None else linewidth,
         zorder=zorder,
         solid_capstyle="butt",
@@ -367,7 +363,7 @@ def plot_mirror(
         (whole,) = ax.plot(
             pc[:, 0],
             pc[:, 1],
-            color=_require.eyepiece().style.neutral(_PARENT_LEVEL)
+            color=ep.style.neutral(_PARENT_LEVEL)
             if parent_color is None
             else parent_color,
             lw=_PARENT_LW * base,
@@ -461,7 +457,6 @@ def mirror_train(
             list of the wrong length; a per-ray or per-beam style of the
             wrong length.
     """
-    ep = _require.eyepiece()
     owner = "mirror-train"
     mirrors = list(mirrors)
     rays = list(rays)

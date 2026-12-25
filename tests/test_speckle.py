@@ -865,3 +865,18 @@ def test_dark_band_pair(view):
     cb = _chromatic_process(coherent=False).cross_band_moments()
     dark = jax.tree.map(jnp.zeros_like, cb)
     np.testing.assert_array_equal(getattr(dark, view)(), 0.0)
+
+
+@pytest.mark.parametrize("view", ["n_eff", "impropriety"])
+def test_faint_light_in_32_bits_has_the_same_ratios(view):
+    """Fails if a ratio squares the light of a dark hole, 1e-24, to nothing."""
+    cb = _chromatic_process(coherent=False).cross_band_moments()
+
+    def narrow(size):
+        single = {False: jnp.float32, True: jnp.complex64}
+        return jax.tree.map(
+            lambda x: (size * x).astype(single[jnp.iscomplexobj(x)]), cb
+        )
+
+    bright, faint = (getattr(narrow(size), view)() for size in (1.0, 1e-24))
+    np.testing.assert_allclose(faint, bright, rtol=1e-5)
