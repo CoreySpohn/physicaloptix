@@ -69,6 +69,27 @@ def ramps(n, n_full):
     return pre, post, bwd_in, bwd_out
 
 
+def masked_fft(g, mask, n_full):
+    """Return ``B[M F g]``: to the focal plane, through a mask, and back.
+
+    Args:
+        g: Complex pupil field times the lead-in phase of both axes, shape
+            ``(..., n, n)``. The way back leaves the same phase on the result.
+        mask: Transmission of the first ``m`` focal samples along each axis, shape
+            ``(m, m)``. The samples after them are dark.
+        n_full: Focal samples of the full band.
+
+    Returns:
+        The field on the pupil, ``(..., n, n)``, weights of both ways included.
+    """
+    n, m = g.shape[-1], mask.shape[-1]
+    # The first pass runs along the last axis, which is contiguous in memory.
+    tall = jnp.fft.fft(jnp.swapaxes(g, -1, -2), n=n_full)[..., :m]
+    wide = jnp.fft.fft(tall, n=n_full, axis=-2)[..., :m, :] * mask.T
+    tall = jnp.fft.ifft(wide, n=n_full, axis=-2)[..., :n, :]
+    return jnp.swapaxes(jnp.fft.ifft(tall, n=n_full)[..., :n], -1, -2)
+
+
 def fft_fwd(f, n_full):
     """FFT form of ``cmft_fwd`` onto the full band, without the weight.
 

@@ -1,6 +1,7 @@
 """Incoherent focal densities from a live pupil relay."""
 
 import math
+from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
 
@@ -42,14 +43,13 @@ from physicaloptix.elements import (
     TabulatedPhaseScreen,
 )
 from physicaloptix.elements.base import Element
-from physicaloptix.path import OpticalPath, _check_entrance, _planes
+from physicaloptix.path import OpticalPath, Stage, _check_entrance, _planes
 from physicaloptix.transforms import AffineFraunhofer, Fresnel
 from physicaloptix.transforms.affine import SAME_CLOCK
 
-# The time of one read of 146 by 146 points of light over that of one propagation, for
-# 128 or 256 pupil samples on one CPU thread. It was 0.4 to 1.2 behind an occulter and
-# 0.04 to 0.13 for a vortex.
-_READ = 0.5  # tol: algorithm, propagations
+# The time of one read of a sample over that of one propagation. It was 0.15 to 0.4 for
+# an occulter and a vortex on 128 and 256 pupil samples, for any number of points.
+_READ = 0.3  # tol: algorithm, propagations
 
 # The lattice of extended light: points a quarter of the shortest lambda/D apart. A read
 # between them is right to 6e-8 for any wave that the pupil passes.
@@ -416,7 +416,30 @@ class LiveOptics(AbstractOptics):
             raise ValueError("expected a lattice on the clocked axes")
         return lattice
 
-    def _exit_field(self, path, entrance, offset, nm, grid, modes, shift):
+    def _opd_nm(self, steps_nm=None) -> Array | None:
+        """Return the sum of the entrance modes, or one for each step (S, M) from it."""
+        if self.modes is None:
+            return None
+        coeffs = self.modes.coeffs
+        if steps_nm is not None:
+            coeffs = coeffs + steps_nm[:, : coeffs.size]
+        return jnp.tensordot(coeffs, self.modes.B, axes=1)
+
+    def _ready(self) -> "LiveOptics":
+        """Return the optic with all done that no wavelength changes.
+
+        Every stop is drawn, and every mask knows the rows in which it varies.
+        """
+        path = self.path.prepare()
+        stages = tuple(
+            Stage(stage.name, stage.op.planned(self.band))
+            if isinstance(stage.op, AngularMask)
+            else stage
+            for stage in path.stages
+        )
+        return replace(self, path=replace(path, stages=stages))
+
+    def _exit_field(self, path, entrance, offset, nm, grid, opd_nm, shift, bound=None):
         # A traced surface can change after construction. Never let its
         # interpolator silently clamp wavelengths outside its table.
         for stage in path.stages:
@@ -435,16 +458,19 @@ class LiveOptics(AbstractOptics):
             band=self.band,
             diameter_m=self.diameter_m,
             clock_rad=self.clock_rad,
-            wavefront=modes,
+            opd_nm=opd_nm,
             shift_arcsec=shift,
+            bound=bound,
         )
         if self.single and field.data.dtype != np.complex64:
             raise ValueError("a stage widened single precision propagation")
         return field, science, nm
 
-    def _wave(self, path, entrance, offset, nm, grid, modes, shift) -> Array:
+    def _wave(
+        self, path, entrance, offset, nm, grid, opd_nm, shift, bound=None
+    ) -> Array:
         field, science, nm = self._exit_field(
-            path, entrance, offset, nm, grid, modes, shift
+            path, entrance, offset, nm, grid, opd_nm, shift, bound
         )
         seen = nm * self._magnification(nm)
         return science.evaluate(field, like(seen, field.data)).data
@@ -692,6 +718,25 @@ class LiveOptics(AbstractOptics):
 
     def _columns(self, offset, diameter_arcsec, nodes, grid, wavefront, pose):
         # A loop outside of a compiled function is a new program at every call.
+        return self.drawing(offset, diameter_arcsec, grid, wavefront, pose)[0](nodes)
+
+    def drawing(
+        self,
+        offset_arcsec: ArrayLike,
+        diameter_arcsec: ArrayLike | None,
+        grid: PixelGrid,
+        wavefront: Wavefront | None = None,
+        pose: Pose | None = None,
+    ) -> tuple[Callable[[Array], Image], int]:
+        """Return :meth:`columns` of one source as a function of the nodes alone.
+
+        The modes are added up here, the stops are drawn, and the rows are found in
+        which a mask varies. That holds for all nodes.
+        """
+        offset = as_float_leaf(offset_arcsec)
+        require_float64("LiveOptics.columns", self, offset, wavefront, pose)
+        if offset.shape != (2,):
+            raise ValueError("expected one (x, y) offset")
         diameter, ring, shares = self._star(diameter_arcsec)
         # The place decides and marks, and has no slope: hypot has none at the axis.
         place, width = jax.lax.stop_gradient((offset, diameter))
@@ -700,13 +745,18 @@ class LiveOptics(AbstractOptics):
         shift = None if pose is None else pose.shift_arcsec
         entrance, _ = self._incident()
         optic, steps, weights = self._drift(wavefront)
+        optic, opd_nm = optic._ready(), optic._opd_nm(steps)
 
         positions = at + jnp.where(placed, diameter, 0.0) * ring
         weights = np.outer(shares, weights).ravel()
         batch = min(len(weights), self.batch_size)
-        node_batch = min(len(nodes), self.batch_size // batch)
+        node_batch = self.batch_size // batch
+        inside = self._varies_inside(wavefront)
 
         def at_node(nm):
+            # A mask is drawn once for all points, unless their drift moves the path.
+            bound = [None if inside else one.at_wavelength(nm) for one in optic._paths]
+
             def point(i, index):
                 star, draw = jnp.divmod(index, len(weights) // len(positions))
                 here = optic if steps is None else optic._move(steps[draw])
@@ -716,8 +766,9 @@ class LiveOptics(AbstractOptics):
                     positions[star],
                     nm,
                     grid,
-                    here.modes,
+                    opd_nm if steps is None or opd_nm is None else opd_nm[draw],
                     shift,
+                    bound[i],
                 )
 
             points = jnp.arange(len(weights))
@@ -729,21 +780,30 @@ class LiveOptics(AbstractOptics):
             )
             return self._share * jnp.sum(images, axis=0), jnp.any(images < 0, axis=0)
 
-        if len(nodes) == 1:
-            # The sky sum already streams one node at a time.
-            data, negative = (leaf[None] for leaf in at_node(nodes[0]))
-        else:
-            data, negative = jax.lax.map(
-                jax.checkpoint(at_node),
-                nodes,
-                batch_size=node_batch if node_batch > 1 else None,
-            )
-        data = jnp.where(placed, data, 0.0)
-        source = self._focus(grid).to_clocked(positions)
-        unknown = negative | self._unknown(grid, shift, nodes, source)
-        status = self.mark_source(placed, place, diameter_arcsec, grid, pose)
-        status = status | jnp.where(placed & unknown, PIXEL_UNKNOWN, 0)
-        return Image(data, status, grid, ("node",), "density", self._cutoff)
+        def draw(nodes_nm):
+            nodes = as_float_leaf(nodes_nm)
+            require_float64("LiveOptics.columns", nodes)
+            if nodes.ndim != 1 or not nodes.size:
+                raise ValueError("expected a nonempty node vector")
+            # A sum over the band already streams so many nodes at a time.
+            if len(nodes) == 1:
+                data, negative = (leaf[None] for leaf in at_node(nodes[0]))
+            elif len(nodes) <= node_batch:
+                data, negative = jax.vmap(at_node)(nodes)
+            else:
+                data, negative = jax.lax.map(
+                    jax.checkpoint(at_node, prevent_cse=False),
+                    nodes,
+                    batch_size=node_batch if node_batch > 1 else None,
+                )
+            data = jnp.where(placed, data, 0.0)
+            source = self._focus(grid).to_clocked(positions)
+            unknown = negative | self._unknown(grid, shift, nodes, source)
+            status = self.mark_source(placed, place, diameter_arcsec, grid, pose)
+            status = status | jnp.where(placed & unknown, PIXEL_UNKNOWN, 0)
+            return Image(data, status, grid, ("node",), "density", self._cutoff)
+
+        return draw, node_batch
 
     def fields(
         self,
@@ -758,7 +818,8 @@ class LiveOptics(AbstractOptics):
 
         The C copies are the points on a star, for each element of the Jones pupil. The
         field is analytic in the wavefront, so ``jax.linearize`` in its coefficients is
-        the response that a wavefront control needs. A field has no status, so a source
+        the response that a wavefront control needs. Many poses under ``jax.vmap`` share
+        one propagation. A field has no status, so a source
         beyond the reach and a sample that :meth:`columns` marks are errors: leave such
         samples off the grid. A wavefront with a spread is refused.
         """
@@ -787,21 +848,22 @@ class LiveOptics(AbstractOptics):
         shift = None if pose is None else pose.shift_arcsec
         entrance, _ = self._incident()
         source = self._focus(grid)
-        offset = eqx.error_if(
-            offset,
-            jnp.any(
-                self._unknown(
-                    grid, shift, nodes, source.to_clocked(offset + width * ring)
-                )
-            ),
+        seen_from = source.to_clocked(offset + width * ring)
+        far = jnp.any(self._unknown(grid, shift, nodes, seen_from))
+        # On the shift, where there is one: the places of a pixel share a propagation.
+        checked = eqx.error_if(
+            offset if shift is None else shift,
+            far,
             "some samples of the grid, moved by the pose, lie too far from the source "
             "or from the axis for the sampled pupil",
         )
+        offset, shift = (checked, None) if shift is None else (offset, checked)
         roots = np.sqrt(self._share * shares)[:, None, None]
+        optic, opd_nm = optic._ready(), optic._opd_nm()
 
         def at_node(nm):
             def one(path, at):
-                return optic._wave(path, entrance, at, nm, grid, optic.modes, shift)
+                return optic._wave(path, entrance, at, nm, grid, opd_nm, shift)
 
             stars = [
                 roots * jax.lax.map(partial(one, path), offset + width * ring)
@@ -841,13 +903,14 @@ class LiveOptics(AbstractOptics):
         lit, whole = self._lit
         share = _light(whole, lit) * lit.grid.pixel_area
         rows, columns = jnp.asarray(rows), jnp.asarray(columns)
+        optic, opd_nm = optic._ready(), optic._opd_nm()
 
         def backward(path, nm):
             def field(error):
                 wave = eqx.tree_at(
                     lambda f: f.data, entrance, entrance.data * (1 + error)
                 )
-                field = optic._wave(path, wave, offset, nm, grid, optic.modes, shift)
+                field = optic._wave(path, wave, offset, nm, grid, opd_nm, shift)
                 return field[rows, columns]
 
             _, pull = jax.vjp(field, jnp.zeros(share.shape, entrance.data.dtype))

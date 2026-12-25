@@ -329,11 +329,11 @@ plt.show()
 The nulled perfect field is far below the other two, and the total is the scattered field. That is the sense in
 which a coronagraph does not remove speckles: it removes the term it was designed for.
 
-## Step 5: two quadratures, two mirrors
+## Step 5: phase, amplitude and two mirrors
 
-The scattered field has a phase relative to the perfect one. A pure phase ripple scatters into the part of the
-field that is $90^\circ$ out of phase with the star, the imaginary quadrature, and a pure amplitude ripple
-scatters into the part in phase with it, the real quadrature. In the intensity the two look identical, so the
+The scattered field has a phase relative to the perfect one. A phase ripple with a crest on the axis scatters into
+the part of the field that is $90^\circ$ out of phase with the star, the imaginary quadrature, and an amplitude ripple
+with a crest there into the part in phase with it, the real quadrature. In the intensity the two look identical, so the
 difference only shows in the complex field. Let's draw the scattered field $E - E_0$ for both kinds of
 ripple, real and imaginary parts, on one symmetric color scale.
 
@@ -362,14 +362,26 @@ fig.colorbar(im, ax=axes, shrink=0.7, label="scattered amplitude (units of the p
 plt.show()
 ```
 
-The phase ripple fills only the imaginary part, and the amplitude ripple only the real part. A deformable mirror
-in a pupil plane writes a phase, so it makes light in the imaginary quadrature only, and it can cancel the
-scattered light at a pixel only where the star's scattered speckle sits in that quadrature. Treating the field at
-a pixel as a complex number, one mirror can null one side of the hole at the price of brightening the other
-(Give'on et al. 2011), and a full 360 degree dark hole needs a second mirror, out of the pupil, to reach the
-amplitude quadrature (two-mirror stroke-minimizing solutions: Pueyo et al. 2009).
+The phase ripple fills only the imaginary part, and the amplitude ripple only the real part. That holds for a crest on
+the axis. Let's shift both ripples by a quarter of a period and print the field at the two speckles of the pair.
 
-Propagation couples the two quadratures. A pure phase ripple carried a short distance grows an amplitude
+```{code-cell} ipython3
+right = np.arange(NFOC) >= NFOC // 2
+row, col = np.unravel_index(np.argmax(np.abs(scattered["phase ripple (0.02 rad)"]) * right), (NFOC, NFOC))
+for label, wave in (("crest on the axis", np.cos), ("shifted by a quarter", np.sin)):
+    for kind, factor in (("phase", 1j), ("amplitude", 1.0)):
+        e = focal_field(aperture * (1 + factor * 0.02 * wave(2 * np.pi * k_demo * xg))) - e_perfect
+        print(f"{kind:9s} {label:20s}: {e[row, col]:.4f} on the right, {e[-1 - row, -1 - col]:.4f} on the left")
+```
+
+The shifted ripples swap the two parts. What stays is how the two speckles go together. Under an amplitude error one is
+the complex conjugate of the other, and under a phase error it is minus the conjugate. A deformable mirror in a pupil
+plane writes a phase. With a cosine and a sine it can put any complex number on one speckle, and so cancel an error of
+either kind there. The other speckle then has no choice left: where the error is one of amplitude, its field doubles.
+So one mirror clears one side of the star at the price of brightening the other, and a full 360 degree dark hole needs a
+second mirror, out of the pupil (Pueyo et al. 2009).
+
+Propagation turns one kind of error into the other. A pure phase ripple carried a short distance grows an amplitude
 component (the Talbot effect, shown quantitatively in the [propagators tutorial](propagators_and_sampling)), and
 that phase-to-amplitude conversion is the physical lever the out-of-pupil mirror uses.
 
@@ -436,7 +448,7 @@ log-log plot). The dark pixel has almost no $E_0$ to multiply, so it should foll
 the drift is larger than what is left of $E_0$ there, and only below that follow the linear law.
 
 ```{code-cell} ipython3
-eps_grid = np.logspace(-3, 0.3, 10)
+eps_grid = np.logspace(-3, 0.3, 40)
 d_bright = np.array([abs(drifted_intensity(e)[bright] - I0[bright]) for e in eps_grid])
 d_dark = np.array([abs(drifted_intensity(e)[dark] - I0[dark]) for e in eps_grid])
 
@@ -444,34 +456,31 @@ def slope(values, sel):
     return np.polyfit(np.log(eps_grid[sel]), np.log(values[sel]), 1)[0]
 
 
-small, large = slice(0, 3), slice(-3, None)
-print(f"log-log slope, smallest drifts: bright pixel {slope(d_bright, small):.2f}, dark pixel {slope(d_dark, small):.2f}")
-print(f"log-log slope, largest drifts:  bright pixel {slope(d_bright, large):.2f}, dark pixel {slope(d_dark, large):.2f}")
+print(f"log-log slope of the bright pixel below 0.1 nm: {slope(d_bright, eps_grid < 0.1):.2f}")
+print(f"log-log slope of the dark pixel above 0.05 nm:  {slope(d_dark, eps_grid > 0.05):.2f}")
 
 fig, ax = plt.subplots(figsize=(4.6, 3.2), layout="constrained")
-ax.loglog(eps_grid, d_bright, "o-", color=ep.style.neutral(0.95), label=r"bright pixel ($E_0$ large)")
-ax.loglog(eps_grid, d_dark, "s-", color=ep.style.neutral(0.5), label=r"dark pixel ($E_0 \approx 0$)")
+ax.loglog(eps_grid, d_bright, "o-", ms=3, color=ep.style.neutral(0.95), label=r"bright pixel ($E_0$ large)")
+ax.loglog(eps_grid, d_dark, "s-", ms=3, color=ep.style.neutral(0.5), label=r"dark pixel ($E_0 \approx 0$)")
 ax.loglog(eps_grid, d_bright[0] * eps_grid / eps_grid[0], color=MODEL, ls=":", lw=1, label="slope 1 and slope 2 guides")
 ax.loglog(eps_grid, d_dark[-1] * (eps_grid / eps_grid[-1]) ** 2, color=MODEL, ls=":", lw=1)
-ax.axhline(1e-11, color="0.6", lw=0.8, ls="--")
-ax.text(eps_grid[-1], 1.5e-11, "numerical floor", ha="right", va="bottom", fontsize=7, color="0.4")
 ax.set_xlabel("drift amplitude (nm)")
 ax.set_ylabel(r"$|\Delta I|$ (contrast)")
 ax.legend(fontsize=8)
 plt.show()
 ```
 
-The dotted lines are slope 1 and slope 2, and the dashed line marks the numerical floor of the propagation (about 1e-11 in contrast). The pixel with a bright $E_0$ responds at first order across the whole
-range. The dark pixel follows the linear law over the middle of the range and steepens toward the quadratic one at
-the largest drifts, where $|\delta E|$ overtakes the small $|E_0|$ there; its smallest points sit near the
-numerical floor of the propagation, which is why the first slope printed for it is below 1. That is the pinning
-cross term at work.
+The dotted lines are slope 1 and slope 2. The bright pixel follows the first up to about 0.1 nm, and the dark pixel
+follows the second from about 0.05 nm on. Each curve also has a dip. For this drift the cross term is negative at both
+pixels, so it takes light away while $|\delta E|^2$ adds some, and where the two are equal nothing changes. That happens
+near 0.01 nm at the dark pixel, whose $|E_0|$ is small, and near 1 nm at the bright one. Below its dip the dark pixel is
+linear in the drift too, and changes about 900 times less than the bright one.
 
 ## Step 7: why speckle noise beats photon noise
 
-If the drift is random, the intensity at a pixel is a random number, and pinning makes its distribution lopsided.
+If the drift is random, the intensity at a pixel is a random number with a lopsided distribution, which pinning makes wider.
 Let's draw many random wavefront realizations from the same drift basis, with 0.15 nm rms per mode, and histogram
-the intensity excess at the two pixels. The law these histograms follow, the modified Rician, is derived and
+the intensity excess at the two pixels. The law these histograms follow, the modified Rician, is written out and
 tested in [The speckle layer in code](speckle_layer_in_code).
 
 ```{code-cell} ipython3
@@ -505,8 +514,9 @@ axes[0].set_ylabel("draws")
 plt.show()
 ```
 
-The tail of intensities far above the mean is why speckle noise beats photon noise: a speckle that is bright
-now stays well above its average for a while. How long it stays is a matter of time. Fast speckles average as
+The scatter of a speckle is a fixed share of its light, 0.4 of it at the bright pixel and 1.0 at the dark one. The share
+of photon noise falls as an exposure collects more photons, so in a long exposure the speckles are the larger noise,
+unless they average out. That is a matter of time. Fast speckles average as
 $1/\sqrt{N}$ into a smooth halo, but quasi-static speckles, thermal drift and non-common-path aberrations on
 minute-to-hour timescales (Vigan et al. 2022), do not average, and they survive differential imaging. That is why
 quasi-static speckle stability, not raw contrast, limits angular differential imaging (Marois et al. 2006;
@@ -590,7 +600,7 @@ integral-field spectrograph exploits.
 ## What you can do now, and the next page
 
 You can write the field behind a coronagraph as a perfect term plus a scattered term, predict the contrast of a
-speckle from the size of a wavefront ripple, tell which quadrature a phase or amplitude error scatters into, and
+speckle from the size of a wavefront ripple, tell a phase error from one of amplitude by the two speckles of a pair, and
 see why pinning and quasi-static drift make speckles worse than photon noise. The wavelength dependence is what
 spectral differential imaging uses to pull planets out.
 
@@ -607,6 +617,5 @@ library turns it into a dark-hole loop.
 - Marois et al. 2006: Angular differential imaging.
 - Lafreniere et al. 2007: LOCI PSF subtraction.
 - Pueyo et al. 2009: Optimal dark-hole generation via two deformable mirrors.
-- Give'on et al. 2011: Pair-wise probing field estimation.
 - Pogorelyuk and Kasdin 2019: Dark-hole maintenance under speckle drift.
 - Vigan et al. 2022: Temporal stability of non-common-path aberrations on sky.

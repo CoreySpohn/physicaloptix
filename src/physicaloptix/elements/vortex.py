@@ -5,7 +5,7 @@ a single-MFT propagation cannot resolve: a phase ramp undersamples the core
 and the on-axis null floors orders of magnitude too shallow. The fix is a
 stack of progressively finer focal grids -- coarse levels cover the full
 field of view, fine levels resolve the singularity -- each propagated with
-the continuous-FT MFT so every level's Lyot contribution adds coherently.
+the continuous Fourier integral so every level's Lyot contribution adds coherently.
 The acceptance gates in ``tests/validation`` check the on-axis null against
 the HWO Coronagraph Design Survey (cds_pipeline) reference at the
 few-1e-11 level.
@@ -36,19 +36,21 @@ would break the taper's point symmetry, showing up as an azimuthally
 asymmetric Lyot-plane residual at deep contrast).
 
 The ladder is built once in numpy at construction; the level coordinate and
-mask arrays are constant pytree leaves, and ``vortex_forward`` is the
-differentiable runtime: a fixed unrolled sum of matmuls.
+mask arrays are constant pytree leaves.
 """
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.numerics import same
+from hwoutils.precision import like
 from jaxtyping import Array
 from optixstuff.grids import PixelGrid
 
 from physicaloptix.core import Field, LinearStage, PlaneKind, validate_field
 from physicaloptix.transforms.cmft import cmft_bwd, cmft_fwd, cmft_norm_bound
+from physicaloptix.transforms.fullband import masked_fft
 
 _DEFAULT_TAPER = 0.75
 
@@ -165,23 +167,23 @@ def build_multiscale_vortex(
     return x, out
 
 
-def vortex_forward(e_pupil, x, levels):
-    """Differentiable pupil field -> Lyot-plane field through the vortex.
+def _waves(u, x):
+    """Return ``exp(-2j pi u x^T)``, with whole turns taken off before they round."""
+    return np.exp(-2j * np.pi * (np.outer(u, x) % 1))
 
-    Args:
-        e_pupil: Complex pupil field ``(..., npup, npup)``.
-        x: 1D pupil coordinates (pupil diameters).
-        levels: The ``(u, mask)`` level ladder from
-            :func:`build_multiscale_vortex`.
 
-    Returns:
-        The complex Lyot-plane (pupil) field, same shape as ``e_pupil``.
+def _widened(basis, waves):
+    """Return a basis with more columns, so that it spans every row of some waves.
+
+    The basis is real and orthonormal, and so are the columns that are added after its
+    own. They leave out what is rounding beside the largest singular value.
     """
-    lyot = jnp.zeros_like(e_pupil)
-    for u, mask in levels:
-        foc = cmft_fwd(e_pupil, x, u) * mask
-        lyot = lyot + cmft_bwd(foc, x, u)
-    return lyot
+    rows = np.concatenate((waves.real, waves.imag))
+    least = 4 * np.finfo(np.float64).eps * np.linalg.norm(rows, 2)
+    for _ in range(2):  # rounding would bring back what is taken out
+        rows = rows - (rows @ basis) @ basis.T
+    _, size, more = np.linalg.svd(rows, full_matrices=False)
+    return np.linalg.qr(np.concatenate((basis, more[size > least].T), axis=1))[0]
 
 
 class MultiScaleVortex(LinearStage):
@@ -189,8 +191,15 @@ class MultiScaleVortex(LinearStage):
 
     A composite operator (pupil -> focal ladder -> pupil), so unlike an
     ``Element`` it carries ``plane_in``/``plane_out`` (both PUPIL) like a
-    propagator. Build with :meth:`build`; the ladder arrays are constant
-    leaves and the runtime is :func:`vortex_forward`.
+    propagator. Build with :meth:`build`; the ladder arrays are constant leaves.
+
+    **What a pass costs.** The coarse level lies on the frequencies of the pupil's own
+    Fourier transform, so an FFT takes the field there and back. A fine level sees only
+    a few lambda/D around the axis. On these the field of any pupil is a sum of few
+    smooth functions, 65 along each axis for the usual window of 8 lambda/D. So
+    the field is written in them once, all fine levels act on these numbers, and the
+    sum goes back to the pupil once. The result is the sum of matrix Fourier transforms
+    to rounding.
 
     Attributes:
         field_linear: The output is a sum of linear masked propagations.
@@ -212,7 +221,50 @@ class MultiScaleVortex(LinearStage):
     grid: PixelGrid
     plane_in: PlaneKind = eqx.field(static=True)
     plane_out: PlaneKind = eqx.field(static=True)
-    outer_taper: float | None = eqx.field(static=True, default=_DEFAULT_TAPER)
+    outer_taper: float | None = eqx.field(static=True)
+    _n_full: int = eqx.field(static=True)
+    _lead_in: Array = eqx.field(repr=False)
+    _basis: Array = eqx.field(repr=False)
+    _kernels: tuple[Array, ...] = eqx.field(repr=False)
+
+    def __init__(
+        self,
+        pupil_coords,
+        levels,
+        grid,
+        plane_in,
+        plane_out,
+        outer_taper=_DEFAULT_TAPER,
+    ):
+        """Store a ladder, and prepare the passes through its levels on the host."""
+        self.pupil_coords, self.levels = pupil_coords, tuple(levels)
+        self.grid, self.outer_taper = grid, outer_taper
+        self.plane_in, self.plane_out = plane_in, plane_out
+        # Even steps, or the rounding of an axis in 32 bits would look like waves.
+        x, *axes = (
+            np.linspace(float(at[0]), float(at[-1]), len(at))
+            for at in (pupil_coords, *(u for u, _ in self.levels))
+        )
+        dx, *steps = ((at[-1] - at[0]) / (at.size - 1) for at in (x, *axes))
+        length = 1 / (dx * steps[0])
+        # The lead-in puts the first focal sample at the frequency zero of the FFT.
+        self._n_full = round(length)
+        if not same(length, self._n_full) or length < max(x.size, axes[0].size) - 0.5:
+            raise ValueError(
+                "the steps of the first level and of the pupil have to be those of one "
+                "Fourier transform: their product is one over a whole number of samples"
+            )
+        self._lead_in = jnp.asarray(_waves(axes[0][0], x)[0])
+        # From the finest level on, each spans more of the pupil than the last.
+        basis, counts = np.zeros((x.size, 0)), []
+        for u in axes[:0:-1]:
+            basis = _widened(basis, _waves(u, x))
+            counts.append(basis.shape[1])
+        self._basis = jnp.asarray(basis)
+        self._kernels = tuple(
+            jnp.asarray(np.sqrt(dx * du) * _waves(u, x) @ basis[:, :count])
+            for u, du, count in zip(axes[1:], steps[1:], counts[::-1], strict=True)
+        )
 
     @property
     def untapered_half_width_lod(self) -> float:
@@ -276,9 +328,21 @@ class MultiScaleVortex(LinearStage):
         validate_field(
             field, plane=self.plane_in, grid=self.grid, context="MultiScaleVortex"
         )
-        data = vortex_forward(field.data, self.pupil_coords, self.levels)
+        data = field.data
+        lead_in = like(self._lead_in, data)
+        phase = lead_in[:, None] * lead_in
+        masks = [like(mask, phase) for _, mask in self.levels]
+        coarse = masked_fft(data * phase, masks[0], self._n_full) * phase.conj()
+        basis = like(self._basis, data)
+        inner = basis.T @ data @ basis
+        total = jnp.zeros_like(inner)
+        for kernel, mask in zip(self._kernels, masks[1:], strict=True):
+            kernel, n = like(kernel, phase), kernel.shape[1]
+            focal = kernel @ inner[..., :n, :n] @ kernel.T * mask
+            back = kernel.conj().T @ focal @ kernel.conj()
+            total = total.at[..., :n, :n].add(back)
         return Field(
-            data=data,
+            data=coarse + basis @ total @ basis.T,
             grid=field.grid,
             plane=self.plane_out,
             spectrum=field.spectrum,

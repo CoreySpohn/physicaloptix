@@ -207,8 +207,8 @@ print(f"median leakage I_c {np.median(Ic[mask]):.2e}, median halo I_s {np.median
 ```
 
 Here is a back-of-envelope estimate of the halo. A wavefront of rms $\sigma$ scatters a fraction
-$(2\pi\sigma/\lambda)^2$ of the light out of the core, the perfect image holds $4/\pi$ of its peak per
-$(\lambda/D)^2$ summed over the plane, and the 2 to 9 $\lambda/D$ control annulus receives the light.
+$(2\pi\sigma/\lambda)^2$ of the light out of the core, the light of the whole perfect image is its peak times
+$4/\pi\,(\lambda/D)^2$, and the 2 to 9 $\lambda/D$ control annulus receives the light.
 
 ```{code-cell} ipython3
 fraction = (2 * np.pi * TOTAL_RMS / WL) ** 2
@@ -250,12 +250,12 @@ $$ p(I) = \frac{1}{I_s}\,
 \exp\!\left(-\frac{I + I_c}{I_s}\right)
 I_0\!\left(\frac{2\sqrt{I\,I_c}}{I_s}\right), $$
 
-whose bright tail is heavier than a Gaussian: the statistical signature of {term}`speckle pinning`.
+whose bright tail is longer than that of a Gaussian. The term with $I_c$ is {term}`speckle pinning`.
 `stats.pixel_light` gives this law, and also the one of a pixel whose speckles prefer an axis of the complex
 plane. It answers with the density and with the chance of light above a threshold, however far out. We compare
 its density against a histogram of instantaneous intensities from many
 independent draws of the generator, at two pixels: one deep in the halo where $I_c \ll I_s$ (nearly exponential)
-and one where $I_c \sim I_s$ (a pinned, heavy tail). This is the one place in these tutorials where the law is
+and one where $I_c$ is the larger (pinned). This is the one place in these tutorials where the law is
 written out; [the first-principles page](speckles_from_first_principles) shows the same lopsided histograms
 without it.
 
@@ -325,9 +325,9 @@ plt.show()
 ```
 
 The closed-form density and the sampled histogram lie on top of each other at both pixels, with nothing fit
-between them: the `stats` functions and the histories of a `SpeckleProcess` are the same model. Where
-$I_c \sim I_s$ the tail reaches well past the mean $I_c + I_s$. A pinned speckle spends part of its time far
-brighter than its average, which makes pinning a detection hazard rather than a bookkeeping detail.
+between them: the `stats` functions and the histories of a `SpeckleProcess` are the same model. Static
+light makes a pixel vary more: the variance of its light is $I_s^2 + 2 I_c I_s$, against $I_s^2$ where $I_c$ is zero.
+In units of its own mean its tail is shorter, as the next numbers show.
 
 How often does the star alone give a pixel five times its mean light? That is what a threshold on a single
 instant has to survive, and the law answers it without a draw.
@@ -376,8 +376,10 @@ plt.show()
 
 The four frames look alike without being identical, and the eye cannot say how alike. Let's difference each later
 frame against the first, on a symmetric signed scale, and measure the correlation between the frame at time zero
-and the frame a lag later. The pattern decorrelates on the timescale set by `decorr_hours`; that temporal
-correlation is exactly what differential imaging leans on and what a wavefront-control loop has to keep up with.
+and the frame a lag later. The pattern decorrelates on the timescale set by `decorr_hours`, faster than the modes
+do: the halo is quadratic in them, so it follows the square of their correlation, and the light that is mixed with
+the leakage follows the correlation itself. Differential imaging leans on this correlation in time, and a
+wavefront-control loop has to keep up with it.
 
 ```{code-cell} ipython3
 lags_h = np.linspace(0.0, 6.0, 25)

@@ -42,7 +42,7 @@ telescope at 550 nm.
 - **Not a scene or an image simulator.** Stars, planets, disks and zodi are
   [skyscapes](https://skyscapes.readthedocs.io/en/latest/explanation/the_scene.html); images and count rates are
   [coronagraphoto](https://coronagraphoto.readthedocs.io/en/latest/tutorials/count_rates_and_exposure_time.html); exposure times are
-  [jaxedith](https://jaxedith.readthedocs.io/en/latest/tutorials/exposure_time.html).
+  [jaxedith](https://jaxedith.readthedocs.io/en/latest/).
 
 ## Where physicaloptix sits in the stack
 
@@ -53,7 +53,7 @@ flowchart LR
     yip["<b>yippy</b><br/>sampled YIP tables"]
     tip["<b>tiptilt</b><br/>wavefront control"]
     cor["<b>coronagraphoto</b><br/>2D image sim"]
-    jed["<b>jaxedith</b><br/>ETC / yield"]
+    jed["<b>jaxedith</b><br/>exposure times"]
 
     opt --> po
     opt --> yip
@@ -66,6 +66,7 @@ flowchart LR
 
 physicaloptix and yippy are interchangeable coronagraph backends: one propagates on demand, the other
 interpolates a precomputed table. A camera reads either.
+
 ## Quickstart
 
 ```python

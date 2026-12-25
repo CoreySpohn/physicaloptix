@@ -19,7 +19,7 @@ Drawing is left to eyepiece's renderer, `eyepiece.mpl`, for figures and
 movies. The `viz` extra (`pip install 'physicaloptix[viz]'`) installs eyepiece
 with its Matplotlib renderer. The records, scales, and sample-and-hold time rules
 are described in eyepiece's
-[prepared views guide](https://eyepiece.readthedocs.io/en/latest/prepared-views.html).
+[prepared views guide](https://eyepiece.readthedocs.io/en/latest/explanation/prepared-views.html).
 
 ```{code-cell} python
 :tags: [remove-cell]
@@ -317,8 +317,10 @@ except ValueError as err:
 The signed frames also say how fast the speckles change. The left three panels are the drift alone at the
 first epoch, at epoch 10 and at the last, on the same symmetric scale. The curve is the correlation, over the
 3 to 7 $\lambda/D$ annulus, between the first frame and each later one, against the time since the first.
-The line is the correlation that the drift states for its modes. It is what the mean over many histories
-would follow. This is one history, and its curve wanders around the line.
+The dashed line is the correlation that the drift states for its modes. The light forgets faster: its part
+that is quadratic in the modes follows the square of that line, and the part that is mixed with the still
+light follows the line itself. The mean over many histories lies between the two, and one history, as here,
+wanders by about 0.1 around that mean.
 
 ```{code-cell} python
 drift_frames = np.stack(

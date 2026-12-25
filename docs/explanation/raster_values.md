@@ -304,8 +304,8 @@ intensity error, where it adds to nothing brighter, proportional to $1/n^4$.
 
 This is not a small effect at coronagraph contrast. In a study of one apodized
 Lyot design built from geometry (a smooth apodizer, a hard occulter and a hard
-Lyot stop, all multiplied as coverage rasters), the mean field error in a dark hole
-designed for $10^{-10}$, measured against a much finer raster, was
+Lyot stop, all multiplied as coverage rasters), the light of the field error, averaged over
+a dark hole designed for $10^{-10}$ and measured against a much finer raster, was
 $1.6 \times 10^{-9}$ at 128 pixels across the pupil, $8 \times 10^{-11}$ at 256
 and $6 \times 10^{-12}$ at 512, in units of the unocculted peak. Applying the stop
 at the open centroids, with the apodizer drawn as pixel means, lowered these by
@@ -327,8 +327,8 @@ Two things are worth knowing:
 - **A raster that counts points is not a pixel mean.** A count of k by k points places a
   straight edge to within 1/k of a pixel, and the misplacement is the same all along a
   straight edge, so it does not average out along the edge the way it does around a
-  curve. Nothing in the library counts points, and a pupil that was made elsewhere may
-  have been drawn that way.
+  curve. In the library only `proper.ellipse_mask` counts points, 11 by 11 as PROPER does.
+  A pupil that was made elsewhere may have been drawn that way.
 - **A delivered design is exempt from all of this.** Its optimizer cancelled the
   field of the raster it was given, edge pixels included. That raster is the right
   model of that design at that sampling, and no drawing rule should be applied on

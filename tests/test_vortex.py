@@ -1,19 +1,25 @@
 """Unit tests for the multi-scale vortex port (physicaloptix.elements.vortex)."""
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils.numerics import eps
 from optixstuff.grids import PixelGrid
+from optixstuff.spectral import Band, Quadrature
 
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements import MultiScaleVortex
-from physicaloptix.elements.vortex import (
-    _hann_symmetric,
-    build_multiscale_vortex,
-    vortex_forward,
-)
+from physicaloptix.elements.vortex import _hann_symmetric, build_multiscale_vortex
+from physicaloptix.transforms import cmft_bwd, cmft_fwd
+
+
+def through_vortex(data, n, **ladder):
+    """Return the Lyot field behind a vortex of charge 2 on ``n`` pupil samples."""
+    vortex = MultiScaleVortex.build(charge=2, npup=n, q=64, window_size=16, **ladder)
+    field = Field(jnp.asarray(data), PixelGrid.pupil(n), PlaneKind.PUPIL)
+    return np.asarray(vortex(field).data)
 
 
 class TestBuildLadder:
@@ -72,19 +78,7 @@ def lyot_pair():
     hard = (xxs**2 + yys**2 <= 0.25).astype(float)
     disk = hard.reshape(n, ss, n, ss).mean(axis=(1, 3)).astype(complex)
 
-    fields = {}
-    for taper in (0.75, None):
-        x, levels = build_multiscale_vortex(
-            charge=2,
-            npup=n,
-            q=64,
-            scaling_factor=4,
-            window_size=16,
-            cap_num_airy0=n,
-            outer_taper=taper,
-        )
-        fields[taper] = np.asarray(vortex_forward(jnp.asarray(disk), x, levels))
-    return fields
+    return {taper: through_vortex(disk, n, outer_taper=taper) for taper in (0.75, None)}
 
 
 class TestOuterTaper:
@@ -153,18 +147,7 @@ class TestOuterTaper:
         x1 = (np.arange(n) - n / 2 + 0.5) / n
         xx, yy = np.meshgrid(x1, x1)
         mode = np.exp(-(xx**2 + yy**2) / (2 * 0.10**2)).astype(complex)
-        fields = {}
-        for taper in (0.75, None):
-            x, levels = build_multiscale_vortex(
-                charge=2,
-                npup=n,
-                q=64,
-                scaling_factor=4,
-                window_size=16,
-                cap_num_airy0=n,
-                outer_taper=taper,
-            )
-            fields[taper] = np.asarray(vortex_forward(jnp.asarray(mode), x, levels))
+        fields = {t: through_vortex(mode, n, outer_taper=t) for t in (0.75, None)}
         rel = np.linalg.norm(fields[0.75] - fields[None]) / np.linalg.norm(fields[None])
         assert rel < 1e-4
 
@@ -189,12 +172,33 @@ class TestMultiScaleVortexElement:
         assert out.plane is PlaneKind.PUPIL
         assert out.grid == field.grid
 
-    def test_matches_raw_vortex_forward(self, setup):
-        """The element is a wrapper: bit-identical to the ported function."""
-        vortex, field, disk = setup
-        out = vortex(field)
-        raw = vortex_forward(jnp.asarray(disk), vortex.pupil_coords, vortex.levels)
-        np.testing.assert_array_equal(np.asarray(out.data), np.asarray(raw))
+    @pytest.mark.parametrize("n, cap", [(48, 128), (64, 12)])
+    def test_a_pass_is_the_sum_of_the_transforms_through_its_levels(self, n, cap):
+        """Also where the coarse level is cut, for two wavelengths, and backward."""
+        vortex = MultiScaleVortex.build(6, n, q=32, window_size=16, cap_num_airy0=cap)
+        assert len(vortex.levels[0][0]) == min(2 * n, 4 * cap)
+        x = vortex.pupil_coords
+        real, imag = np.random.default_rng(0).normal(size=(2, 2, n, n))
+        fields = jnp.asarray(real + 1j * imag)
+
+        two = Quadrature.build((Band(500.0, 600.0),), order=2)
+
+        def through(data):
+            return vortex(Field(data, vortex.grid, PlaneKind.PUPIL, two)).data
+
+        def summed(data):
+            return sum(
+                cmft_bwd(cmft_fwd(data, x, u) * mask, x, u) for u, mask in vortex.levels
+            )
+
+        def backward(way):
+            return lambda data: jax.linear_transpose(way, data)(data)[0]
+
+        size = float(jnp.max(jnp.abs(fields)))
+        for one, other in ((through, summed), (backward(through), backward(summed))):
+            np.testing.assert_allclose(
+                one(fields), other(fields), rtol=0, atol=64 * eps(fields) * n * size
+            )
 
     def test_on_axis_light_is_suppressed(self, setup):
         """In-pupil on-axis energy after the vortex << off-axis energy."""

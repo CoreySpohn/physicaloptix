@@ -99,8 +99,8 @@ flowchart LR
     C -->|forward| D["4 science<br/>focal plane"]
 ```
 
-The path below is that coronagraph, on the 64-pixel pupil defined above and the same Lyot radius, 0.4 of the aperture,
-as the tutorials, on a coarser grid so that the page builds quickly. A coronagraph `OpticalPath` lists only three stages,
+The path below is that coronagraph on the 64-pixel pupil defined above, with the Lyot radius of the
+[tutorial](../tutorials/building_a_coronagraph), 0.4 of the aperture's diameter. A coronagraph `OpticalPath` lists only three stages,
 `vortex`, `lyot` and a final `Fraunhofer`, even though four planes are involved, because the mask stage hides the
 hop through the focal plane.
 
@@ -169,7 +169,7 @@ for label in res.artists["text"]:  # the gap labels, kept inside the 0.64 inch g
 
 The star in plane 4 is down to the numerical floor of this 64-pixel grid, many orders below the bare Airy pattern, and
 a planet off the axis would pass through plane 2 away from the mask's center and keep its light. The mask is built with
-`MultiScaleVortex.build(charge, npup, q, scaling_factor, window_size)`: `charge` is the physical
+`MultiScaleVortex.build(charge, npup, q=..., scaling_factor=..., window_size=...)`: `charge` is the physical
 {term}`vortex charge`, while `q`, `scaling_factor` and `window_size` are numerical knobs that set the multi-resolution
 focal-grid ladder the mask uses to stay sampled through its central phase singularity. The
 [tutorial](../tutorials/building_a_coronagraph) explains the mask's phase with a figure.
@@ -223,8 +223,8 @@ Everything that sits in a path between propagators is an element:
 - {class}`~physicaloptix.MultiScaleVortex`: a charge-`n` vortex focal-plane
   mask, evaluated on a multi-resolution grid ladder so the sharp phase ramp at
   its center is well sampled.
-- {class}`~physicaloptix.PhaseScreen` over a {class}`~physicaloptix.ModeBasis`
-; wavefront error and wavefront control both enter this way. A basis is a
+- {class}`~physicaloptix.PhaseScreen` over a {class}`~physicaloptix.ModeBasis`:
+  wavefront error and wavefront control both enter this way. A basis is a
   stack of modes (Zernike, band-limited Fourier / deformable-mirror,
   segment piston-tip-tilt) plus a coefficient vector. Because the coefficients
   are ordinary PyTree leaves, a screen is differentiable and swappable with
@@ -279,7 +279,7 @@ physicaloptix is deliberately narrow. It does the diffraction and nothing else:
 - **Image simulation** (assembling a scene onto a detector) is
   [coronagraphoto](https://coronagraphoto.readthedocs.io/en/latest/tutorials/count_rates_and_exposure_time.html), and
   **exposure-time and yield** calculations are
-  [jaxedith](https://jaxedith.readthedocs.io/en/latest/tutorials/exposure_time.html).
+  [jaxedith](https://jaxedith.readthedocs.io/en/latest/).
 - **Scenes**, stars, planets, disks, zodiacal light, live in
   [skyscapes](https://skyscapes.readthedocs.io/en/latest/explanation/the_scene.html).
 - **Wavefront control and aberration generation** live in

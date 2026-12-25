@@ -1,8 +1,11 @@
 """Focal masks that have a fixed size on the sky, at any wavelength in a band."""
 
 import inspect
+from dataclasses import replace
 from typing import ClassVar
 
+import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from optixstuff.grids import PixelGrid
@@ -10,7 +13,7 @@ from optixstuff.grids import PixelGrid
 from physicaloptix.core import AbstractChromaticOp, PlaneKind
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.diagnostics import mft_sampling_parameter
-from physicaloptix.elements.focal_mask import FocalPlaneMask
+from physicaloptix.elements.focal_mask import FocalPlaneMask, RowMask
 from physicaloptix.transforms import Fraunhofer, FullBandFraunhofer
 
 
@@ -32,12 +35,15 @@ class AngularMask(AbstractChromaticOp):
             the integration breaks. Coordinates use the clocked pupil axes.
         transform: Full-band FFT pair on a unit-diameter pupil. Its frame
             sets the physical diameter and its oversample must be at least 2.
+        runs: Runs of rows ``(first, last + 1)`` that may vary along x at some
+            wavelength of a band, from :meth:`planned`, or None for all rows.
         plane_in: Incident pupil.
         plane_out: Relayed pupil.
     """
 
     profile: object
     transform: FullBandFraunhofer
+    runs: tuple[tuple[int, int], ...] | None = eqx.field(static=True, default=None)
     plane_in: ClassVar[PlaneKind] = PlaneKind.PUPIL
     plane_out: ClassVar[PlaneKind] = PlaneKind.PUPIL
 
@@ -51,6 +57,29 @@ class AngularMask(AbstractChromaticOp):
             raise ValueError("AngularMask requires PixelGrid.pupil(n)")
         if self.transform.oversample < 2:
             raise ValueError("AngularMask needs at least 2 samples per lambda/D")
+
+    def planned(self, band):
+        """Return the mask for one band, with the rows that vary at some wavelength.
+
+        Where the profile says in which rows it is one number along x, those rows need
+        neither a drawing nor a transform along x. Nothing changes for a profile that
+        does not say it, or that varies in more than half of the rows.
+
+        Args:
+            band: The band. The mask may then be bound to its wavelengths only.
+        """
+        says = getattr(self.profile, "rows_that_vary", None)
+        if says is None:
+            return self
+        axis = grid_axis(self.transform.grid_out)
+        with jax.ensure_compile_time_eval():
+            # A row moves by less than its width from one wavelength to the next.
+            nm = np.linspace(band.low_nm, band.high_nm, axis.size)
+            theta = np.asarray(self.transform.frame.lod_to_arcsec(nm))[:, None] * axis
+            varies = np.asarray(jnp.any(says(theta, np.max(theta)), axis=0))
+        ends = np.flatnonzero(np.diff(varies.astype(int), prepend=0, append=0))
+        runs = tuple(map(tuple, ends.reshape(-1, 2).tolist()))
+        return replace(self, runs=runs) if 2 * varies.sum() < axis.size else self
 
     def spectral_breaks_nm(self):
         """Include any transmission breaks declared by the profile."""
@@ -74,6 +103,11 @@ class AngularMask(AbstractChromaticOp):
             wavelength_nm
         )
         transmission = self.profile.transmission
+        if self.runs is not None:
+            rows = jnp.concatenate([theta[a:b] for a, b in self.runs])
+            values = transmission(theta[None, :], rows[:, None])
+            column = transmission(theta[:1], theta)
+            return RowMask(self.transform, column, self.runs, values)
         kwargs = {}
         if "wavelength_nm" in inspect.signature(transmission).parameters:
             kwargs["wavelength_nm"] = wavelength_nm

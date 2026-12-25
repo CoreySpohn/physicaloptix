@@ -1,7 +1,7 @@
 """The optical path: named, plane-tagged stages folded once.
 
 ``OpticalPath.propagate`` is one Python fold over a static tuple of stages, so
-plane validation, tapped intermediates, and (later) linearization are views
+plane validation and tapped intermediates are views
 of the same fold rather than separate code paths. The fold is unrolled at
 trace time by construction -- each stage retags the field's static plane and
 grid, so the pytree structure changes stage to stage and a ``lax.scan`` over
@@ -391,6 +391,11 @@ class OpticalPath(eqx.Module):
             wavefront,
             shift_arcsec,
         )
+        opd_nm = None
+        if wavefront is not None:
+            if wavefront.kind != "opd" or wavefront.grid_shape != entrance.grid.shape:
+                raise ValueError("expected OPD modes sampled on the entrance pupil")
+            opd_nm = wavefront.opd()
         exit_field, science, nm = self._exit_field(
             entrance,
             offset_arcsec,
@@ -399,7 +404,7 @@ class OpticalPath(eqx.Module):
             band=band,
             diameter_m=diameter_m,
             clock_rad=clock_rad,
-            wavefront=wavefront,
+            opd_nm=opd_nm,
             shift_arcsec=shift_arcsec,
             single=False,
         )
@@ -415,13 +420,17 @@ class OpticalPath(eqx.Module):
         band,
         diameter_m,
         clock_rad,
-        wavefront,
+        opd_nm,
         shift_arcsec,
         single,
+        bound=None,
     ):
         """Propagate a point to the exit pupil, after every check of focal_field.
 
         Geometry and wavelength binding stay exact across propagation widths.
+        ``opd_nm`` is the sum of the entrance modes, and ``bound`` this path at the
+        wavelength. A caller with several wavelengths or points gives them, because a
+        compiled loop on a GPU does not take them out of itself.
 
         Returns:
             The exit field, the evaluator of the science grid and the checked
@@ -434,10 +443,7 @@ class OpticalPath(eqx.Module):
             raise ValueError("expected one (x, y) offset and a scalar wavelength")
 
         frame = Frame(band.low_nm, diameter_m, "circumscribed")
-        shift = (0.0, 0.0) if shift_arcsec is None else shift_arcsec
-        science = AffineFraunhofer(
-            pupil, grid, frame.diameter_m, shift, clock=clock_rad
-        )
+        science = AffineFraunhofer(pupil, grid, frame.diameter_m, clock=clock_rad)
         if abs(math.remainder(science.clock_rad - clock_rad, math.tau)) > SAME_CLOCK:
             raise ValueError(
                 f"science grid has clock {science.clock_rad} rad but the optics "
@@ -466,12 +472,15 @@ class OpticalPath(eqx.Module):
             f"wavelength outside [{band.low_nm}, {band.high_nm}] nm",
         )
         if shift_arcsec is not None:
-            shifted = corners - science.to_clocked(shift)
-            nm = eqx.error_if(
-                nm,
+            # The check hangs on the shift alone, so that many of them, under
+            # ``jax.vmap``, share all that lies in front of the last transform.
+            shifted = corners - science.to_clocked(shift_arcsec)
+            shift = eqx.error_if(
+                shift_arcsec,
                 ~jnp.all(jnp.abs(shifted) <= limit),
                 "shifted grid extends beyond the pupil Nyquist band",
             )
+            science = dataclasses.replace(science, displacement_arcsec=shift)
         position = science.to_clocked(offset_arcsec)
         reach = lambda_d_to_arcsec(0.5 / pupil.step, nm, diameter_m)
         position = eqx.error_if(
@@ -481,21 +490,19 @@ class OpticalPath(eqx.Module):
         )
         for stage in self.stages:
             _check_focal_stage(stage.name, stage.op, diameter_m, band)
-        bound = self.at_wavelength(nm)
+        bound = self.at_wavelength(nm) if bound is None else bound
         parity = bound._parity
         node = nm
         if single:
-            entrance, bound, wavefront, node = canonical(
-                (entrance, bound, wavefront, nm), precision="float32"
+            entrance, bound, opd_nm, node = canonical(
+                (entrance, bound, opd_nm, nm), precision="float32"
             )
         field = PointSource(position).entrance_field(
             entrance, node, diameter_m, parity=parity
         )
-        if wavefront is not None:
-            if wavefront.kind != "opd" or wavefront.grid_shape != pupil.shape:
-                raise ValueError("expected OPD modes sampled on the entrance pupil")
+        if opd_nm is not None:
             # Reflect the sum once, with the same parity as the source tilt.
-            opd = wavefront.opd()[:: parity[1], :: parity[0]]
+            opd = opd_nm[:: parity[1], :: parity[0]]
             field = SampledPhaseScreen(opd, pupil).at_wavelength(node)(field)
         exit_field, _ = bound.propagate(field)
         return exit_field, science, nm

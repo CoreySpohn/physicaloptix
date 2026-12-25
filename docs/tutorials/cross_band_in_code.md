@@ -123,11 +123,11 @@ achromatic argument above goes through unchanged regardless of what
 $c(\lambda)$ looks like. Genuine decorrelation needs two DIFFERENT dispersion
 curves mixed across the mode set, which is what happens physically when a
 beam sees a coating: some spatial content responds through the plain
-OPD-to-phase law, some through the coating's own group delay. `linearize`
+OPD-to-phase law, some through what the coating does when a layer is too thick. `linearize`
 exposes exactly this through its `dispersion` keyword, a `(m, w)` table of
 per-mode complex factors that overrides the default. We build one here: half
-the modes keep the OPD law, and half take the derivative of a small quarter-wave
-coating stack's reflectance phase with respect to layer thickness
+the modes keep the OPD law, and half take the derivative of the logarithm of a small quarter-wave
+coating stack's complex reflection with respect to layer thickness
 (`coatings.thickness_kernel`), rescaled to a comparable magnitude so neither
 channel trivially dominates. The two curves are drawn first: the OPD law falls as $1/\lambda$ and is a pure
 imaginary number, and the coating's response has its own magnitude trend and a phase of its own.
@@ -177,8 +177,8 @@ py, px = int(py), int(px)
 print(f"sample pixel {(py, px)}, rho(lam_0, lam):\n{np.round(rho2[0, :, py, px], 5).tolist()}")
 ```
 
-Mixing the two dispersion curves genuinely decorrelates the band pair, a few
-tenths of a percent at this modest scale, and it is non-stationary: the drop
+Mixing the two dispersion curves genuinely decorrelates the bands, by up to a
+tenth of a percent at this pixel, and it is non-stationary: the drop
 from $\lambda_0$ is not a function of $|\lambda - \lambda_0|$ alone. The
 matrix on the left is $\rho(\lambda_i, \lambda_j)$ at the sample pixel; the
 curve on the right is one row of it.
@@ -341,7 +341,7 @@ ax.legend()
 plt.show()
 ```
 
-The closed form and the coded output agree to machine precision, and
+The closed form and the coded output agree to the digits printed, and
 `scaled E_nom` restores $\rho \equiv 1$ exactly, confirming the fix is
 not just qualitative.
 

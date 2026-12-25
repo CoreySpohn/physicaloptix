@@ -124,8 +124,8 @@ class PolychromaticPath(eqx.Module):
             entrance: Monochromatic field before the source tilt.
             row: SpectralRow supplying the node wavelengths and quadrature.
             pupil_diameter_m: Pupil diameter for the angular scale in meters.
-            *legacy_diameter: Final positional diameter when passing the old
-                node and weight tuples in place of a row.
+            *legacy_diameter: The diameter in meters, when ``row`` and
+                ``pupil_diameter_m`` hold tuples of nodes in nm and of weights.
             entrance_from_detector: Orthonormal map into the pupil frame.
             checkpoint: Rematerialize node intermediates during the backward pass.
             save_names: Stage outputs to retain while checkpointing.

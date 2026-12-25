@@ -4,9 +4,7 @@ The rail uses ``eyepiece.plot.rail`` for optical glyphs. Every panel goes
 through ``fields._resolve`` / ``fields._draw_panel``, the same machinery
 as ``plot_field``, to reduce chromatic fields consistently.
 
-``native_dpi`` is the named replacement for a dpi hack (render an image
-panel's pixels 1:1 at a given inch height) that used to be copy-pasted in an
-analysis script.
+``native_dpi`` gives the resolution that renders the pixels of a panel 1:1.
 """
 
 import eyepiece as ep
@@ -64,7 +62,7 @@ def _infer_kind(op, name):
 def _planes_for_stages(name_kind_pairs):
     """``(name, glyph)`` rail entries from ``(name, kind)`` pairs.
 
-    The one place the legacy-kind -> eyepiece-glyph mapping
+    The one place the kind -> eyepiece-glyph mapping
     (``_GLYPH_FOR_KIND``) is applied, shared by ``plot_path``'s
     ``_draw_rail`` and ``minimap`` so the two never build a second,
     divergent path from stages to rail entries. A ``kind`` not in
@@ -544,7 +542,7 @@ def plot_path(
         kinds: Optional ``{stage_name: glyph_kind}`` overrides (namespaced
             for an ``OpticalSystem``); kinds are otherwise inferred from
             the stage's element type (source, pupil_mask, apodizer, fpm,
-            lyot_stop, detector) via the ported legacy ``_infer_kind``. A
+            lyot_stop, detector). A
             value already spelled in eyepiece's own glyph vocabulary (e.g.
             ``"focal"``) passes through unchanged.
         channel: Wavelength index selecting which band's phase to draw for

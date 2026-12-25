@@ -50,9 +50,9 @@ its coordinates in that unit; never in meters or pixels.
 - **Wavelengths** are in nanometers everywhere they appear
   (`wavelength_nm`, `Quadrature.nodes_nm`).
 
-Because focal coordinates are in {term}`lambda/D`, a monochromatic result is
-achromatic by construction: the same map applies at any wavelength once the
-angular unit is fixed. Turning it into a physical angle or a detector position
+In {term}`lambda/D` the image of a pupil without wavefront error is the same map at
+any wavelength. A path error in nanometers is another phase at each wavelength, and changes it.
+Turning {term}`lambda/D` into a physical angle or a detector position
 is a wavelength-aware conversion the consumer does.
 
 ## The half-pixel-offset grid
@@ -347,18 +347,17 @@ When a normalization crosses a library seam, pass the primitive references
 as the peak-pixel fraction are sampling-dependent, and a bare number carries
 no record of which convention it encodes. `FocalResponse` carries
 `input_energy` and grid/frame provenance with the amplitude densities.
-The npz exports record those same references alongside their maps.
 
 A wrong *call* fails loudly; a wrong *value* does not. Passing a peak
 intensity where a total energy belongs is type-correct, so the process builds
 and runs while every contrast it reports is wrong by the peak-pixel fraction
 (tens of times). {meth}`~physicaloptix.SpeckleProcess.photometry` is the
-one-line check for this: it prints the energy and grid,
+one-line check for this: it reports the energy and the grid,
 and warns on two conditions; a nominal field carrying more energy than
 `input_energy` claims entered (impossible, so `input_energy` is not an
 energy), and a `input_energy / (telescope_peak * grid.pixel_area)` of exactly 1 (which means
-`input_energy` was back-computed from a peak rather than measured, so
-`realize` would hand a flux-fraction consumer peak-referenced contrast).
+`input_energy` was back-computed from a peak rather than measured, so the
+star and the moments would be contrasts where their readers expect flux fractions).
 Call it once when wiring a process up; it is a host-side diagnostic and is
 not jit-compatible.
 
@@ -375,8 +374,7 @@ means the same on every grid. The over-aperture RMS of a segment mode is smaller
 the square root of the segment-to-aperture area ratio. Zernike coefficients add in
 quadrature over the full disk. Waves of a mirror do so only nearly, because waves with
 different whole numbers of cycles are orthogonal on a square and not on a disk. A mode
-does not end at the rim, where the pupil ends the light. [Live optics](../explanation/live_optics) has the errors, and the factors for
-coefficients stored with earlier versions.
+does not end at the rim, where the pupil ends the light. [Live optics](../explanation/live_optics) has the errors.
 
 An OPD of $h$ nanometers is a phase of $2\pi h/\lambda$.
 An explicit basis passed to `linearize` perturbs the input field.
@@ -392,8 +390,7 @@ chunked Jacobian materialization.
 A `Linearization` holds its `FocalResponse` under `response`. Nominal
 amplitudes have shape `(L, Y, X)` and derivatives have shape `(L, M, Y, X)`.
 A single wavelength keeps its length-one axis. Both `wavelengths_nm` and
-`input_energy` have length L. Rebuild serialized linearizations made before
-this layout change. Use `response.increment(eps)` for a density increment or
+`input_energy` have length L. Use `response.increment(eps)` for a density increment or
 `response.field(eps)` for the predicted field with a status per plane.
 
 The moments of a `SpeckleProcess` are those of a **flux-fraction delta**: the light
@@ -461,25 +458,22 @@ also averages with relative weights. Supply its row in place of the wavelength
 sequence for nonuniform sampling.
 
 `Field.intensity()` returns an `Image` with `measure=Measure.density("grid")` and
-`quantity="field_power"`; use `.data` for array arithmetic. Its numerical
-values and density convention are unchanged. `Field` subclasses `GridArray`.
+`quantity="field_power"`; use `.data` for array arithmetic. `Field` subclasses `GridArray`.
 
 `PolychromaticPath.image` is an `Image` with `measure=Measure.integral()` and
 `quantity="stellar_flux_fraction"`. Its values are fractions of the
 unocculted source flux in each pixel. In a yield input
-package the stellar and off-axis FITS values are centre samples multiplied by
+package the stellar and off-axis FITS values are center samples multiplied by
 the cell area. Sky transmission maps
 use `measure=Measure.intensive()`, `quantity="transmission"`, and no area factor.
 For displaced
 footprints, `footprint_overlap(source, grid, shift_xy_px=(dx, dy))` moves
 content toward increasing columns and rows for positive displacements.
-Pass the overlap to `integrate_footprints`. The compatibility function
-`integrate_detector_pixels` accepts shifts in the older row-first order.
+Pass the overlap to `integrate_footprints`. `integrate_detector_pixels` takes its
+shift with the row first, `(dy, dx)`.
 `plot_field` accepts these Images directly.
 
-All coronagraph image methods take a target `PixelGrid`. Scalar performance
-methods take `time_d`; speckle methods take `elapsed_s`, seconds on the field's
-own clock, and visualization `times_s` are passed to them unchanged.
+All coronagraph image methods take a target `PixelGrid`.
 
 ## Planning a path for a fit
 
