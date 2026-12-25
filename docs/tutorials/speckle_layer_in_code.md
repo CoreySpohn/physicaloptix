@@ -251,7 +251,9 @@ $$ p(I) = \frac{1}{I_s}\,
 I_0\!\left(\frac{2\sqrt{I\,I_c}}{I_s}\right), $$
 
 whose bright tail is heavier than a Gaussian: the statistical signature of {term}`speckle pinning`.
-`stats.modified_rician_pdf` evaluates it. We compare it against a histogram of instantaneous intensities from many
+`stats.pixel_light` gives this law, and also the one of a pixel whose speckles prefer an axis of the complex
+plane. It answers with the density and with the chance of light above a threshold, however far out. We compare
+its density against a histogram of instantaneous intensities from many
 independent draws of the generator, at two pixels: one deep in the halo where $I_c \ll I_s$ (nearly exponential)
 and one where $I_c \sim I_s$ (a pinned, heavy tail). This is the one place in these tutorials where the law is
 written out; [the first-principles page](speckles_from_first_principles) shows the same lopsided histograms
@@ -326,6 +328,19 @@ The closed-form density and the sampled histogram lie on top of each other at bo
 between them: the `stats` functions and the histories of a `SpeckleProcess` are the same model. Where
 $I_c \sim I_s$ the tail reaches well past the mean $I_c + I_s$. A pinned speckle spends part of its time far
 brighter than its average, which makes pinning a detection hazard rather than a bookkeeping detail.
+
+How often does the star alone give a pixel five times its mean light? That is what a threshold on a single
+instant has to survive, and the law answers it without a draw.
+
+```{code-cell} ipython3
+for label, at in (("deep halo", deep), ("pinned", pinned)):
+    mean = float(Ic[at] + Is[at])
+    law = stats.pixel_light(float(Ic[at]), float(Is[at]), 0.0, 0.0)
+    print(f"{label}: chance of 5 times the mean {float(jnp.exp(law.log_chance_above(5 * mean))):.1e}")
+```
+
+This is the chance for an instant and for the drift that we stated. An exposure averages many instants, and light
+that nobody has stated follows no law here.
 
 ## A history in time
 

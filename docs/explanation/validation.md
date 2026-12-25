@@ -289,9 +289,11 @@ mirror commands, the cmft leading batch axis) equals the per-item loop.
 
 ### Statistics
 
-`test_stats.py` verifies the modified-Rician intensity statistics against
-numerical quadrature (normalization, mean, exponential limit) and against a
-Monte-Carlo ensemble of speckle-generator draws.
+`test_stats.py` verifies the law of the light in a pixel against an integral over
+the phase of its field, and against the noncentral chi square, which is the
+modified Rician law of a pixel without a preferred axis. Its mean is checked with a
+Monte-Carlo ensemble of speckle-generator draws. The chance of light above a
+threshold keeps nine digits, also at 1e-15 of all draws.
 
 - **The generator self-oracle** (`test_speckle.py`): the speckle process
   computes its own closed-form ensemble moments (the improper, non-circular
