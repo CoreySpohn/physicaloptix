@@ -99,8 +99,8 @@ flowchart LR
     C -->|forward| D["4 science<br/>focal plane"]
 ```
 
-The path below is that coronagraph, on the 64-pixel pupil defined above and the same Lyot radius, 0.4 of the aperture's diameter,
-as the tutorials, on a coarser grid so that the page builds quickly. A coronagraph `OpticalPath` lists only three stages,
+The path below is that coronagraph on the 64-pixel pupil defined above, with the Lyot radius of the
+[tutorial](../tutorials/building_a_coronagraph), 0.4 of the aperture's diameter. A coronagraph `OpticalPath` lists only three stages,
 `vortex`, `lyot` and a final `Fraunhofer`, even though four planes are involved, because the mask stage hides the
 hop through the focal plane.
 

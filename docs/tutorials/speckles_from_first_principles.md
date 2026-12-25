@@ -436,7 +436,7 @@ log-log plot). The dark pixel has almost no $E_0$ to multiply, so it should foll
 the drift is larger than what is left of $E_0$ there, and only below that follow the linear law.
 
 ```{code-cell} ipython3
-eps_grid = np.logspace(-3, 0.3, 10)
+eps_grid = np.logspace(-3, 0.3, 40)
 d_bright = np.array([abs(drifted_intensity(e)[bright] - I0[bright]) for e in eps_grid])
 d_dark = np.array([abs(drifted_intensity(e)[dark] - I0[dark]) for e in eps_grid])
 
@@ -444,28 +444,25 @@ def slope(values, sel):
     return np.polyfit(np.log(eps_grid[sel]), np.log(values[sel]), 1)[0]
 
 
-small, large = slice(0, 3), slice(-3, None)
-print(f"log-log slope, smallest drifts: bright pixel {slope(d_bright, small):.2f}, dark pixel {slope(d_dark, small):.2f}")
-print(f"log-log slope, largest drifts:  bright pixel {slope(d_bright, large):.2f}, dark pixel {slope(d_dark, large):.2f}")
+print(f"log-log slope of the bright pixel below 0.1 nm: {slope(d_bright, eps_grid < 0.1):.2f}")
+print(f"log-log slope of the dark pixel above 0.05 nm:  {slope(d_dark, eps_grid > 0.05):.2f}")
 
 fig, ax = plt.subplots(figsize=(4.6, 3.2), layout="constrained")
-ax.loglog(eps_grid, d_bright, "o-", color=ep.style.neutral(0.95), label=r"bright pixel ($E_0$ large)")
-ax.loglog(eps_grid, d_dark, "s-", color=ep.style.neutral(0.5), label=r"dark pixel ($E_0 \approx 0$)")
+ax.loglog(eps_grid, d_bright, "o-", ms=3, color=ep.style.neutral(0.95), label=r"bright pixel ($E_0$ large)")
+ax.loglog(eps_grid, d_dark, "s-", ms=3, color=ep.style.neutral(0.5), label=r"dark pixel ($E_0 \approx 0$)")
 ax.loglog(eps_grid, d_bright[0] * eps_grid / eps_grid[0], color=MODEL, ls=":", lw=1, label="slope 1 and slope 2 guides")
 ax.loglog(eps_grid, d_dark[-1] * (eps_grid / eps_grid[-1]) ** 2, color=MODEL, ls=":", lw=1)
-ax.axhline(1e-11, color="0.6", lw=0.8, ls="--")
-ax.text(eps_grid[-1], 1.5e-11, "numerical floor", ha="right", va="bottom", fontsize=7, color="0.4")
 ax.set_xlabel("drift amplitude (nm)")
 ax.set_ylabel(r"$|\Delta I|$ (contrast)")
 ax.legend(fontsize=8)
 plt.show()
 ```
 
-The dotted lines are slope 1 and slope 2, and the dashed line marks the numerical floor of the propagation (about 1e-11 in contrast). The pixel with a bright $E_0$ responds at first order across the whole
-range. The dark pixel follows the linear law over the middle of the range and steepens toward the quadratic one at
-the largest drifts, where $|\delta E|$ overtakes the small $|E_0|$ there; its smallest points sit near the
-numerical floor of the propagation, which is why the first slope printed for it is below 1. That is the pinning
-cross term at work.
+The dotted lines are slope 1 and slope 2. The bright pixel follows the first up to about 0.1 nm, and the dark pixel
+follows the second from about 0.05 nm on. Each curve also has a dip. For this drift the cross term is negative at both
+pixels, so it takes light away while $|\delta E|^2$ adds some, and where the two are equal nothing changes. That happens
+near 0.01 nm at the dark pixel, whose $|E_0|$ is small, and near 1 nm at the bright one. Below its dip the dark pixel is
+linear in the drift too, and changes about 900 times less than the bright one.
 
 ## Step 7: why speckle noise beats photon noise
 
@@ -505,8 +502,9 @@ axes[0].set_ylabel("draws")
 plt.show()
 ```
 
-The tail of intensities far above the mean is why speckle noise beats photon noise: a speckle that is bright
-now stays well above its average for a while. How long it stays is a matter of time. Fast speckles average as
+The scatter of a speckle is a fixed share of its light, 0.4 of it at the bright pixel and 1.0 at the dark one. The share
+of photon noise falls as an exposure collects more photons, so in a long exposure the speckles are the larger noise,
+unless they average out. That is a matter of time. Fast speckles average as
 $1/\sqrt{N}$ into a smooth halo, but quasi-static speckles, thermal drift and non-common-path aberrations on
 minute-to-hour timescales (Vigan et al. 2022), do not average, and they survive differential imaging. That is why
 quasi-static speckle stability, not raw contrast, limits angular differential imaging (Marois et al. 2006;

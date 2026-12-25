@@ -255,7 +255,7 @@ whose bright tail is longer than that of a Gaussian. The term with $I_c$ is {ter
 plane. It answers with the density and with the chance of light above a threshold, however far out. We compare
 its density against a histogram of instantaneous intensities from many
 independent draws of the generator, at two pixels: one deep in the halo where $I_c \ll I_s$ (nearly exponential)
-and one where $I_c \sim I_s$ (pinned). This is the one place in these tutorials where the law is
+and one where $I_c$ is the larger (pinned). This is the one place in these tutorials where the law is
 written out; [the first-principles page](speckles_from_first_principles) shows the same lopsided histograms
 without it.
 
@@ -376,8 +376,10 @@ plt.show()
 
 The four frames look alike without being identical, and the eye cannot say how alike. Let's difference each later
 frame against the first, on a symmetric signed scale, and measure the correlation between the frame at time zero
-and the frame a lag later. The pattern decorrelates on the timescale set by `decorr_hours`; that temporal
-correlation is exactly what differential imaging leans on and what a wavefront-control loop has to keep up with.
+and the frame a lag later. The pattern decorrelates on the timescale set by `decorr_hours`, faster than the modes
+do: the halo is quadratic in them, so it follows the square of their correlation, and the light that is mixed with
+the leakage follows the correlation itself. Differential imaging leans on this correlation in time, and a
+wavefront-control loop has to keep up with it.
 
 ```{code-cell} ipython3
 lags_h = np.linspace(0.0, 6.0, 25)
