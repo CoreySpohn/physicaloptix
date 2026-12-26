@@ -62,7 +62,10 @@ class StationaryGaussianField:
     these constraints. No mean subtraction or per-draw RMS rescaling occurs.
 
     Attributes:
-        amplitude: Nonnegative, inversion-symmetric Fourier gain, shape (ny, nx).
+        amplitude: Nonnegative, inversion-symmetric Fourier gain, shape (ny, nx), one
+            for each cell of the FFT. The mean of its square over all cells is the
+            variance of a pixel. So a band of the variance v in n cells has the gain
+            sqrt(v * ny * nx / n) in each.
         support: Boolean mask, shape (ny, nx), applied after coloring.
     """
 
