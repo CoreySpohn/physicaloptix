@@ -26,6 +26,11 @@ class TestAnalyticAnchors:
             r, (1.0 - 1.5) / (1.0 + 1.5), rtol=0, atol=float(ulps(3, abs(r).max()))
         )
 
+    def test_wavelengths_in_micrometers_are_refused(self):
+        """Fails if a layer of 100 nm is read as 200 waves thick at 0.5 for 500 nm."""
+        with pytest.raises(ValueError, match="not in micrometers"):
+            multilayer_response(WL / 1000, [1.4], [100.0], n_substrate=1.5)
+
     def test_matched_slab_positive_phase(self):
         """THE sign-convention anchor: an index-matched slab is pure
         propagation, r == 0 and t == exp(+i 2 pi n d / lambda) in the

@@ -16,7 +16,10 @@ the one used here.
 import jax
 import jax.numpy as jnp
 from hwoutils.constants import two_pi
+from hwoutils.leaves import require_range
 from hwoutils.precision import complex_of, precision_of
+
+_SHORTEST_NM = 30.0  # tol: physical, below it a wavelength was given in micrometers
 
 
 def _wavelengths(wavelengths_nm, *properties):
@@ -47,6 +50,8 @@ def multilayer_response(
         ``(r, t)`` complex amplitude coefficients, each shape ``(w,)``, in
         the library's ``e^{+ikz}`` convention.
     """
+    name = "wavelengths_nm, and not in micrometers,"
+    require_range(name, wavelengths_nm, _SHORTEST_NM)
     layers = tuple(zip(layer_indices, layer_thicknesses_nm, strict=True))
     wavelengths = _wavelengths(wavelengths_nm, layers, n_incident, n_substrate)
     dtype = complex_of(wavelengths.dtype)
