@@ -4,6 +4,7 @@ import math
 from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
+from typing import ClassVar
 
 import equinox as eqx
 import jax
@@ -154,6 +155,8 @@ class LiveOptics(AbstractOptics):
             derivative in the diameter, which one point does not have. What the point
             leaves out grows as the square of the diameter: see :meth:`columns`.
     """
+
+    options: ClassVar[tuple[str, ...]] = ("single", "batch_size")
 
     entrance: Field | PlacedStop
     path: OpticalPath
