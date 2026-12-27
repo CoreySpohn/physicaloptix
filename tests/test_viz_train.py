@@ -20,7 +20,7 @@ from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 
 from physicaloptix.core import Field, PlaneKind
-from physicaloptix.elements import MultiScaleVortex, SampledOptic
+from physicaloptix.elements import FocalPlaneMask, MultiScaleVortex, SampledOptic
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.system import BeamSplitter, Branch, OpticalSystem
 from physicaloptix.transforms import Fraunhofer
@@ -393,7 +393,7 @@ def test_each_branch_has_its_own_stages_and_kinds():
     named = {
         name: [(s, kind) for s, kind, _ in stages] for name, stages in lists.items()
     }
-    common = [("input", "source"), ("stop", "pupil_mask")]
+    common = [("input", "pupil"), ("stop", "pupil_mask")]
     assert named == {
         "sci": [*common, ("science", "detector")],
         "wfs": [*common, ("wfscam", "lens")],
@@ -453,3 +453,20 @@ def test_plot_path_system_fig_passthrough_is_the_same_figure():
     assert res.fig is fig
     res.fig.savefig(io.BytesIO(), format="png")
     plt.close(fig)
+
+
+def test_focal_mask_inside_pupil_relay_has_only_two_lenses():
+    path, field = _setup()
+    transform = path.stages[0].op
+    stop = SampledOptic(jnp.ones(field.grid.shape), field.grid, PlaneKind.PUPIL)
+    mask = FocalPlaneMask(transform, jnp.ones(transform.grid_out.shape))
+    stages = (Stage("a", stop), Stage("b", mask), Stage("c", stop), Stage("d", stop))
+    res = plot_path(OpticalPath(stages), field)
+    rail = res.artists["rail"]
+    assert [lens.get_gid() for lens in rail["ellipse"]] == [
+        "rail/a/lens",
+        "rail/b/lens",
+    ]
+    assert any(p.get_gid() == "rail/b/glyph" for p in res.axes[0].patches)
+    assert "focal" in [t.get_text() for t in res.axes[0].texts]
+    plt.close(res.fig)

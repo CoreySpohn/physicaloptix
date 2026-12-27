@@ -7,14 +7,25 @@ as ``plot_field``, to reduce chromatic fields consistently.
 ``native_dpi`` gives the resolution that renders the pixels of a panel 1:1.
 """
 
+from itertools import pairwise
+
 import eyepiece as ep
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.figure import Figure, SubFigure
 
-from physicaloptix.elements import MultiScaleVortex, SampledOptic
+from physicaloptix.core import PlaneKind
+from physicaloptix.elements import (
+    AngularMask,
+    FocalPlaneMask,
+    MultiScaleVortex,
+    PlacedStop,
+    SampledOptic,
+    WindowMask,
+)
+from physicaloptix.elements.focal_mask import RowMask
 from physicaloptix.system import OpticalSystem
-from physicaloptix.transforms import Fraunhofer
+from physicaloptix.transforms import Fraunhofer, FullBandFraunhofer, WindowedFraunhofer
 from physicaloptix.viz.fields import (
     _draw_panel,
     _intensity_from,
@@ -26,6 +37,9 @@ from physicaloptix.viz.fields import (
 # rail glyph vocabulary (eyepiece.plot.schematic.GLYPHS).
 _GLYPH_FOR_KIND = {
     "source": "source",
+    "intermediate": "pupil",
+    "pupil": "pupil",
+    "focal": "focal",
     "pupil_mask": "mask",
     "lyot_stop": "lyot",
     "apodizer": "apodizer",
@@ -45,17 +59,25 @@ _RAIL_HEIGHT_RATIO = 0.6
 
 def _infer_kind(op, name):
     """A display glyph kind for a stage, from its type and name."""
-    if isinstance(op, MultiScaleVortex):
+    if isinstance(
+        op, (AngularMask, WindowMask, FocalPlaneMask, RowMask, MultiScaleVortex)
+    ):
         return "fpm"
-    if isinstance(op, Fraunhofer):
+    if isinstance(op, (Fraunhofer, FullBandFraunhofer, WindowedFraunhofer)):
+        if getattr(op, "plane_out", None) is PlaneKind.PUPIL:
+            return "pupil"
         return "detector"
-    if isinstance(op, SampledOptic):
+    if isinstance(op, (PlacedStop, SampledOptic)):
+        if getattr(op, "plane", None) is PlaneKind.FOCAL:
+            return "fpm"
         lowered = name.lower()
         if "lyot" in lowered:
             return "lyot_stop"
         if "apod" in lowered:
             return "apodizer"
         return "pupil_mask"
+    if getattr(op, "plane_out", None) in (PlaneKind.FOCAL, PlaneKind.DETECTOR):
+        return op.plane_out.value
     return "pupil_mask"
 
 
@@ -153,10 +175,28 @@ def _draw_rail(target, gs, stages, rail_kw, highlight):
     if highlight is not None:
         rail_kwargs.setdefault("highlight", highlight)
     planes = _planes_for_stages([(name, kind) for name, kind, _ in stages])
+    # A focal mask acts at a focus even when its output tap is the relayed
+    # pupil. Place the lenses on either side of the mask in that case.
+    locations = [
+        PlaneKind.FOCAL
+        if kind in ("fpm", "phase_mask", "field_stop", "focal")
+        else item.plane
+        for _, kind, item in stages
+    ]
+    rail_kwargs.setdefault(
+        "gaps",
+        [
+            "fourier"
+            if PlaneKind.PUPIL in (a, b)
+            and (PlaneKind.FOCAL in (a, b) or PlaneKind.DETECTOR in (a, b))
+            else "none"
+            for a, b in pairwise(locations)
+        ],
+    )
     rail_result = ep.plot.rail(planes, ax=rail_ax, **rail_kwargs)
-    for x, (_, _, item) in zip(positions, stages, strict=True):
+    for x, location in zip(positions, locations, strict=True):
         rail_ax.text(
-            x, -0.06, item.plane.value, ha="center", va="top", fontsize=7, color="0.5"
+            x, -0.06, location.value, ha="center", va="top", fontsize=7, color="0.5"
         )
     return rail_ax, rail_result.artists
 
@@ -364,7 +404,7 @@ def _collect_path_stages(path, field, taps, kinds):
     if taps is None:
         taps = tuple(stage.name for stage in path.stages)
     _, tapped = path.propagate(field, taps=taps)
-    return [("input", "source", field), *_tapped_stages(path, tapped, kinds)]
+    return [("input", field.plane.value, field), *_tapped_stages(path, tapped, kinds)]
 
 
 def _tapped_stages(path, tapped, kinds, prefix=""):
@@ -396,7 +436,7 @@ def _collect_system_stages(system, field, taps, kinds):
         _tapped_stages(path, tapped, kinds, f"{name}/") for name, path in paths.items()
     )
     per_branch = {
-        branch.name: [("input", "source", field), *trunk, *stages]
+        branch.name: [("input", field.plane.value, field), *trunk, *stages]
         for branch, stages in zip(system.branches, branches, strict=True)
     }
     last = system.trunk.stages[-1].name if system.trunk.stages else None
@@ -553,7 +593,10 @@ def plot_path(
             middle band, so ``show_phase=True`` never raises on a chromatic
             Field.
         rail_kw: Extra kwargs forwarded to ``eyepiece.plot.rail`` (e.g.
-            ``positions``, ``accent``, ``cap``).
+            ``positions``, ``accent``, ``cap``). By default only a transition
+            between pupil and image draws a lens. The rail locates a mask
+            where it acts, while the panel shows its output field. Pass
+            ``gaps`` to specify the optics between selected taps explicitly.
         imshow_kw: Extra kwargs forwarded to every panel's underlying
             ``imshow`` call.
 
