@@ -12,6 +12,7 @@ from physicaloptix.viz.raytrace import (
     strip_polygons,
     trace_mirrors,
     trace_paraxial,
+    trace_surfaces,
 )
 
 F = 1.5
@@ -181,3 +182,31 @@ def test_parabola_and_mirror_argument_checks():
 def test_ray_crossing_finds_the_intersection():
     point = ray_crossing(((0.0, 0.0), (1.0, 1.0)), ((2.0, 0.0), (-1.0, 1.0)))
     assert np.allclose(point, [1.0, 1.0])
+
+
+def test_parallel_bundle_meets_paraboloid_focus():
+    axis = (0, 0, 1)
+    mirror = ((0, 0, 0), axis, 4, -1, None)
+    focus = ((0, 0, 2), axis, 0, 0, 1)
+    hits, _ = trace_surfaces(
+        [[1, 1, 3], [-1, 0, 3], [0, 0, 3]], (0, 0, -1), [mirror, focus]
+    )
+    np.testing.assert_allclose(hits[-1] - [0, 0, 2], 0, atol=2e-15)
+
+
+def test_parallel_glass_plate_displaces_without_turning():
+    axis = (0, 0, 1)
+    plate = [((0, 0, 0), axis, 0, 0, 1.5), ((0, 0, 5), axis, 0, 0, 1)]
+    incident = (0.6, 0, 0.8)
+    hits, d = trace_surfaces((-0.75, 0, -1), incident, plate)
+    # sin(i) = 3/5, sin(r) = 2/5. Shift on exit plane = t*(tan(i)-tan(r)).
+    assert 5 * 0.75 - hits[-1, 0] == pytest.approx(5 * (0.75 - 2 / np.sqrt(21)))
+    np.testing.assert_allclose(d, incident, atol=2e-15, rtol=0)
+
+
+def test_snell_at_tilted_border():
+    # sin(i) = 0.6, so the refracted components along tangent and normal
+    # are 0.4 and sqrt(0.84). Reverse the normal to check the sign choice.
+    border = ((0, 0, 1), (-3, 0, -4), 0, 0, 1.5)
+    _, d = trace_surfaces((0, 0, 0), (0, 0, 1), [border])
+    np.testing.assert_allclose(d, [0.2299090834, 0, 0.9732121112], atol=1e-9)

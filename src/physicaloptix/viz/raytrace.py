@@ -1,4 +1,7 @@
-"""Two-dimensional ray tracing for side views of optical trains.
+"""Ray tracing for drawings of optical trains.
+
+``trace_surfaces`` follows bundles through a three-dimensional prescription
+of conics and planes, using geometric reflection and Snell's law.
 
 A side view is drawn in the plane ``(z, y)``: ``z`` runs along the bench,
 the direction of travel, and ``y`` runs up. Two tracers fill it.
@@ -372,7 +375,69 @@ def _hit(point, direction, mirror, t_max, steps):
 def _reflect(direction, normal):
     """The mirror image of a direction in a surface of unit normal ``normal``."""
     d = np.asarray(direction, dtype=float)
-    return d - 2.0 * np.dot(d, normal) * normal
+    return d - 2.0 * np.sum(d * normal, axis=-1, keepdims=True) * normal
+
+
+def trace_surfaces(point, direction, surfaces):
+    """Follow rays in vacuum through an ordered prescription at one wavelength.
+
+    Args:
+        point: Starting xyz positions, shape ``(..., 3)``.
+        direction: Directions of any length, broadcastable with point.
+        surfaces: Iterable of ``(vertex, axis, radius, conic, index_after)``.
+            The vertex and axis are xyz triples. A positive radius places the
+            center along the axis. Zero means flat. Use one length unit
+            throughout. Supply the next medium's real refractive index at
+            the chosen wavelength, or None to reflect in the current medium.
+
+    Returns:
+        Hit positions of shape ``(surfaces, ..., 3)`` and final unit directions.
+        The vertex sheet extends to its geometric limit without aperture cuts.
+
+    Raises:
+        ValueError: A missed surface or total internal reflection.
+    """
+    p, d = np.broadcast_arrays(np.asarray(point, float), np.asarray(direction, float))
+    d = d / np.linalg.norm(d, axis=-1, keepdims=True)
+    hits = []
+    index = 1.0
+    for i, (vertex, axis, radius, conic, after) in enumerate(surfaces):
+        axis = np.asarray(axis, float) / np.linalg.norm(axis)
+        q = p - vertex
+        z, slope = q @ axis, d @ axis
+        # Substitute q + t*d into |q|^2 + K*z^2 = 2*R*z. Compute the
+        # smaller root by division to avoid cancellation near a surface.
+        with np.errstate(divide="ignore", invalid="ignore"):
+            if radius:
+                a = 1 + conic * slope**2
+                b = np.sum(q * d, axis=-1) + (conic * z - radius) * slope
+                c = np.sum(q * q, axis=-1) + (conic * z - 2 * radius) * z
+                root = -b - np.copysign(np.sqrt(b * b - a * c), b)
+                t = np.stack([root / a, c / root])
+                sheet = (1 + conic) * (z + slope * t) / radius <= 1
+                t = np.min(np.where(sheet & (t >= 0), t, np.inf), axis=0)
+            else:
+                t = -z / slope
+        if not np.all(np.isfinite(t) & (t >= 0)):
+            raise ValueError(f"A ray misses surface {i}")
+        p = p + t[..., None] * d
+        hits.append(p)
+        normal = axis
+        if radius:
+            offset = p - vertex
+            normal = offset + (conic * (offset @ axis) - radius)[..., None] * axis
+            normal /= np.linalg.norm(normal, axis=-1, keepdims=True)
+        if after is None:
+            d = _reflect(d, normal)
+        elif after != index:
+            cos = np.sum(d * normal, axis=-1, keepdims=True)
+            tangent = (index / after) * (d - cos * normal)
+            cos2 = 1 - np.sum(tangent**2, axis=-1, keepdims=True)
+            if np.any(cos2 < 0):
+                raise ValueError(f"Total internal reflection at surface {i}")
+            d = tangent + np.copysign(np.sqrt(cos2), cos) * normal
+            index = after
+    return np.stack(hits), d
 
 
 def trace_mirrors(point, direction, mirrors, *, end=None, t_max=40.0, steps=4000):
@@ -456,3 +521,35 @@ def ray_crossing(a, b):
     m = np.column_stack([da, -db])
     s, _ = np.linalg.solve(m, pb - pa)
     return pa + s * da
+
+
+def unfold(hits, mirrors):
+    """Lay out a fan of traced rays along the mean chief ray.
+
+    Args:
+        hits: xyz positions (surface, field, ray, 3). Ray zero of each
+            field is the chief ray. The initial transverse axis is x.
+        mirrors: One boolean per surface, true for reflections.
+
+    Returns:
+        Along-path and transverse positions (surface, field, ray, 2)
+        and the cumulative distance to each mean chief-ray hit.
+    """
+    center = hits[:, :, 0].mean(axis=1)
+    segment = np.diff(center, axis=0)
+    length = np.linalg.norm(segment, axis=1)
+    distance = np.r_[0, np.cumsum(length)]
+    along = segment / length[:, None]
+    side = np.array([1.0, 0.0, 0.0])
+    points = []
+    for i, mirror in enumerate(mirrors):
+        axis = along[min(i, len(along) - 1)]
+        if mirror and 0 < i < len(along):
+            normal = axis - along[i - 1]
+            side = _reflect(side, normal / np.linalg.norm(normal))
+        side -= axis * (axis @ side)
+        side /= np.linalg.norm(side)
+        points.append(
+            (hits[i] - center[i]) @ np.stack([axis, side]).T + [distance[i], 0]
+        )
+    return np.stack(points), distance

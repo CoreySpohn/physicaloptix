@@ -39,6 +39,8 @@ _LAZY_PLAIN = {
     "beam_polygons": "raytrace",
     "strip_polygons": "raytrace",
     "trace_mirrors": "raytrace",
+    "trace_surfaces": "raytrace",
+    "unfold": "raytrace",
     "ray_crossing": "raytrace",
     "parabola": "raytrace",
     "hyperbola": "raytrace",
