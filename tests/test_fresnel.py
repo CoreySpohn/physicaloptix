@@ -520,6 +520,27 @@ class TestFresnelExact:
         ) / np.linalg.norm(np.asarray(paraxial.data))
         assert rel > 1e-3
 
+    def test_gate_sees_that_the_exact_phase_is_steeper(self):
+        """Fails if an exact hop is held to the chirp of a paraxial one.
+
+        The corner of the square of frequencies is at a sine of 0.85. The exact phase
+        changes there by 0.64 waves from one sample to the next, and the paraxial one
+        by 0.36. Half a wave is the limit.
+        """
+        beta, waves, modes = 0.075, 8.55, np.array([7, 8])
+        sine2 = beta**2 * (modes**2 + 8**2)
+        for method, phase in (("exact", np.sqrt(1 - sine2)), ("fresnel", -sine2 / 2)):
+            hop = Fresnel(
+                PixelGrid.pupil(16),
+                distance_m=waves * LAM_M,
+                beam_diameter_m=LAM_M / beta,
+                wavelength_nm=WL,
+                method=method,
+                on_undersampled="record",
+            )
+            step = waves * abs(phase[1] - phase[0])
+            assert (hop.sampling_parameter < 1) == (step > 0.5) == (method == "exact")
+
     def test_exact_evanescent_attenuates_never_amplifies(self):
         """Beyond the evanescent cutoff the transfer function decays (|H| < 1),
         it does not clamp to |H| = 1 or amplify.

@@ -184,6 +184,12 @@ class Fresnel(LinearStage, AbstractChromaticOp):
         """
         alpha = abs(self._alpha(float(wavelength_nm)))
         parameter = fresnel_sampling_parameter(self.grid, alpha) * self.npad**0.5
+        if self.method == "exact" and alpha:
+            # The exact phase is steeper by 1 / cos(angle), most at the corner of the
+            # square of frequencies, and without a limit where waves stop to travel.
+            beta = float(wavelength_nm) * nm2m / self.beam_diameter_m
+            sine = beta / (2 * self.grid.step)
+            parameter *= max(0.0, 1 - 2 * sine**2) ** 0.25
         check_sampling(
             self.on_undersampled,
             parameter,
