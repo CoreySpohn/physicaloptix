@@ -313,6 +313,13 @@ class TestFresnelParaxial:
             _fresnel(PixelGrid.pupil(64), 1e-3, on_undersampled="explode")
 
 
+def test_a_grid_that_is_not_square_is_refused():
+    """Fails if a single row takes the transfer of zero frequency for all others."""
+    row = PixelGrid.regular((1, 16), 1 / 16, "pupil_diameter")
+    with pytest.raises(ValueError, match="square"):
+        Fresnel(row, distance_m=1.0, beam_diameter_m=DIAM_M, wavelength_nm=WL)
+
+
 class TestPlaneWaveEigenfunction:
     """Plane waves are eigenfunctions of the angular-spectrum transfer.
 
