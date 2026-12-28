@@ -1689,3 +1689,22 @@ def test_starlight_of_the_samples_is_told_from_real_starlight(clock):
             ideal.grid_contrast(other)
     with pytest.raises(RuntimeError, match="smaller to_lod"):
         ideal.grid_contrast(finer, to_lod=15.0)
+
+
+def test_mask_keeps_thin_regions_between_planning_wavelengths():
+    """A patch crosses a row at 550 nm between two samples of the band."""
+    from hwoutils.conversions import arcsec_to_mas
+
+    pupil = PixelGrid.pupil(8)
+    frame = Frame(550.0, 1.0, "circumscribed")
+    lens = FullBandFraunhofer(pupil, frame, 2)
+    y = arcsec_to_mas(1.25 * frame.lod_to_arcsec(550.0))
+    patch = MaskRegion.box(-60.0, 60.0, y - 0.3, y + 0.3, 0.0)
+    mask = AngularMask(BandLimitedRoundMask(150.0, regions=(patch,)), lens)
+    field = Field(jnp.ones(pupil.shape), pupil, PlaneKind.PUPIL)
+    planned = mask.planned(Band(500.0, 600.0))
+    np.testing.assert_allclose(
+        planned.at_wavelength(550.0)(field).data,
+        mask.at_wavelength(550.0)(field).data,
+        atol=1e-12,
+    )

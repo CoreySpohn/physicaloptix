@@ -73,10 +73,17 @@ class AngularMask(AbstractChromaticOp):
             return self
         axis = grid_axis(self.transform.grid_out)
         with jax.ensure_compile_time_eval():
-            # A row moves by less than its width from one wavelength to the next.
-            nm = np.linspace(band.low_nm, band.high_nm, axis.size)
-            theta = np.asarray(self.transform.frame.lod_to_arcsec(nm))[:, None] * axis
-            varies = np.asarray(jnp.any(says(theta, np.max(theta)), axis=0))
+            # Each row sweeps an interval. Even a very narrow override can
+            # intersect it without touching any finite grid of wavelengths.
+            ends_nm = np.array([band.low_nm, band.high_nm])
+            pitch = np.asarray(self.transform.frame.lod_to_arcsec(ends_nm))
+            theta = pitch.mean() * axis
+            kwargs = {}
+            if band.width_nm:
+                if "half_span_arcsec" not in inspect.signature(says).parameters:
+                    return replace(self, runs=None)
+                kwargs["half_span_arcsec"] = np.ptp(pitch) * np.abs(axis) / 2
+            varies = np.asarray(says(theta, pitch.max() * axis.max(), **kwargs))
         ends = np.flatnonzero(np.diff(varies.astype(int), prepend=0, append=0))
         runs = tuple(map(tuple, ends.reshape(-1, 2).tolist()))
         return replace(self, runs=runs) if 2 * varies.sum() < axis.size else self
