@@ -149,7 +149,9 @@ class Prescription(eqx.Module):
         wavelength_nm: Design wavelength in nm.
         diameter_m: Telescope diameter in meters, in ``diameter_convention``.
         diameter_convention: ``"circumscribed"`` or ``"inscribed"``; names the
-            diameter that one pupil raster width, and one lambda/D, refer to.
+            diameter that one pupil raster width, and one lambda/D, refer to. A
+            square may be drawn on its side, but a yield input package needs the
+            circle around the mirror, for a square its diagonal.
     """
 
     entrance: Outline

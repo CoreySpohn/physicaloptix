@@ -211,6 +211,15 @@ For a single optic the sinc factor changes little, and what it changes is known:
 A direct image through one pixel-mean aperture is therefore accurate to the
 aliasing level, and the remaining factor can be divided out if it matters.
 
+**A straight edge along the pixels is different: do not divide the factor out there.**
+Along its axes the wings of a square fall only as $1/u$, so the repeats are as large as
+what the blur takes away, and larger. With edges that lie between two pixels the sum has
+a closed form, and the intensity at $u$ is $1 + (\pi u/n)^2/3$ of the true one: too
+bright, by 7 percent at 29 $\lambda/D$ for 200 pixels. With edges through the middle of
+a pixel it is $1 - 2(\pi u/n)^2/3$ and too faint. Starlight far from a star behind a
+square mirror or stop is of this kind. For 1 percent at $u$ take $n = 18\,u$ pixels in
+the first case and $26\,u$ in the second.
+
 ## A cancellation is not
 
 A coronagraph makes a dark hole by cancellation. Light diffracted by the focal
