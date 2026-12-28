@@ -86,7 +86,9 @@ class AngularMask(AbstractChromaticOp):
             varies = np.asarray(says(theta, pitch.max() * axis.max(), **kwargs))
         ends = np.flatnonzero(np.diff(varies.astype(int), prepend=0, append=0))
         runs = tuple(map(tuple, ends.reshape(-1, 2).tolist()))
-        return replace(self, runs=runs) if 2 * varies.sum() < axis.size else self
+        if runs and 2 * varies.sum() < axis.size:
+            return replace(self, runs=runs)
+        return replace(self, runs=None) if self.runs is not None else self
 
     def spectral_breaks_nm(self):
         """Include any transmission breaks declared by the profile."""

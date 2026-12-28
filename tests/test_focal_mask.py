@@ -65,6 +65,18 @@ def _stages(npup, oversample):
     }
 
 
+def test_empty_row_plan_binds_the_flat_mask():
+    """All focal samples fall in the clipped part of this small occulter."""
+    grid = PixelGrid.pupil(8)
+    lens = FullBandFraunhofer(grid, Frame(550.0, 1.0, "circumscribed"), 2)
+    mask = AngularMask(BandLimitedRoundMask(1000.0), lens)
+    field = Field(jnp.ones(grid.shape), grid, PlaneKind.PUPIL)
+    planned = mask.planned(Band(500.0, 600.0))
+    np.testing.assert_allclose(
+        planned.at_wavelength(550.0)(field).data, mask.at_wavelength(550.0)(field).data
+    )
+
+
 class TestFullBandMaskStage:
     """Fails if the half-sample centering ramps, the dx**2 / du**2 weights, the
     adjoint pairing or the pad-and-crop of the FFT pair differ from the MFT
