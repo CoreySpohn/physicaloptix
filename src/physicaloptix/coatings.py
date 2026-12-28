@@ -5,7 +5,9 @@ coating's ``d(log r)/d(thickness)`` curve times a thickness-error map is the
 separable chromatic-optic model. Lossless real indices, normal incidence,
 scalar (no polarization) -- the intended data path is measured or vendor
 phase/group-delay curves; the built-in stack model exists for tests,
-sizing, and cases where the layer recipe is actually known.
+sizing, and cases where the layer recipe is actually known. An absorbing layer
+may be so thick that ``2 pi Im(n) d / lambda`` reaches 700, or 87 in single
+precision. A thicker one gives zero or NaN: give an opaque metal as the substrate.
 
 Sign convention: the library's ``e^{+ikz}`` -- positive optical path is
 POSITIVE phase (a matched slab gives ``t = exp(+i 2 pi n d / lambda)``).

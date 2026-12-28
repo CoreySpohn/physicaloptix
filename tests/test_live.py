@@ -20,7 +20,7 @@ from optixstuff.starlight import turned_grid
 from optixstuff.testing_optics import check_optics
 from scipy.integrate import quad
 from scipy.signal import fftconvolve
-from scipy.special import j0
+from scipy.special import j0, j1
 
 from physicaloptix import live, zernike_basis
 from physicaloptix.core import Field, PlaneKind
@@ -1042,6 +1042,37 @@ def test_the_square_of_the_fields_is_the_image_of_a_source():
     assert 0 < jnp.mean(marked) < 1
     with pytest.raises(RuntimeError, match="too far from the source"):
         pair.fields(*aside, pose)
+
+
+@vv.case("sampled-light", "code-verification", basis="exact-algebra")
+def test_a_star_may_be_one_resolution_element_wide():
+    """Fails if a resolved star has another peak than its disk, or a wider one is drawn.
+
+    A uniform disk of diameter d lowers the fringes of two samples a distance b apart to
+    2 J1(x) / x with x = pi b d / lambda (van Cittert and Zernike), and the light on the
+    axis is the sum over all pairs of samples. A star of one lambda/D is right to 0.1
+    percent. The next one is an error, also inside a compiled function.
+    """
+    optic = _optic("open")
+    amplitude = np.asarray(optic.entrance.data).real.ravel()
+    x, y = (np.asarray(axis).ravel() for axis in optic.entrance.grid.coordinates())
+    apart = np.hypot(x[:, None] - x, y[:, None] - y)
+    grid = PixelGrid.regular((1, 1), 0.4 * LOD, "arcsec")
+
+    @eqx.filter_jit
+    def peak(diameter):
+        return optic.columns(jnp.zeros(2), diameter, [BAND.low_nm], grid).data[0, 0, 0]
+
+    for wide in (0.5, 1.0):
+        phase = np.pi * apart * wide
+        fringe = 2 * j1(phase) / np.where(phase, phase, 1) + (phase == 0)
+        share = amplitude @ fringe @ amplitude / amplitude.sum() ** 2
+        np.testing.assert_allclose(
+            peak(wide * LOD) / peak(0.0), share, rtol=1e-3 * wide**6
+        )
+    for wrong in (1.01, -0.1, np.inf, np.nan):
+        with pytest.raises(RuntimeError, match="nonnegative stellar diameter"):
+            peak(wrong * LOD)
 
 
 @vv.case("sampled-light", "code-verification")

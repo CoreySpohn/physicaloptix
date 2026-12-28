@@ -22,10 +22,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from conftest import TEST_FRAME
 from hwoutils.testing import ulps
 from optixstuff import Placement
-from optixstuff.grids import PixelGrid
+from optixstuff.grids import Frame, PixelGrid
 from optixstuff.spectral import Band, Quadrature
 from slopes import check_slopes
 from test_support_outline import FRAME, D, N, demo_outline
@@ -35,7 +34,7 @@ from physicaloptix.core.chromatic import ChromaticTable
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements import CoordinateInversion, PlacedStop, SampledOptic
 from physicaloptix.path import OpticalPath, Stage, reference_node_fractions
-from physicaloptix.transforms import Fraunhofer
+from physicaloptix.transforms import Fraunhofer, Fresnel
 
 X64 = jax.config.jax_enable_x64
 PITCH = D / N
@@ -53,7 +52,7 @@ GRAD_TOL = 1e-6 if X64 else 1e-2  # tol: spike, as in the renderer tests
 @pytest.fixture(scope="module")
 def parts():
     pupil = PixelGrid.pupil(N)
-    focal = PixelGrid.focal(N, 1.0, TEST_FRAME)
+    focal = PixelGrid.focal(N, 1.0, Frame(NODES[0], 1.0, "circumscribed"))
     axis = np.asarray(grid_axis(pupil))
     xx, yy = np.meshgrid(axis, axis)
     disk = (xx**2 + yy**2 <= 0.25).astype(float)
@@ -186,9 +185,9 @@ def test_the_reference_fraction_equals_the_conjugate_grid_sum_at_two_states(
     assert miss > 10 * TOL
     relay = _relay(parts, _placement(SCIENCE))
     mask_in = reference_node_fractions(
-        relay, parts["entrance"], NODES, through="si_support"
+        relay, parts["entrance"], NODES[:1], through="si_support"
     )
-    miss = float(jnp.max(jnp.abs(mask_in - science)))
+    miss = float(jnp.abs(mask_in[0] - science[0]))
     record_property("mutant_mask_in", float(miss))
     assert miss > 10 * TOL
 
@@ -361,6 +360,19 @@ def test_the_relay_is_refused_when_it_is_not_a_pupil_chain(parts, kwargs, error,
         reference_node_fractions(relay, parts["entrance"], NODES, **kwargs)
 
 
+def test_a_mask_of_one_wavelength_is_refused_at_another(parts):
+    """Fails if a kept stage acts at a node that it was not built for.
+
+    The samples of the mask are steps in lambda/D of the first node. At the second one
+    they are other angles, and the light behind them would be that of the first.
+    """
+    relay = _relay(parts, _placement(SCIENCE))
+    with pytest.raises(ValueError, match=r"'to_focal'.*fixed at 1000 nm.*1100 nm"):
+        reference_node_fractions(
+            relay, parts["entrance"], NODES[:2], through="si_support"
+        )
+
+
 def test_a_chromatic_or_focal_entrance_is_refused(parts):
     """Fails if an entrance with a spectrum or outside the pupil plane is accepted."""
     relay = _relay(parts, _placement(SCIENCE))
@@ -434,6 +446,45 @@ def test_the_mask_out_reference_keeps_the_science_stop_frame(
     miss = float(jnp.max(jnp.abs(wrong - science)))
     record_property("mutant_wrong_frame", miss)
     assert miss > 10 * TOL
+
+
+@vv.case("reference-fraction", "code-verification", basis="exact-algebra")
+@pytest.mark.parametrize("focus", [False, True], ids=["out_of_the_pupil", "past_focus"])
+def test_a_run_without_optics_can_be_dropped(parts, focus):
+    """Fails if a run is taken for a reversal by the number of its hops.
+
+    Nothing stands in the run, so the light through it and the reference without it
+    pass the same share of the stop. A hop of 1 m out of the pupil and one of -1 m back
+    return the field. A lens to the focus, a hop past it and a lens to the next pupil
+    reverse it, in three stages. The reversed pupil misses the share by over five
+    times ``TOL``, so a wrong count shows.
+    """
+    pupil, focal = parts["pupil"], parts["focal"]
+    beam = dict(beam_diameter_m=0.05, wavelength_nm=NODES[0])
+    past = dict(plane_out=PlaneKind.INTERMEDIATE, **beam)
+    back = dict(plane_in=PlaneKind.INTERMEDIATE, plane_out=PlaneKind.PUPIL)
+    if focus:
+        run = (
+            Fraunhofer(pupil, focal, on_undersampled="record"),
+            Fresnel(focal, distance_m=0.0, plane_in=PlaneKind.FOCAL, **past),
+            Fraunhofer(focal, pupil, on_undersampled="record", **back),
+        )
+    else:
+        run = (
+            Fresnel(pupil, distance_m=1.0, **past),
+            Fresnel(pupil, distance_m=-1.0, **back, **beam),
+        )
+    stages = [Stage(f"run_{i}", op) for i, op in enumerate(run)]
+    names = tuple(stage.name for stage in stages)
+    stop = Stage("lyot_stop", _stop(parts, _placement(SCIENCE)))
+    relay, entrance = OpticalPath((*stages, stop)), _lopsided(parts)
+    known = dict(quadrature=NODES[:1], through="lyot_stop")
+    through = reference_node_fractions(relay, entrance, **known)
+    dropped = reference_node_fractions(relay, entrance, without=names, **known)
+    assert float(jnp.abs(dropped - through)[0]) < TOL
+    turned = Field(entrance.data[::-1, ::-1], parts["pupil"], PlaneKind.PUPIL)
+    wrong = reference_node_fractions(relay, turned, without=names, **known)
+    assert float(jnp.abs(wrong - through)[0]) > 5 * TOL
 
 
 @vv.case("reference-fraction", "code-verification", basis="exact-algebra")

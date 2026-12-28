@@ -28,8 +28,11 @@ def dark_zone_mask(grid, *, inner_working_angle_lod, outer_working_angle_lod):
 
     Raises:
         PrecisionError: If float64 is unavailable or an owner has narrower precision.
-        ValueError: If no pixel lies between known angles.
+        ValueError: If the grid is not in lambda/D, or no pixel lies between known
+            angles.
     """
+    if grid.unit != "lod":
+        raise ValueError(f"expected a grid in lambda/D, got one in {grid.unit!r}")
     require_float64(
         "physicaloptix.stats.dark_zone_mask",
         grid,

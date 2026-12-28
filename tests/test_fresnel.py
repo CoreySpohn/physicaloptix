@@ -313,6 +313,13 @@ class TestFresnelParaxial:
             _fresnel(PixelGrid.pupil(64), 1e-3, on_undersampled="explode")
 
 
+def test_a_grid_that_is_not_square_is_refused():
+    """Fails if a single row takes the transfer of zero frequency for all others."""
+    row = PixelGrid.regular((1, 16), 1 / 16, "pupil_diameter")
+    with pytest.raises(ValueError, match="square"):
+        Fresnel(row, distance_m=1.0, beam_diameter_m=DIAM_M, wavelength_nm=WL)
+
+
 class TestPlaneWaveEigenfunction:
     """Plane waves are eigenfunctions of the angular-spectrum transfer.
 
@@ -512,6 +519,27 @@ class TestFresnelExact:
             np.asarray(exact.data) - np.asarray(paraxial.data)
         ) / np.linalg.norm(np.asarray(paraxial.data))
         assert rel > 1e-3
+
+    def test_gate_sees_that_the_exact_phase_is_steeper(self):
+        """Fails if an exact hop is held to the chirp of a paraxial one.
+
+        The corner of the square of frequencies is at a sine of 0.85. The exact phase
+        changes there by 0.64 waves from one sample to the next, and the paraxial one
+        by 0.36. Half a wave is the limit.
+        """
+        beta, waves, modes = 0.075, 8.55, np.array([7, 8])
+        sine2 = beta**2 * (modes**2 + 8**2)
+        for method, phase in (("exact", np.sqrt(1 - sine2)), ("fresnel", -sine2 / 2)):
+            hop = Fresnel(
+                PixelGrid.pupil(16),
+                distance_m=waves * LAM_M,
+                beam_diameter_m=LAM_M / beta,
+                wavelength_nm=WL,
+                method=method,
+                on_undersampled="record",
+            )
+            step = waves * abs(phase[1] - phase[0])
+            assert (hop.sampling_parameter < 1) == (step > 0.5) == (method == "exact")
 
     def test_exact_evanescent_attenuates_never_amplifies(self):
         """Beyond the evanescent cutoff the transfer function decays (|H| < 1),

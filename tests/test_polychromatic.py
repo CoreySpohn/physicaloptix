@@ -39,17 +39,20 @@ from optixstuff.spectral import Band, SpectralRow
 from physicaloptix.core import ChromaticTable, Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements import (
+    AngularMask,
+    BandLimitedRoundMask,
     FocalPlaneMask,
     ModeBasis,
     PhaseScreen,
     SampledOptic,
     SampledPhaseScreen,
+    WindowMask,
 )
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.plan import PlanDomain
 from physicaloptix.polychromatic import PolychromaticPath
 from physicaloptix.sources import PointSource
-from physicaloptix.transforms import Fraunhofer, FullBandFraunhofer
+from physicaloptix.transforms import AffineFraunhofer, Fraunhofer, FullBandFraunhofer
 
 NPUP = 32
 NODES = (1800.0, 2400.0)
@@ -476,13 +479,16 @@ def test_check_grads_per_seam(seam):
     check_vjp(one, with_slope, (_POINT[seam],), eps=1e-6, atol=1e-6, rtol=1e-6)
 
 
-@pytest.mark.parametrize("kind", ["Fraunhofer", "frame", "planned", "FullBand", "mask"])
+@pytest.mark.parametrize(
+    "kind", ["Fraunhofer", "bound", "frame", "planned", "FullBand", "mask"]
+)
 def test_fixed_propagator_requires_per_node_binding(kind):
     """Fails if a node silently uses a propagator built for another wavelength.
 
-    The stage is built for the first node: by a reference wavelength, by the frame
-    of its lambda/D grid, or in the cached form ``plan`` returns. The band of both
-    nodes and the second node alone are refused; the first node alone is served.
+    The stage is built for the first node: by a reference wavelength, by its own
+    wavelength on a grid with the other node for a reference, by the frame of its
+    lambda/D grid, or in the cached form ``plan`` returns. The band of both nodes and
+    the second node alone are refused; the first node alone is served.
     """
     pupil, focal = _grids()
     first = focal[NODES[0]]
@@ -490,6 +496,12 @@ def test_fixed_propagator_requires_per_node_binding(kind):
     op = {
         "Fraunhofer": lambda: Fraunhofer(
             pupil, first, reference_wavelength_nm=NODES[0]
+        ),
+        "bound": lambda: Fraunhofer(
+            pupil,
+            focal[NODES[1]],
+            reference_wavelength_nm=NODES[1],
+            wavelength_nm=NODES[0],
         ),
         "frame": lambda: Fraunhofer(pupil, first),
         "planned": lambda: Fraunhofer(pupil, first),
@@ -504,6 +516,52 @@ def test_fixed_propagator_requires_per_node_binding(kind):
         with pytest.raises(ValueError, match=r"fixed.*ChromaticTable"):
             PolychromaticPath(path, _entrance(), row, DIAMETER_M)
     PolychromaticPath(path, _entrance(), alone[0], DIAMETER_M)
+
+
+@pytest.mark.float64_only(reason="focal_field needs float64")
+@pytest.mark.parametrize("kind", ["angular", "window"])
+def test_a_mask_that_follows_the_wavelength_serves_every_node(kind):
+    """Fails if a mask of fixed size on the sky is refused or bound to a wrong node.
+
+    The opaque disk is 3 lambda/D wide at the first node. At each node the share of the
+    light in a pixel is the power per square arcsec of ``focal_field`` times the area
+    of the pixel, over the power on the pupil. The disk is 2.25 lambda/D wide at the
+    second node and leaves more light there.
+    """
+    pupil = PixelGrid.pupil(NPUP)
+    frame = Frame(NODES[0], DIAMETER_M, "circumscribed")
+    if kind == "angular":
+        profile = BandLimitedRoundMask(sigma_per_arcsec=30.0)
+        mask = AngularMask(profile, FullBandFraunhofer(pupil, frame, 2))
+    else:
+        window = PixelGrid.focal(32, 0.125, frame)
+        far = np.hypot(*(np.asarray(axis) for axis in window.coordinates())) > 1.5
+        drawn = FocalPlaneMask(Fraunhofer(pupil, window), jnp.asarray(far * 1.0))
+        mask = WindowMask(drawn)
+    stages = (
+        Stage("mask", mask),
+        Stage("lyot_stop", SampledOptic(_stop(), pupil, PlaneKind.PUPIL)),
+    )
+    sky = PixelGrid.regular((16, 16), 0.02, "arcsec")
+    entrance, source = _entrance(), PointSource([0.004, -0.002])
+    to_sky = Stage("science", AffineFraunhofer(pupil, sky, DIAMETER_M))
+    path = OpticalPath((*stages, to_sky))
+    model = PolychromaticPath(path, entrance, NODES, (1.0, 1.0), DIAMETER_M)
+    seen = model.node_fractions(source).data[0]
+    power = np.sum(np.abs(entrance.data) ** 2) * pupil.pixel_area
+    for share, node_nm in zip(seen, NODES, strict=True):
+        field = OpticalPath(stages).focal_field(
+            entrance,
+            source.position_arcsec,
+            node_nm,
+            sky,
+            band=Band(*NODES),
+            diameter_m=DIAMETER_M,
+        )
+        want = np.abs(field.data) ** 2 * sky.pixel_area / power
+        atol = float(ulps(8 * NPUP, want.max()))
+        np.testing.assert_allclose(share, want, rtol=0, atol=atol)
+    assert seen[1].sum() > 1.5 * seen[0].sum()
 
 
 def test_validation():

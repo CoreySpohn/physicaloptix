@@ -301,10 +301,8 @@ class BeamSplitter(eqx.Module):
     def _amplitudes(self, field):
         """The (t, r) amplitudes to apply to this particular field."""
         if self.t is not None:
-            if self.t.ndim == 3 and (
-                field.spectrum is None
-                or self.t.shape[0] != field.spectrum.nodes_nm.shape[1]
-            ):
+            nlam = 0 if field.spectrum is None else field.data.shape[0]
+            if any(amp.ndim == 3 and len(amp) != nlam for amp in (self.t, self.r)):
                 raise ValueError(
                     "a spectral-spatial (nlam, y, x) splitter needs a "
                     "chromatic field with matching nlam"

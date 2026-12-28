@@ -28,7 +28,7 @@ from jaxtyping import Array
 from optixstuff.grids import Frame, PixelGrid
 from optixstuff.spectral import Band, Quadrature, spectral_breaks
 
-from physicaloptix._sampling import _check_focal_stage
+from physicaloptix._sampling import _check_focal_stage, _check_nodes
 from physicaloptix._sky import entrance_energy, optical_cutoff_cycles_per_sample
 from physicaloptix.core import Field, PlaneKind, validate_field
 from physicaloptix.core.chromatic import AbstractChromaticOp
@@ -543,9 +543,8 @@ def _inversions(last_dropped, flips):
     grid = getattr(op, "grid_out", None) or getattr(op, "grid", None)
     if grid is None or _planes(op)[1] is not PlaneKind.PUPIL:
         raise ValueError(
-            f"stage {last_dropped.name!r} ends a dropped run that holds a "
-            "CoordinateInversion, but the run does not end in a pupil plane on a "
-            "known grid"
+            f"stage {last_dropped.name!r} ends a dropped run that reverses the "
+            "coordinates, but the run does not end in a pupil plane on a known grid"
         )
     return [
         Stage(
@@ -598,12 +597,14 @@ def reference_node_fractions(relay, entrance, quadrature, *, through, without=()
     The mask is taken out by dropping stages: ``without`` names a contiguous run that
     starts and ends in one plane (the transform to the focal plane, the mask and the
     transform back). The stops after the run sit in the frame the science path gives
-    them: two successive pupil-focal transforms reverse both coordinates (a Fourier
+    them: light that passes a focus arrives with both coordinates reversed (a Fourier
     transform applied twice is ``f(-x)``), and each ``CoordinateInversion`` inside the
     run reverses one, so the run is replaced by the net reversal (an inversion of each
     reversed axis) on the pupil grid the run returns to. The reference then has the
-    stops in the frame of the science path. A run whose net reversal is not the
-    identity and that does not end in a pupil plane on a known grid raises.
+    stops in the frame of the science path. Hops through ``PlaneKind.INTERMEDIATE``
+    alone, as to a mirror out of the pupil and back, pass no focus. A run whose net
+    reversal is not the identity and that does not end in a pupil plane on a known grid
+    raises.
 
     Args:
         relay: The ``OpticalPath``, bound to the science state: stop placements
@@ -622,7 +623,8 @@ def reference_node_fractions(relay, entrance, quadrature, *, through, without=()
     Raises:
         KeyError: ``through`` or a name in ``without`` is not a stage.
         ValueError: The entrance is chromatic or not in the pupil plane, ``through`` is
-            dropped, or the kept stages are plane inconsistent or do not end in a pupil.
+            dropped, or the kept stages are plane inconsistent, do not end in a pupil,
+            or hold one that is built for another wavelength than a node.
     """
     if entrance.spectrum is not None:
         raise ValueError("the entrance field must be monochromatic")
@@ -634,22 +636,22 @@ def reference_node_fractions(relay, entrance, quadrature, *, through, without=()
         raise ValueError(f"through stage {through!r} is named in without")
     kept = []
     flips = {"x": False, "y": False}
-    transforms = 0
+    foci = 0
     for i, stage in enumerate(relay.stages[: last + 1]):
         if i not in dropped:
             kept.append(stage)
             continue
         if isinstance(stage.op, CoordinateInversion):
             flips[stage.op.axis] ^= True
-        planes = _planes(stage.op)
-        transforms += planes[0] is not planes[1]
+        plane_in, plane_out = _planes(stage.op)
+        foci += plane_out is PlaneKind.FOCAL and plane_in is not PlaneKind.FOCAL
         if i + 1 not in dropped:
-            if transforms // 2 % 2 == 1:  # one pair of transforms reverses both axes
+            if foci % 2:  # behind a focus both axes are reversed
                 flips = {axis: not flipped for axis, flipped in flips.items()}
             if any(flips.values()):
                 kept.extend(_inversions(stage, flips))
             flips = {"x": False, "y": False}
-            transforms = 0
+            foci = 0
     kept = tuple(kept)
     if _planes(kept[-1].op)[1] is not PlaneKind.PUPIL:
         raise ValueError(f"stage {through!r} does not end in a pupil plane")
@@ -658,6 +660,7 @@ def reference_node_fractions(relay, entrance, quadrature, *, through, without=()
         quadrature.nodes_nm if isinstance(quadrature, Quadrature) else quadrature,
         dtype=float,
     )
+    _check_nodes(path, nodes.ravel())
     inverse = 1.0 / illuminated_energy(relay, entrance)
     fractions = []
     for wavelength_nm in nodes.ravel():

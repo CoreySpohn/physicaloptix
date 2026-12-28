@@ -2,12 +2,14 @@
 
 import jax
 import numpy as np
+import pytest
 from conftest import TEST_FRAME
 from hwoutils.testing import ulps
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 
 from physicaloptix.core.grid import grid_axis
+from physicaloptix.transforms import Fraunhofer
 
 
 class TestGridConstruction:
@@ -28,6 +30,13 @@ class TestGridConstruction:
         assert grid.step == 0.25
         coords = np.asarray(grid_axis(grid))
         np.testing.assert_allclose(coords[-1], (256 / 2 - 0.5) * 0.25)
+
+    def test_a_grid_on_the_sky_is_no_grid_in_lambda_over_d(self):
+        """Fails if steps in arcsec pass for steps in lambda/D in a transform."""
+        sky = PixelGrid.regular((8, 8), 0.02, "arcsec")
+        with pytest.raises(ValueError, match="got one in 'arcsec'"):
+            Fraunhofer(PixelGrid.pupil(8), sky)
+        assert Fraunhofer(PixelGrid.pupil(8), sky.to_lod(500.0, TEST_FRAME))
 
     def test_weights_are_cell_area(self):
         grid = PixelGrid.pupil(32)

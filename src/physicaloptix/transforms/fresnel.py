@@ -107,7 +107,7 @@ class Fresnel(LinearStage, AbstractChromaticOp):
         """Build the propagator and evaluate its sampling gate.
 
         Args:
-            grid: The (same in/out) propagation grid.
+            grid: The square propagation grid, the same on both planes.
             distance_m: Physical propagation distance (meters); may be negative.
             beam_diameter_m: Physical beam diameter AT this plane (the demagnified relay
                 beam, not the primary), which forms alpha.
@@ -135,8 +135,11 @@ class Fresnel(LinearStage, AbstractChromaticOp):
                 its host tag and other quadratures use the dynamic nodes.
 
         Raises:
-            ValueError: If the method, sampling policy or spectral nodes are invalid.
+            ValueError: If the method, sampling policy or spectral nodes are invalid, or
+                if the grid is not square.
         """
+        if grid.shape[0] != grid.shape[1]:
+            raise ValueError(f"Fresnel needs a square grid, not {grid.shape}")
         if method not in ("fresnel", "exact"):
             raise ValueError(f"method must be fresnel/exact, got {method!r}")
         if index(npad) < 1:
@@ -181,6 +184,12 @@ class Fresnel(LinearStage, AbstractChromaticOp):
         """
         alpha = abs(self._alpha(float(wavelength_nm)))
         parameter = fresnel_sampling_parameter(self.grid, alpha) * self.npad**0.5
+        if self.method == "exact" and alpha:
+            # The exact phase is steeper by 1 / cos(angle), most at the corner of the
+            # square of frequencies, and without a limit where waves stop to travel.
+            beta = float(wavelength_nm) * nm2m / self.beam_diameter_m
+            sine = beta / (2 * self.grid.step)
+            parameter *= max(0.0, 1 - 2 * sine**2) ** 0.25
         check_sampling(
             self.on_undersampled,
             parameter,

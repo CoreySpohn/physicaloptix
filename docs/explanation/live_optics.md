@@ -17,6 +17,11 @@ clear 6 m pupil of 256 samples with a stop of nine tenths.
 | 1 mas | 6 | 2.3e-12 | 7e-14 |
 | 2 mas | 6 | 6.8e-12 | 4.5e-12 |
 
+The error grows as the sixth power of the diameter. The peak of a star behind a clear round pupil is 1e-5 too
+bright for a diameter of 0.5 $\lambda/D$, 7e-4 for 1 $\lambda/D$ and 3 percent for 1.8 $\lambda/D$. So a star
+that is wider than one $\lambda/D$ at the short end of the band is an error. That is 17 mas for 6 m at 500 nm,
+18 times the Sun at 10 pc. A wider disk is extended light, for `apply`.
+
 ### A star that is small enough to be a point
 
 Seven points are seven propagations. A star that the coronagraph cannot tell from a point needs one, and the

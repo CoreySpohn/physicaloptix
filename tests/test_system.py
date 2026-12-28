@@ -190,6 +190,17 @@ class TestEnergySplit:
                 plane=PlaneKind.PUPIL,
             )
 
+    @pytest.mark.parametrize("port", ["t", "r"])
+    def test_refuses_an_amplitude_of_other_wavelengths(self, port):
+        """Fails if one plane of either port serves two wavelengths."""
+        field, grid = _pupil_field()
+        two = Quadrature.build((Band(400.0, 600.0),), order=2)
+        gains = {"t": 0.0, "r": 0.0, port: jnp.ones((1, *grid.shape))}
+        split = BeamSplitter(**gains, grid=grid, plane=PlaneKind.PUPIL)
+        for light in (field, broadcast_to_spectrum(field, two)):
+            with pytest.raises(ValueError, match="matching nlam"):
+                split(light)
+
 
 class TestDichroic:
     def test_routes_color_and_conserves_per_wavelength(self):

@@ -30,7 +30,6 @@ from matplotlib.patches import Circle, Wedge
 from optixstuff.grids import PixelGrid
 from scipy.special import fresnel
 
-from physicaloptix.core.grid import grid_axis
 from physicaloptix.viz.fields import _resolved_phase_cmap
 from physicaloptix.viz.propagation import plot_propagation
 
@@ -419,7 +418,7 @@ def plot_fresnel_zones(
         _, ax = plt.subplots(layout="constrained")
     base = float(matplotlib.rcParams["lines.linewidth"])
     grid = PixelGrid.regular((samples, samples), 2.0 / (samples - 1), "pixel")
-    axis = grid_axis(grid)
+    axis = np.linspace(-1.0, 1.0, samples)
     rho = radius * np.hypot(axis[None, :], axis[:, None])
 
     artists = {}
