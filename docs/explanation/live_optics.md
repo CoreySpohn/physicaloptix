@@ -105,6 +105,10 @@ coarse, finer = optic_with(64), optic_with(128)
 assert 3e-9 < coarse.grid_contrast(finer) < 1e-8  # not for an Earth twin
 ```
 
+**Behind a square mirror or stop the samples also change real starlight, far from the star.** With 200
+samples it is 7 percent too bright at 29 $\lambda/D$, and the error grows as the square of the distance.
+[What a raster value means](raster_values.md) has the law, and the number of samples for 1 percent.
+
 The difference is what the coarser of the two leaks, to a few percent. Where the wavefront has a real error,
 that light is in both drawings and drops out, but not its product with the false wave. In this design an error of
 5 nm rms gives 3e-5 of real starlight, and 64 samples change it by 4e-7 rms, 1.5 percent, against 5e-9 without
