@@ -135,13 +135,10 @@ class BeamSplitter(eqx.Module):
                         "spectral-spatial (nlam, y, x) -- a bare (nlam,) is "
                         "ambiguous"
                     )
-                if jnp.ndim(amp) >= 2 and jnp.shape(amp)[-2:] != (
-                    grid.shape[0],
-                    grid.shape[0],
-                ):
+                if jnp.ndim(amp) >= 2 and jnp.shape(amp)[-2:] != grid.shape:
                     raise ValueError(
-                        f"{name} shape {jnp.shape(amp)} does not match grid "
-                        f"({grid.shape[0]}, {grid.shape[0]})"
+                        f"{name} shape {jnp.shape(amp)} does not match "
+                        f"grid {grid.shape}"
                     )
             # Admission uses the supplied coefficients, before storage rounds them.
             with np.errstate(over="ignore"):

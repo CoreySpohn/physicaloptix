@@ -827,3 +827,13 @@ def test_trunk_response_uses_custom_propagation():
     np.testing.assert_allclose(
         slope, 2j * basis.B, atol=ulps(6, slope.imag.max()), rtol=0
     )
+
+
+def test_splitter_routes_pixels_on_a_rectangular_grid():
+    """Each mask cell selects exactly one output at that same position."""
+    grid = PixelGrid.regular((2, 3), 1.0, "pixel")
+    mask = np.array([[0, 1, 1], [1, 1, 1]])
+    split = BeamSplitter.from_mask(mask, grid=grid, plane=PlaneKind.PUPIL)
+    ports = split(Field(jnp.ones(grid.shape), grid, PlaneKind.PUPIL))
+    np.testing.assert_array_equal(ports["reflect"].data, 1 - mask)
+    np.testing.assert_array_equal(ports["transmit"].data, mask)
