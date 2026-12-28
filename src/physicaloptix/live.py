@@ -58,7 +58,10 @@ _STEP_LOD = 0.25  # tol: algorithm, lambda/D
 
 
 # Points on a star of unit diameter, and their weights. A central one and six on a ring
-# match the first two moments of squared radius on a uniform disk.
+# match the first two moments of squared radius on a uniform disk. What they leave out
+# grows as the sixth power of the diameter, and passes 0.1 percent of the peak of a
+# clear round pupil at 1.05 lambda/D.
+_WIDEST_LOD = 1.0  # tol: algorithm, lambda/D
 _ANGLE = np.arange(6) * (math.pi / 3)
 _RING = np.stack((np.cos(_ANGLE), np.sin(_ANGLE)), axis=1) / math.sqrt(6)
 _STAR = np.concatenate((np.zeros((1, 2)), _RING)), np.array([2.0] + [1.0] * 6) / 8
@@ -518,10 +521,13 @@ class LiveOptics(AbstractOptics):
                 "one point, and this one is larger. Take "
                 "dataclasses.replace(optics, point_star_arcsec=None) to draw its disk",
             )
+        widest = lambda_d_to_arcsec(_WIDEST_LOD, self.band.low_nm, self.diameter_m)
         diameter = eqx.error_if(
             diameter,
-            ~(diameter >= 0) | ~jnp.isfinite(diameter),
-            "expected a finite nonnegative stellar diameter",
+            ~((diameter >= 0) & (diameter <= widest)),
+            "expected a nonnegative stellar diameter of up to one lambda/D at the "
+            f"short end of the band, {arcsec_to_mas(widest):g} mas: a larger star "
+            "needs more points than this draws. Give it to apply as extended light",
         )
         return diameter, *(_STAR if largest is None else one)
 
@@ -693,9 +699,11 @@ class LiveOptics(AbstractOptics):
         """Image one source of unit light at each node, per square arcsec.
 
         A star is the average of seven points, exact through degree five in the
-        position on its disk. One of up to ``point_star_arcsec`` is a point in its
-        middle. That leaves out ``diameter**2 / 32`` times the Laplacian of the image in
-        the place of the star. The page "Live optics" has the size of it.
+        position on its disk. It may be one lambda/D wide at the short end of the band,
+        where the peak of a clear pupil is 0.07 percent too bright. One of up to
+        ``point_star_arcsec`` is a point in its middle. That leaves out
+        ``diameter**2 / 32`` times the Laplacian of the image in the place of the star.
+        The page "Live optics" has the size of both errors.
 
         The spread of a wavefront is averaged over the mean and two points per column,
         at sqrt(3) times the column. That is exact through degree five along a column,
