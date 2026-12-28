@@ -29,7 +29,7 @@ import hwostyle
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
-from chargedup import IntegratingDetector as Hardware
+from chargedup import DetectorHardware
 from chargedup.integration import IntegratingDetector
 from matplotlib.colors import LogNorm
 from optixstuff import FramePlan, SimplePupil
@@ -78,7 +78,7 @@ the pixels, and a camera of coronagraphoto does all of this for a whole scene.
 
 ```{code-cell} python
 stellar_peak_phot_per_s = 2.0e3
-hardware = Hardware(
+hardware = DetectorHardware(
     pixel_scale_arcsec=0.01,
     shape=psf.shape,
     qe=0.9,
