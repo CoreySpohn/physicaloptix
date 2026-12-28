@@ -73,22 +73,16 @@ class AngularMask(AbstractChromaticOp):
             return self
         axis = grid_axis(self.transform.grid_out)
         with jax.ensure_compile_time_eval():
-            # Each row sweeps an interval. Even a very narrow override can
-            # intersect it without touching any finite grid of wavelengths.
+            # Between the ends of the band a row sweeps an interval of heights.
             ends_nm = np.array([band.low_nm, band.high_nm])
             pitch = np.asarray(self.transform.frame.lod_to_arcsec(ends_nm))
-            theta = pitch.mean() * axis
-            kwargs = {}
-            if band.width_nm:
-                if "half_span_arcsec" not in inspect.signature(says).parameters:
-                    return replace(self, runs=None)
-                kwargs["half_span_arcsec"] = np.ptp(pitch) * np.abs(axis) / 2
-            varies = np.asarray(says(theta, pitch.max() * axis.max(), **kwargs))
+            sweep = np.ptp(pitch) * np.abs(axis) / 2
+            reach = pitch.max() * axis.max()
+            varies = np.asarray(says(pitch.mean() * axis, reach, sweep))
         ends = np.flatnonzero(np.diff(varies.astype(int), prepend=0, append=0))
         runs = tuple(map(tuple, ends.reshape(-1, 2).tolist()))
-        if runs and 2 * varies.sum() < axis.size:
-            return replace(self, runs=runs)
-        return replace(self, runs=None) if self.runs is not None else self
+        few = 0 < 2 * varies.sum() < axis.size
+        return replace(self, runs=runs if few else None)
 
     def spectral_breaks_nm(self):
         """Include any transmission breaks declared by the profile."""

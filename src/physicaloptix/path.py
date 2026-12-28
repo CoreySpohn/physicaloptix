@@ -31,7 +31,7 @@ from optixstuff.spectral import Band, Quadrature, spectral_breaks
 from physicaloptix._sampling import _check_focal_stage, _check_nodes
 from physicaloptix._sky import entrance_energy, optical_cutoff_cycles_per_sample
 from physicaloptix.core import Field, PlaneKind, validate_field
-from physicaloptix.core.chromatic import AbstractChromaticOp
+from physicaloptix.core.chromatic import AbstractChromaticOp, _planes
 from physicaloptix.core.stage import apply, is_field_linear, prepare, stage_norm_bound
 from physicaloptix.elements.base import AbstractCommandableElement
 from physicaloptix.elements.basis import ModeBasis
@@ -92,13 +92,6 @@ class Stage(eqx.Module):
             Upper gain bound, or None for an undeclared gain.
         """
         return stage_norm_bound(self.op, spectrum)
-
-
-def _planes(op):
-    """The (input, output) planes an op consumes and produces."""
-    if hasattr(op, "plane_in"):
-        return op.plane_in, op.plane_out
-    return op.plane, op.plane
 
 
 def _check_entrance(entrance):

@@ -665,7 +665,7 @@ class BandLimitedRoundMask(eqx.Module):
             t = jnp.where(inside, region.amplitude.astype(dtype), t)
         return t
 
-    def rows_that_vary(self, y_arcsec, reach_arcsec, *, half_span_arcsec=0.0):
+    def rows_that_vary(self, y_arcsec, reach_arcsec, sweep_arcsec):
         """Say at which heights the transmission changes along x.
 
         Elsewhere it is one number for all ``|x| <= reach_arcsec``: beyond the profile
@@ -674,10 +674,10 @@ class BandLimitedRoundMask(eqx.Module):
         Args:
             y_arcsec: Heights in the mask plane.
             reach_arcsec: Farthest x that is asked for.
-            half_span_arcsec: How far each row moves either way across the band.
+            sweep_arcsec: How far each row moves either way across the band.
         """
         edge = 1e-9 * jnp.max(jnp.abs(y_arcsec))  # tol: algorithm, of a sample
-        edge = edge + half_span_arcsec
+        edge = edge + sweep_arcsec
         y = y_arcsec - self.center_arcsec[1]
         varies = jnp.abs(y) <= self.clip / self.sigma_per_arcsec + edge
         for region in self.regions:

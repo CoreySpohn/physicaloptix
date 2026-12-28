@@ -32,13 +32,14 @@ from optixstuff.grids import PixelGrid
 from optixstuff.spectral import spectral_breaks
 
 from physicaloptix.core import Field, PlaneKind, validate_field
+from physicaloptix.core.chromatic import _planes
 from physicaloptix.core.stage import (
     is_field_linear,
     preserves_spectrum,
     stage_norm_bound,
 )
 from physicaloptix.elements.base import _amplitude_leaf
-from physicaloptix.path import OpticalPath, Stage, _planes
+from physicaloptix.path import OpticalPath, Stage
 
 _ENERGY_TOL = 1e-10
 PORTS = ("transmit", "reflect")

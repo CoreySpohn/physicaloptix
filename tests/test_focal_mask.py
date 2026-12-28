@@ -612,7 +612,7 @@ def test_planned_mask_receives_the_node_wavelength():
     """A profile may conservatively report more rows than it needs."""
 
     class Profile:
-        def rows_that_vary(self, y, reach):
+        def rows_that_vary(self, y, reach, sweep):
             return jnp.abs(y) < 0.05
 
         def transmission(self, x, y, wavelength_nm=400.0):

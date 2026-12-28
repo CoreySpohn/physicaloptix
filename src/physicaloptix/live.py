@@ -34,6 +34,7 @@ from physicaloptix._extended import (
 )
 from physicaloptix._sampling import _check_focal_stage
 from physicaloptix.core import ChromaticTable, Field, PlaneKind
+from physicaloptix.core.chromatic import _planes
 from physicaloptix.elements import (
     AngularMask,
     CoordinateInversion,
@@ -45,7 +46,7 @@ from physicaloptix.elements import (
     TabulatedPhaseScreen,
 )
 from physicaloptix.elements.base import Element
-from physicaloptix.path import OpticalPath, Stage, _check_entrance, _planes
+from physicaloptix.path import OpticalPath, Stage, _check_entrance
 from physicaloptix.transforms import AffineFraunhofer, Fresnel
 from physicaloptix.transforms.affine import SAME_CLOCK
 

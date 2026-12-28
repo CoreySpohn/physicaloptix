@@ -37,7 +37,8 @@ class AbstractChromaticOp(eqx.Module):
         """
 
 
-def _op_planes(op):
+def _planes(op):
+    """Return the planes that an op takes and gives."""
     if hasattr(op, "plane_in"):
         return op.plane_in, op.plane_out
     return op.plane, op.plane
@@ -81,7 +82,7 @@ class ChromaticTable(AbstractChromaticOp):
             raise ValueError(
                 f"table wavelengths must be distinct, got {self.wavelengths_nm}"
             )
-        planes = {_op_planes(op) for op in self.ops}
+        planes = {_planes(op) for op in self.ops}
         if len(planes) != 1:
             raise ValueError(
                 "every op of a ChromaticTable must act between the same planes"
@@ -90,12 +91,12 @@ class ChromaticTable(AbstractChromaticOp):
     @property
     def plane_in(self):
         """The plane the ops consume."""
-        return _op_planes(self.ops[0])[0]
+        return _planes(self.ops[0])[0]
 
     @property
     def plane_out(self):
         """The plane the ops produce."""
-        return _op_planes(self.ops[0])[1]
+        return _planes(self.ops[0])[1]
 
     def at_wavelength(self, wavelength_nm):
         """The op built for exactly ``wavelength_nm``.
