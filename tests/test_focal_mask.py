@@ -594,3 +594,20 @@ def test_a_mask_by_its_rows_is_the_whole_mask():
         (got, out), (want, whole) = (slope(amplitudes, p, nm) for p in (True, False))
         assert float(jnp.max(jnp.abs(out - whole))) < ulps(64, jnp.max(jnp.abs(whole)))
         assert float(jnp.max(jnp.abs(got - want))) < ulps(512, jnp.max(jnp.abs(want)))
+
+
+def test_planned_mask_receives_the_node_wavelength():
+    """A profile may conservatively report more rows than it needs."""
+
+    class Profile:
+        def rows_that_vary(self, y, reach):
+            return jnp.abs(y) < 0.05
+
+        def transmission(self, x, y, wavelength_nm=400.0):
+            return (wavelength_nm / 800.0) * jnp.ones_like(x + y)
+
+    pupil = PixelGrid.pupil(8)
+    lens = FullBandFraunhofer(pupil, Frame(500.0, 1.0, "circumscribed"), 2)
+    planned = AngularMask(Profile(), lens).planned(Band(600.0, 600.0))
+    field = Field(jnp.ones(pupil.shape), pupil, PlaneKind.PUPIL)
+    assert float(planned.at_wavelength(600.0)(field).energy()) == pytest.approx(0.75**2)

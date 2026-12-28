@@ -103,14 +103,14 @@ class AngularMask(AbstractChromaticOp):
             wavelength_nm
         )
         transmission = self.profile.transmission
-        if self.runs is not None:
-            rows = jnp.concatenate([theta[a:b] for a, b in self.runs])
-            values = transmission(theta[None, :], rows[:, None])
-            column = transmission(theta[:1], theta)
-            return RowMask(self.transform, column, self.runs, values)
         kwargs = {}
         if "wavelength_nm" in inspect.signature(transmission).parameters:
             kwargs["wavelength_nm"] = wavelength_nm
+        if self.runs is not None:
+            rows = jnp.concatenate([theta[a:b] for a, b in self.runs])
+            values = transmission(theta[None, :], rows[:, None], **kwargs)
+            column = transmission(theta[:1], theta, **kwargs)
+            return RowMask(self.transform, column, self.runs, values)
         amplitude = transmission(theta[None, :], theta[:, None], **kwargs)
         return FocalPlaneMask(self.transform, jnp.broadcast_to(amplitude, grid.shape))
 
