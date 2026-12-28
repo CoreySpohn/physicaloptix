@@ -23,9 +23,9 @@ import numpy as np
 from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import like
 from optixstuff.grids import Image, Measure, require_band_limit
-from optixstuff.spectral import Band, SpectralRow, same_wavelength
+from optixstuff.spectral import Band, SpectralRow
 
-from physicaloptix._sampling import _built_wavelength_nm
+from physicaloptix._sampling import _check_nodes
 from physicaloptix._sky import optical_cutoff_cycles_per_sample
 from physicaloptix.core import Field
 from physicaloptix.path import OpticalPath, illuminated_energy
@@ -181,17 +181,7 @@ class PolychromaticPath(eqx.Module):
                 raise ValueError(
                     f"unknown save_names {unknown}; stages are {stage_names}"
                 )
-        for wavelength_nm in self.row.wavelengths_nm:
-            for stage in self.path.at_wavelength(wavelength_nm).stages:
-                built_nm = _built_wavelength_nm(stage.op)
-                if built_nm is None or same_wavelength(built_nm, wavelength_nm):
-                    continue
-                raise ValueError(
-                    f"stage {stage.name!r} uses a {type(stage.op).__name__} fixed at "
-                    f"{built_nm:g} nm on the path node at {wavelength_nm:g} nm; "
-                    "use a ChromaticTable with one stage per wavelength, each built "
-                    "in the frame of its node"
-                )
+        _check_nodes(self.path, self.row.wavelengths_nm)
 
     def plan(self, domain=None):
         """The model with its path planned; see ``OpticalPath.plan``.

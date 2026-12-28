@@ -28,7 +28,7 @@ from jaxtyping import Array
 from optixstuff.grids import Frame, PixelGrid
 from optixstuff.spectral import Band, Quadrature, spectral_breaks
 
-from physicaloptix._sampling import _check_focal_stage
+from physicaloptix._sampling import _check_focal_stage, _check_nodes
 from physicaloptix._sky import entrance_energy, optical_cutoff_cycles_per_sample
 from physicaloptix.core import Field, PlaneKind, validate_field
 from physicaloptix.core.chromatic import AbstractChromaticOp
@@ -622,7 +622,8 @@ def reference_node_fractions(relay, entrance, quadrature, *, through, without=()
     Raises:
         KeyError: ``through`` or a name in ``without`` is not a stage.
         ValueError: The entrance is chromatic or not in the pupil plane, ``through`` is
-            dropped, or the kept stages are plane inconsistent or do not end in a pupil.
+            dropped, or the kept stages are plane inconsistent, do not end in a pupil,
+            or hold one that is built for another wavelength than a node.
     """
     if entrance.spectrum is not None:
         raise ValueError("the entrance field must be monochromatic")
@@ -658,6 +659,7 @@ def reference_node_fractions(relay, entrance, quadrature, *, through, without=()
         quadrature.nodes_nm if isinstance(quadrature, Quadrature) else quadrature,
         dtype=float,
     )
+    _check_nodes(path, nodes.ravel())
     inverse = 1.0 / illuminated_energy(relay, entrance)
     fractions = []
     for wavelength_nm in nodes.ravel():

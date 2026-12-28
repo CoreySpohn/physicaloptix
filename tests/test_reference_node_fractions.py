@@ -22,10 +22,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from conftest import TEST_FRAME
 from hwoutils.testing import ulps
 from optixstuff import Placement
-from optixstuff.grids import PixelGrid
+from optixstuff.grids import Frame, PixelGrid
 from optixstuff.spectral import Band, Quadrature
 from slopes import check_slopes
 from test_support_outline import FRAME, D, N, demo_outline
@@ -53,7 +52,7 @@ GRAD_TOL = 1e-6 if X64 else 1e-2  # tol: spike, as in the renderer tests
 @pytest.fixture(scope="module")
 def parts():
     pupil = PixelGrid.pupil(N)
-    focal = PixelGrid.focal(N, 1.0, TEST_FRAME)
+    focal = PixelGrid.focal(N, 1.0, Frame(NODES[0], 1.0, "circumscribed"))
     axis = np.asarray(grid_axis(pupil))
     xx, yy = np.meshgrid(axis, axis)
     disk = (xx**2 + yy**2 <= 0.25).astype(float)
@@ -186,9 +185,9 @@ def test_the_reference_fraction_equals_the_conjugate_grid_sum_at_two_states(
     assert miss > 10 * TOL
     relay = _relay(parts, _placement(SCIENCE))
     mask_in = reference_node_fractions(
-        relay, parts["entrance"], NODES, through="si_support"
+        relay, parts["entrance"], NODES[:1], through="si_support"
     )
-    miss = float(jnp.max(jnp.abs(mask_in - science)))
+    miss = float(jnp.abs(mask_in[0] - science[0]))
     record_property("mutant_mask_in", float(miss))
     assert miss > 10 * TOL
 
@@ -359,6 +358,19 @@ def test_the_relay_is_refused_when_it_is_not_a_pupil_chain(parts, kwargs, error,
     relay = _relay(parts, _placement(SCIENCE))
     with pytest.raises(error, match=match):
         reference_node_fractions(relay, parts["entrance"], NODES, **kwargs)
+
+
+def test_a_mask_of_one_wavelength_is_refused_at_another(parts):
+    """Fails if a kept stage acts at a node that it was not built for.
+
+    The samples of the mask are steps in lambda/D of the first node. At the second one
+    they are other angles, and the light behind them would be that of the first.
+    """
+    relay = _relay(parts, _placement(SCIENCE))
+    with pytest.raises(ValueError, match=r"'to_focal'.*fixed at 1000 nm.*1100 nm"):
+        reference_node_fractions(
+            relay, parts["entrance"], NODES[:2], through="si_support"
+        )
 
 
 def test_a_chromatic_or_focal_entrance_is_refused(parts):

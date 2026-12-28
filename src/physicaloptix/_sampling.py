@@ -1,8 +1,10 @@
 """Stage sampling checks shared by the wavelength-dependent paths."""
 
 import numpy as np
+from hwoutils.leaves import is_concrete
+from optixstuff.spectral import same_wavelength
 
-from physicaloptix.core import ChromaticTable
+from physicaloptix.core import AbstractChromaticOp, ChromaticTable
 from physicaloptix.elements.angular_mask import AngularMask, WindowMask
 from physicaloptix.elements.focal_mask import FocalPlaneMask
 from physicaloptix.transforms import (
@@ -16,18 +18,53 @@ from physicaloptix.transforms import (
 def _built_wavelength_nm(op):
     """The wavelength in nanometers a bound stage is built for, or ``None``.
 
-    A transform onto a lambda/D grid is built for the wavelength of the grid's frame,
-    and a sampled focal mask for that of its transform. A grid without a frame gives
-    NaN, which matches no node.
+    A transform between fixed grids is built for the wavelength that it was given, or
+    else for its reference. One onto a lambda/D grid is built for the wavelength of the
+    grid's frame, and a sampled focal mask for that of its transform. A grid without a
+    frame gives NaN, which matches no node.
     """
     if isinstance(op, FocalPlaneMask):
         op = op.transform
     if not isinstance(op, (Fraunhofer, FullBandFraunhofer, WindowedFraunhofer)):
         return None
-    if getattr(op, "reference_wavelength_nm", None) is not None:
-        return op.reference_wavelength_nm
+    for name in ("wavelength_nm", "reference_wavelength_nm"):
+        if getattr(op, name, None) is not None:
+            return getattr(op, name)
     frame = op.grid_out.frame or op.grid_in.frame
     return np.nan if frame is None else frame.reference_wavelength_nm
+
+
+def _named(wavelength_nm):
+    """Name a wavelength in a message, also one that is traced."""
+    return f"{wavelength_nm:g} nm" if is_concrete(wavelength_nm) else "one wavelength"
+
+
+def _check_nodes(path, nodes_nm):
+    """Refuse a stage that is built for another wavelength than one of the nodes.
+
+    A stage that is bound to each node follows the wavelength by itself. The entries of
+    a ``ChromaticTable`` were built by hand, each for one node. A traced wavelength was
+    checked when it was concrete.
+    """
+    for node_nm in nodes_nm:
+        bound = path.at_wavelength(node_nm)
+        for stage, at_node in zip(path.stages, bound.stages, strict=True):
+            table = isinstance(stage.op, ChromaticTable)
+            if isinstance(stage.op, AbstractChromaticOp) and not table:
+                continue
+            built_nm = _built_wavelength_nm(at_node.op)
+            if (
+                built_nm is None
+                or not is_concrete(built_nm)
+                or same_wavelength(built_nm, node_nm)
+            ):
+                continue
+            raise ValueError(
+                f"stage {stage.name!r} uses a {type(at_node.op).__name__} fixed at "
+                f"{built_nm:g} nm on the path node at {node_nm:g} nm; "
+                "use a ChromaticTable with one stage per wavelength, each built "
+                "in the frame of its node"
+            )
 
 
 def _check_focal_stage(name, op, diameter_m, band):
@@ -50,7 +87,7 @@ def _check_focal_stage(name, op, diameter_m, band):
             else "use a stage that accepts a traced wavelength"
         )
         raise ValueError(
-            f"stage {name!r} uses a {type(op).__name__} fixed at {built_nm:g} nm, "
+            f"stage {name!r} uses a {type(op).__name__} fixed at {_named(built_nm)}, "
             f"which focal_field cannot reuse across wavelengths. {advice}"
         )
 
