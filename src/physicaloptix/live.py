@@ -1064,8 +1064,8 @@ class LiveOptics(AbstractOptics):
     def with_errors(self, path_nm: ArrayLike, log_amplitude: ArrayLike) -> "LiveOptics":
         """Return the optic with errors of the field on its entrance pupil.
 
-        This is for a simulation that knows the errors. Nothing is linearized, and the
-        errors pass the mask and the stops as those of a telescope do.
+        Nothing is linearized, and the errors pass the mask and the stops as those of a
+        telescope do. An optic that has such errors already gets these on top.
 
         A sample of a map is one of the entrance, as in :meth:`pupil_response`. Behind
         a reflection the maps of ``modes`` lie the other way up.
@@ -1078,7 +1078,8 @@ class LiveOptics(AbstractOptics):
         # The maps of modes are drawn as the detector sees the pupil.
         x, y = self.path._parity
         maps, coeffs = as_float_leaf(path_nm)[None, ::y, ::x], jnp.ones(1)
-        names = ("error that nobody names",)
+        count = 0 if self.modes is None else len(self.modes.names)
+        names = (f"error {count} that nobody names",)
         if self.modes is not None:
             maps = jnp.concatenate((self.modes.B, maps))
             coeffs = jnp.concatenate((self.modes.coeffs, coeffs))

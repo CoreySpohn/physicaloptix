@@ -182,6 +182,26 @@ def test_errors_of_amplitude_keep_the_light_of_the_star():
     np.testing.assert_allclose(star / stars[1], seen**2, rtol=1e-12)
 
 
+def test_errors_of_two_kinds_add_up():
+    """Errors on top of others are their sum, as the errors that stay and that move are.
+
+    Fails if the second set takes the place of the first, or is refused. Each set keeps
+    the light of its own mirror, and the two waves share none.
+    """
+    optic, grid = _optic("lyot"), _grid(at=(2.0, 1.0))
+    x, y = map(np.asarray, optic.entrance.grid.coordinates())
+    some = [np.cos(2 * np.pi * (a * x + b * y)) for a, b in ((3, 1), (-1, 4), (2, 5))]
+    one, other = ((2.0 * w, 1e-3 * some[2]) for w in some[:2])
+    both = tuple(a + b for a, b in zip(one, other, strict=True))
+
+    def star(disturbed):
+        return disturbed.columns(np.zeros(2), None, NODES, grid).data
+
+    twice = star(optic.with_errors(*one).with_errors(*other))
+    np.testing.assert_allclose(twice, star(optic.with_errors(*both)), rtol=1e-5)
+    assert np.max(np.abs(twice / star(optic.with_errors(*one)) - 1)) > 0.1
+
+
 def test_contrast_of_duplicate_polarizations():
     """Splitting a field into equal incoherent paths preserves inferred power."""
     one = _optic("vortex")
