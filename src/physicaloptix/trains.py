@@ -148,10 +148,9 @@ def build_mirror_train(
                 )
             )
         if spec.drift_basis is not None:
-            basis = ModeBasis(
+            basis = dataclasses.replace(
+                spec.drift_basis,
                 B=REFLECTION_OPD_FACTOR * spec.drift_basis.B,
-                coeffs=spec.drift_basis.coeffs,
-                kind=spec.drift_basis.kind,
             )
             out.append(
                 Stage(

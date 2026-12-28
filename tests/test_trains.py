@@ -294,3 +294,29 @@ class TestLoadTrainYaml:
         assert by_name["dm2"]["provenance"] == "exact"
         assert by_name["oap_far"]["provenance"] == "assumption"
         assert by_name["dm1"]["alpha"] == 0.0
+
+
+@pytest.mark.float64_only(reason="live wavefront commands")
+def test_named_surface_response_reaches_live_optics():
+    """One eighth wave in mirror height produces a quarter wave of delay."""
+    from optixstuff.light import Wavefront
+
+    from physicaloptix import LiveOptics
+
+    grid = PixelGrid.pupil(6)
+    field = Field(jnp.ones(grid.shape), grid, PlaneKind.PUPIL)
+    basis = ModeBasis(jnp.ones((1, *grid.shape)), jnp.zeros(1), names=("bend",))
+    path = build_mirror_train(
+        [MirrorSpec("M", 0, drift_basis=basis)],
+        grid,
+        wavelength_nm=500.0,
+        beam_diameter_m=1.0,
+    )
+    live = LiveOptics(field, path, Band(500.0, 500.0), 1.0)
+    detector = PixelGrid.regular((1, 1), 0.001, "arcsec")
+
+    def at(height):
+        wave = Wavefront(("bend",), [height])
+        return live.focal_field(jnp.zeros(2), None, 500.0, detector, wave).data
+
+    np.testing.assert_allclose(at(62.5) / at(0.0), 1j, atol=1e-12)
