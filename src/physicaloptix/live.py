@@ -862,74 +862,6 @@ class LiveOptics(AbstractOptics):
 
         return draw, node_batch
 
-    def fields(
-        self,
-        offset_arcsec: ArrayLike,
-        diameter_arcsec: ArrayLike | None,
-        nodes_nm: ArrayLike,
-        grid: PixelGrid,
-        wavefront: Wavefront | None = None,
-        pose: Pose | None = None,
-    ) -> Array:
-        """Return the complex field of one source of unit light, shape (Q, C, y, x).
-
-        The C copies are the points on a star, for each element of the Jones pupil. The
-        field is analytic in the wavefront, so ``jax.linearize`` in its coefficients is
-        the response that a wavefront control needs. Many poses under ``jax.vmap`` share
-        one propagation. A field has no status, so a source
-        beyond the reach and a sample that :meth:`columns` marks are errors: leave such
-        samples off the grid. A wavefront with a spread is refused.
-        """
-        if wavefront is not None and wavefront.spread_nm is not None:
-            raise ValueError("a field belongs to one wavefront, without a spread")
-        offset, nodes = as_float_leaf(offset_arcsec), as_float_leaf(nodes_nm)
-        require_float64("LiveOptics.fields", self, offset, nodes, wavefront, pose)
-        return _fields(
-            self,
-            offset,
-            optional(as_float_leaf)(diameter_arcsec),
-            nodes,
-            grid,
-            wavefront,
-            pose,
-        )
-
-    def _fields(self, offset, diameter_arcsec, nodes, grid, wavefront, pose):
-        width, ring, shares = self._star(diameter_arcsec)
-        offset = eqx.error_if(
-            offset,
-            ~(jnp.hypot(*offset) + width / 2 <= self.reach_arcsec),
-            "the source lies beyond the reach of the optic",
-        )
-        optic, _, _ = self._drift(wavefront)
-        shift = None if pose is None else pose.shift_arcsec
-        entrance, _ = self._incident()
-        source = self._focus(grid)
-        seen_from = source.to_clocked(offset + width * ring)
-        far = jnp.any(self._unknown(grid, shift, nodes, seen_from))
-        # On the shift, where there is one: the places of a pixel share a propagation.
-        checked = eqx.error_if(
-            offset if shift is None else shift,
-            far,
-            "some samples of the grid, moved by the pose, lie too far from the source "
-            "or from the axis for the sampled pupil",
-        )
-        offset, shift = (checked, None) if shift is None else (offset, checked)
-        roots = np.sqrt(self._share * shares)[:, None, None]
-        optic, opd_nm = optic._ready(), optic._opd_nm()
-
-        def at_node(nm):
-            def one(path, at):
-                return optic._wave(path, entrance, at, nm, grid, opd_nm, shift)
-
-            stars = [
-                roots * jax.lax.map(partial(one, path), offset + width * ring)
-                for path in optic._paths
-            ]
-            return jnp.concatenate(stars)
-
-        return jax.lax.map(at_node, nodes)
-
     def pupil_axes_m(self) -> tuple[np.ndarray, np.ndarray]:
         """Return the places in meters of the columns and rows of the entrance pupil."""
         x, y = self.entrance.grid.regular_axes()
@@ -1156,7 +1088,6 @@ class LiveOptics(AbstractOptics):
 
 
 _columns = eqx.filter_jit(LiveOptics._columns)
-_fields = eqx.filter_jit(LiveOptics._fields)
 _pupil_response = eqx.filter_jit(
     LiveOptics._pupil_response, inline=jax.Inline.JAX_EARLY
 )
