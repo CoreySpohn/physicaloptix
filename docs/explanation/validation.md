@@ -275,8 +275,8 @@ verified, not assumed (`test_gradients.py`):
   half-pixel-offset grids keep the vortex singularity off-sample by
   construction).
 - Cross-method agreement (analytic, `jvp`, `jacfwd` at $10^{-12}$) and the
-  quadratic scaling of the linearization residual live in `test_linearize.py`
-  and `test_multichannel.py`.
+  quadratic scaling of the linearization residual live in `test_linearize.py`.
+  `test_system.py` compares the trunk response with each optical path.
 
 ### Compilation contract
 

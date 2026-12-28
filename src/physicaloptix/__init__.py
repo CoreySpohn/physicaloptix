@@ -74,11 +74,6 @@ from physicaloptix.linearize import (
     remainder_bound,
 )
 from physicaloptix.live import LiveOptics
-from physicaloptix.multichannel import (
-    ChannelLinearization,
-    MultiChannelLinearization,
-    linearize_shared,
-)
 from physicaloptix.path import OpticalPath, Stage, reference_node_fractions
 from physicaloptix.phasors import (
     opd_phasor,
@@ -121,7 +116,6 @@ __all__ = [
     "AngularMask",
     "BeamSplitter",
     "Branch",
-    "ChannelLinearization",
     "ChromaticTable",
     "CommandResponse",
     "CrossBandMoments",
@@ -136,7 +130,6 @@ __all__ = [
     "LiveOptics",
     "MirrorSpec",
     "ModeBasis",
-    "MultiChannelLinearization",
     "MultiScaleVortex",
     "OpticalPath",
     "OpticalSystem",
@@ -171,7 +164,6 @@ __all__ = [
     "fourier_dm_basis",
     "linearity_residual",
     "linearize",
-    "linearize_shared",
     "linearize_stages",
     "load_train_yaml",
     "measure_remainder",

@@ -66,27 +66,6 @@ def coherent_intensity(e_nom):
     return e_nom.real**2 + e_nom.imag**2
 
 
-def incoherent_intensity(G, per_mode_rms):
-    """The incoherent halo ``Is = sum_k rms_k^2 |G_k|^2``.
-
-    Args:
-        G: Complex sensitivity stack, shape ``(m, y, x)``.
-        per_mode_rms: Per-mode rms drift, shape ``(m,)``, in the mode units
-            of ``G``'s mode coordinate.
-
-    Returns:
-        The halo intensity map, shape ``(y, x)``.
-
-    Raises:
-        PrecisionError: If float64 is unavailable or an owner has narrower precision.
-    """
-    require_float64("physicaloptix.stats.incoherent_intensity", G, per_mode_rms)
-    G = as_complex_leaf(G)
-    per_mode_rms = as_float_leaf(per_mode_rms)
-    abs2 = G.real**2 + G.imag**2
-    return jnp.tensordot(per_mode_rms**2, abs2, axes=1)
-
-
 def pixel_light(i_c, gamma, p_kernel, phi_c) -> QuadraticLight:
     """Return the law of the light in a pixel with drifting speckles.
 

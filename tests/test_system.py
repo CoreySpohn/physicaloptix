@@ -1,16 +1,22 @@
 """Tests for the beamsplitter and the forked optical system."""
 
+from typing import ClassVar
+
 import equinox as eqx
+import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from conftest import TEST_FRAME
+from hwoutils.constants import nm2m, two_pi
 from hwoutils.numerics import same_tolerance
+from hwoutils.status import OUT_OF_LINEAR_RANGE
 from hwoutils.testing import ulps
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 
+from physicaloptix.command import command_response
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements import (
@@ -22,7 +28,7 @@ from physicaloptix.elements import (
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.sources import PointSource, broadcast_to_spectrum
 from physicaloptix.system import BeamSplitter, Branch, OpticalSystem
-from physicaloptix.transforms import Fraunhofer
+from physicaloptix.transforms import Fraunhofer, Fresnel
 
 NPIX = 16
 
@@ -419,6 +425,15 @@ class TestCommandsByName:
         )
         assert system.with_commands() is system
 
+    def test_trunk_columns_exclude_the_local_command(self):
+        system = self._system()
+        field, _ = _pupil_field()
+        columns = command_response(system, field, "dm").materialize()
+        assert columns["sci"].shape == (
+            system.trunk.stage("dm").command.size,
+            *field.data.shape,
+        )
+
     def test_unknown_branch_raises_key_error(self):
         system = self._system()
         with pytest.raises(KeyError, match="no branch named"):
@@ -550,3 +565,265 @@ def test_converted_fields_are_strong_leaves(case, precision):
         assert isinstance(leaf, jax.Array), name
         assert leaf.dtype == expected, name
         assert not leaf.weak_type, name
+
+
+def _piston_system(trunk_gain, port_gain, branch_gain, amplitude):
+    """Transmit a uniform field and a one-radian piston through two stops."""
+    grid = PixelGrid.pupil(2)
+    plane = PlaneKind.PUPIL
+    field = Field(jnp.full(grid.shape, amplitude, jnp.complex64), grid, plane)
+    basis = ModeBasis(
+        jnp.ones((1, *grid.shape), jnp.float32), jnp.zeros(1, jnp.float32)
+    )
+
+    def stop_path(name, gain):
+        optic = SampledOptic(jnp.full(grid.shape, gain, jnp.float32), grid, plane)
+        return OpticalPath((Stage(name, optic),))
+
+    split = BeamSplitter(
+        t=jnp.float32(port_gain),
+        r=jnp.float32(np.sqrt(1 - port_gain**2)),
+        grid=grid,
+        plane=plane,
+    )
+    system = OpticalSystem(
+        stop_path("first", trunk_gain),
+        split,
+        (Branch("sci", "transmit", stop_path("last", branch_gain)),),
+    )
+    return system, field, basis
+
+
+class TestChannelResponse:
+    def test_compensating_channel_gains_bound_piston(self):
+        """The three transmissions give a net gain of one half for every pixel."""
+        system, field, basis = _piston_system(2.0**-64, 2.0**-64, 2.0**127, 2.0**40)
+        path, _ = system.as_channel_path("sci")
+        record = path.linearize(field, basis, wavelength_nm=two_pi).response.remainder
+        eps = jnp.array([0.1], jnp.float32)
+        phase = float(eps[0])
+        residual = 0.5 * abs(np.exp(1j * phase) - 1 - 1j * phase)
+        assert not record.bounded or record.path_gain >= 0.5
+        assert record.bound(eps) >= residual
+        assert record.status(eps, tolerance=0) == OUT_OF_LINEAR_RANGE
+
+    @pytest.mark.parametrize("owner", ["trunk", "branch", "splitter"])
+    def test_traced_transmission_preserves_piston_tangent(self, owner):
+        system, field, basis = _piston_system(1.0, 1.0, 1.0, 1.0)
+
+        def slope(transmission):
+            if owner == "splitter":
+                varied = eqx.tree_at(
+                    lambda s: (s.split.t, s.split.r),
+                    system,
+                    (transmission, jnp.sqrt(1 - transmission**2)),
+                )
+            else:
+
+                def stop(s):
+                    path = s.trunk if owner == "trunk" else s.branches[0].path
+                    return path.stages[0].op.transmission
+
+                varied = eqx.tree_at(
+                    stop, system, jnp.full(field.grid.shape, transmission)
+                )
+            path, _ = varied.as_channel_path("sci")
+            response = path.linearize(field, basis, wavelength_nm=two_pi).response
+            return response.G[0, 0, 0, 0].imag, response.remainder is not None
+
+        transmissions = jnp.array([0.25, 0.5], jnp.float32)
+        tangents, recorded = jax.vmap(slope)(transmissions)
+        np.testing.assert_array_equal(tangents, transmissions)
+        assert not jnp.any(recorded)
+        # At one radian per command unit, the piston tangent is i * transmission.
+        for derivative in (jax.grad, jax.jacfwd):
+            assert derivative(lambda t: slope(t)[0])(transmissions[0]) == 1
+
+    @pytest.mark.parametrize("named", [False, True])
+    def test_traced_calibration_arm_keeps_science_record(self, named):
+        """A calibration phase cannot change the transmitted piston response.
+
+        Args:
+            named: Whether the piston is a named trunk screen.
+        """
+        grid = PixelGrid.pupil(2)
+        plane = PlaneKind.PUPIL
+        field = Field(jnp.ones(grid.shape), grid, plane)
+        basis = ModeBasis(jnp.ones((1, *grid.shape)), jnp.zeros(1))
+        screen = PhaseScreen(basis, grid, wavelength_nm=two_pi)
+        empty = OpticalPath(())
+        trunk = OpticalPath((Stage("piston", screen),)) if named else empty
+        split = BeamSplitter.energy(0.5, grid=grid, plane=plane)
+        args = {"perturbation_stage": "piston"} if named else {"basis": basis}
+        step = jnp.array([0.1])
+
+        def science_piston(coefficient):
+            calibration = OpticalPath(
+                (Stage("screen", screen.with_command(coefficient[None])),)
+            )
+            system = OpticalSystem(
+                trunk,
+                split,
+                (
+                    Branch("sci", "transmit", empty),
+                    Branch("cal", "reflect", calibration),
+                ),
+            )
+            sci, _ = system.as_channel_path("sci")
+            cal, _ = system.as_channel_path("cal")
+            science = sci.linearize(field, wavelength_nm=two_pi, **args).response
+            calibration = cal.linearize(field, wavelength_nm=two_pi, **args).response
+            record = science.remainder
+            bound = (
+                record.bound(step) if record is not None and record.bounded else jnp.inf
+            )
+            return science.G[0, 0, 0, 0], bound, calibration.remainder is None
+
+        tangents, bounds, calibration_unverified = jax.vmap(science_piston)(
+            jnp.array([0.25, 0.5])
+        )
+        amplitude = np.sqrt(0.5)
+        np.testing.assert_allclose(
+            tangents, 1j * amplitude, atol=ulps(4, tangents[0].imag), rtol=0
+        )
+        assert jnp.all(jnp.isfinite(bounds))
+        expected_bound = 0.5 * amplitude * float(step[0]) ** 2
+        np.testing.assert_allclose(
+            bounds, expected_bound, atol=ulps(4, bounds[0]), rtol=0
+        )
+        assert jnp.all(calibration_unverified)
+
+
+@vv.case("linearization", "code-verification", basis="floating-point")
+@pytest.mark.parametrize("named", [False, True])
+def test_channel_record_includes_splitter_gain(mono_field, opd_basis, named):
+    """The splitter amplitude equals sqrt(port power), to rounding its square root."""
+    grid = mono_field.grid
+    empty = OpticalPath(())
+    screen = PhaseScreen(opd_basis, grid, wavelength_nm=500.0)
+    trunk = OpticalPath((Stage("screen", screen),)) if named else empty
+    splitter = BeamSplitter.energy(0.25, plane=mono_field.plane, grid=grid)
+    system = OpticalSystem(
+        trunk, splitter, (Branch("a", "transmit", empty), Branch("b", "reflect", empty))
+    )
+    kwargs = {"perturbation_stage": "screen"} if named else {"basis": opd_basis}
+    centers = []
+    for name, gain in (("a", np.sqrt(0.75)), ("b", 0.5)):
+        path, _ = system.as_channel_path(name)
+        response = path.linearize(mono_field, wavelength_nm=500.0, **kwargs).response
+        record = response.remainder
+        centers.append(record.center)
+        power = jnp.sum(jnp.abs(response.e_nom[0]) ** 2) * grid.pixel_area
+        np.testing.assert_allclose(power, gain**2 * mono_field.energy(), rtol=1e-6)
+        assert record.bounded
+        assert abs(record.path_gain - gain) <= ulps(2, record.path_gain)
+        np.testing.assert_array_equal(record.wavelength_domain_nm, [500.0, 500.0])
+    assert not np.array_equal(*centers)
+
+
+@vv.case("linearization", "code-verification", basis="floating-point")
+def test_nonlinear_branch_differentiates_at_nominal(mono_field, opd_basis):
+    """Squaring doubles the fractional phase slope, up to its arithmetic roundoff."""
+
+    class Square(eqx.Module):
+        plane: ClassVar = PlaneKind.PUPIL
+
+        def __call__(self, field):
+            return eqx.tree_at(lambda f: f.data, field, field.data**2)
+
+    empty = OpticalPath(())
+    split = BeamSplitter.energy(0.25, plane=mono_field.plane, grid=mono_field.grid)
+    path = OpticalPath((Stage("detector", Square()),))
+    system = OpticalSystem(empty, split, (Branch("square", "reflect", path),))
+    basis = opd_basis
+    expected = -0.25 * mono_field.data**2 * (4j * np.pi / 500) * basis.B
+    path, _ = system.as_channel_path("square")
+    channel = path.linearize(mono_field, basis, wavelength_nm=500).response
+    assert not channel.remainder.bounded
+    assert not channel.remainder.exact
+    np.testing.assert_allclose(
+        channel.G[0], expected, atol=ulps(6, abs(expected).max()), rtol=0
+    )
+
+
+@pytest.mark.parametrize("interior", [False, True])
+def test_trunk_response_matches_each_path(interior):
+    """Differentiate the trunk command on both sides of a lossless split."""
+    original, field, _ = _two_arm_system()
+    grid = field.grid
+    modes = np.random.default_rng(0).standard_normal((3, *grid.shape))
+    basis = ModeBasis(jnp.asarray(modes), jnp.zeros(3))
+    plane = PlaneKind.INTERMEDIATE if interior else PlaneKind.PUPIL
+    screen = PhaseScreen(basis, grid, wavelength_nm=500.0, plane=plane)
+    stages = (Stage("screen", screen),)
+    if interior:
+        diameter = 0.02
+        distance = 0.05 * diameter**2 / (500.0 * nm2m)
+
+        def hop(z, start, end):
+            return Fresnel(
+                grid=grid,
+                distance_m=z,
+                beam_diameter_m=diameter,
+                wavelength_nm=500.0,
+                plane_in=start,
+                plane_out=end,
+                on_undersampled="record",
+            )
+
+        stages = (
+            Stage("hop", hop(distance, field.plane, plane)),
+            *stages,
+            Stage("back", hop(-distance, plane, field.plane)),
+        )
+    trunk = OpticalPath((*stages, *original.trunk.stages))
+    system = OpticalSystem(trunk, original.split, original.branches)
+    blocks = command_response(system, field, "screen").materialize(chunk_size=2)
+    outputs, _ = system.propagate(field)
+    assert set(blocks) == {"sci", "wfs"}
+    for name, block in blocks.items():
+        path, _ = system.as_channel_path(name)
+        response = path.linearize(
+            field, wavelength_nm=500.0, perturbation_stage="screen"
+        ).response
+        assert response.grid == outputs[name].grid
+        np.testing.assert_allclose(response.e_nom[0], outputs[name].data, atol=1e-15)
+        assert response.input_energy[0] == pytest.approx(float(field.energy()))
+
+        def output(command, path=path):
+            return path.with_commands({"screen": command}).propagate(field)[0].data
+
+        truth = jnp.moveaxis(jax.jacfwd(output)(screen.command), -1, 0)
+        assert block.shape[0] == basis.n_modes
+        for columns in (block, response.G[0]):
+            relative = jnp.linalg.norm(columns - truth) / jnp.linalg.norm(truth)
+            assert relative < ulps(2 * NPIX + 3, truth.real.dtype.type(1))
+        if interior:
+            entrance = path.linearize(field, basis, wavelength_nm=500.0).response.G[0]
+            assert jnp.linalg.norm(entrance - truth) > 1e-3 * jnp.linalg.norm(truth)
+
+
+def test_trunk_response_uses_custom_propagation():
+    """Squaring the output doubles the phase slope at unit transmission."""
+
+    class SquaringSystem(OpticalSystem):
+        def propagate(self, field, *, taps=()):
+            outputs, saved = super().propagate(field, taps=taps)
+            return {
+                name: eqx.tree_at(lambda f: f.data, out, out.data**2)
+                for name, out in outputs.items()
+            }, saved
+
+    grid = PixelGrid.pupil(2)
+    field = Field(jnp.ones(grid.shape), grid, PlaneKind.PUPIL)
+    basis = ModeBasis(jnp.ones((1, *grid.shape)), jnp.zeros(1))
+    screen = PhaseScreen(basis, grid, wavelength_nm=two_pi)
+    system = SquaringSystem(
+        OpticalPath((Stage("command", screen),)),
+        BeamSplitter.energy(0.0, plane=field.plane, grid=grid),
+        (Branch("square", "transmit", OpticalPath(())),),
+    )
+    slope = command_response(system, field, "command").materialize()["square"]
+    np.testing.assert_allclose(
+        slope, 2j * basis.B, atol=ulps(6, slope.imag.max()), rtol=0
+    )

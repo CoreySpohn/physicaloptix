@@ -188,8 +188,9 @@ $$ I_c = |E_\mathrm{nom}|^2, \qquad
 I_s = \sum_k \sigma_k^2\,|G_k|^2, \qquad
 \langle I \rangle = I_c + I_s. $$
 
-`stats.coherent_intensity` and `stats.incoherent_intensity` are those two sums, as pure functions of the same
-`(E_nom, G)`. We spend a total wavefront budget of 100 pm, spread evenly over the modes. A budget that small is
+`stats.coherent_intensity` gives the light of the still field. For the halo, multiply each mode's
+squared response by its variance and sum over the mode axis. Independent modes have no cross terms
+in the mean. We spread 100 pm of total wavefront error evenly over the modes. A budget that small is
 what a space coronagraph asks of its wavefront control, and it puts the halo at the same level as the leakage,
 which is where the interesting statistics are.
 
@@ -198,7 +199,7 @@ TOTAL_RMS = 0.1  # nm of wavefront error, in quadrature over modes
 per_mode_rms = jnp.full((lin.n_modes,), TOTAL_RMS / np.sqrt(lin.n_modes))
 
 Ic = np.asarray(stats.coherent_intensity(lin.response.e_nom[0])) / PEAK
-Is = np.asarray(stats.incoherent_intensity(lin.response.G[0], per_mode_rms)) / PEAK
+Is = np.asarray(jnp.tensordot(per_mode_rms**2, jnp.abs(lin.response.G[0]) ** 2, axes=1)) / PEAK
 mean_I = Ic + Is
 
 mask = np.asarray(stats.dark_zone_mask(focal, inner_working_angle_lod=3.0, outer_working_angle_lod=9.0))

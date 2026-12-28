@@ -1,27 +1,22 @@
 """Validity of linearized field products at their wavelengths of use."""
 
 from dataclasses import replace
-from typing import ClassVar
 
-import equinox as eqx
 import ineedvalidation as vv
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from conftest import TEST_FRAME
 from hwoutils.status import NO_LINEAR_BOUND, NONFINITE, OUT_OF_LINEAR_RANGE
-from hwoutils.testing import ulps
 from optixstuff import FocalResponse
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 
 from physicaloptix.core import Field, PlaneKind
-from physicaloptix.elements import ModeBasis, PhaseScreen
+from physicaloptix.elements import ModeBasis
 from physicaloptix.field_factor import FieldFactor
 from physicaloptix.linearize import linearize
-from physicaloptix.multichannel import linearize_shared
-from physicaloptix.path import OpticalPath, Stage
-from physicaloptix.system import BeamSplitter, Branch, OpticalSystem
+from physicaloptix.path import OpticalPath
 
 
 @vv.case("linearization", "code-verification", basis="exact-algebra")
@@ -143,70 +138,6 @@ def test_field_factor_preserves_physical_remainder(small_path, mono_field, opd_b
     np.testing.assert_array_equal(second.e_nom, 2 * factor.e_nom)
     np.testing.assert_array_equal(second.factor, 3 * factor.factor)
     assert second.input_energy == 0.5
-
-
-@vv.case("linearization", "code-verification", basis="floating-point")
-@pytest.mark.parametrize("named", [False, True])
-def test_channel_record_includes_splitter_gain(mono_field, opd_basis, named):
-    """The splitter amplitude equals sqrt(port power), to rounding its square root."""
-    grid = mono_field.grid
-    empty = OpticalPath(())
-    screen = PhaseScreen(opd_basis, grid, wavelength_nm=500.0)
-    trunk = OpticalPath((Stage("screen", screen),)) if named else empty
-    splitter = BeamSplitter.energy(0.25, plane=mono_field.plane, grid=grid)
-    system = OpticalSystem(
-        trunk, splitter, (Branch("a", "transmit", empty), Branch("b", "reflect", empty))
-    )
-    kwargs = {"shared_stage": "screen"} if named else {"basis": opd_basis}
-    channels = linearize_shared(system, mono_field, wavelength_nm=500.0, **kwargs)
-    for name, gain in (("a", np.sqrt(0.75)), ("b", 0.5)):
-        record = channels[name].remainder
-        assert record.bounded
-        assert abs(record.path_gain - gain) <= ulps(2, record.path_gain)
-        np.testing.assert_array_equal(record.wavelength_domain_nm, [500.0, 500.0])
-    assert not np.array_equal(
-        channels["a"].remainder.center, channels["b"].remainder.center
-    )
-
-
-@vv.case("linearization", "code-verification", basis="floating-point")
-@pytest.mark.parametrize("override", ["branch", "system"])
-def test_nonlinear_branch_differentiates_at_nominal(mono_field, opd_basis, override):
-    """Squaring doubles the fractional phase slope, up to its arithmetic roundoff."""
-
-    class Square(eqx.Module):
-        plane: ClassVar = PlaneKind.PUPIL
-
-        def __call__(self, field):
-            return eqx.tree_at(lambda f: f.data, field, field.data**2)
-
-    class SquaringSystem(OpticalSystem):
-        def propagate(self, field, *, taps=()):
-            outputs, saved = super().propagate(field, taps=taps)
-            return {name: Square()(out) for name, out in outputs.items()}, saved
-
-    empty = OpticalPath(())
-    if override == "branch":
-        split = BeamSplitter.energy(0.25, plane=mono_field.plane, grid=mono_field.grid)
-        path = OpticalPath((Stage("detector", Square()),))
-        system = OpticalSystem(empty, split, (Branch("square", "reflect", path),))
-        basis = opd_basis
-        expected = -0.25 * mono_field.data**2 * (4j * np.pi / 500) * basis.B
-    else:
-        grid = PixelGrid.pupil(2)
-        mono_field = Field(jnp.ones(grid.shape), grid, PlaneKind.PUPIL)
-        split = BeamSplitter.energy(0.0, plane=mono_field.plane, grid=grid)
-        system = SquaringSystem(empty, split, (Branch("square", "transmit", empty),))
-        basis = ModeBasis(jnp.ones((1, *grid.shape)), jnp.zeros(1), "amplitude")
-        expected = jnp.full_like(basis.B, 2)
-    channel = linearize_shared(system, mono_field, wavelength_nm=500, basis=basis)[
-        "square"
-    ]
-    assert not channel.remainder.bounded
-    assert not channel.remainder.exact
-    np.testing.assert_allclose(
-        channel.g_shared, expected, atol=ulps(6, abs(expected).max()), rtol=0
-    )
 
 
 @pytest.mark.parametrize("interpolated", [False, True])

@@ -382,8 +382,9 @@ does not end at the rim, where the pupil ends the light. [Live optics](../explan
 An OPD of $h$ nanometers is a phase of $2\pi h/\lambda$.
 An explicit basis passed to `linearize` perturbs the input field.
 The analytic method assumes every stage is linear in the field.
-For modes on an optic, pass `perturbation_stage` to `linearize` or
-`shared_stage` to `linearize_shared`. Both use `command_response`
+For modes on an optic, pass `perturbation_stage` to `linearize`. For one branch of a
+forked system, use `path, _ = system.as_channel_path(name)` first.
+The named stage uses `command_response`
 to differentiate the element's applied optical response around its
 current command. The response exposes a directional derivative and
 chunked Jacobian materialization.

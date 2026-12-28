@@ -33,9 +33,7 @@ from physicaloptix import (
     measure_remainder,
     remainder_bound,
 )
-from physicaloptix.multichannel import linearize_shared
 from physicaloptix.sources import broadcast_to_spectrum
-from physicaloptix.system import BeamSplitter, Branch, OpticalSystem
 from physicaloptix.transforms import Fraunhofer
 
 
@@ -521,13 +519,8 @@ def test_traced_incident_field_and_wavelength(optics):
     assert dw == pytest.approx(-0.5 / two_pi)
 
 
-@pytest.mark.parametrize("shared", [False, True])
-def test_traced_stage_grid_preserves_piston_tangent(shared):
-    """Relabeling a grid leaves the unit piston tangent equal to i.
-
-    Args:
-        shared: Whether the geometry stage sits in a splitter branch.
-    """
+def test_traced_stage_grid_preserves_piston_tangent():
+    """Relabeling a grid leaves the unit piston tangent equal to i."""
 
     class RelabelGrid(eqx.Module):
         plane: ClassVar = PlaneKind.FOCAL
@@ -547,7 +540,6 @@ def test_traced_stage_grid_preserves_piston_tangent(shared):
     grid = PixelGrid.focal(2, 1.0, TEST_FRAME)
     field = Field(jnp.ones(grid.shape), grid, PlaneKind.FOCAL)
     basis = ModeBasis(jnp.ones((1, *grid.shape)), jnp.zeros(1))
-    split = BeamSplitter.energy(0.0, grid=grid, plane=field.plane)
 
     def slope(wavelength):
         target = grid.to_arcsec(wavelength)
@@ -557,13 +549,6 @@ def test_traced_stage_grid_preserves_piston_tangent(shared):
                 Stage("restore", RelabelGrid(target, grid)),
             )
         )
-        if shared:
-            system = OpticalSystem(
-                OpticalPath(()), split, (Branch("sci", "transmit", path),)
-            )
-            model = linearize_shared(system, field, wavelength_nm=two_pi, basis=basis)
-            science = model["sci"]
-            return science.g_shared[0, 0, 0], science.remainder is None
         model = linearize(path, field, basis, wavelength_nm=two_pi)
         return model.response.G[0, 0, 0, 0], model.response.remainder is None
 

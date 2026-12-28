@@ -14,7 +14,6 @@ from physicaloptix.speckle import SpeckleProcess
 from physicaloptix.stats import (
     coherent_intensity,
     dark_zone_mask,
-    incoherent_intensity,
     pixel_light,
 )
 
@@ -61,17 +60,6 @@ class TestIntensitySplit:
             rtol=1e-14,
         )
 
-    def test_incoherent_intensity_sums_mode_variances(self):
-        rng = np.random.default_rng(0)
-        g = rng.standard_normal((3, 8, 8)) + 1j * rng.standard_normal((3, 8, 8))
-        rms = np.array([1.0, 2.0, 0.5])
-        expected = np.sum((rms**2)[:, None, None] * np.abs(g) ** 2, axis=0)
-        np.testing.assert_allclose(
-            np.asarray(incoherent_intensity(jnp.asarray(g), jnp.asarray(rms))),
-            expected,
-            rtol=1e-12,
-        )
-
 
 @pytest.mark.float64_only(reason="physicaloptix.stats requires float64")
 class TestMonteCarloConsistency:
@@ -101,7 +89,7 @@ class TestMonteCarloConsistency:
         eps = jax.vmap(lambda key: process.draw(key, times).nm[0])(keys)
         mean = np.mean(np.abs(e_nom + np.tensordot(eps, g, axes=1)) ** 2, axis=0)
         ic = np.asarray(coherent_intensity(e_nom))
-        is_ = np.asarray(incoherent_intensity(g, rms * jnp.ones(3)))
+        is_ = rms**2 * np.sum(np.abs(g) ** 2, axis=0)
         # Dark-zone-scale statistics: agree to a few percent over 400 draws.
         ratio = mean.mean() / (ic + is_).mean()
         np.testing.assert_allclose(ratio, 1.0, rtol=0.05)
