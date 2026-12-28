@@ -18,7 +18,7 @@ from hwoutils.precision import like, require_float64
 from hwoutils.status import is_unknown
 from jaxtyping import Array, ArrayLike
 from optixstuff.grids import PixelGrid
-from optixstuff.light import PIXEL_UNKNOWN, Image, Lattice, Pose, Wavefront
+from optixstuff.light import PIXEL_UNKNOWN, FocalField, Image, Lattice, Pose, Wavefront
 from optixstuff.optics import AbstractOptics, Support
 from optixstuff.placement import Placement
 from optixstuff.spectral import Band
@@ -752,6 +752,27 @@ class LiveOptics(AbstractOptics):
         The modes are added up here, the stops are drawn, and the rows are found in
         which a mask varies. That holds for all nodes.
         """
+        return self._drawing(
+            offset_arcsec, diameter_arcsec, grid, wavefront, pose, False
+        )
+
+    def focal_field(
+        self, offset_arcsec, diameter_arcsec, nm, grid, wavefront=None, pose=None
+    ) -> FocalField:
+        """Give a spectrograph waves for every point, drift and Jones element.
+
+        Keep the signed weights of the drift separate from the amplitudes.
+        The marks follow the same reach and sampling tests as the image.
+        """
+        draw, _ = self._drawing(
+            offset_arcsec, diameter_arcsec, grid, wavefront, pose, True
+        )
+        return draw(as_float_leaf(nm)[None])
+
+    def _drawing(
+        self, offset_arcsec, diameter_arcsec, grid, wavefront, pose, keep_field
+    ):
+        """Prepare one optical path for images or the waves that produce them."""
         offset = as_float_leaf(offset_arcsec)
         require_float64("LiveOptics.columns", self, offset, wavefront, pose)
         if offset.shape != (2,):
@@ -779,7 +800,8 @@ class LiveOptics(AbstractOptics):
             def point(i, index):
                 star, draw = jnp.divmod(index, len(weights) // len(positions))
                 here = optic if steps is None else optic._move(steps[draw])
-                return here._point(
+                evaluate = here._wave if keep_field else here._point
+                return evaluate(
                     here._paths[i],
                     entrance,
                     positions[star],
@@ -791,6 +813,19 @@ class LiveOptics(AbstractOptics):
                 )
 
             points = jnp.arange(len(weights))
+            if keep_field:
+                waves = jnp.stack(
+                    [
+                        jax.lax.map(partial(point, i), points, batch_size=batch)
+                        for i in range(len(self._paths))
+                    ]
+                )
+                # A negative approximation to an average over the drift is
+                # unreliable, even if a second polarization conceals it.
+                negative = jnp.any(
+                    jnp.einsum("c,pcyx->pyx", weights, power(waves)) < 0, axis=0
+                )
+                return waves.reshape(-1, *grid.shape), negative
             images = jnp.stack(
                 [
                     weighted_sum(partial(point, i), points, weights, batch)
@@ -820,6 +855,9 @@ class LiveOptics(AbstractOptics):
             unknown = negative | self._unknown(grid, shift, nodes, source)
             status = self.mark_source(placed, place, diameter_arcsec, grid, pose)
             status = status | jnp.where(placed & unknown, PIXEL_UNKNOWN, 0)
+            if keep_field:
+                shares = self._share * np.tile(weights, len(self._paths))
+                return FocalField(data[0], shares, status[0], grid, self._cutoff)
             return Image(data, status, grid, ("node",), "density", self._cutoff)
 
         return draw, node_batch
