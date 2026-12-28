@@ -1,5 +1,6 @@
 """Incoherent focal densities from a live pupil relay."""
 
+import itertools
 import math
 from collections.abc import Callable
 from dataclasses import replace
@@ -912,10 +913,10 @@ class LiveOptics(AbstractOptics):
     def _pupil_response(self, nodes, grid, at, wavefront, pose, offset) -> Array:
         optic, _, _ = self._drift(wavefront)
         shift = None if pose is None else pose.shift_arcsec
-        entrance, _ = self._incident()
-        # The power is that of the entrance without its amplitude modes.
-        lit, whole = self._lit
-        share = _light(whole, lit) * lit.grid.pixel_area
+        entrance, whole = self._incident()
+        # An error is counted from its mean over the light that is on the pupil now.
+        share = _light(whole, entrance)
+        share = share / jnp.sum(share)
         optic, opd_nm = optic._ready(), optic._opd_nm()
 
         def backward(path, nm):
@@ -1073,21 +1074,28 @@ class LiveOptics(AbstractOptics):
         Args:
             path_nm: Optical path to add at each sample of the pupil, in nm.
             log_amplitude: Logarithm of the factor on the amplitude there. It moves
-                light on the pupil and adds none.
+                the light that is on the pupil and adds none.
         """
         # The maps of modes are drawn as the detector sees the pupil.
         x, y = self.path._parity
         maps, coeffs = as_float_leaf(path_nm)[None, ::y, ::x], jnp.ones(1)
-        count = 0 if self.modes is None else len(self.modes.names)
-        names = (f"error {count} that nobody names",)
+        taken = set(self._mode_names)
+        if self.amplitude_modes is not None:
+            taken |= set(self.amplitude_modes.names)
+
+        def free(name):
+            """Return a name that no mode has."""
+            tried = (f"{name} {i}" for i in itertools.count(1))
+            return next(one for one in tried if one not in taken)
+
+        names = (free("path that nobody names"),)
         if self.modes is not None:
             maps = jnp.concatenate((self.modes.B, maps))
             coeffs = jnp.concatenate((self.modes.coeffs, coeffs))
             names = self.modes.names + names
-        lit, whole = self._lit
-        gain = jnp.exp(as_float_leaf(log_amplitude))
-        light = jnp.sum(_light(whole, lit) * gain**2) * lit.grid.pixel_area
-        gain = (gain / jnp.sqrt(light))[::y, ::x]
+        factor, light = jnp.exp(as_float_leaf(log_amplitude)), _light(*self._incident())
+        factor = factor * jnp.sqrt(jnp.sum(light) / jnp.sum(light * factor**2))
+        gain = factor[::y, ::x]
         if self.amplitude_modes is not None:
             own = self.amplitude_modes
             gain = gain * (1 + jnp.tensordot(own.coeffs, own.B, axes=1))
@@ -1095,7 +1103,7 @@ class LiveOptics(AbstractOptics):
             (gain - 1)[None],
             jnp.ones(1),
             kind="amplitude",
-            names=("amplitude that nobody names",),
+            names=(free("amplitude that nobody names"),),
         )
         modes = ModeBasis(maps, coeffs, names=names)
         return replace(self, modes=modes, amplitude_modes=amplitude)

@@ -65,12 +65,13 @@ def test_a_ripple_of_path_is_two_faint_copies(clock):
 
 
 @pytest.mark.medium(reason="fields with errors of both signs, and their transpose")
-@pytest.mark.parametrize("kind", ("vortex", "lyot", "upside down"))
+@pytest.mark.parametrize("kind", ("vortex", "lyot", "upside down", "uneven"))
 def test_the_answer_of_the_pupil_is_the_change_of_the_field(kind):
     """Fails if the transpose loses a phase, a mask, a turn of the grid or a drift.
 
     One optic turns the pupil over in front of its mask, as NIRCam does. Path and
-    amplitude of a sample then still belong to that sample of the entrance.
+    amplitude of a sample then still belong to that sample of the entrance. The mirror
+    of another has less light on one side, and errors count from their mean over that.
 
     Rough errors of path and amplitude go through the whole optic with both signs, so
     that what is left is of third order. The star's light turned as a whole is no change
@@ -80,6 +81,10 @@ def test_the_answer_of_the_pupil_is_the_change_of_the_field(kind):
     if kind == "upside down":
         flip = Stage("flip", CoordinateInversion(optic.entrance.grid, "y"))
         optic = replace(optic, path=OpticalPath((flip, *optic.path.stages)))
+    if kind == "uneven":
+        x, _ = optic.entrance.grid.coordinates()
+        dust = ModeBasis(x[None], jnp.array([0.8]), "amplitude", names=("dust",))
+        optic = replace(optic, amplitude_modes=dust)
     grid, drift = _grid(clock, at=(2.0, 1.0)), Wavefront(("focus",), [7.0])
     rows, columns = np.array([0, 1, 2, 4]), np.array([1, 3, 2, 0])
     star = np.array([0.02, -0.01]) * LOD
@@ -158,7 +163,7 @@ def test_errors_of_amplitude_keep_the_light_of_the_star():
 
     The peak of the star is the square of the summed field over the light of the pupil,
     written out here. An even sky keeps all of its light. An error of the amplitude that
-    the optic has by itself stays.
+    the optic has by itself stays, with all the light that it leaves.
     """
     optic = _optic("open")
     x, _ = optic.entrance.grid.coordinates()
@@ -177,28 +182,33 @@ def test_errors_of_amplitude_keep_the_light_of_the_star():
     dust = ModeBasis(x[None] ** 2, jnp.array([2.0]), "amplitude", names=("dust",))
     dusty = replace(optic, amplitude_modes=dust).with_errors(np.zeros(x.shape), waves)
     star = dusty.columns(np.zeros(2), None, NODES[:1], grid).data[0, 2, 2]
-    field = pupil * np.exp(waves)
-    seen = np.sum(field * (1 + 2 * np.asarray(x) ** 2)) / np.sum(field)
-    np.testing.assert_allclose(star / stars[1], seen**2, rtol=1e-12)
+    behind = pupil * (1 + 2 * np.asarray(x) ** 2)
+    light = np.sum(behind**2) / np.sum(pupil**2)
+    field = behind * np.exp(waves)
+    seen = light * np.sum(field) ** 2 / np.sum(field**2)
+    np.testing.assert_allclose(star / stars[0], seen / peaks[0], rtol=1e-12)
 
 
-def test_errors_of_two_kinds_add_up():
-    """Errors on top of others are their sum, as the errors that stay and that move are.
+def test_errors_on_top_of_errors_are_their_sum():
+    """Fails if a second set of errors takes the place of the first, or is refused.
 
-    Fails if the second set takes the place of the first, or is refused. Each set keeps
-    the light of its own mirror, and the two waves share none.
+    Both sets have a share of the same wave of amplitude, which is 3 percent. Fails too
+    if each keeps the light of a bare mirror: the image would then be off by 2e-3. A
+    mode of the optic has a name like those that errors get.
     """
     optic, grid = _optic("lyot"), _grid(at=(2.0, 1.0))
     x, y = map(np.asarray, optic.entrance.grid.coordinates())
+    named = replace(optic.modes, names=("path that nobody names 1", "focus"))
+    optic = replace(optic, modes=named)
     some = [np.cos(2 * np.pi * (a * x + b * y)) for a, b in ((3, 1), (-1, 4), (2, 5))]
-    one, other = ((2.0 * w, 1e-3 * some[2]) for w in some[:2])
+    one, other = ((2.0 * w, 3e-2 * some[2]) for w in some[:2])
     both = tuple(a + b for a, b in zip(one, other, strict=True))
 
     def star(disturbed):
         return disturbed.columns(np.zeros(2), None, NODES, grid).data
 
     twice = star(optic.with_errors(*one).with_errors(*other))
-    np.testing.assert_allclose(twice, star(optic.with_errors(*both)), rtol=1e-5)
+    np.testing.assert_allclose(twice, star(optic.with_errors(*both)), rtol=1e-10)
     assert np.max(np.abs(twice / star(optic.with_errors(*one)) - 1)) > 0.1
 
 
