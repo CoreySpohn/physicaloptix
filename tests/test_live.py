@@ -1034,6 +1034,19 @@ def test_the_square_of_the_fields_is_the_image_of_a_source():
             atol=float(ulps(512, image.max())),
         )
     spread = Wavefront(("tip",), jnp.zeros(1), jnp.eye(1))
+    for drift in (wave, spread):
+        field = pair.focal_field(AT, 0.001, nodes[0], grid, drift, here)
+        image = pair.columns(AT, 0.001, nodes[:1], grid, drift, here)
+        np.testing.assert_array_equal(field.status, image.status[0])
+        np.testing.assert_allclose(
+            field.intensity().data,
+            image.data[0],
+            rtol=0,
+            atol=float(ulps(512, image.data.max())),
+        )
+        if drift is wave:
+            weighted = jnp.sqrt(field.weights)[:, None, None] * field.data
+            np.testing.assert_allclose(weighted, fields[0], atol=1e-12)
     with pytest.raises(ValueError, match="without a spread"):
         pair.fields(AT, None, nodes, grid, spread)
     aside = jnp.array([-2 * LOD, 0.0]), None, nodes, grid, wave
