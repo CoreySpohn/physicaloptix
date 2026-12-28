@@ -491,3 +491,11 @@ class TestMftSamplingParameter:
             mft_sampling_parameter(b, a),
             rtol=1e-12,
         )
+
+
+def test_sampling_checks_the_largest_phase_step():
+    """The middle gap spans 1.8 cycles at the outermost frequency."""
+    x = np.array([-1.0, -0.9, 0.9, 1.0])
+    u = np.linspace(-1.0, 1.0, 9)
+    assert mft_sampling_parameter(x, u) == pytest.approx(1 / 3.6)
+    assert mft_sampling_parameter(u, x) == pytest.approx(1 / 3.6)

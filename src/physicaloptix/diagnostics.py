@@ -53,11 +53,10 @@ def mft_sampling_parameter(x_in, x_out):
     """
     x_in = np.asarray(x_in, float)
     x_out = np.asarray(x_out, float)
-    dx_in = abs(x_in[1] - x_in[0])
-    dx_out = abs(x_out[1] - x_out[0])
-    p_in = 1.0 / (2.0 * np.max(np.abs(x_out)) * dx_in)
-    p_out = 1.0 / (2.0 * np.max(np.abs(x_in)) * dx_out)
-    return float(min(p_in, p_out))
+    dx_in = np.max(np.abs(np.diff(x_in)), initial=0.0)
+    dx_out = np.max(np.abs(np.diff(x_out)), initial=0.0)
+    fastest = max(np.max(np.abs(x_out)) * dx_in, np.max(np.abs(x_in)) * dx_out)
+    return float(0.5 / fastest) if fastest else float("inf")
 
 
 def fresnel_sampling_parameter(grid, alpha):
