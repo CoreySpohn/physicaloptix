@@ -9,6 +9,7 @@ from hwoutils.constants import arcsec2rad, nm2m, two_pi
 from hwoutils.leaves import canonical
 from hwoutils.precision import PrecisionError
 from hwoutils.quadrature import gauss_legendre_rule
+from hwoutils.short_read import ShortRead
 from scipy.special import sici
 
 from physicaloptix import SlicerRelay
@@ -59,6 +60,22 @@ def test_slits_and_edges():
     np.testing.assert_allclose(
         mapped[1, 0], slit(xx - 1.25) * slit(yy), rtol=0, atol=1e-10
     )
+    # A quarter-wave piston puts the second aperture in quadrature.
+    # Require its full complex amplitude through the last lag on each
+    # axis, to one part per million for the finite interpolation stencil.
+    regular = relay.grating_grid(
+        field[:, 0],
+        slits,
+        (sx, sy, jnp.ones_like(root)),
+        nm,
+        (48, 64),
+        (0.25, 0.25),
+        ShortRead(0.25, 40),
+    )
+    across = (np.arange(64) - 32) * 0.25
+    along = (np.arange(48) - 24) * 0.25
+    expected = np.outer(slit(along), slit(across) + 1j * slit(across - 1.25))
+    np.testing.assert_allclose(regular, expected, rtol=0, atol=1e-6)
     pair = first - 1j * relay.phase(nm)[1] * second
     np.testing.assert_allclose(
         abs(pair) ** 2, (single + shifted) ** 2, rtol=0, atol=1e-10

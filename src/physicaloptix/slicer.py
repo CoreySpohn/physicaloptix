@@ -6,6 +6,7 @@ import jax.numpy as jnp
 from hwoutils.constants import arcsec2rad, nm2m, two_pi
 from hwoutils.leaves import as_float64, refuse_if, require_range
 from hwoutils.precision import require_float64
+from hwoutils.short_read import ShortRead
 from jaxtyping import Array, ArrayLike
 
 from physicaloptix.phasors import opd_phasor, tilt_phasor
@@ -125,6 +126,76 @@ class SlicerRelay(eqx.Module):
         )
         return wave * slits[2][:, None]
 
+    def _source(self, images, slits, scale):
+        """Weight slit fields for integration and apply pupil displacement."""
+        u, v, root = slits
+        walk = -self.walk_m.T[:, :, None, None] * scale
+        phase = tilt_phasor((u[:, None], v[:, :, None]), tuple(walk))
+        return images * (root * phase)[:, None]
+
+    def grating_grid(
+        self,
+        image: Array,
+        slits: tuple,
+        registration: tuple,
+        wavelength_nm: ArrayLike,
+        shape: tuple[int, int],
+        pitch_arcsec: tuple[float, float],
+        stencil: ShortRead,
+    ) -> Array:
+        """Complex field of one point on a shared regular grating image.
+
+        Give the weighted slit field (strips, along, across) before
+        piston, the nodes and the same registration as in diffract.
+        Shape is rows, columns. Pitch is x, y. Index size // 2 is zero.
+        The interpolation stencil must hold each registered slit around
+        its midpoint and resolve the field bandwidth on both axes.
+
+        Deposit by the transpose of band-limited interpolation. The
+        kernel is sampled at every signed lag on a doubled axis, so
+        distant slits interfere without periodic copies of their wings.
+        """
+        require_float64("grating grid", self, image)
+        scale = arcsec2rad / (nm2m * wavelength_nm)
+        fx, fy = jnp.asarray(self.grating_m) * scale
+        dx, dy = pitch_arcsec
+        x, y, stretch = registration
+        source = self._source(image[:, None], slits, scale)[:, 0]
+        source *= stretch * self.phase(wavelength_nm)[:, None, None]
+        origin = []
+        local = []
+        for axis, place in enumerate((y / dy, x / dx)):
+            mid = (place.min((1, 2)) + place.max((1, 2))) / 2
+            low = jnp.rint(mid).astype(jnp.int32) - stencil.count[axis] // 2
+            local.append(place - low[:, None, None])
+            origin.append(low + shape[axis] // 2)
+        bad = (fx * dx > 2 * stencil.cycles[1]) | (fy * dy > 2 * stencil.cycles[0])
+        for low, size, n in zip(origin, stencil.count, shape, strict=True):
+            bad |= jnp.any((low < 0) | (low + size > n))
+        source = refuse_if(
+            bad | ~stencil.holds(local[1], local[0]),
+            source,
+            "enlarge or refine the grating grid",
+        )
+        blocks = jax.lax.map(
+            lambda args: stencil.deposit(*args), (source, local[1], local[0])
+        )
+        rows, cols = (
+            start[:, None] + jnp.arange(n, dtype=jnp.int32)
+            for start, n in zip(origin, stencil.count, strict=True)
+        )
+        wave = (
+            jnp.zeros(shape, source.dtype)
+            .at[rows[:, :, None], cols[:, None]]
+            .add(blocks)
+        )
+        for n, step, freq in ((shape[1], dx, fx), (shape[0], dy, fy)):
+            lag = jnp.arange(2 * n, dtype=jnp.int32)
+            kernel = freq * jnp.sinc(freq * step * jnp.minimum(lag, 2 * n - lag))
+            padded = jnp.fft.fft(wave, n=2 * n) * jnp.fft.fft(kernel)
+            wave = jnp.fft.ifft(padded)[:, :n].T
+        return wave
+
     def diffract(
         self,
         images: Array,
@@ -146,12 +217,10 @@ class SlicerRelay(eqx.Module):
         magnification) at each node. Both planes must share one frame.
         """
         require_float64("grating diffraction", self, images)
-        u, v, root = slits
+        u, v, _ = slits
         scale = arcsec2rad / (nm2m * wavelength_nm)
-        walk = -self.walk_m.T[:, :, None, None] * scale
-        phase = tilt_phasor((u[:, None], v[:, :, None]), tuple(walk))
         fx, fy = jnp.asarray(self.grating_m) * scale
-        source = images * (root * phase)[:, None]
+        source = self._source(images, slits, scale)
         if registration is not None:
             sx, sy, stretch = registration
             source = (source * stretch[:, None]).reshape(*images.shape[:2], -1)
