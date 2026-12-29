@@ -770,6 +770,26 @@ class LiveOptics(AbstractOptics):
         )
         return draw(as_float_leaf(nm)[None])
 
+    def slicer_field(
+        self, offset_arcsec: ArrayLike, nm: ArrayLike, grid: PixelGrid
+    ) -> tuple[FocalField, Array]:
+        """Return one scalar point field and the exit power outside the grid.
+
+        Give the source offset along the grid axes in arcsec. A second
+        propagation on a wider grid measures the enclosed power independently
+        of the returned amplitudes. Losses upstream of focus are excluded.
+        """
+        xy, nm = as_float_leaf(offset_arcsec), as_float_leaf(nm)
+        light = self.focal_field(xy, None, nm, grid)
+        if len(light.weights) != 1:
+            raise ValueError("supply a scalar telescope path per point")
+        pupil, focus, nm = self._exit_field(
+            self.path, self._incident()[0], xy, nm, grid.padded(1), self._opd_nm(), None
+        )
+        seen = like(nm * self._magnification(nm), pupil.data)
+        reference = focus.evaluate(pupil, seen).data[1:-1, 1:-1]
+        return light, pupil.energy() - (abs(reference) ** 2).sum() * grid.pixel_area
+
     def _drawing(
         self, offset_arcsec, diameter_arcsec, grid, wavefront, pose, keep_field
     ):
