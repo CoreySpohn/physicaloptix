@@ -83,6 +83,7 @@ from physicaloptix.phasors import (
 )
 from physicaloptix.plan import PlanDomain
 from physicaloptix.polychromatic import PolychromaticPath
+from physicaloptix.slicer import SlicerRelay
 from physicaloptix.sources import PointSource, broadcast_to_spectrum, point_source
 from physicaloptix.speckle import (
     CrossBandMoments,
@@ -142,6 +143,7 @@ __all__ = [
     "PolychromaticPath",
     "SampledOptic",
     "SampledPhaseScreen",
+    "SlicerRelay",
     "SpeckleMoments",
     "SpeckleProcess",
     "SplitterPort",
