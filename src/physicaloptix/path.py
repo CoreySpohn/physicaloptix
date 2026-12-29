@@ -431,6 +431,7 @@ class OpticalPath(eqx.Module):
         shift_arcsec,
         single,
         bound=None,
+        before=None,
     ):
         """Propagate a point to the exit pupil, after every check of focal_field.
 
@@ -498,7 +499,9 @@ class OpticalPath(eqx.Module):
         for stage in self.stages:
             _check_focal_stage(stage.name, stage.op, diameter_m, band)
         bound = self.at_wavelength(nm) if bound is None else bound
-        parity = bound._parity
+        parity = bound.parity()
+        if before is not None:
+            bound = OpticalPath(bound.stages[: bound._stage_index(before)])
         node = nm
         if single:
             entrance, bound, opd_nm, node = canonical(
@@ -514,10 +517,15 @@ class OpticalPath(eqx.Module):
         exit_field, _ = bound.propagate(field)
         return exit_field, science, nm
 
-    @property
-    def _parity(self):
-        """The signs (x, y) that the inversions of the path give the coordinates."""
-        ops = [stage.op for stage in self.stages]
+    def parity(self, *, before: str | None = None) -> tuple[int, int]:
+        """Return (x, y) signs of the coordinate inversions along this path.
+
+        Each reflection negates its axis (column x or row y). With a stage
+        name, count only stages strictly before it. None counts the whole
+        path. An unknown name raises KeyError.
+        """
+        stop = None if before is None else self._stage_index(before)
+        ops = [stage.op for stage in self.stages[:stop]]
         flips = [op.axis for op in ops if isinstance(op, CoordinateInversion)]
         return tuple((-1) ** flips.count(axis) for axis in ("x", "y"))
 

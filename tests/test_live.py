@@ -237,6 +237,21 @@ def test_reflected_tilts(axes):
         for i, axis in enumerate(axes)
     )
     relay = replace(optic, path=OpticalPath(stages), modes=modes)
+    last = stages[-1].name
+    signs = tuple(-1 if axis == axes[-1] else 1 for axis in "xy")
+    assert (
+        tuple(np.multiply(relay.path.parity(), relay.path.parity(before=last))) == signs
+    )
+    before = relay.field_before(last, AT, BAND.low_nm, grid=grid)
+    focused = AffineFraunhofer(pupil, grid, D).at_wavelength(BAND.low_nm)
+    after = stages[-1].op(before)
+    reference = relay.columns(AT, None, [BAND.low_nm], grid).data[0]
+    np.testing.assert_allclose(
+        abs(focused(after).data) ** 2,
+        reference,
+        rtol=0,
+        atol=ulps(256, reference.max()),
+    )
 
     def image(source, ramp):
         wave = Wavefront(("x", "y"), ramp * BAND.low_nm)

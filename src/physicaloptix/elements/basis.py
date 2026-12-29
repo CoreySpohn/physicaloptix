@@ -138,6 +138,28 @@ def _piston_tilt_frame(weight, xy_m):
     return w, frame
 
 
+def remove_piston_tilt(
+    maps: np.ndarray, weight: np.ndarray, xy_m: np.ndarray
+) -> np.ndarray:
+    """Subtract the weighted best plane from each map without changing mode order.
+
+    On the host, supply real maps (..., y, x), weights (y, x) and coordinates
+    (2, y, x), x then y in meters. The float64 result retains the input units
+    and shape, including null maps. Evaluate the subtraction even where weight
+    is zero. Unlike tilt_free_basis this does not rotate or drop modes.
+
+    Rejects mismatched grids, nonfinite coordinates or weights, negative
+    weights and support that cannot determine a unique plane.
+    """
+    w, frame = _piston_tilt_frame(weight, xy_m)
+    host = np.asarray(maps, dtype=np.float64)
+    if host.shape[-2:] != w.shape:
+        raise ValueError(
+            f"map grid {host.shape[-2:]} does not match the weight {w.shape}"
+        )
+    return _remove_frame(host, w, frame)
+
+
 def _remove_frame(maps, weight, frame):
     """Subtract the weighted projection onto a frame, applied twice.
 
@@ -230,15 +252,11 @@ def tilt_free_basis(B, weight, xy_m, prior_cov=None, *, kind="opd"):
     if host.ndim != 3:
         raise ValueError(f"mode stack B must be 3D (m, y, x), got shape {host.shape}")
     m = host.shape[0]
-    w, frame = _piston_tilt_frame(weight, xy_m)
-    if host.shape[1:] != w.shape:
-        raise ValueError(
-            f"mode stack grid {host.shape[1:]} does not match the weight {w.shape}"
-        )
+    w = np.asarray(weight, dtype=np.float64)
+    free = remove_piston_tilt(host, w, xy_m)
     cov = np.eye(m) if prior_cov is None else np.asarray(prior_cov, dtype=np.float64)
     if cov.shape != (m, m):
         raise ValueError(f"prior_cov must have shape ({m}, {m}), got {cov.shape}")
-    free = _remove_frame(host, w, frame)
     # Rank is physical only where the pupil is illuminated: the frame spans
     # {1, x, y} on the dark pixels too, so a masked piston leaves a nonzero
     # residual there that must not count as a mode.

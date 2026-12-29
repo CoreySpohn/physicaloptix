@@ -280,6 +280,39 @@ The exact transfer function differs slightly from the paraxial one for the
 diffracted orders, so the revival at $z_T$ is close to, not exactly, the
 starting field; the difference shrinks as $p/\lambda$ grows.
 
+## Inspect a live pupil before a stop
+
+For a scalar `LiveOptics`, give the same output grid as for the image.
+It fixes the rotation of a point offset in arcsec. A tap on a stage
+would include its action. Here the field stops just short of it.
+
+```python
+def incoming(live, grid, name, offset_arcsec, wavelength_nm):
+    field = live.field_before(name, offset_arcsec, wavelength_nm, grid=grid)
+    whole = live.path.parity()
+    prefix = live.path.parity(before=name)
+    signs = tuple(a * b for a, b in zip(whole, prefix, strict=True))
+    return field, signs
+```
+
+The signs (x, y) take an entrance mode from its stored orientation to
+this plane. Reverse columns for a negative x and rows for a negative y.
+Before an image exists, its blue-edge cutoff in cycles per arcsec is
+`1 / live.lod_arcsec(live.band.low_nm)`. Otherwise use `image.cutoff`.
+
+To keep one output per input mode, even a mode that becomes zero, subtract
+the best plane before propagation. Here the weights are uniform. The
+coordinates in meters run along columns and rows respectively.
+
+```python
+import numpy as np
+from physicaloptix.elements import remove_piston_tilt
+
+y, x = np.indices((5, 6)) * 0.02
+maps = np.stack([1 + x - y, x * y])
+free = remove_piston_tilt(maps, np.ones_like(x), np.stack([x, y]))
+```
+
 ## What you can do now, and the next page
 
 You can turn a loop that propagates a 1D field to a list of distances into a propagation map, and mark screens,

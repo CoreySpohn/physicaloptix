@@ -8,7 +8,12 @@ import numpy as np
 import pytest
 from hwoutils.testing import ulps
 
-from physicaloptix.elements import ModeBasis, tilt_free_basis, tilt_free_colouring
+from physicaloptix.elements import (
+    ModeBasis,
+    remove_piston_tilt,
+    tilt_free_basis,
+    tilt_free_colouring,
+)
 
 
 @pytest.fixture
@@ -128,12 +133,18 @@ def test_tilt_free_modes_orthogonal_to_piston_tip_tilt_under_weight(name, pupil)
 @vv.case("tilt-free-basis", "code-verification", basis="exact-algebra")
 @pytest.mark.parametrize("name", ["random", "contains-ptt", "tile-ptt"])
 def test_tilt_free_projection_matches_weighted_least_squares(name, pupil):
-    """The retained map space is the weighted least-squares residual of the
+    """Fails if projection drops a plane or reorders the original modes.
+
+    The retained map space is the weighted least-squares residual of the
     input modes, so the combined span is unchanged apart from removed nulls."""
     weight, xy = pupil
     modes = _bases()[name]
     free = tilt_free_basis(modes, weight, xy)
     ref = _lstsq_project(modes, weight, xy)
+    projected = remove_piston_tilt(modes, weight, xy)
+    np.testing.assert_allclose(
+        projected, ref, rtol=0, atol=ulps(64, np.abs(modes).max())
+    )
     # Coefficients map through ``retained``: retained @ ref is the new stack.
     expect = np.tensordot(np.asarray(free.retained, dtype=np.float64), ref, axes=1)
     scale = np.abs(ref).max()

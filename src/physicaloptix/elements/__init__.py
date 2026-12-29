@@ -10,6 +10,7 @@ from physicaloptix.elements.basis import (
     ModeBasis,
     TiltFreeBasis,
     TiltFreeColouring,
+    remove_piston_tilt,
     tilt_free_basis,
     tilt_free_colouring,
 )
@@ -56,6 +57,7 @@ __all__ = [
     "fourier_dm_basis",
     "noll_to_nm",
     "noll_zernike",
+    "remove_piston_tilt",
     "segment_ptt_basis",
     "tilt_free_basis",
     "tilt_free_colouring",
