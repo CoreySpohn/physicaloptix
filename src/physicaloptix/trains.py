@@ -25,9 +25,8 @@ def synthesize_psd_surface(seed, grid, *, rms_nm, k_min=1.0, k_max=None, slope=-
 
     A Gaussian field has PSD ``k**slope`` between ``k_min`` and ``k_max``
     cycles/pupil. This caller subtracts the mean and rescales each draw to
-    exactly ``rms_nm``; the result is no longer Gaussian. Deterministic per
-    ``seed``. A generic polished-surface placeholder: swap in measured maps
-    when metrology exists.
+    exactly ``rms_nm``. The resulting field is non-Gaussian and deterministic
+    for a given ``seed``.
 
     Args:
         seed: Integer seed of the JAX random key; the map is deterministic per seed.

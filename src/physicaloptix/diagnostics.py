@@ -1,9 +1,10 @@
 """Diagnostics: sampling gates on static grids.
 
-The sampling metrics run in plain Python at build time -- a chain that would
-alias fails before the first propagation, at zero traced cost. Formulas
-adapted from abcdLux's advisory metrics (Desdoigts), promoted here to
-construction-time gates.
+The sampling metrics run in plain Python when a propagator is constructed, at
+zero traced cost. An undersampled kernel gives a warning by default.
+With ``on_undersampled="raise"`` construction fails before propagation.
+With ``"record"`` the propagator stores the metric silently. The formulas
+adapt the advisory metrics of abcdLux.
 """
 
 import warnings

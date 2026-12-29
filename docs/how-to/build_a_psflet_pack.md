@@ -63,6 +63,9 @@ chain = LensletChain(
 )
 ```
 
+Keep `mp_half_extent <= n_tile / 2` and `stop_halfwidth <= n_mp / (4 * mp_half_extent)`.
+The chain raises ValueError if either grid undersamples the next transform.
+
 ## Follow the light through one lenslet
 
 The chain relays the field in three steps, and each has a method that returns the complex field on its own
@@ -90,7 +93,8 @@ plt.show()
 ## Evaluate the template at three wavelengths
 
 `psflet_template` runs on the host with a concrete wavelength and detector sample offsets, so call it outside
-`jit` and `vmap`.
+`jit` and `vmap`. Space the offsets by an integer multiple of `1 / n_quad` pixels. If the detector
+window exceeds the Nyquist band of the stop grid, increase `n_stop` or reduce `half_extent` in `psflet_pack`.
 
 ```{code-cell} python
 offsets = jnp.arange(-6.0, 6.001, 0.25)  # detector sample offsets [px]
@@ -116,13 +120,9 @@ _ = fig.colorbar(im, ax=axes, shrink=0.8, label="normalized")
 plt.show()
 ```
 
-The diffraction spot scales with wavelength while the detector pitch is fixed, so the PSFlet at 1300 nm spans more
-pixels than at 700 nm. That mapping from wavelength to footprint is what an integral-field spectrograph turns into a
-spectrum for each spatial sample.
-
-The widths can be read off a row through each template's peak. A diffraction spot grows in proportion to
-wavelength, and integrating over a detector pixel adds a fixed width, so the full width at half maximum should
-grow by equal steps for equal steps in wavelength.
+The geometric image of the pupil spans `micropupil_px` pixels at every wavelength. The diffraction
+wings widen in proportion to wavelength. The cell measures the full width at half maximum along a
+row through each peak after pixel integration. That width need not grow in equal steps.
 
 ```{code-cell} python
 def fwhm(profile, step):

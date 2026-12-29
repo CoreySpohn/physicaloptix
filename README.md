@@ -21,12 +21,13 @@ simulation) and [jaxEDITH](https://github.com/CoreySpohn/jaxedith)
 (exposure times from published curves) -- so optixstuff itself stays free of
 diffraction code.
 
-The propagation core combines a plane-aware `Field` subclass of
-`optixstuff.grids.GridArray` with shared `PixelGrid` geometry, the continuous-FT MFT pair, the
-multi-scale vortex, and the `OpticalPath` fold with construction-time
-sampling gates, validated against the HWO Coronagraph Design Survey
-(cds_pipeline) EAC-1 AAVC, whose on-axis null of 3.05e-11 it reproduces to 0.2 percent
-(the acceptance gates live in `tests/validation/`).
+A `Field` holds the complex wave on a `PixelGrid`. Matrix products evaluate the
+forward and inverse Fourier transforms. The vortex mask uses finer grids near
+its center. An `OpticalPath` applies the stages in order. Fraunhofer and Fresnel
+propagators check sampling at construction and warn by default.
+The on-axis null is 3.05e-11, within 0.2 percent of the independent HCIPy
+reference value of 3.04e-11 using the unrounded values in
+[validation](docs/explanation/validation.md).
 
 The key piece for a camera is `LiveOptics`: give it the entrance field and the
 `OpticalPath` of the pupil relay, and it propagates the light of an observation
@@ -57,10 +58,9 @@ Built on [JAX](https://github.com/google/jax) and
   (plus `FullBandFraunhofer`, its zero-padded FFT form on the full band),
   with sampling diagnostics evaluated at construction time.
 - **Elements** (`physicaloptix.elements`) -- grid-stamped `SampledOptic` for
-  ingested masks and the `MultiScaleVortex` ladder (hcipy port; reaches the
-  cds EAC-1 on-axis null).
+  ingested masks and `MultiScaleVortex` for a focal mask on nested grids.
 - **The optical path** (`physicaloptix.path`) -- `OpticalPath`, named plane-checked
-  stages folded once, with static taps for free instrumented propagation.
+  stages applied in order, with taps to record intermediate fields.
 - **The speckle layer** -- `SpeckleProcess`, a linearized path (E_nom, G) with the
   drift of its modes (a `priorities.Process`), which draws histories of the wavefront
   and states the moments of its starlight. `star_of` of optixstuff makes the star of a camera from the same path.
@@ -94,8 +94,8 @@ pip install physicaloptix
 
 Early development. The owned core propagates a full apodized vortex
 coronagraph chain (see `tests/validation/`), and `LiveOptics` gives a camera
-its light. The optical
-model is scalar. The chain propagates broadband on a fixed angular grid, and
+its light. Each path propagates a scalar field. `LiveOptics` can combine two or
+four Jones pupil paths. The chain propagates broadband on a fixed angular grid, and
 `yippy.write_optics` writes it as a yield input package.
 
 ## Verification and validation
@@ -103,8 +103,8 @@ model is scalar. The chain propagates broadband on a fixed angular grid, and
 The propagation core is verified against closed-form physics in tests that
 run everywhere (the Airy pattern absolutely, the Mawet ideal-null theorem at
 the 1e-11 contrast regime, Talbot and Gaussian-beam laws, gradient
-correctness against finite differences) and validated against the HWO
-Coronagraph Design Survey EAC-1 reference to a 0.2 percent on-axis null
+correctness against finite differences) and validated against an independent
+HCIPy computation to a 0.2 percent on-axis null
 agreement at 3e-11 contrast. The evidence, tolerances, and how to reproduce
 them are documented on the
 [validation page](https://physicaloptix.readthedocs.io/en/latest/explanation/validation.html).

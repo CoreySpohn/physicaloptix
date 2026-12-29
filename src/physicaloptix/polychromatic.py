@@ -132,7 +132,7 @@ class PolychromaticPath(eqx.Module):
             save_names: Stage outputs to retain while checkpointing.
         """
         if legacy_diameter:
-            # The former positional pair of node and weight tuples has no band edges.
+            # Node and weight tuples imply band edges at the extreme nodes.
             nodes, weights = tuple(row), tuple(pupil_diameter_m)
             (pupil_diameter_m,) = legacy_diameter
             if (
@@ -372,7 +372,8 @@ class PolychromaticPath(eqx.Module):
             ValueError: No sources, a source's ``spectral_weights`` does not
                 have one entry per node, or the angular grids differ in shape,
                 orientation, pixel basis or center. The relative tolerance for
-                the basis and center is 1e-9.
+                the basis and center is 1e-9. A final ``AffineFraunhofer``
+                requires an optical cutoff strictly below Nyquist.
         """
         if isinstance(sources, PointSource):
             sources = (sources,)

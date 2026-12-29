@@ -261,10 +261,11 @@ plt.show()
 
 ## Step 4: the coronagraph removes the core, not the speckles
 
-A vortex nulls the perfect-field term $\mathcal{F}[A]$. The scattered term is not the perfect pattern, so it is
-not nulled and passes through. With a multi-mode wavefront of about a nanometer rms, printed below, the same train that nulled the core by
-many decades now floors at speckle contrast. We split the output into the same two terms: the nulled perfect
-field, the scattered field alone (the train applied to $A\phi$), and their total.
+The vortex train below suppresses the perfect field $\mathcal{F}[A]$. Its phase winds six times
+around the axis. The other mask parameters set the sampling as in
+[building a coronagraph](building_a_coronagraph). The Lyot stop of radius $0.45 D$ blocks the bright
+edge ring. A wavefront error of about a nanometer rms scatters light that survives the stop.
+We compare the residual perfect field, the response to $A\phi$ and their total.
 
 ```{code-cell} ipython3
 lyot = SampledOptic(
@@ -480,7 +481,7 @@ linear in the drift too, and changes about 900 times less than the bright one.
 
 If the drift is random, the intensity at a pixel is a random number with a lopsided distribution, which pinning makes wider.
 Let's draw many random wavefront realizations from the same drift basis, with 0.15 nm rms per mode, and histogram
-the intensity excess at the two pixels. The law these histograms follow, the modified Rician, is written out and
+the intensity at the two pixels, in units of its mean. The law these histograms follow, the modified Rician, is written out and
 tested in [The speckle layer in code](speckle_layer_in_code).
 
 ```{code-cell} ipython3

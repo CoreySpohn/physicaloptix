@@ -69,8 +69,11 @@ A lossless splitter puts the two ports in quadrature,
 $$ t = \sqrt{1 - R}, \qquad r = \mathrm{i}\,\sqrt{R}, $$
 
 so a fraction $R$ of the intensity goes to the reflect port and $1 - R$ to the transmit port.
-`BeamSplitter.energy(R, ...)` builds a gray (achromatic) split of this kind, and
-`BeamSplitter.dichroic(...)` builds a wavelength-dependent one for a color split. We reflect 10 percent.
+`BeamSplitter.energy(R, ...)` builds a gray (achromatic) split of this kind, for $R$ in [0, 1], and
+`BeamSplitter.dichroic(wavelengths_nm=..., transmittance=..., grid=..., plane=...)` builds a wavelength-dependent
+one for a color split. A dichroic interpolates its transmittance to the wavelengths of the field, so it needs a
+chromatic field. A splitter with amplitude maps of shape `(nlam, y, x)` requires the field to have
+`nlam` channels. We reflect 10 percent.
 
 ```{code-cell} python
 split = BeamSplitter.energy(0.1, grid=pupil, plane=PlaneKind.PUPIL)
@@ -82,7 +85,9 @@ print(split)
 The trunk holds everything before the split, here a circular stop. Each branch is an
 {class}`~physicaloptix.OpticalPath` that starts at the splitter's output plane and is tied to a port by name. Both
 arms below go straight to a focal plane; in an instrument the science arm would continue to a
-coronagraph and the sensing arm to a wavefront sensor.
+coronagraph and the sensing arm to a wavefront sensor. The trunk must end, and each branch begin, in the
+splitter's plane. Branch names must be unique and not `"trunk"`, and each port is `"transmit"` or `"reflect"`.
+`OpticalSystem` raises ValueError otherwise.
 
 ```{code-cell} python
 stop = SampledOptic(
@@ -138,7 +143,8 @@ print(f"wfs / trunk     = {e_wfs / e_trunk:.4f}, split {0.1:.4f}")
 print(f"science / wfs   = {e_sci / e_wfs:.2f}, expected {0.9 / 0.1:.2f}")
 ```
 
-Each arm holds slightly less than its share of the trunk because the focal window ends at 16 $\lambda/D$
+Each arm holds slightly less than its share of the trunk because the focal window has a half-width of
+`NFOC * PSCALE / 2` = 128 × 0.25 / 2 = 16 $\lambda/D$
 and clips the far diffraction wings; both arms lose the same fraction, which is why their ratio is exactly
 9.
 

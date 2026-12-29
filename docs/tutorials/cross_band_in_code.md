@@ -10,11 +10,17 @@ kernelspec:
 [The cross-band statistics page](../explanation/cross-band-statistics)
 derives the joint law that governs a chromatic `SpeckleProcess`: every
 wavelength channel is driven by the same real mode vector, so the channels
-are one improper complex Gaussian field over pixel and wavelength rather
-than independent draws. This page builds a small chromatic process and
-drives `cross_band_moments`, its derived views, `joint_covariance`, and the
-`scale_e_nom` fix end to end, checking the numbers against the closed forms
-as it goes.
+form a joint complex Gaussian field. Its pseudo-covariance is the mean
+product of two centered field values without conjugating either one.
+A nonzero pseudo-covariance makes the field improper. Impropriety measures
+its magnitude divided by the product of the two rms field fluctuations.
+The heterodyne term comes from interference with the nominal field.
+$N_\mathrm{eff}$ counts the effective number of independent channels from
+the spread of the intensity covariance eigenvalues. This page builds a small chromatic process and
+drives `cross_band_moments`, its derived views and `joint_covariance` end to
+end, checking the numbers against the closed forms as it goes. At the end it
+compares a nominal field held fixed across the band with one scaled like $G$,
+which the page builds by hand.
 
 Notation follows the theory page: $x = (r, \lambda)$ for a pixel-wavelength
 pair, $\Gamma_{ij}$ and $P_{ij}$ for the covariance and pseudo-covariance
@@ -88,7 +94,13 @@ with the default per-mode dispersion `i 2 pi / lambda` (the OPD law) at every
 wavelength. Because the telescope here is achromatic and the focal grid stays
 in native $\lambda/D$ units, this is exactly the achromatic limit the theory
 page anchors on: the speckles alone, without a still field, should give $\rho_{ij} \equiv 1$ and
-$N_\mathrm{eff} \equiv 1$ everywhere, in any basis.
+$N_\mathrm{eff} \equiv 1$ where the variance is positive.
+
+`cross_band_moments` requires a chromatic process and raises ValueError on
+a monochromatic one. `moments()` requires a monochromatic process and raises
+NotImplementedError on a chromatic one. At nonzero `tau_s`, `correlation`,
+`n_eff` and `impropriety` raise ValueError. Read `cov_map`, `gamma_pixel_map`
+and `p_pixel_map` instead.
 
 ```{code-cell} ipython3
 lin = linearize(path, chromatic_field, basis, wavelengths_nm=WLS)
@@ -117,12 +129,10 @@ print(f"dark-zone pixels in the controlled annulus: {int(mask.sum())}")
 
 ## A genuinely chromatic element
 
-A single shared dispersion curve, however it is shaped, cannot decorrelate
-bands: every mode would still scale as one common $c(\lambda)$, and the
-achromatic argument above goes through unchanged regardless of what
-$c(\lambda)$ looks like. Genuine decorrelation needs two DIFFERENT dispersion
-curves mixed across the mode set, which is what happens physically when a
-beam sees a coating: some spatial content responds through the plain
+With the nominal field set to zero, one shared dispersion curve scales
+every speckle intensity by the same wavelength-dependent factor. Two
+different curves can decorrelate the bands. For example, when a beam
+sees a coating, some spatial content responds through the plain
 OPD-to-phase law, some through what the coating does when a layer is too thick. `linearize`
 exposes exactly this through its `dispersion` keyword, a `(m, w)` table of
 per-mode complex factors that overrides the default. We build one here: half
@@ -200,16 +210,11 @@ plt.show()
 
 ## Effective channels and impropriety
 
-$N_\mathrm{eff}$ should now rise a little above its achromatic value of 1,
-and {meth}`~physicaloptix.CrossBandMoments.impropriety` should stay small in
-the dark zone: `fourier_dm_basis` returns cosine/sine pairs with equal rms
-per frequency, which is exactly the paired, homogeneous basis the theory page
-shows cancels the cross-band pseudo-covariance. The exact PSF core is a
-different regime, it is where every spatial frequency's cosine and sine
-components interfere constructively by construction, not a translation-invariant
-patch of speckle, so the homogeneity argument does not apply there, and
-evaluating impropriety at the core instead of the dark zone can overstate it
-by an order of magnitude.
+$N_\mathrm{eff}$ measures how much independent information the second curve adds.
+Here the first half of the modes follows the OPD law and the second
+half follows the coating curve. Equal rms in the cosine and sine modes
+alone does not guarantee cancellation of the pseudo-covariance.
+Compare the measured impropriety in the dark zone with that near the peak.
 
 ```{code-cell} ipython3
 n_eff2 = np.asarray(cbm2.n_eff())
@@ -227,9 +232,8 @@ core = (int(core[0]), int(core[1]))
 print(f"impropriety at the exact PSF core {core}: {eta2[off][:, core[0], core[1]].mean():.4f}")
 ```
 
-The ceiling $m(m+3)/2$ is the most independent real degrees of freedom that
-$m$ control modes can generate, reached only when every wavelength
-decorrelates completely from the others. Here the wavelengths differ by a
+The covariance rank is at most $m(m+3)/2$ for $m$ control modes.
+Here the wavelengths differ by a
 smooth rescaling of one set of modes, so $N_\mathrm{eff}$ stays close to 1. The
 three maps below show where the cross-band structure lives, for the first and
 last channels.
@@ -262,7 +266,10 @@ plt.show()
 
 `joint_covariance` returns the complete `(band, pixel) x (band, pixel)`
 object over a chosen pixel set; the per-pixel maps above are its
-coincident-pixel diagonal. Checking that identity on two dark-zone pixels
+coincident-pixel diagonal. The set is a concrete boolean mask of the
+focal-grid shape with at most 4096 / w pixels for w channels, and the process
+must be chromatic; otherwise the call raises ValueError. The mask is read on
+the host, so the call cannot be jitted. Checking that identity on two dark-zone pixels
 confirms the two routes, one einsum path over all pixels at once, a
 second over a selected few, agree exactly.
 
@@ -278,10 +285,10 @@ for k, (yy, xx) in enumerate(zip(*np.nonzero(small_mask))):
     print(f"pixel {k} at {(int(yy), int(xx))}: max diff between the two routes = {diff:.2e}")
 ```
 
-## The achromatic-limit artifact, closed form vs code
+## A nominal field fixed across the band, closed form vs code
 
-[The theory page](../explanation/cross-band-statistics) derives that the
-illustrative frozen-field construction, which holds `E_nom` fixed across
+[The theory page](../explanation/cross-band-statistics) derives that a
+frozen-field construction, which holds `E_nom` fixed across
 channels, strictly decorrelates bands where the speckles interfere with it:
 with $c_i = \lambda_0/\lambda_i$, a heterodyne weight $K_1$, and a
 speckle-only weight $K_2$ at the reference band,
@@ -291,7 +298,7 @@ $$
 $$
 
 We rebuild a monochromatic linearization at $\lambda_0$, stack it two ways,
-the frozen field and the consistently scaled field, and compare the coded
+the frozen field and the field scaled by $c_i$ like $G$, and compare the coded
 $\rho$ against this closed form evaluated from the monochromatic `moments()`
 output at the same pixel.
 
@@ -336,14 +343,19 @@ ax.plot(np.asarray(WLS), rho_f[0, :, py, px], "o-", label="frozen E_nom")
 ax.plot(np.asarray(WLS), rho_s[0, :, py, px], "s--", label="scaled E_nom")
 ax.set_xlabel("wavelength [nm]")
 ax.set_ylabel(r"$\rho(\lambda_0, \lambda)$")
-ax.set_title("the frozen-E_nom achromatic artifact, and its fix")
+ax.set_title("a fixed nominal field, and one scaled like $G$")
 ax.legend()
 plt.show()
 ```
 
-The closed form and the coded output agree to the digits printed, and
-`scaled E_nom` restores $\rho \equiv 1$ exactly, confirming the fix is
-not just qualitative.
+Which of the two curves describes an instrument depends on the source of
+its still light. The closed form and
+the coded output agree to the digits printed, and the
+scaled `E_nom` gives $\rho \equiv 1$ exactly. `linearize` stores the nominal
+field that the path gives in each channel. On this achromatic path that field
+is the same in every channel, as the frozen one is, so the still light of
+`lin` decorrelates the bands too. The hand-scaled field models the first-order
+contribution of a static OPD error in the absence of other still light.
 
 ## What you can do now, and the next page
 
@@ -351,18 +363,18 @@ not just qualitative.
   stack in one call, with an optional `dispersion` table standing in for the
   default OPD law: this is how a genuinely chromatic element such as a
   coating enters the model.
-- A single shared dispersion curve cannot decorrelate bands, whatever its
-  shape; two curves mixed across the mode set can, and the resulting
+- For the speckles alone, a shared dispersion curve preserves correlation.
+  Mixing two curves can decorrelate bands. Here the resulting
   $\rho(\lambda_i, \lambda_j)$ is non-stationary, as the closed form predicts.
-- `n_eff` and `impropriety` are pixel-dependent diagnostics: a paired,
-  homogeneous mode basis keeps impropriety small in the dark zone, but not at
-  the PSF core, where the same-frequency cancellation the theory page relies
-  on does not hold.
+- `n_eff` and `impropriety` are pixel-dependent diagnostics: the mixed
+  example gives small impropriety in the dark zone and larger values near
+  the core.
 - `joint_covariance` and `cross_band_moments` are two views of the same
   object, verified to agree on their shared coincident-pixel diagonal.
-- The frozen-`E_nom` lambda-scaling shortcut measurably decorrelates bands
-  where the speckles interfere with it, exactly as the closed form predicts, and
-  `scaled E_nom` removes the artifact.
+- A nominal field that is the same in every channel, which is what `linearize`
+  gives on an achromatic path, decorrelates bands where the speckles interfere
+  with it, exactly as the closed form predicts. A nominal field that scales like
+  `G` does not.
 
 You can now build a chromatic speckle process, read its correlation,
 effective-channel and impropriety maps, and check them against the closed form.

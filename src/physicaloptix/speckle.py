@@ -224,8 +224,8 @@ class CrossBandMoments(eqx.Module):
         """Band-pair intensity correlation ``rho_ij`` per pixel, ``(w, w, y, x)``.
 
         ``cov_map`` normalized by the per-band standard deviations; the
-        diagonal is exactly 1. Equal-time only (a lagged container's diagonal
-        is not the variance).
+        diagonal is 1 where the variance is positive. This view requires
+        zero lag because a lagged diagonal does not give the variance.
 
         Returns:
             Band-pair intensity correlation, (w, w, y, x), dimensionless.
@@ -239,8 +239,8 @@ class CrossBandMoments(eqx.Module):
 
         The participation ratio ``(tr S)^2 / tr(S^2)`` of the band-band
         intensity covariance at each pixel: 1 when the channels are perfectly
-        correlated (the achromatic limit), the channel count when they are
-        independent. Bounded by the covariance rank, which the shared mode
+        correlated, the channel count when they are uncorrelated with equal
+        positive variances. Bounded by the covariance rank, which the shared mode
         vector caps at ``m (m + 3) / 2`` regardless of how finely the band is
         sampled. Equal-time only.
 

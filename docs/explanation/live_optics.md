@@ -2,8 +2,18 @@
 
 `physicaloptix.live.LiveOptics` propagates light through a pupil relay each time an image is asked
 for. This page gives the errors of its approximations and the times of its sums, each with the case
-in which it was measured. The cases are synthetic, so check a design of your own. All times are for
-one CPU thread of a shared computer and moved by up to 70 percent with its load. No GPU was measured.
+in which it was measured. The cases are synthetic, so check a design of your own.
+Except for the two-thread timings at the end,
+the times are for one CPU thread and vary by up to 70 percent with the load. No GPU was measured.
+
+A drawing samples a design on a grid. In the examples, the last argument `6.0` of `LiveOptics` is
+the pupil diameter `diameter_m` in meters. A column is the image of one unit source at one wavelength.
+Each pixel has a status. Zero means no problem is flagged. A lattice is a grid of source positions
+on the sky. A read sums their contributions. Drift is variation of the wavefront during an exposure.
+
+`LiveOptics` requires a monochromatic entrance on `PixelGrid.pupil(n)`. A `PlacedStop` entrance needs
+`pupil_diameter_m` equal to `diameter_m`. Entrance modes need names. The path must start and end in a pupil.
+Intermediate planes are allowed. Each stage must declare `field_linear`. Violations raise ValueError.
 
 ## The size of a star
 
@@ -104,6 +114,11 @@ def optic_with(n_samples, charge=6):
 coarse, finer = optic_with(64), optic_with(128)
 assert 3e-9 < coarse.grid_contrast(finer) < 1e-8  # not for an Earth twin
 ```
+
+The finer optic needs the same `diameter_m` and band and strictly more pupil samples.
+The ring from `from_lod` to `to_lod` (2 to 10 $\lambda/D$ by default) must contain pixels.
+Violating these conditions raises ValueError. If either optic marks a pixel in the ring
+as unknown, the call fails at run time.
 
 **Behind a square mirror or stop the samples also change real starlight, far from the star.** With 200
 samples it is 7 percent too bright at 29 $\lambda/D$, and the error grows as the square of the distance.
@@ -281,7 +296,8 @@ a segmented outline, and a pupil that is a raster needs its maps from whoever ma
 ### Size of the image
 
 A camera can magnify the image by more than diffraction does, differently from one wavelength to the next.
-`LiveOptics.size` holds that growth as coefficients about `size_reference_nm`: at the wavelength `nm` the
+`LiveOptics.size` holds that growth as coefficients about `size_reference_nm`, which must be given with it.
+At the wavelength `nm` the
 image is magnified about the optical axis by `1 + size[0] + size[1] * (nm - size_reference_nm) / 1000 + ...`.
 The light stays the same, so a factor of 1.01 lowers the surface brightness by 2 percent, an even sky
 included. A source at an angle appears at that angle times the factor. The checks of sampling and reach

@@ -1,39 +1,22 @@
 # Related work and prior art
 
-physicaloptix did not appear from nothing. It sits in an active ecosystem of
-open-source physical-optics libraries, and it borrows many ideas from them.
-This page records where the core ideas come from and how physicaloptix compares
-to the tools it most resembles, so that a reader arriving from any of them can
-place it quickly.
+## Propagation and sampling
 
-## Why a purpose-built library
+The pupil and focal grids have independent sampling. The vortex mask uses
+nested grids to resolve its central phase singularity. The
+[validation page](validation) gives the on-axis null for a segmented pupil.
+`Fraunhofer` and `Fresnel` check sampling at construction. An undersampled
+kernel gives a warning by default and an error with `on_undersampled="raise"`.
 
-physicaloptix exists to serve one thing well: the HWO direct-imaging simulation
-stack. That stack is under active development, and its interfaces change often
-as the mission concept matures. In that setting, owning a small, readable propagation library that can
-move in step with the stack was the path of least resistance. A tool understood
-end to end is easier to evolve alongside fast-moving requirements than a
-general-purpose dependency, and owning it lets the coronagraph-specific
-behavior be tuned exactly where it matters for HWO: focal sampling decoupled
-from the pupil array so that deep nulls near $10^{-11}$ resolve, a
-focal-plane-mask propagator that stays sampled through the phase singularity of
-a vortex, and sampling adequacy that is checked when a path is built rather
-than trusted at run time.
-
-None of this is a departure from the wider ecosystem. physicaloptix began as a
-thin wrapper around [dLux](https://github.com/LouisDesdoigts/dLux) and still
-shares its central paradigm: an optical system is an Equinox `Module` PyTree
-whose leaves are the physics, so the whole forward model is one pure function
-that can be composed with `jax.jit`, `jax.vmap`, and `jax.grad`. It builds
-directly on the ideas gathered below, complements those libraries rather than
-competing with them, and several of its pieces are candidates to contribute back
-upstream.
+Like [dLux](https://github.com/LouisDesdoigts/dLux), physicaloptix represents
+an optical system as an Equinox module. The forward model works with
+`jax.jit`, `jax.vmap` and `jax.grad`.
 
 ## How it compares
 
 | Library | Backend and autodiff | Primary domain | Data model | Coronagraph focus |
 |---|---|---|---|---|
-| **physicaloptix** | JAX + Equinox, differentiable | HWO coronagraph propagation | plane-tagged `Field` on a static `PixelGrid` | first class: owned multi-scale vortex, `LiveOptics`, live or freeze-to-table |
+| **physicaloptix** | JAX + Equinox, differentiable | HWO coronagraph propagation | plane-tagged `Field` on a static `PixelGrid` | multi-scale vortex and on-demand propagation with `LiveOptics` |
 | [dLux](https://github.com/LouisDesdoigts/dLux) | JAX + Equinox, differentiable | general differentiable optical modeling, phase retrieval | `Wavefront` through composed `Optics` layers | by composition |
 | [chromatix](https://github.com/chromatix-team/chromatix) | JAX + Equinox, differentiable | computational and microscopy wave optics | typed `Field` with explicit wavelength and polarization axes | not coronagraph specific |
 | [hcipy](https://docs.hcipy.org) | NumPy (newer parts JAX tested) | high-contrast imaging and adaptive optics | `Field` = data + `Grid` | strong: Lyot, vortex, adaptive optics |
@@ -65,10 +48,9 @@ both an acknowledgment and a map for anyone who wants to go deeper.
   vortex focal-plane mask sampled through its central phase singularity is the
   algorithm hcipy pioneered, tiling focal grids of increasing resolution around
   the singularity.
-- **Functional-to-sampled optic duality.** Building an optic as a callable over
-  coordinates gives resolution independence and soft, differentiable edges;
-  freezing it to a static array gives speed. This dual representation is
-  poppy's `fixed_sampling_optic` and prysm's cached apertures.
+- **Sampled optics.** `SampledOptic` multiplies a field by a transmission
+  array on the same grid. For a whole instrument, `LiveOptics` propagates
+  on demand and yippy interpolates sampled PSF tables.
 - **Segmented apertures.** Per-segment local coordinate frames and the reuse of
   the few unique segment grids come from prysm's composite hexagonal aperture.
 - **The differentiable-program paradigm.** The idea that a telescope forward

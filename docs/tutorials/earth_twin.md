@@ -357,7 +357,7 @@ line the planet is the brighter of the two in its aperture, before any post-proc
 ## Whether the planet is detected is a different question
 
 The cell below counts how much of the orbit has a raw contrast below the planet's, and then applies the
-post-processing factor the sibling libraries share: after subtraction the residual left is $1/30$ of the raw
+illustrative assumption that subtraction leaves $1/30$ of the raw
 leakage. The ratio of the planet's contrast to that residual says how far above the residual the planet sits. It
 does not say whether the planet is detected, because photon noise and the exposure time are missing.
 

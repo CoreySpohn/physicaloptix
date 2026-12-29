@@ -72,14 +72,14 @@ psf = psf / psf.max()
 
 The star sends 2000 photons per second into the peak pixel, a value chosen so the read-noise-limited and
 shot-noise-limited regimes both show up below. The detector has a quantum efficiency, a dark current and a
-read noise. Its `quantum_yield` says how many electrons a photon of a wavelength gives. One sample of the PSF is
-one pixel here. An image that is sampled more finely goes through `detector.gather`, which integrates it over
-the pixels, and a camera of coronagraphoto does all of this for a whole scene.
+read noise. Its `quantum_yield` says how many electrons a photon of a wavelength gives.
+Each detector pixel takes one sample of the PSF, so the hardware gets the angle that a sample spans, about
+0.0039 arcsec. For a finer input image, `detector.gather` integrates over the detector pixels.
 
 ```{code-cell} python
 stellar_peak_phot_per_s = 2.0e3
 hardware = DetectorHardware(
-    pixel_scale_arcsec=0.01,
+    pixel_scale_arcsec=PSCALE * np.degrees(WL * 1e-9 / primary.circumscribed_diameter_m) * 3600,
     shape=psf.shape,
     qe=0.9,
     read_noise_e_rms=5.0,
@@ -147,14 +147,15 @@ noise and about half the reads are negative (the log scale above had to clip the
 e_map = np.asarray(electrons_per_s)  # expected electrons per second, (y, x)
 row = NFOC // 2
 xs = (np.arange(NFOC) - NFOC / 2 + 0.5) * PSCALE
-dark = 0.02
+dark = hardware.dark_current_e_per_pixel_s
+read_noise = hardware.read_noise_e_rms
 mu = e_map[row] * 30.0 + dark * 30.0
-sigma = np.sqrt(mu + 5.0**2)
+sigma = np.sqrt(mu + read_noise**2)
 far = (np.abs(xs)[None, :] > 10) & (np.abs(xs)[:, None] > 10)
-print(f"peak expected electrons at 30 s: {np.max(e_map) * 30.0:.0f} (QE x rate x time = {0.9 * stellar_peak_phot_per_s * 30.0:.0f} before the dark term)")
+print(f"peak expected electrons at 30 s: {np.max(e_map) * 30.0:.0f} (QE x rate x time = {detector.quantum_yield(WL) * stellar_peak_phot_per_s * 30.0:.0f} before the dark term)")
 for t_exp in (1.0, 30.0):
     patch = reads[t_exp][far]
-    print(f"{t_exp:.0f} s far wings: std {patch.std():.2f} e (read noise 5.00), {100 * (patch < 0).mean():.0f} percent of reads negative")
+    print(f"{t_exp:.0f} s far wings: std {patch.std():.2f} e (read noise {read_noise:.2f}), {100 * (patch < 0).mean():.0f} percent of reads negative")
 
 fig, (a0, a1) = plt.subplots(1, 2, figsize=(6.8, 2.7), layout="constrained")
 inner = np.abs(xs) < 4

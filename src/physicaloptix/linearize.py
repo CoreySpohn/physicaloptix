@@ -24,15 +24,14 @@ every mode at once.
 
 Chromatic linearization: passing ``wavelengths_nm`` (matching
 ``field.spectrum.nodes_nm[0]``) builds a per-band stack, ``e_nom``
-``(w, y, x)`` and ``G`` ``(w, m, y, x)``, one column set per wavelength. The
-hardcoded OPD phase law is replaced by a per-mode, per-wavelength complex
-factor table (``dispersion``, shape ``(m, w)``): the default derives from
+``(w, y, x)`` and ``G`` ``(w, m, y, x)``, one column set per wavelength. For an
+input basis, ``dispersion`` gives a complex factor per mode and wavelength
+(shape ``(m, w)``). The default derives from
 ``basis.kind`` (``i 2 pi / lambda_w`` for ``"opd"``, ``1`` for
 ``"amplitude"``), or an explicit table (e.g.
 :meth:`physicaloptix.elements.DispersiveScreen.kernel_at`) stands in for a
-non-OPD chromatic response. The perturbation is applied at the INPUT plane
-``field`` is given at (the same scope the mono method has always had); a
-mode's effect elsewhere in the path is only captured through
+non-OPD chromatic response. For an input basis the perturbation acts on
+``field`` at the entrance. A mode elsewhere can be represented by
 ``dispersion`` when that stage's own response is linear and diagonal in the
 mode's spatial map -- see :class:`physicaloptix.elements.DispersiveScreen`
 for the case this makes exact. The per-mode dispersion factors are otherwise
@@ -240,8 +239,9 @@ class Linearization(eqx.Module):
             ValueError: A requested wavelength list relabels the propagated nodes, or
                 the drift is given in no way or in two.
         """
-        ways = (drift, knee_hz, decorr_hours), (drift, per_mode_rms, total_rms)
-        if any(sum(x is not None for x in way) != 1 for way in ways):
+        ways = (drift,), (per_mode_rms, knee_hz), (decorr_hours, total_rms)
+        given = [[x is not None for x in way] for way in ways]
+        if sum(map(any, given)) != 1 or sum(map(all, given)) != 1:
             raise ValueError(
                 "say how the modes drift in one way: a drift, per_mode_rms with "
                 "knee_hz, or decorr_hours with total_rms"
@@ -603,6 +603,14 @@ def linearize(
         A ``Linearization``. Its response has the names of the basis, or of that of
         the stage, so a history or a drift finds the modes that a live optic with
         this basis has.
+
+    Raises:
+        ValueError: Supply exactly one of ``basis`` and ``perturbation_stage``.
+            A monochromatic field requires ``wavelength_nm`` alone. A chromatic
+            field requires ``wavelengths_nm`` matching its nodes. Dispersion
+            requires ``wavelengths_nm``. Unknown methods and remainder options
+            are invalid. ``chunk_size`` must be positive for analytic and
+            stage batches. ``"bound+probe"`` requires concrete inputs.
     """
     if remainder not in ("bound", "bound+probe", None):
         raise ValueError("remainder must be 'bound', 'bound+probe' or None")
@@ -681,9 +689,9 @@ def linearize_stages(
         stage_names: Names of stages in ``path.stages`` to linearize, in the
             order their columns should appear.
         wavelength_nm: Forwarded to :func:`linearize`.
-        method: Forwarded to :func:`linearize`; must be ``"jvp"`` or
-            ``"jacfwd"`` (the ``perturbation_stage`` route has no analytic
-            method yet).
+        method: Forwarded to :func:`linearize`. Accepts ``"jvp"`` or ``"jacfwd"``.
+            The ``perturbation_stage`` route has no analytic method, so
+            ``"auto"`` and ``"analytic"`` resolve to ``"jvp"``.
         wavelengths_nm: Forwarded to :func:`linearize`; set for a chromatic
             linearization.
 

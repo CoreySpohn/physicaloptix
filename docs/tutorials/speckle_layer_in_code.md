@@ -76,8 +76,8 @@ CONTRAST_WINDOW = dict(vmin=1e-12, vmax=1e-7)
 
 ## The path we linearize
 
-We reuse the charge-6 vortex coronagraph from [building a coronagraph](building_a_coronagraph): a vortex
-focal-plane mask, a Lyot stop, and a final transform to the science focal plane. The telescope is a clear
+We build a charge-6 vortex coronagraph like the one in [building a coronagraph](building_a_coronagraph).
+We use smaller grids and a Lyot stop of radius $0.42 D$. The telescope is a clear
 circle of diameter $D = 1$ m observed at 500 nm, with its pupil antialiased on 64 pixels and the focal plane at
 0.25 $\lambda/D$ per pixel. `linearize` records the photometric primitives (input energy, pixel scale) itself,
 so the light of the star comes out as a share of what entered with no extra input; the bare telescope's sampled
@@ -260,6 +260,10 @@ and one where $I_c$ is the larger (pinned). This is the one place in these tutor
 written out; [the first-principles page](speckles_from_first_principles) shows the same lopsided histograms
 without it.
 
+Give `to_speckle_process` one drift model. Use `decorr_hours` with `total_rms`, `knee_hz` with
+`per_mode_rms`, or a `Process` from the `priorities` package as `drift`. Omitting the model or
+combining models raises ValueError. Extra drift parameters with a supplied process raise TypeError.
+
 To see an instant we need a star and a wavefront. `star_of` makes the star of the linearized path into an optic:
 its field is `E_nom` plus the modes times `G`, and its light is the square of that. It wants a second optic for
 all light but the star's, and the same path, live, serves. `reach_nm` says how far a mode may move before the
@@ -268,18 +272,22 @@ it, and the cell prints it for one and for three sigma in every mode at once.
 
 ```{code-cell} ipython3
 proc = lin.to_speckle_process(decorr_hours=2.0, total_rms=TOTAL_RMS)
+# Entrance field, pupil relay, wavelength band in nm and diameter_m in meters.
 rest = LiveOptics(flat, OpticalPath(corona.stages[:2]), Band(WL, WL), 1.0)  # planets, dust and sky
+# Linear response, optic for other sources and per-mode reach in nm.
 star = star_of(proc.response, rest, reach_nm=0.1)
 for sigmas in (1, 3):
     bound = float(lin.response.remainder.bound(sigmas * per_mode_rms))
     print(f"error of the field at {sigmas} sigma in every mode: below {bound:.1e} of the light that entered")
 
 sky = focal.to_arcsec(WL)
+# Convert density per square arcsecond to pixel flux, then divide by the bare telescope peak flux.
 to_contrast = sky.pixel_area * float(proc.photometry(telescope_peak=PEAK).contrast_scale)
 
 
 def contrast(optic, wavefront):
     """The contrast of a star, in each pixel, for one wavefront."""
+    # Source (x, y) and diameter in arcseconds, wavelengths in nm, sky grid and wavefront.
     seen = optic.columns(jnp.zeros(2), 0.0, jnp.array([WL]), sky, wavefront)
     return to_contrast * seen.data[0]
 
@@ -349,9 +357,9 @@ that nobody has stated follows no law here.
 `WavefrontHistory`: the modes at the times that we ask for. The temporal model is `proc.drift`, a `Process` of
 `priorities`: each mode forgets where it was with a memory of `decorr_hours`, while small random pushes keep its
 size. From one time to the next a mode keeps the share $e^{-t/\tau}$ of itself and gains fresh noise, exactly and
-at any step. Between two samples the history puts the light
-on a line, so an exposure needs them fine: a step of a thirtieth of the decorrelation time keeps the light of an
-exposure of that length to a percent. Here we look at instants, and need only those.
+at any step. Give `draw` at least two increasing times in seconds. The history interpolates linearly.
+For one mode with a slope of $-2$, a step of one eightieth of the decorrelation time keeps the rms
+error in the mean light near one percent for an exposure of one decorrelation time.
 `history.over(start_s, stop_s)` gives the wavefront of a window of time, or of one instant. We watch one hole boil
 over two hours.
 

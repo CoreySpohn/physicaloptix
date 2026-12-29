@@ -10,8 +10,8 @@ with its own ``PlaneKind`` / ``Field`` data model, the continuous-FT MFT pair
 construction-time sampling gates, ``SampledOptic`` / ``ModeBasis`` and the
 ``MultiScaleVortex`` ladder, and the ``OpticalPath`` fold with static taps
 and ``linearize`` (the unified (E_nom, G) entry point feeding the speckle
-layer and ``physicaloptix.stats``) -- validated against the cds_pipeline
-EAC-1 AAVC (acceptance gates in ``tests/validation/``).
+layer and ``physicaloptix.stats``). The on-axis null agrees with an
+independent HCIPy computation to 0.2 percent.
 
 ``LiveOptics`` gives the camera of an observation its light from a path. The
 speckle layer (``SpeckleProcess``) draws histories of the wavefront

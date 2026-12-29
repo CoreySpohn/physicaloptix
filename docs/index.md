@@ -7,16 +7,18 @@ description of an optical system into point-spread functions by wave-optics prop
 coronagraph and exposure-time libraries of the Habitable Worlds Observatory (HWO) suite. Because the
 whole path is a JAX function it can be differentiated, compiled, and mapped over wavelength or field angle.
 
-It owns a plane-aware `PixelGrid` / `Field` data model, the continuous-Fourier matrix-DFT pair, the
-multi-scale vortex, and the `OpticalPath` fold with construction-time sampling gates. For a camera,
+A `Field` records the wave, its plane and its `PixelGrid`. Matrix products evaluate the forward
+and inverse Fourier transforms. The vortex mask uses finer grids near its center. An `OpticalPath`
+applies the stages in order. Fraunhofer and Fresnel propagators check sampling at construction
+and warn by default. For a camera,
 {class}`~physicaloptix.live.LiveOptics` takes the entrance field and the
 {class}`~physicaloptix.OpticalPath` of the pupil relay and propagates the light of an observation through
 them. The [verification and validation page](explanation/validation) lists the
 analytic anchors and cross-code comparisons behind the numbers.
 
-The [Earth twin tutorial](tutorials/earth_twin) runs the question end to end for the planet the sibling
-libraries share, an Earth-like world at 1 AU around a Sun-like star at 10 pc, seen through the 7.2 m EAC1
-telescope at 550 nm.
+The [Earth twin tutorial](tutorials/earth_twin) follows an Earth-like planet at 1 AU around a
+Sun-like star at 10 pc as far as the coronagraph throughput and contrast curves. It uses a clear
+7.2 m aperture of the EAC1 diameter at 550 nm.
 
 ## What physicaloptix is
 
@@ -37,8 +39,6 @@ telescope at 550 nm.
   [optixstuff](https://optixstuff.readthedocs.io/en/latest/explanation/architecture.html); physicaloptix consumes it.
 - **Not a PSF interpolator.** That is yippy's job (a sampled YIP table). Both back the same
   optics of a camera.
-- **Not an instrument library.** The NIRCam and Roman Coronagraph models are in the separate instrumentarium
-  package, which builds on physicaloptix.
 - **Not a scene or an image simulator.** Stars, planets, disks and zodi are
   [skyscapes](https://skyscapes.readthedocs.io/en/latest/explanation/the_scene.html); images and count rates are
   [coronagraphoto](https://coronagraphoto.readthedocs.io/en/latest/tutorials/count_rates_and_exposure_time.html); exposure times are
@@ -113,7 +113,8 @@ coronagraph that nulls an on-axis star.
   [a field along its path](how-to/draw_a_field_along_its_path) and [a ray train](how-to/draw_a_ray_train).
 - **Understanding the design:** [architecture](explanation/architecture),
   [near and far field](explanation/near_and_far_field), [live optics](explanation/live_optics),
-  [cross-band statistics](explanation/cross-band-statistics), [related work](explanation/related-work) and
+  [raster values](explanation/raster_values), [cross-band statistics](explanation/cross-band-statistics),
+  [related work](explanation/related-work) and
   [validation](explanation/validation).
 - **Looking something up:** the [API reference](autoapi/index), the [glossary](reference/glossary) and the
   [conventions](reference/conventions).
@@ -177,6 +178,7 @@ explanation/related-work
 
 reference/conventions
 reference/glossary
+contributing
 ```
 
 ```{toctree}

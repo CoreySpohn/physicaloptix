@@ -374,6 +374,20 @@ class OpticalPath(eqx.Module):
 
         Returns:
             Complex focal field whose squared magnitude is power per square arcsec.
+
+        Raises:
+            hwoutils.PrecisionError: Double precision is unavailable or an
+                input has insufficient precision.
+            ValueError: The entrance must be monochromatic on PixelGrid.pupil(n)
+                with n >= 2. The wavefront must use OPD modes on that grid.
+                Supply one (x, y) offset and a scalar wavelength. The grid
+                clock must match ``clock_rad``. At the blue edge the grid must
+                fit within the pupil Nyquist band with spacing below half a
+                lambda/D. Stages must match the pupil diameter, support the
+                band and resolve the mask.
+            RuntimeError: The wavelength is outside ``band``, the source reaches
+                or crosses the pupil Nyquist limit, or the shifted grid extends
+                beyond it. These checks use ``equinox.error_if``.
         """
         require_float64(
             "OpticalPath.focal_field",

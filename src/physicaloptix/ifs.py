@@ -66,6 +66,12 @@ from physicaloptix.transforms.cmft import cmft_fwd
 class LensletChain(eqx.Module):
     """Single-lenslet wave chain from the telescope exit pupil to the detector.
 
+    Construction raises ValueError if ``mp_half_extent > n_tile / 2`` or
+    ``stop_halfwidth > n_mp / (4 * mp_half_extent)``. For pixel integration,
+    space the offsets by an integer multiple of ``1 / n_quad`` pixels.
+    If the detector window exceeds the stop grid's Nyquist band, increase
+    ``n_stop`` or reduce ``half_extent`` in ``psflet_pack``.
+
     Attributes:
         pupil_field: Complex exit-pupil field, ``(n, n)`` shared across
             wavelengths or ``(n_lam, n, n)`` per-wavelength (matched against
@@ -698,8 +704,8 @@ def psflet_pack(chain, wavelengths_nm, *, half_extent=6.0, step=0.125, n_quad=8)
 
     Write the pack with ``optixstuff.save_psflet_pack(path, pack)``.
 
-    One field anchor at the lenslet-grid origin (field dependence enters by
-    emitting packs per field region as upstream fields become available).
+    Each pack has one field anchor at the lenslet-grid origin. Use separate
+    packs for regions with different incident fields.
 
     Args:
         chain: The ``LensletChain``.

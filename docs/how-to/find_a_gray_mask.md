@@ -71,9 +71,10 @@ that is
 
 1. the **apodizer**. {class}`~physicaloptix.design.LatticeApodizer` is a square net of points, 25 along each side, with a
    transmission between 0 and 1 at each and straight lines between them. `"d2"` says that left and right, and top
-   and bottom, are mirror images, as they are on this mirror. We start with a clear plate,
+   and bottom, are mirror images, as they are on this mirror. Related nodes share one value. Groups whose basis
+   functions miss the mirror stay opaque. This leaves fewer than 625 values to fit,
 2. the **mask**, a black disc with a radius of 3.2 $\lambda/D$,
-3. the **stop**, a round opening somewhat smaller than the circle inside the mirror.
+3. the **stop**, a round opening. `circular_outline` takes a radius in meters, here 0.46 times the inscribed diameter.
 
 ```{code-cell} ipython3
 n_samples = 180
@@ -115,8 +116,14 @@ policy = FitPolicy(
 ```
 
 `field_margin` keeps a reserve: the fit aims at 0.8 of the allowed field, that is at $0.8^2 = 0.64$ of the allowed light,
-because other samples will give a slightly brighter hole. `margin_basis` is a note to yourself about where that number
-comes from. It ends up in the record.
+because other samples will give a slightly brighter hole. It accepts a brightest place up to 2 percent above that, the
+default `witness_tolerance` of the policy, so the number printed after "aimed at" below is $1.02 \times 0.64 \approx 0.653$ of
+the limit. `margin_basis` is a note to yourself about where that number comes from. It ends up in the record.
+
+`solve` needs double precision (`jax_enable_x64`) or it raises `PrecisionError`. Put the free part first
+to avoid `ValueError`. For this fit use a `DiscOcculter` and end the path with a hard stop. Resolve each
+pupil and mask feature with at least one sample. An unsupported mask, missing stop or unresolved feature
+raises `MeasurementError`.
 
 ## The fit
 
@@ -148,7 +155,11 @@ plt.show()
 
 A fit can use the samples instead of the light: a pattern that is dark for 180 samples and for no others. So draw the finished
 plate on other samples and look again. {func}`~physicaloptix.design.score_at_samplings` does that with any number that you
-care about. Ours is the brightest place in the hole, counted from the same peak as the limit.
+care about. Ours is the brightest place in the hole, counted from the same peak as the limit. It needs at least two
+distinct drawings. Changing `n_pupil` between plans suffices.
+
+`image` gives light per square arcsecond for unit incident power. `contrast` divides it by the central
+value for the bare mirror.
 
 ```{code-cell} ipython3
 lod_arcsec = 550e-9 / diameter_m * 180 / np.pi * 3600

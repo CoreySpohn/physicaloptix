@@ -159,8 +159,8 @@ formula imported from a textbook must be checked against it before use.
   factors when it builds `multilayer_response`'s per-layer matrix.
 - **A lossless beamsplitter reflects in quadrature.** `BeamSplitter.energy`
   uses the symmetric convention $t = \sqrt{1-R}$, $r = i\sqrt{R}$: the two
-  ports differ by 90 degrees, so any future recombination is phased
-  consistently. A binary-mask split (`from_mask`) is the amplitude complement
+  ports differ by 90 degrees, so they are phased consistently if they are
+  recombined. A binary-mask split (`from_mask`) is the amplitude complement
   ($t = m$, $r = 1 - m$) and is valid only for binary masks.
 
 ## Orientation and parity
@@ -178,10 +178,8 @@ with any external code or transcribing any formula.
 - **The one explicit exception: `CoordinateInversion`.** The transforms never
   flip parity, but a path may contain an explicit reflection stage.
   `physicaloptix.elements.CoordinateInversion` reverses the field
-  along one axis about the optical axis (lossless on the symmetric grid), and
-  the NIRCam builder in the instrumentarium package places it after the entrance pupil
-  and the telescope OPD, to reproduce the coordinate inversion in y that the reference code
-  (STPSF) puts after the telescope. Planes downstream of it (the mask plane,
+  along one axis about the optical axis (lossless on the symmetric grid).
+  For an inversion in y, planes downstream of it (the mask plane,
   the Lyot stop, the exit-pupil wavefront error, the detector) are in the
   entrance frame with y reversed, and their arrays must be given in that
   frame. The inversion is a named stage, visible in taps; nothing else in
@@ -249,7 +247,7 @@ responses such as coatings. A chromatic
 {class}`~physicaloptix.Field` carries `data` of shape `(nlam, y, x)` with a
 one-row `optixstuff.spectral.Quadrature`; elements and propagators act on the
 wavelength axis slice by slice (nothing couples wavelength channels), and the
-quadrature weights enter only at incoherent summation (`Field.intensity`).
+quadrature weights enter only at the incoherent band average (`Field.intensity`).
 Speckle sensitivity stacks keep the mode axis third from the end, `G` is
 `(m, y, x)` monochromatic or `(w, m, y, x)` chromatic, so a mode count is
 always `G.shape[-3]`, never `G.shape[0]`.
@@ -333,9 +331,9 @@ coexist in the stack and must not be mixed:
   conventions differ by the peak-pixel fraction (tens of times at typical
   sampling).
 - **Intensity density**:
-  intensity per $(\lambda_0/D)^2$ for unit pre-coronagraph energy, the
-  design-survey pipeline's internal convention: larger than the per-pixel
-  fractions shipped survey packages carry by the inverse pixel cell area.
+  intensity per $(\lambda_0/D)^2$ for unit pre-coronagraph energy. Multiply by
+  the pixel area in those units to obtain a per-pixel fraction for a
+  cell-averaged density.
   Check which convention a package uses before serving it to a table reader.
 
 Detectors take charge, not optics. Form the mean charge of each pixel from the
@@ -513,5 +511,4 @@ centered transforms `shift_center`, `fft_forward`, `fft_backward` and
 `noll_z6`. `beam` has the Gaussian pilot beam `PilotBeam`, the planners
 `plan_propagate` and `plan_lens`, and the executors `apply_op` and `run_ops`
 over an operation list `Op`. The planners resolve the schedule in NumPy when a
-model is built; the executors run it in JAX. The NIRCam and Roman models
-that use them are in the instrumentarium package.
+model is built; the executors run it in JAX.

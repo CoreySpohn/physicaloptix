@@ -350,7 +350,10 @@ $$
 
 {meth}`~physicaloptix.SpeckleProcess.cross_band_moments` builds both from `G` in
 one pass and reuses them for the mean, the covariance and every derived view
-below. These are the two sums the `kernels` helper above evaluated at one
+below. A monochromatic process raises ValueError on this call. Use
+{meth}`~physicaloptix.SpeckleProcess.moments` for a monochromatic process.
+On a chromatic process `moments()` raises NotImplementedError. These are the
+two sums the `kernels` helper above evaluated at one
 pixel. $\Gamma_{ij}$ reduces to the familiar single-band $\Gamma$ on the
 diagonal; $P_{ij}$ is the object a chromatic process introduces, because two
 channels driven by the same real vector share exactly the correlation structure
@@ -377,7 +380,7 @@ N_i N_j\,\mathrm{Cov}[\delta_i, \delta_j] = |\Gamma_{ij}|^2 + |P_{ij}|^2
 + \overline{A_i}\,\overline{A_j}\,P_{ij}\right],
 $$
 
-with the heterodyne bracket zero where $A$ is, and
+where the heterodyne bracket vanishes if either $A_i$ or $A_j$ is zero. The mean satisfies
 $N_i\,\mathbb{E}[\delta_i] = \Gamma_{ii}$. The first two terms are the
 zero-offset (speckle-only) part. They are exact and noncentral, not an
 approximation: the complex Gaussian moment theorem applied to the
@@ -423,22 +426,22 @@ $$
 
 using the pinning-quadrature variance
 $\mathrm{Var}(X) = \tfrac{1}{2}\left(\Gamma + \mathrm{Re}[P\,e^{-2i\phi_C}]\right)$
-that `moments()` names. That is the heterodyne term the monochromatic law uses,
-recovered as a special case rather than assumed, and it is why
-`cross_band_moments` is tested against `moments()` at machine precision on the
-diagonal.
+that `moments()` names. On the diagonal, the heterodyne term in
+`cross_band_moments` agrees with the one in `moments()` to machine precision.
 
 ### Time enters through the modal variance
 
-Replacing $\mathrm{rms}_k^2$ with $\mathrm{rms}_k^2\,\rho_k(\tau)$ in both kernels
-(with $\rho_k$ the correlation of a mode with itself, `process.drift.correlation(tau)`)
+Replacing $\mathrm{rms}_k^2$ with $\mathrm{rms}_k^2\,R_k(\tau)$ in both kernels
+(with $R_k$ the correlation of a mode with itself, `process.drift.correlation(tau)`)
 turns the same expression
 into the exact two-time covariance $\mathrm{Cov}[\delta_i(t), \delta_j(t + \tau)]$.
-The time offset enters through the modal covariance $\mathrm{rms}_k^2\,\rho_k(\tau)$
+The time offset enters through the modal covariance $\mathrm{rms}_k^2\,R_k(\tau)$
 alone, and the wavelength through $G$ alone, so the argument does not care whether
 the two evaluation points differ in wavelength, in time, or both. The `tau_s`
 keyword of `cross_band_moments` is this substitution, with `tau_s=0.0` giving
-$\rho_k(0) = 1$. Modes that are pushed together, or that share a part, have a covariance
+$R_k(0) = 1$. The views `correlation`, `n_eff` and `impropriety` exist only
+for `tau_s=0.0` and raise ValueError on a lagged result; with a lag, read
+`cov_map`, `gamma_pixel_map` and `p_pixel_map`. Modes that are pushed together, or that share a part, have a covariance
 with each other as well. The sums then run over pairs of modes,
 $\Gamma_{ij} = \sum_{kl} C_{kl}(\tau)\,G_k(i)\,\overline{G_l(j)}$ with the covariance
 $C_{kl}(\tau)$ of mode $k$ now and mode $l$ a time $\tau$ later, and the library
@@ -453,13 +456,12 @@ computed from the optical model rather than fitted. The correlation matrix
 figure above is one pixel of it.
 
 It is generically **non-stationary**: a function of $\lambda$ and $\lambda'$
-separately, not of their separation $\lambda - \lambda'$, because
-$\rho_{ij}$ is the normalized Gram kernel of the curve
-$\lambda \mapsto C_a^{1/2}\,g(r, \lambda)$ through mode space, and that curve has
-no reason to trace a constant-speed path. A stationary kernel (the fitted
-squared-exponential correlation length used elsewhere in the literature) would
-require it to. Where an element's dispersion swings quickly, such as a dichroic
-transition band, the curve's local speed spikes and $\rho_{ij}$ can fall sharply
+separately, not of their separation $\lambda - \lambda'$, because the field response vector
+$g(r,\lambda) = (G_k(r,\lambda))_k$ can change direction as well as size.
+Let $C_a$ be the covariance matrix of the real mode coefficients $\epsilon$.
+The inner product of two vectors $C_a^{1/2}g$ (conjugating the second)
+gives $\Gamma_{ij}$. The intensity correlation also depends on $P_{ij}$
+and the nominal fields. Across a sharp dichroic transition, $\rho_{ij}$ can fall sharply
 between two adjacent channels while staying high on either side: a
 decorrelation line that no single correlation length can represent.
 
@@ -478,7 +480,7 @@ There the sum runs over independent exposures; here it runs over the eigenvalues
 of one band-band covariance matrix, so $N_{\mathrm{eff}}$ counts how many
 independent spectral looks one snapshot provides. It equals 1 when every channel
 is perfectly correlated and grows toward the channel count as the channels
-decorrelate. At the pixel above it takes a few lines:
+decorrelate and their variances become equal. At the pixel above it takes a few lines:
 
 ```{code-cell} ipython3
 sigma = np.abs(kernels(G, rms)[0]) ** 2 + np.abs(kernels(G, rms)[1]) ** 2
@@ -530,33 +532,22 @@ $$
 
 bounded by $\eta_{ij} \le 1$ from the Cauchy-Schwarz inequality, with equality
 forced whenever the modal covariance has rank 1: the single-mode limit of the
-first figure. The more useful bound is the other direction. For a statistically
-homogeneous, translation-invariant residual, decomposing each spatial frequency
-into its cosine and sine quadrature responses shows that the same-frequency
-contribution to $P_{ij}$ carries a prefactor proportional to the difference
-between the two quadratures' variances, and vanishes when that difference is
-zero. This holds at every pair of wavelengths, because the quadrature balance is
-a property of $\epsilon$'s statistics alone and does not depend on the
-per-band response $G_k(i, r)$. A homogeneous drift therefore cannot manufacture
-cross-band impropriety even though the channels share one random vector. A
-nonzero $\eta_{ij}$ diagnoses the opposite case, a residual whose cosine and
-sine quadratures at some spatial frequency differ in variance, and it flags that
-the effect would already be visible monochromatically.
+first figure. For a cosine and sine pair with independent
+coefficients of equal variance, the contributions to $P_{ij}$ cancel if
+the sine response is $i$ times the cosine response at both wavelengths.
+The same holds with $-i$ at both. This argument needs the same dispersion
+curve for the pair. In the example, `fourier_dm_basis` stores the cosine
+first and the sine second. The cosine gets the OPD law and the sine gets
+the coating curve. The small measured impropriety in the dark zone does
+not follow from equal variances alone.
 
 ### Reading the number: it depends on the basis
 
-A large $\eta$ is a joint statement about the optics and the mode basis. A basis
-carrying one quadrature per spatial frequency drives $\eta$ toward 1 by
-construction, because the cancellation has nothing to cancel against. The
-impropriety maps above show this at the PSF core: the exact core is where every
-frequency's cosine and sine responses interfere constructively, so the
-homogeneity argument does not apply there and $\eta$ is large even for a paired
-basis. Read any measured $\eta$ together with how its basis was built.
-
-To settle the question, add each mode's missing quadrature to the basis, with
-equal variance in both quadratures of every spatial frequency, and measure
-$\eta$ again. If it stays, it is physical. If it collapses, the first value was
-a property of the parameterization.
+A large $\eta$ is a joint statement about the optics and the mode basis. Omitting one
+quadrature removes a possible cancellation. Even with both quadratures,
+the responses need not have equal magnitude and a quarter-cycle phase
+difference near the PSF core. Compare bases at the same pixel and check
+the dispersion and variance of each pair.
 
 ## The full spatio-spectral covariance
 
@@ -569,8 +560,11 @@ once, such as a band-weighted aperture sum or a matched filter built across
 wavelength. Its memory cost scales as $(w p)^2$, so the pixel selection is capped
 at $w p \le 4096$; the per-pixel maps are this object's coincident-pixel
 diagonal and are the right tool whenever the cross-pixel terms are not needed.
+The selection is a concrete boolean mask of the focal-grid shape, read on the
+host, so the call cannot be jitted. A larger selection, a mask of another
+shape or a monochromatic process raises ValueError.
 
-## The achromatic limit, and an artifact in the standard shortcut
+## The achromatic limit, and a nominal field that does not scale
 
 An achromatic optical path in native $\lambda/D$ coordinates is the sanity anchor
 for all of the above. On such a path the OPD response scales as
@@ -580,7 +574,8 @@ $\Gamma_{ij} = c_i c_j\,\Gamma_{00}$ and $P_{ij} = c_i c_j\,P_{00}$, with
 $\Gamma_{00}$, $P_{00}$ the reference-band values. Write
 $K_2 = |\Gamma_{00}|^2 + |P_{00}|^2$ for the speckle-only weight at the reference
 band and, for a process with a **frozen** nominal field
-$A_i \equiv A_0$ (as in a single-plane response),
+$A_i \equiv A_0$ (as in a single-plane response, or in the propagated nominal
+field of an achromatic path, which is the same at every wavelength in these units),
 $K_1 = 2\,\mathrm{Re}\!\left[|A_0|^2\,\Gamma_{00} + \overline{A_0}^2\,P_{00}\right]$
 for the heterodyne weight. The joint law then gives, up to a
 wavelength-independent normalization that cancels in a ratio,
@@ -603,10 +598,11 @@ $u = c_i^2 K_2$ and $v = c_j^2 K_2$ turns $\rho_{ij} \le 1$ into
 $2\sqrt{uv} \le u + v$, the arithmetic-geometric mean inequality, with equality
 only at $c_i = c_j$. **The frozen nominal field therefore strictly decorrelates
 bands beside still light whenever the pinned heterodyne variance is
-nonzero and the two channels differ**: an artifact of the approximation, not a
-physical effect.
+nonzero and the two channels differ.** This is a physical effect wherever the
+still light does not scale with wavelength: the heterodyne term grows as
+$c_i c_j$ and the speckle-only term as $c_i^2 c_j^2$.
 
-### How large the artifact is
+### How large the decorrelation is
 
 The cell evaluates the closed form for a 10 percent wavelength mismatch
 ($c_i = 1$, $c_j = 0.9$) at three heterodyne-to-speckle weight ratios, then
@@ -633,21 +629,23 @@ plt.show()
 
 For $K_1 = K_2$ and a 10 percent mismatch the formula gives
 $\rho = 1.9/\sqrt{2 \times 1.81} \approx 0.9986$ (the middle line in the printout), a
-small but nonzero and entirely spurious decorrelation between two channels of
-an ideal achromatic instrument. Supplying propagated chromatic nominal fields
-gives $A_i = c_i A_0$ along with $G$, which makes the heterodyne term pick up the
-same $c_i c_j$ factor as the speckle-only term (both become proportional to
-$c_i^2 c_j^2$) and restores $\rho_{ij} = 1$ exactly. A spectral correlation
-length measured from a frozen, wavelength-scaled simulation with a static
-nominal field is therefore partly measuring this artifact rather than the
-instrument's own chromaticity. Propagated chromatic processes keep their
-per-channel nodal fields instead of the shared scaling approximation. The
+small but nonzero decorrelation between two channels of an achromatic
+instrument. {func}`~physicaloptix.linearize` stores the nominal field that the
+path gives in each channel, so on an achromatic path such as the one above it
+gives this frozen case. That is the physics of still light that the optics make
+from the unaberrated pupil, which has the same shape at every wavelength in
+native $\lambda/D$ units. To first order, still light due solely to a static OPD
+error scales as $A_i = c_i A_0$, like $G$. The heterodyne term then picks
+up the same $c_i c_j$ factor as the speckle-only term (both become proportional
+to $c_i^2 c_j^2$), and $\rho_{ij} = 1$ exactly. A spectral correlation length
+measured from a simulation therefore depends on how its still light scales with
+wavelength, and not only on the chromaticity of its elements. The
 [code tutorial](../tutorials/cross_band_in_code) checks this closed form against
 the coded correlation.
 
 ## Two-time statistics and ensemble conventions
 
-`tau_s` damps both kernels by the correlation $\rho_k(\tau)$ of each mode,
+`tau_s` damps both kernels by the correlation $R_k(\tau)$ of each mode,
 giving the exact lagged covariance derived above; the mean is time-independent
 because it depends only on $\Gamma_{ii}$. The formulas describe what `draw` gives:
 modes that are normal numbers at any instant, with the rms of the budget on average over
@@ -661,8 +659,9 @@ or per-pair workflow rather than materializing the full maps.
 
 You can read a chromatic speckle process's cross-band correlation, effective
 channel count and impropriety from the two kernels $\Gamma$ and $P$, evaluate
-them by hand at a pixel and match the library to rounding, and tell a frozen-field
-artifact from real chromaticity. The next page,
+them by hand at a pixel and match the library to rounding, and tell the
+decorrelation that a fixed nominal field gives from the one that a chromatic
+element gives. The next page,
 [related work](related-work), places these statistics against the speckle
 literature they extend.
 

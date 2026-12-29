@@ -376,7 +376,8 @@ these same `PhaseScreen` and `ModeBasis` elements.
 Now let's feed a few nanometers of multi-mode error to a vortex coronagraph. We use a charge-6
 {class}`~physicaloptix.MultiScaleVortex` and a circular Lyot stop of radius 0.45 $D$, and compare against the
 same coronagraph with a flat wavefront. The error is 2 nm rms spread over the Fourier modes of the 14-actuator
-mirror between 2 and 8 cycles per aperture.
+mirror between 2 and 7 cycles per aperture. The call below asks for `k_max=8.0`, and `fourier_dm_basis` clamps
+it to the mirror's Nyquist limit of 14 / 2 = 7.
 
 ```{code-cell} ipython3
 vortex = MultiScaleVortex.build(charge=6, npup=NPUP, q=64, scaling_factor=4, window_size=16)
@@ -409,7 +410,8 @@ The flat wavefront is nulled to about $10^{-9}$ of the peak, which is the floor 
 coronagraph (a finer grid goes deeper). The aberrated field sits more than three decades above it. We can
 estimate that without the propagation. A wavefront of rms $\sigma$ scatters a fraction $(2\pi\sigma/\lambda)^2$
 of the starlight out of the core. The light of the whole perfect image is its peak times $4/\pi\,(\lambda/D)^2$,
-and the scattered light lands in the annulus the basis spans.
+and the scattered light lands in the annulus the basis spans, 2 to 7 $\lambda/D$. That annulus lies inside the
+2 to 8 $\lambda/D$ annulus we average over, so the estimate divides by the area of the wider one.
 
 ```{code-cell} ipython3
 scattered_fraction = (2 * np.pi * SIGMA_NM / WL) ** 2

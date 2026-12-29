@@ -203,9 +203,10 @@ without padding the pupil.
 propagation; {class}`~physicaloptix.Fresnel` handles near-field propagation
 over a finite distance, which is what converts a pure phase error into an
 amplitude error as it propagates. Both evaluate their sampling adequacy when
-the stage is constructed and can be told to warn or raise if the grid
-undersamples the transform, so sampling errors surface as a clear message
-instead of aliasing.
+the stage is constructed and handle a grid that undersamples the transform by
+their `on_undersampled` policy: `"warn"` (the default) emits a warning,
+`"raise"` refuses to construct the stage, and `"record"` only stores the
+metric. A warning allows propagation to proceed with a risk of aliasing.
 
 Call `forward(field)` on `Fraunhofer`, `FullBandFraunhofer`, and `Fresnel`
 to propagate, and `backward(field)` for the adjoint. `OpticalPath` calls

@@ -2,12 +2,13 @@
 
 Produces the complex dispersion curves that feed ``DispersiveScreen``: a
 coating's ``d(log r)/d(thickness)`` curve times a thickness-error map is the
-separable chromatic-optic model. Lossless real indices, normal incidence,
-scalar (no polarization) -- the intended data path is measured or vendor
-phase/group-delay curves; the built-in stack model exists for tests,
-sizing, and cases where the layer recipe is actually known. An absorbing layer
-may be so thick that ``2 pi Im(n) d / lambda`` reaches 700, or 87 in single
-precision. A thicker one gives zero or NaN: give an opaque metal as the substrate.
+separable chromatic-optic model. Real or complex refractive indices (complex
+for absorbing layers), normal incidence, scalar (no polarization). The intended
+data path is measured or vendor phase/group-delay curves; the built-in stack
+model exists for tests, sizing, and cases where the layer recipe is actually
+known. An absorbing layer may be so thick that ``2 pi Im(n) d / lambda``
+reaches 700, or 87 in single precision. A thicker one gives zero or NaN: give
+an opaque metal as the substrate.
 
 Sign convention: the library's ``e^{+ikz}`` -- positive optical path is
 POSITIVE phase (a matched slab gives ``t = exp(+i 2 pi n d / lambda)``).
@@ -76,6 +77,10 @@ def multilayer_response(
     Returns:
         ``(r, t)`` complex amplitude coefficients, each shape ``(w,)``, in
         the library's ``e^{+ikz}`` convention.
+
+    Raises:
+        ValueError: A wavelength is below 30 nm or ``layer_indices`` and
+            ``layer_thicknesses_nm`` differ in length.
     """
     name = "wavelengths_nm, and not in micrometers,"
     require_range(name, wavelengths_nm, _SHORTEST_NM)
@@ -140,7 +145,8 @@ def thickness_kernel(
         The complex log-derivative curve, shape ``(w,)``.
 
     Raises:
-        ValueError: If ``output`` is not ``"r"`` or ``"t"``.
+        ValueError: A wavelength is below 30 nm, the layer lists differ in
+            length, or ``output`` is neither ``"r"`` nor ``"t"``.
 
     Note:
         Singular where the chosen output amplitude approaches zero (an AR

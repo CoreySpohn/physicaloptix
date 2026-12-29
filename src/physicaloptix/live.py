@@ -748,10 +748,12 @@ class LiveOptics(AbstractOptics):
         wavefront: Wavefront | None = None,
         pose: Pose | None = None,
     ) -> tuple[Callable[[Array], Image], int]:
-        """Return :meth:`columns` of one source as a function of the nodes alone.
+        """Return ``(draw, node_batch)`` for one source.
 
-        The modes are added up here, the stops are drawn, and the rows are found in
-        which a mask varies. That holds for all nodes.
+        ``draw(nodes_nm)`` gives :meth:`columns` of the source as a function of
+        the nodes alone. ``node_batch`` is the number of nodes propagated at a
+        time. The modes are added up here, the stops are drawn, and the rows are
+        found in which a mask varies. That holds for all nodes.
         """
         return self._drawing(
             offset_arcsec, diameter_arcsec, grid, wavefront, pose, False
@@ -900,7 +902,22 @@ class LiveOptics(AbstractOptics):
     ) -> Array:
         """Return how the star's field in some pixels answers to errors on the pupil.
 
-        Shape ``(Q, C, J, ny, nx)``. One propagation backward for each of the J pixels.
+        Args:
+            nodes_nm: Wavelengths in nanometers.
+            grid: Sky grid in arcseconds.
+            rows: Row indices of the selected pixels on ``grid``.
+            columns: Column indices paired with ``rows``.
+            wavefront: Mode amplitudes at which to evaluate the response.
+            pose: Optional image displacement on the sky.
+            offset_arcsec: Source position (x, y) in arcseconds.
+
+        Returns:
+            Complex response of shape ``(Q, C, J, ny, nx)`` for Q wavelengths,
+            C paths (one scalar or two or four Jones elements), J selected
+            pixels and an entrance pupil of ny rows and nx columns.
+
+        Raises:
+            ValueError: The wavefront has a spread.
         """
         if wavefront is not None and wavefront.spread_nm is not None:
             raise ValueError("a field belongs to one wavefront, without a spread")
@@ -1025,7 +1042,7 @@ class LiveOptics(AbstractOptics):
 
         Raises:
             ValueError: If the other optic is not of this mirror and band, or has no
-                more samples.
+                more samples, or the ring holds no pixel.
             RuntimeError: If the ring holds a pixel that one of the two cannot draw.
         """
         if (finer.diameter_m, finer.band) != (self.diameter_m, self.band):

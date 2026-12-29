@@ -2,19 +2,17 @@
 
 A charge-n vortex focal-plane mask has a phase singularity at its center that
 a single-MFT propagation cannot resolve: a phase ramp undersamples the core
-and the on-axis null floors orders of magnitude too shallow. The fix is a
-stack of progressively finer focal grids -- coarse levels cover the full
-field of view, fine levels resolve the singularity -- each propagated with
-the continuous Fourier integral so every level's Lyot contribution adds coherently.
-The acceptance gates in ``tests/validation`` check the on-axis null against
-the HWO Coronagraph Design Survey (cds_pipeline) reference at the
-few-1e-11 level.
+and the on-axis null floors orders of magnitude too shallow. The mask uses
+progressively finer focal grids. Coarse levels cover the field of view.
+Fine levels resolve the singularity. The continuous Fourier integral lets
+the contributions from all levels add coherently in the Lyot plane.
+The on-axis null of the apodized vortex benchmark agrees with an
+independent HCIPy computation to 0.2 percent.
 
 Grids are half-pixel offset (no sample at r = 0, so no ``atan2`` NaN and no
 center-pixel special case). Band subtraction removes what coarser levels
-already represent, computed on each level's OWN FFT-conjugate pupil grid
-(``dx_conj * du_j = 1/n_j``), NOT the system pupil; getting this wrong is the
-classic pitfall.
+already represent, computed on each level's FFT-conjugate pupil grid
+(``dx_conj * du_j = 1/n_j``).
 
 The level-0 window spans the full Nyquist band of the npup-sampled pupil, and
 near its rim the sampled focal field is dominated by fold-in from the sampling
@@ -102,10 +100,11 @@ def build_multiscale_vortex(
     Args:
         charge: Vortex topological charge (static int).
         npup: Pupil grid size (samples across one diameter).
-        q: Finest-level oversampling (samples per lambda/D at the deepest
-            level; sets the level count via ``scaling_factor``).
+        q: Lower bound on the finest-level oversampling. The finest level
+            has the smallest ``2 * scaling_factor**k`` samples per lambda/D
+            that is at least ``q``, and the ladder has ``k + 1`` levels.
         scaling_factor: Geometric ratio between level samplings.
-        window_size: Tukey hand-off taper width in finest-level pixels.
+        window_size: Width of the transition in pixels of the coarser grid.
         cap_num_airy0: Field-of-view cap (lambda/D) for the coarsest level.
         band_subtract: Remove what coarser levels already represent (required
             for the deep null; exposed for pedagogy).

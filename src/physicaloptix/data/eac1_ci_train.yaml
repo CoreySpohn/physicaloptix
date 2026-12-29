@@ -1,11 +1,10 @@
 # HWO EAC-1 coronagraph-train partial geometry, equivalent collimated space.
-# alpha = lambda * z / D^2 at the reference wavelength. Values traced to the
-# HWO Sci-Eng-Interface obs_config (Tel/EAC1.yaml + CI/CI.yaml, release 1.9):
+# alpha = lambda * z / D^2 at the reference wavelength.
 # DM beam diameter 85 mm; DM1 at the pupil (pupil_separation 0 mm); DM2 at
 # DM_separation 1000 mm; back OAPs Rc 1700 mm (f = 852.94 mm) at the 21.25 mm
 # mask-relay beam. provenance: exact = stated in the config; assumption =
 # derived assuming the optic sits one focal length from a pupil or focus;
-# representative = a stand-in magnitude, replace when real geometry lands.
+# representative = an illustrative magnitude.
 reference_wavelength_nm: 500.0
 beam_diameter_m: 0.085
 mirrors:

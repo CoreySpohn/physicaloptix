@@ -626,14 +626,18 @@ class VortexMask(AbstractFocalDrawing):
     """A scalar vortex phase mask at the focal plane.
 
     The mask is represented on a ladder of nested focal windows whose finest
-    sampling is ``finest_samples_per_lod``; the ladder does not depend on the
-    plan's mask sampling.
+    sampling is at least ``finest_samples_per_lod``; the ladder does not depend
+    on the plan's mask sampling.
 
     Attributes:
         charge: Topological charge.
-        finest_samples_per_lod: Samples per lambda/D at the innermost window.
+        finest_samples_per_lod: Lower bound on the samples per lambda/D at the
+            innermost window, passed as ``q`` to
+            :func:`~physicaloptix.elements.vortex.build_multiscale_vortex`. The
+            innermost window has the smallest ``2 * scaling_factor**k`` that is
+            at least this value (2048 for the defaults).
         scaling_factor: Sampling ratio between successive windows.
-        window_size: Hand-off taper width in finest-window pixels.
+        window_size: Width of the transition in pixels of the coarser grid.
     """
 
     charge: int = eqx.field(static=True)

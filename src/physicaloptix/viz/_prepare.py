@@ -86,8 +86,7 @@ def _check_sample_kind(sample_kind, *, is_optic):
     if sample_kind != _INSTANTANEOUS:
         msg = (
             f"prepare_speckles: sample_kind={sample_kind!r} is unsupported; "
-            "prepared speckle sequences hold instantaneous samples only "
-            "(exposure-integrated frames need a later contract extension)"
+            "prepared speckle sequences hold instantaneous samples only"
         )
         raise ValueError(msg)
 
@@ -199,8 +198,7 @@ def _log_bounds(cube, valid):
     A dark hole's total intensity has a long thin tail at both ends -- a few
     pixels within numerical noise of zero, a few pinned speckles far above
     the bulk. Taking the raw min and max hands those outliers the whole
-    color range and flattens everything else into the top decade: on a real
-    EAC-1 cube the raw minimum sits four decades below the first percentile.
+    color range and flattens everything else into the top decade.
     So the default spans the 1st to 99.9th percentile of every positive,
     finite, valid sample of the WHOLE sequence (still one scale for every
     frame, which is the invariant that matters).

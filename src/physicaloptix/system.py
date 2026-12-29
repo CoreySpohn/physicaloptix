@@ -48,10 +48,9 @@ PORTS = ("transmit", "reflect")
 class BeamSplitter(eqx.Module):
     """A two-output-port energy split at a single plane.
 
-    A bare plane-carrying module (like the vortex and the Zernike sensor), not
-    an ``Element``: ``__call__`` returns a dict of ports, so it cannot be a
-    stage of the linear fold. It routes energy in place -- same plane, same
-    grid, no propagation.
+    Both ports keep the incident plane and grid. ``__call__`` returns a
+    dictionary of ports, so use the splitter at a fork in an ``OpticalSystem``.
+    An ``OpticalPath`` stage must return one field.
 
     Attributes:
         field_linear: The two ports multiply the same incident field by fixed maps.
@@ -193,8 +192,8 @@ class BeamSplitter(eqx.Module):
         """A gray (achromatic) energy split sending ``reflectance`` aside.
 
         Uses the symmetric lossless convention ``t = sqrt(1 - R)``,
-        ``r = i sqrt(R)`` (the two ports in quadrature), so a future
-        recombination is phased consistently.
+        ``r = i sqrt(R)`` (the two ports in quadrature), so the two ports are
+        phased consistently if they are recombined.
 
         Args:
             reflectance: Fraction of the intensity sent to the reflect port.
@@ -204,6 +203,9 @@ class BeamSplitter(eqx.Module):
 
         Returns:
             A ready ``BeamSplitter``.
+
+        Raises:
+            ValueError: If ``reflectance`` lies outside [0, 1].
         """
         reflectance = float(reflectance)
         if not 0.0 <= reflectance <= 1.0:

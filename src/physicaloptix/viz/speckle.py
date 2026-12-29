@@ -6,16 +6,10 @@ owns the law of the light in a pixel; eyepiece owns the drawing
 primitives. What is added here is the domain vocabulary and, above all, the
 UNITS CONTRACT -- which is the whole reason these functions exist.
 
-The units trap, stated once because every function below is shaped by it:
-the moments of a ``SpeckleProcess`` are those of a per-pixel FLUX-FRACTION
-DELTA, the light of the star over that of the still optics. The law of
-``stats.pixel_light`` is one of the TOTAL INTENSITY, ``I = i_c + delta *
-normalization``. Plotting a histogram of one against a density of the other
-is the exact failure that makes independent hand-rolled versions of this
-figure disagree, and it is invisible by eye: both curves are smooth, both
-look plausible, and only their integrals disagree. ``plot_speckle_ensemble``
-therefore converts explicitly and its tests gate on the integral, not on
-appearance.
+A ``SpeckleProcess`` gives the change in flux fraction per pixel relative
+to the still optics. ``stats.pixel_light`` gives the density of total
+intensity, ``I = i_c + delta * normalization``. ``plot_speckle_ensemble``
+converts the density to the units of the histogram.
 
 Note this module is ``physicaloptix.viz.speckle``, distinct from the
 top-level ``physicaloptix.speckle`` it draws. The dependency runs one way:
@@ -168,17 +162,16 @@ def plot_speckle_ensemble(
 ):
     """Histogram an ensemble of contrast deltas against one or more laws.
 
-    The flagship comparison: the exact per-pixel law and the modified Rician it
-    reduces to, overlaid on one panel over the SAME histogram, in the SAME units.
+    Overlays the laws named in ``laws`` on one histogram, in the same units. The
+    default ``"rician"`` draws the modified Rician only. Pass
+    ``laws=["exact", "rician"]`` to draw the exact per-pixel law and the modified
+    Rician it reduces to.
 
     **Units.** ``draws`` are per-pixel flux-fraction contrast deltas -- the light
     of the star over that of the still optics -- and the abscissa is in
     those units throughout. ``stats.pixel_light`` is a law of the TOTAL INTENSITY
     and is converted here, argument and Jacobian both (see
-    ``_exact_delta_pdf``). Hand-rolled versions of this figure disagree
-    because that conversion is done inconsistently or not at all, and the
-    error is invisible by eye. This function exists to make it once, in one
-    place, correctly.
+    ``_exact_delta_pdf``).
 
     **Parameter precedence**, applied per parameter: explicit scalars beat
     ``process=`` (+ ``pixel=``), which beats ``moments=`` (+ ``pixel=``).

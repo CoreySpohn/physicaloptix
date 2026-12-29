@@ -220,7 +220,7 @@ a pixel it is $1 - 2(\pi u/n)^2/3$ and too faint. Starlight far from a star behi
 square mirror or stop is of this kind. For 1 percent at $u$ take $n = 18\,u$ pixels in
 the first case and $26\,u$ in the second.
 
-## A cancellation is not
+## Unequal factors spoil a cancellation
 
 A coronagraph makes a dark hole by cancellation. Light diffracted by the focal
 mask arrives at the Lyot plane with an amplitude, at dark-hole spatial
@@ -310,16 +310,6 @@ The number of cut pixels along an edge grows in proportion to `n` while each
 pixel's weight in a transform falls as $1/n^2$, so a per-pixel error
 proportional to $1/n$ gives a field error proportional to $1/n^2$, and an
 intensity error, where it adds to nothing brighter, proportional to $1/n^4$.
-
-This is not a small effect at coronagraph contrast. In a study of one apodized
-Lyot design built from geometry (a smooth apodizer, a hard occulter and a hard
-Lyot stop, all multiplied as coverage rasters), the light of the field error, averaged over
-a dark hole designed for $10^{-10}$ and measured against a much finer raster, was
-$1.6 \times 10^{-9}$ at 128 pixels across the pupil, $8 \times 10^{-11}$ at 256
-and $6 \times 10^{-12}$ at 512, in units of the unocculted peak. Applying the stop
-at the open centroids, with the apodizer drawn as pixel means, lowered these by
-factors of 14, 47 and 320. The numbers are preliminary and come from one design
-family; the scaling is the one derived above.
 
 ## What each raster in the library holds
 

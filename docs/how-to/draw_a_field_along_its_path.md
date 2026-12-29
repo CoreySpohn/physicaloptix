@@ -134,7 +134,7 @@ phase, beside an opaque screen that limits the beam to the lens width, and a
 $\mathrm{Re}\,E$, whose colormap is centered on the background: zero is the
 background color, positive values run to the starlight color, and negative
 values run to a muted complement of it at the same lightness, so the unlit
-regions read as dark and the two signs read as equally strong.
+regions take the background color and the two signs read as equally strong.
 
 ```{code-cell} python
 width, focal = 20.0, 40.0

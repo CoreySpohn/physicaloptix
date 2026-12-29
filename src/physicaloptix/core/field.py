@@ -121,8 +121,9 @@ class Field(GridArray):
         return result
 
     def intensity(self, cutoff_cycles_per_sample=None):
-        """Intensity in field power per grid-unit area, summed over wavelength.
+        """Intensity in field power per grid-unit area, averaged over the band.
 
+        A zero-width band gives the sum over its nodes.
         A focal field whose caller declares the optical cutoff uses band-limited
         reconstruction; a field is blind to the pupil, so without a cutoff, and in the
         other planes (including hard-edged pupil intensities), the reconstruction is

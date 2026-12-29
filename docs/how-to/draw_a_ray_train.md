@@ -75,9 +75,10 @@ plt.show()
 
 ## Pupils and foci in a relay chain
 
-A 4f relay puts a lens of focal length $f$ halfway between two planes $2f$
-apart, so every pupil plane is imaged onto the next pupil plane and every
-focus onto the next focus. The two kinds of plane are told apart by two rays.
+Each lens of focal length $f$ sits halfway between two planes $2f$ apart and
+turns a pupil into a focus. Two such steps make a 4f relay, so every pupil
+plane is imaged onto the next pupil plane and every focus onto the next focus.
+The two kinds of plane are told apart by two rays.
 The marginal rays of an on-axis star, the edges of its collimated beam, meet
 at every focus. The chief ray of an off-axis source, through the center of
 the entrance pupil, crosses the axis at every image of the pupil. Below, the

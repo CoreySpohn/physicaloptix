@@ -125,7 +125,14 @@ deformable mirror
   used to correct {term}`wavefront error` and dig a {term}`dark hole`. It can
   write only the spatial frequencies its actuators resolve.
 
+quadrature (spectral)
+  A rule for integrating over a band. A `Quadrature` gives wavelength nodes
+  and their weights in nanometers. The weighted sum divided by the sum of
+  the weights gives the mean over a band of positive width.
+
 quadrature
+  Two fields in quadrature differ in phase by 90 degrees.
+
   The real and imaginary parts of the scattered focal field. A ripple in the
   pupil makes two speckles, one on each side of the star. If it is an error of
   amplitude, the field of one is the conjugate of the other's; if it is one of
