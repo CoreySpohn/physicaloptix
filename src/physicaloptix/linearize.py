@@ -1,4 +1,7 @@
-"""linearize(): one entry point for the (E_nom, G) linearization.
+"""Field linearization and batches of intensity derivatives.
+
+Use ``intensity_columns`` for the weighted image response to a block of
+local modes. Use ``linearize`` for a reusable complex field response.
 
 For a path whose operators declare linearity in the field, the analytic
 OPD derivative is ``G_k = i (2 pi / lambda) Path(B_k * E_in)``.
@@ -38,6 +41,7 @@ for the case this makes exact. The per-mode dispersion factors are otherwise
 independent across wavelength bands (no cross-band coupling is modeled).
 """
 
+from collections.abc import Callable
 from dataclasses import replace
 from functools import update_wrapper
 from typing import NamedTuple
@@ -49,13 +53,14 @@ import numpy as np
 from hwoutils.leaves import is_concrete, require_range
 from hwoutils.numerics import eps as machine_eps
 from hwoutils.numerics import safe_norm, same
+from hwoutils.precision import like
 from hwoutils.provenance import (
     Stamps,
     build_stamps,
     check_stamps,
     warn_unverified,
 )
-from jaxtyping import Array
+from jaxtyping import Array, ArrayLike
 from optixstuff import (
     FocalResponse,
     LinearRemainder,
@@ -79,8 +84,11 @@ from physicaloptix._remainder import (
 )
 from physicaloptix.command import command_response
 from physicaloptix.core import Field
-from physicaloptix.phasors import opd_phasor
+from physicaloptix.elements import AngularMask, ModeBasis
+from physicaloptix.path import OpticalPath
+from physicaloptix.phasors import opd_phasor, phase_slope_per_nm
 from physicaloptix.speckle import SpeckleProcess
+from physicaloptix.transforms import AffineFraunhofer, Fraunhofer
 
 _response_field = jax.jit(FocalResponse.field)
 
@@ -268,6 +276,137 @@ class Linearization(eqx.Module):
 
 def _replace_data(field, data):
     return Field(data=data, grid=field.grid, plane=field.plane, spectrum=field.spectrum)
+
+
+def intensity_columns(
+    path: OpticalPath,
+    field: Field,
+    modes: ModeBasis | Callable[[Array, Array, Array], Array],
+    *,
+    stage: str,
+    weights: ArrayLike,
+) -> Array:
+    """Return one batch of derivatives of the wavelength-summed intensity.
+
+    Call once per generated batch. Each wavelength contributes
+    ``weight * 2 * real(conj(E) * dE)`` on the path's output grid. The sum
+    holds one node's tangents at a time. Apply a linear detector to the sum.
+
+    Args:
+        path: Optical path with a common output sampling. Chromatic stages
+            must bind at a traced wavelength. For a fixed sky grid end with
+            AffineFraunhofer or a Fraunhofer with a reference wavelength.
+            A native lambda/D grid sums at equal lambda/D, not equal angles.
+        field: Incident field (W, y, x) with a one-band spectrum, including
+            the nominal wavefront. Use a one-node spectrum for one wavelength.
+        modes: A ModeBasis of B real maps (B, y, x) immediately before
+            ``stage``, in nm of OPD or fractional amplitude per unit step.
+            Only the maps and kind are used. Alternatively, for an AngularMask,
+            a function of x (1, N) and y (N, 1) in arcsec and scalar wavelength
+            in nm returning (B, N, N) fractional changes of the final complex
+            transmission. An opaque sample stays opaque. Use local coordinates
+            in both cases. Path inversions act on the light exactly once.
+        stage: Name of the stage where the modes act.
+        weights: Real (W,) factors in spectrum order, including any quadrature,
+            flux and duration. No additional normalization is applied.
+
+    Returns:
+        Real (B, ny, nx) intensity density changes per unit step, in weighted
+        field power per output grid unit squared.
+    """
+    if field.spectrum is None:
+        raise ValueError("intensity_columns needs a field with a spectrum")
+    weights = jnp.asarray(weights)
+    if weights.shape != field.data.shape[:1] or jnp.iscomplexobj(weights):
+        raise ValueError("give one real weight per wavelength")
+    require_range("weights", weights)
+    index = path._stage_index(stage)
+    op = path.stages[index].op
+    before = OpticalPath(path.stages[:index])
+    if isinstance(modes, ModeBasis):
+        if not modes.n_modes or jnp.iscomplexobj(modes.B):
+            raise ValueError("expected a nonempty batch of real modes")
+        # Per-block mode names must not become compilation keys.
+        modes = modes.B, modes.kind
+        mask = None
+        tail = path.stages[index:]
+    elif callable(modes) and isinstance(op, AngularMask):
+        # A perturbation can vary along rows that are flat in the base mask.
+        mask = replace(op, runs=None)
+        tail = path.stages[index + 1 :]
+    else:
+        raise TypeError("give a ModeBasis or an angular function at an AngularMask")
+    science = None
+    if tail and isinstance(tail[-1].op, AffineFraunhofer):
+        # Its at_wavelength stores a static float. evaluate accepts a tracer.
+        science, tail = tail[-1].op, tail[:-1]
+    weights = like(weights, field.data)
+    return _intensity_columns(
+        before, mask, OpticalPath(tail), science, field, modes, weights
+    )
+
+
+@eqx.filter_jit
+def _intensity_columns(before, mask, after, science, field, modes, weights):
+    """Scan over the spectrum with just the real batch as the carry."""
+    nodes = like(field.spectrum.nodes_nm[0], field.data)
+
+    def at_node(data, nm):
+        incident = Field(data, field.grid, field.plane)
+        local, _ = before.at_wavelength(nm).propagate(incident)
+        suffix = after.at_wavelength(nm)
+        # A fixed angular MFT normally reads its scale from the spectrum.
+        # The monochromatic slice needs the same scale explicitly.
+        if suffix.stages:
+            last = suffix.stages[-1].op
+            if (
+                isinstance(last, Fraunhofer)
+                and last.reference_wavelength_nm is not None
+                and last.wavelength_nm is None
+            ):
+                suffix = eqx.tree_at(
+                    lambda p: p.stages[-1].op.wavelength_nm,
+                    suffix,
+                    nm,
+                    is_leaf=lambda x: x is None,
+                )
+        if mask is None:
+            patterns, kind = modes
+            if patterns.shape[1:] != local.grid.shape:
+                raise ValueError("mode grid must match the input of the named stage")
+            base = local.data
+            maps = like(patterns, base)
+            if kind == "opd":
+                maps = maps * phase_slope_per_nm(nm)
+        else:
+            bound = mask.at_wavelength(nm)
+            base = bound.transmission.astype(local.data.dtype)
+            axis = mask._axis_arcsec(nm)
+            maps = like(modes(axis[None, :], axis[:, None], nm), base)
+            if maps.ndim != 3 or not maps.size or maps.shape[1:] != base.shape:
+                raise ValueError("angular modes must have shape (batch, N, N)")
+
+        def propagate(samples):
+            if mask is None:
+                start = _replace_data(local, samples)
+            else:
+                start = replace(bound, transmission=samples)(local)
+            out, _ = suffix.propagate(start)
+            if science is not None:
+                out = science.evaluate(out, nm)
+            return out.data
+
+        nominal, push = jax.linearize(propagate, base)
+        delta = jax.vmap(push)(base * maps)
+        return 2 * (nominal.conj() * delta).real
+
+    def add(total, node):
+        data, nm, weight = node
+        return total + weight * at_node(data, nm), None
+
+    batch = jax.eval_shape(at_node, field.data[0], nodes[0])
+    zero = jnp.zeros(batch.shape, batch.dtype)
+    return jax.lax.scan(add, zero, (field.data, nodes, weights))[0]
 
 
 def perturbed_map(

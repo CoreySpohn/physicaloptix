@@ -8,6 +8,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.precision import like
 from optixstuff.grids import PixelGrid
 
 from physicaloptix.core import AbstractChromaticOp, PlaneKind
@@ -90,6 +91,11 @@ class AngularMask(AbstractChromaticOp):
             return self.profile.spectral_breaks_nm()
         return np.empty(0)
 
+    def _axis_arcsec(self, wavelength_nm):
+        """Sample the profile and its fractional changes on the same axis."""
+        axis = like(grid_axis(self.transform.grid_out), wavelength_nm)
+        return axis * self.transform.frame.lod_to_arcsec(wavelength_nm)
+
     def at_wavelength(self, wavelength_nm):
         """Bind the profile on the angular grid at this wavelength.
 
@@ -102,9 +108,7 @@ class AngularMask(AbstractChromaticOp):
         # Replacing the transform with tree_at bypasses construction checks.
         self._check_sampling()
         grid = self.transform.grid_out
-        theta = jnp.asarray(grid_axis(grid)) * self.transform.frame.lod_to_arcsec(
-            wavelength_nm
-        )
+        theta = self._axis_arcsec(wavelength_nm)
         transmission = self.profile.transmission
         kwargs = {}
         if "wavelength_nm" in inspect.signature(transmission).parameters:
