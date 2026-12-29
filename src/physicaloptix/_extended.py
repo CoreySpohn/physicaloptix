@@ -251,7 +251,7 @@ def extended_images(
         lod = lambda_d_to_arcsec(1.0, nm * grown, optic.diameter_m)
         samples = jnp.stack(grid.coordinates(), axis=-1).reshape(-1, 2)
         samples = science.to_clocked(samples if shift is None else samples - shift)
-        flip_x, flip_y = path._parity
+        flip_x, flip_y = path.parity()
         if points is not None:
             # The light on the points, as the directions of a row weigh it.
             held = jnp.pad(on_separations(values, nm), ((1, 0), (1, 0)))

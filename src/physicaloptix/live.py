@@ -322,7 +322,7 @@ class LiveOptics(AbstractOptics):
         if self.amplitude_modes is None:
             return self._lit
         modes = self.amplitude_modes
-        x, y = self.path._parity
+        x, y = self.path.parity()
         gain = 1 + jnp.tensordot(modes.coeffs, modes.B, axes=1)[::y, ::x]
         lit, whole = self._lit
         return tuple(
@@ -435,9 +435,9 @@ class LiveOptics(AbstractOptics):
         """Return the sum of the entrance modes, or one for each step (S, M) from it."""
         if self.modes is None:
             return None
-        coeffs = self.modes.coeffs
-        if steps_nm is not None:
-            coeffs = coeffs + steps_nm[:, : coeffs.size]
+        if steps_nm is None:
+            return self.modes.opd()
+        coeffs = self.modes.coeffs + steps_nm[:, : self.modes.n_modes]
         return jnp.tensordot(coeffs, self.modes.B, axes=1)
 
     def _ready(self) -> "LiveOptics":
@@ -454,7 +454,19 @@ class LiveOptics(AbstractOptics):
         )
         return replace(self, path=replace(path, stages=stages))
 
-    def _exit_field(self, path, entrance, offset, nm, grid, opd_nm, shift, bound=None):
+    def _exit_field(
+        self,
+        path,
+        entrance,
+        offset,
+        nm,
+        grid,
+        opd_nm,
+        shift,
+        bound=None,
+        *,
+        before=None,
+    ):
         # A traced surface can change after construction. Never let its
         # interpolator silently clamp wavelengths outside its table.
         for stage in path.stages:
@@ -476,6 +488,7 @@ class LiveOptics(AbstractOptics):
             opd_nm=opd_nm,
             shift_arcsec=shift,
             bound=bound,
+            before=before,
         )
         if self.single and field.data.dtype != np.complex64:
             raise ValueError("a stage widened single precision propagation")
@@ -771,6 +784,42 @@ class LiveOptics(AbstractOptics):
             offset_arcsec, diameter_arcsec, grid, wavefront, pose, True
         )
         return draw(as_float_leaf(nm)[None])
+
+    def field_before(
+        self,
+        stage: str,
+        offset_arcsec: ArrayLike,
+        wavelength_nm: ArrayLike,
+        *,
+        grid: PixelGrid,
+    ) -> Field:
+        """Return the complex scalar field immediately upstream of a named stage.
+
+        Supply a point offset (x, y) in arcsec along the output grid axes
+        and one wavelength in nm. The science grid fixes the clock rotation.
+        The unit-power entrance receives amplitude modes, positive source
+        tilt and late-positive path in the parity of the whole train before
+        propagation. Samples are (y, x) on the incoming plane of the stage.
+
+        Uses the current coefficients without drift or a pose. Rejects Jones
+        paths, an incompatible or undersampled grid, out-of-band wavelength
+        or offset beyond pupil Nyquist. Unknown stage names raise KeyError.
+        """
+        if self.polarizations is not None:
+            raise ValueError("expected one scalar path")
+        if not isinstance(stage, str):
+            raise TypeError("expected a stage name")
+        field, _, _ = self._exit_field(
+            self.path.prepare(),
+            self._incident()[0],
+            as_float_leaf(offset_arcsec),
+            as_float_leaf(wavelength_nm),
+            grid,
+            self._opd_nm(),
+            None,
+            before=stage,
+        )
+        return field
 
     def slicer_field(
         self, offset_arcsec: ArrayLike, nm: ArrayLike, grid: PixelGrid
@@ -1093,7 +1142,7 @@ class LiveOptics(AbstractOptics):
                 the light that is on the pupil and adds none.
         """
         # The maps of modes are drawn as the detector sees the pupil.
-        x, y = self.path._parity
+        x, y = self.path.parity()
         maps, coeffs = as_float_leaf(path_nm)[None, ::y, ::x], jnp.ones(1)
         taken = set(self._mode_names)
         if self.amplitude_modes is not None:
