@@ -294,6 +294,45 @@ fig.colorbar(im, ax=axes[1], label="contrast")
 plt.show()
 ```
 
+### How much does each pixel change?
+
+For a small change of field $dE$, the intensity changes by
+$2\,\mathrm{Re}(E^* dE)$. At a perfect null this slope vanishes even though
+a finite ripple puts light there. Here we draw two sine waves at a time
+and find the largest absolute slope for each. The two wavelengths land on
+the same sky grid and carry equal weight.
+
+```{code-cell} ipython3
+from optixstuff.spectral import Band, Quadrature
+from optixstuff.wavefront_error_map import ripple_maps
+from physicaloptix import ModeBasis, broadcast_to_spectrum, intensity_columns
+from physicaloptix.transforms import AffineFraunhofer
+
+rule = Quadrature.build((Band(480.0, 520.0),), order=2)
+light = broadcast_to_spectrum(flat, rule)
+sky = PixelGrid.regular((41, 41), 0.03, "arcsec")
+focus = AffineFraunhofer(pupil, sky, D_M)
+path = OpticalPath((Stage("focus", focus),))
+for frequencies in ([[2., 0.], [3., 0.]], [[4., 0.], [5., 0.]]):
+    maps_nm = ripple_maps((u * D_M, u * D_M), np.array(frequencies),
+                          jnp.zeros((2, 2)), jnp.eye(2))
+    batch = ModeBasis(maps_nm, jnp.zeros(2))
+    slopes = intensity_columns(path, light, batch, stage="focus", weights=[0.5, 0.5])
+    print(jnp.max(jnp.abs(slopes), axis=(1, 2)))
+```
+
+Each result has units of power per square arcsecond per nm. Supply the
+full weights, including any spectral and exposure factors. A linear detector
+can read each batch after the sum. For a nonlinear read, apply its derivative
+at the nominal charge.
+
+Draw a basis in the coordinates immediately before the named stage.
+For a fractional change **on** an `AngularMask`, pass a function in place of
+the basis. It receives the mask's x and y axes in arcseconds and the
+wavelength in nm. For example, `lambda x, y, nm: ((x**2 + y**2) < 0.1**2)[None]`
+scales the transmitted field inside a disk of radius 0.1 arcsec. Opaque
+samples stay dark. In either case the path takes care of reflections.
+
 ## What the control basis can reach
 
 A deformable mirror can only write the spatial frequencies its actuators resolve, and a frequency of $k$ cycles

@@ -10,18 +10,23 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from conftest import TEST_FRAME
+from hwoutils.constants import two_pi
+from hwoutils.leaves import canonical
 from hwoutils.provenance import StampMismatchError, UnverifiedWarning, stamp_value
 from hwoutils.status import OUT_OF_LINEAR_RANGE
 from hwoutils.testbudget.compiles import compile_count, install
-from hwoutils.testing import ulps
+from hwoutils.testing import assert_precision_closed, precision_pair, ulps
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band, Quadrature
 from slopes import check_slopes
 
-from physicaloptix import check_linearization, command_response
+from physicaloptix import check_linearization, command_response, intensity_columns
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements import (
+    AngularMask,
+    BandLimitedRoundMask,
+    CoordinateInversion,
     DispersiveScreen,
     ModeBasis,
     PhaseScreen,
@@ -32,9 +37,86 @@ from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.sources import broadcast_to_spectrum
 from physicaloptix.speckle import SpeckleProcess
 from physicaloptix.trains import MirrorSpec, build_mirror_train, synthesize_psd_surface
-from physicaloptix.transforms import Fraunhofer
+from physicaloptix.transforms import Fraunhofer, FullBandFraunhofer
 
 WL_NM = 500.0
+
+
+def test_ripple_intensity_columns():
+    """Fails if a two-cycle wave misses either sideband or batches mix modes.
+
+    A reference ripple of amplitude 1/2 puts field 1/4 at each sideband.
+    A unit ripple adds field 1/2 there and 1/4 on axis.
+    """
+    pupil = PixelGrid.pupil(18)
+    focal = PixelGrid.focal(17, 1.0, TEST_FRAME)
+    path = OpticalPath((Stage("focus", Fraunhofer(pupil, focal)),))
+    x = jnp.asarray(grid_axis(pupil))
+    waves = jnp.cos(two_pi * jnp.arange(1, 8)[:, None, None] * x)
+    maps = jnp.broadcast_to(waves, (7, *pupil.shape))
+    field = Field(1 + 0.5 * maps[1], pupil, PlaneKind.PUPIL)
+    field = broadcast_to_spectrum(field, Quadrature.monochromatic(WL_NM))
+    basis = ModeBasis(maps, jnp.zeros(7), "amplitude")
+    batch = intensity_columns(path, field, basis, stage="focus", weights=[2.0])
+    expected = np.zeros(focal.shape)
+    expected[8, [6, 8, 10]] = [0.5, 1, 0.5]
+    np.testing.assert_allclose(batch[1], expected, rtol=0, atol=ulps(64, batch.max()))
+    for wave, column in zip(maps, batch, strict=True):
+        one = ModeBasis(wave[None], jnp.zeros(1), "amplitude")
+        single = intensity_columns(path, field, one, stage="focus", weights=[2.0])
+        np.testing.assert_allclose(
+            single[0], column, rtol=0, atol=ulps(64, batch.max())
+        )
+    with pytest.raises(ValueError, match="weight"):
+        intensity_columns(path, field, basis, stage="focus", weights=[1.0, 2.0])
+
+    # A reflected sine takes light from the positive sideband. At twice the
+    # wavelength its angle doubles, phase halves and density falls fourfold.
+    fixed = Fraunhofer(pupil, focal, reference_wavelength_nm=WL_NM)
+    reflected = OpticalPath(
+        (Stage("flip", CoordinateInversion(pupil, "x")), Stage("focus", fixed))
+    )
+    rule = Quadrature((Band(500, 1000),), [[500.0, 1000.0]], [[1.0, 1.0]])
+    light = broadcast_to_spectrum(Field(field.data[0], pupil, field.plane), rule)
+    sine = jnp.broadcast_to(jnp.sin(two_pi * 2 * x), (1, *pupil.shape))
+    phase = ModeBasis(sine * (WL_NM / two_pi), jnp.zeros(1))
+    signed = intensity_columns(
+        reflected, light, phase, stage="flip", weights=[2.0, 4.0]
+    )
+    np.testing.assert_allclose(
+        signed[0, 8, jnp.array([4, 6, 10, 12])],
+        [0.125, 0.5, -0.5, -0.125],
+        rtol=0,
+        atol=ulps(64, signed.max()),
+    )
+
+
+def test_fractional_change_on_an_opaque_sample(precision):
+    """Fails if a relative mask change opens the center or misses the clear area."""
+    pupil = PixelGrid.pupil(9)
+    pair = FullBandFraunhofer(pupil, TEST_FRAME, 3)
+    mask = AngularMask(BandLimitedRoundMask(20.0), pair)
+    path = OpticalPath((Stage("mask", mask), Stage("focus", pair)))
+    light = Field(jnp.ones(pupil.shape), pupil, PlaneKind.PUPIL)
+    field = broadcast_to_spectrum(light, Quadrature.monochromatic(WL_NM))
+
+    def patches(x, y, nm):
+        center = (x == 0) & (y == 0)
+        return jnp.stack((center, ~center)).astype(nm.dtype)
+
+    def slopes(optics, incident, weights):
+        return intensity_columns(
+            optics, incident, patches, stage="mask", weights=weights
+        )
+
+    args = path, field, jnp.ones(1)
+    dark, clear = slopes(*args)
+    image = path.at_wavelength(WL_NM).propagate(light)[0].intensity().data
+    np.testing.assert_array_equal(dark, 0)
+    np.testing.assert_allclose(clear, 2 * image, rtol=0, atol=ulps(64, clear.max()))
+    if precision == "float64":
+        assert_precision_closed(slopes, *canonical(args, precision="float32"))
+        precision_pair(slopes, args, bound=float(ulps(64, np.float32(1))))
 
 
 @pytest.mark.float64_only(reason="finite differences of the wavefront command JVP")
