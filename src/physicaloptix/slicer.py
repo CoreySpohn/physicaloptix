@@ -51,8 +51,8 @@ class SlicerRelay(eqx.Module):
 
     def _mirror_kernel(self, axis, delta_arcsec, wavelength_nm):
         """Integrate the pupil over each linear piece at output minus input."""
-        scale = arcsec_to_lambda_d(1, wavelength_nm, 1)
-        offset = -delta_arcsec * scale
+        cycles_per_m_arcsec = arcsec_to_lambda_d(1, wavelength_nm, 1)
+        offset = -delta_arcsec * cycles_per_m_arcsec
         ramp = self.slice_ramp_nm[:, axis]
         n = ramp.shape[-1]
         width = self.mirror_width_m[:, axis, None] / n
@@ -67,7 +67,7 @@ class SlicerRelay(eqx.Module):
         span = width[..., None]
 
         # A dense stack grows as mirrors * output * input * path knots.
-        # Recompute a ramp on the reverse pass instead of saving that stack.
+        # Accumulate pieces without materializing all the kernels.
         def add(total, piece):
             center, path, slope = piece
             waves = center * offset + path / wavelength_nm
@@ -75,9 +75,11 @@ class SlicerRelay(eqx.Module):
             return total + span * envelope * jnp.exp(1j * two_pi * waves), None
 
         zero = jnp.zeros_like(offset + pieces[0][0]) * 1j
-        return scale * jax.lax.scan(jax.checkpoint(add), zero, pieces)[0]
+        return cycles_per_m_arcsec * jax.lax.scan(add, zero, pieces)[0]
 
-    def reimage(self, incident: Array, slices: tuple, slits: tuple, wavelength_nm):
+    def reimage(
+        self, incident: Array, entrance_rule: tuple, exit_rule: tuple, wavelength_nm
+    ):
         """Return piston-free slit fields, shape (slices, copies, along, across).
 
         Each plane supplies local x and y axes in arcsec, one row per
@@ -91,37 +93,39 @@ class SlicerRelay(eqx.Module):
         )
         kernels = [
             self._mirror_kernel(
-                k, slits[k][:, :, None] - slices[k][:, None], wavelength_nm
+                k, exit_rule[k][:, :, None] - entrance_rule[k][:, None], wavelength_nm
             )
             for k in (0, 1)
         ]
         wave = jax.vmap(cmft_fwd_kernels, (0, 0, 0, None))(
-            incident * slices[2][:, None], kernels[1], kernels[0], 1.0
+            incident * entrance_rule[2][:, None], kernels[1], kernels[0], 1.0
         )
-        return wave * slits[2][:, None]
+        return wave * exit_rule[2][:, None]
 
-    def _source(self, images, slits, scale):
+    def _source(self, images, exit_rule, cycles_per_m_arcsec):
         """Weight slit fields for integration and apply pupil displacement."""
-        u, v, root = slits
+        u, v, root = exit_rule
         if images.shape[:1] + images.shape[2:] != root.shape or len(images) != len(
             self.slice_piston_nm
         ):
             raise ValueError("give one field per slit on its quadrature grid")
         images = refuse_if(~jnp.isfinite(images), images, "nonfinite slit field")
-        walk = -self.walk_m.T[:, :, None, None] * scale
+        walk = -self.walk_m.T[:, :, None, None] * cycles_per_m_arcsec
         phase = tilt_phasor((u[:, None], v[:, :, None]), tuple(walk))
         return images * (root * phase)[:, None]
 
     def grating_field(
         self,
         image: Array,
-        slits: tuple,
+        exit_rule: tuple,
         registration: tuple,
         wavelength_nm: ArrayLike,
         grating_width_m: Array,
         shape: tuple[int, int],
         pitch_arcsec: tuple[float, float],
         stencil: ShortRead,
+        *,
+        batch_size: int | None = None,
     ) -> tuple[Array, Array, Array]:
         """Complex field of one point on a shared regular grating image.
 
@@ -138,11 +142,11 @@ class SlicerRelay(eqx.Module):
         distant slits interfere without periodic copies of their wings.
         """
         require_float64("grating grid", self, image)
-        scale = arcsec_to_lambda_d(1, wavelength_nm, 1)
-        fx, fy = grating_width_m * scale
+        cycles_per_m_arcsec = arcsec_to_lambda_d(1, wavelength_nm, 1)
+        fx, fy = grating_width_m * cycles_per_m_arcsec
         dx, dy = pitch_arcsec
         x, y, stretch = registration
-        source = self._source(image[:, None], slits, scale)[:, 0]
+        source = self._source(image[:, None], exit_rule, cycles_per_m_arcsec)[:, 0]
         source *= (
             stretch * opd_phasor(self.slice_piston_nm, wavelength_nm)[:, None, None]
         )
@@ -168,7 +172,9 @@ class SlicerRelay(eqx.Module):
             "enlarge or refine the grating grid",
         )
         blocks = jax.lax.map(
-            lambda args: stencil.deposit(*args), (source, local[1], local[0])
+            lambda args: stencil.deposit(*args),
+            (source, local[1], local[0]),
+            batch_size=batch_size or len(source),
         )
         rows, cols = (
             start[:, None] + jnp.arange(n, dtype=jnp.int32)
