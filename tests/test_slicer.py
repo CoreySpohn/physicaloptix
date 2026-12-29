@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -29,82 +30,70 @@ def test_slits_and_edges():
         [[2, 2]] * 2,
         zero,
         zero,
-        (2, 2),
-        np.zeros((2, 3)),
         np.zeros((2, 2, 3)),
         [0, nm / 4],
     )
     u, w = gauss_legendre_rule(-0.5, 0.5, 24)
-    axis, weights = gauss_legendre_rule(-3, 3, 64)
-    x, y = jnp.asarray(axis[None]), jnp.asarray(axis)
+    axis, _ = gauss_legendre_rule(-3, 3, 64)
+    x = jnp.asarray(axis[None])
     nodes = jnp.tile(u, (2, 1))
     root = jnp.sqrt(jnp.tile(np.outer(w, w), (2, 1, 1)))
     slits = nodes, nodes, root
     field = root[:, None] + 0j
     centers = jnp.array([[0.0, 0.0], [1.25, 0.0]])
-    first, second = relay.diffract(field, slits, centers, x, y, nm)[:, 0]
 
     def slit(at):
         return (sici(two_pi * (at + 0.5))[0] - sici(two_pi * (at - 0.5))[0]) / np.pi
 
-    single = np.outer(slit(axis), slit(axis))
-    shifted = np.outer(slit(axis), slit(axis - 1.25))
-    np.testing.assert_allclose(first, single, rtol=0, atol=1e-10)
-    # A tilted detector mesh needs both coordinates at every sample.
     sx = nodes[:, None] + centers[:, 0, None, None]
     sy = nodes[:, :, None] + centers[:, 1, None, None]
-    xx, yy = x[:, :5] + 0.3 * y[:3, None], y[:3, None] - 0.2 * x[:, :5]
-    mapped = relay.diffract(
-        field, slits, centers, xx, yy, nm, registration=(sx, sy, jnp.ones_like(root))
-    )
-    # Broadcasting the first field over both slits invents a second beam.
-    with pytest.raises(ValueError, match="one field per slit"):
-        relay.diffract(field[:1], slits, centers, x, y, nm)
-    np.testing.assert_allclose(
-        mapped[1, 0], slit(xx - 1.25) * slit(yy), rtol=0, atol=1e-10
-    )
+
     # A quarter-wave piston puts the second aperture in quadrature.
     # Require its full complex amplitude through the last lag on each
     # axis, to one part per million for the finite interpolation stencil.
-    regular = relay.grating_grid(
-        field[:, 0],
-        slits,
-        (sx, sy, jnp.ones_like(root)),
-        nm,
-        (48, 64),
-        (0.25, 0.25),
-        ShortRead(0.25, 40),
-    )
-    across = (np.arange(64) - 32) * 0.25
-    along = (np.arange(48) - 24) * 0.25
+    def propagate(width):
+        return relay.grating_field(
+            field[:, 0],
+            slits,
+            (sx, sy, jnp.ones_like(root)),
+            nm,
+            jnp.array([width, width]),
+            (48, 64),
+            (0.24, 0.24),
+            ShortRead(0.25, 40),
+        )
+
+    regular, power, finite = propagate(2.0)
+    across = (np.arange(64) - 32) * 0.24
+    along = (np.arange(48) - 24) * 0.24
     expected = np.outer(slit(along), slit(across) + 1j * slit(across - 1.25))
     np.testing.assert_allclose(regular, expected, rtol=0, atol=1e-6)
-    pair = first - 1j * relay.phase(nm)[1] * second
-    np.testing.assert_allclose(
-        abs(pair) ** 2, (single + shifted) ** 2, rtol=0, atol=1e-10
-    )
     through = (2 * sici(two_pi)[0] / np.pi) ** 2
-    outside = through - (weights @ slit(axis) ** 2) ** 2
-    detected = weights @ np.asarray(abs(first) ** 2) @ weights
-    assert 0 < outside < through < 1
-    assert abs(1 - (1 - through) - outside - detected) < 1e-6
+    np.testing.assert_allclose(power, 2 * through, rtol=1e-6)
+    assert finite < power
+    # The derivative of a symmetric passband integral is its edge intensity.
+    f = 1.6
+    edge = np.sinc(f / 2) ** 2
+    transmission = 2 * sici(np.pi * f)[0] / np.pi - f * edge
+    slope = jax.grad(lambda width: propagate(width)[1])(f)
+    np.testing.assert_allclose(slope, 4 * transmission * edge, rtol=1e-5)
 
     # A positive path gradient of a quarter wave per meter moves the
     # image right. The shifted mirror contributes a carrier of -1.5.
     ramp = replace(
         relay,
-        common_nm=nm * np.array([[-0.25, 0, 0.25], [0, 0, 0]]),
-        stop_center_m=[[1.5, 0], [0, 0]],
+        slice_ramp_nm=nm * np.array([[[0.25, 0.25], [0, 0]]] * 2),
+        mirror_center_m=[[1.5, 0], [0, 0]],
     )
-    odd = ramp.mirror_kernel(0, x[None] + 0.25, nm)[0, 0]
+    odd = ramp._mirror_kernel(0, x[None] + 0.25, nm)[0, 0]
     np.testing.assert_allclose(
         odd,
-        2 * np.sinc(2 * axis) * np.exp(-1j * two_pi * 1.5 * axis),
+        2 * np.sinc(2 * axis) * np.exp(-1j * two_pi * 1.5 * (axis + 0.25)),
         rtol=0,
         atol=1e-10,
     )
     with pytest.raises(PrecisionError):
-        canonical(ramp, precision="float32").mirror_kernel(0, x[None], nm)
+        canonical(ramp, precision="float32").reimage(field, slits, slits, nm)
 
 
 @pytest.mark.float32_only(reason="phase-sensitive relay requires double precision")
@@ -115,8 +104,6 @@ def test_precision():
             [[1, 1]],
             [[0, 0]],
             [[0, 0]],
-            (1, 1),
-            np.zeros((2, 2)),
             np.zeros((1, 2, 2)),
             [0],
         )
