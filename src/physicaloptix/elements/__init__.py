@@ -13,6 +13,7 @@ from physicaloptix.elements.basis import (
     tilt_free_basis,
     tilt_free_colouring,
 )
+from physicaloptix.elements.corrected_mask import CorrectedMask
 from physicaloptix.elements.dispersive import DispersiveScreen, TabulatedPhaseScreen
 from physicaloptix.elements.focal_mask import (
     BandLimitedRoundMask,
@@ -37,6 +38,7 @@ __all__ = [
     "AngularMask",
     "BandLimitedRoundMask",
     "CoordinateInversion",
+    "CorrectedMask",
     "DispersiveScreen",
     "Element",
     "FocalPlaneMask",

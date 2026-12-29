@@ -232,6 +232,24 @@ Everything that sits in a path between propagators is an element:
   `equinox.tree_at`; the same mechanism a gradient-based dark-hole solver
   uses to drive it.
 
+### Leakage through an angular mask
+
+To fit leakage in the shadow, pass a `CorrectedMask` to `AngularMask` as its profile.
+At a point where the design blocks all light, the field follows the complex leak
+between the two wavelengths. The mix term changes only partial transmission.
+
+```{code-cell} ipython3
+from physicaloptix.elements import BandLimitedRoundMask, CorrectedMask
+
+design = BandLimitedRoundMask(sigma_per_arcsec=1.0)
+profile = CorrectedMask(design, [400, 600], [0.4, 0.4], [0.1j, 0.3j])
+print(profile.transmission(0.0, 0.0, 500.0).round(3))  # 0.2j
+```
+
+For a fractional error map or a small opaque disc, set `pupil_xy_m` to the
+two widths that limit spatial frequencies. Each axis passes frequencies
+up to its width divided by the wavelength, in cycles per radian.
+
 ## Paths, systems, and the coronagraph slot
 
 A single-branch `OpticalPath` is a tuple of `Stage`s. When a design splits the

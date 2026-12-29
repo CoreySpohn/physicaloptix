@@ -12,6 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from conftest import TEST_FRAME, mask_window, select_mask_transform
+from hwoutils.constants import arcsec2rad, nm2m
 from hwoutils.testing import ulps
 from optixstuff import Arc, Outline, Segment
 from optixstuff.grids import Frame, PixelGrid
@@ -23,6 +24,7 @@ from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements import (
     AngularMask,
     BandLimitedRoundMask,
+    CorrectedMask,
     FocalPlaneMask,
     MaskRegion,
 )
@@ -623,3 +625,69 @@ def test_planned_mask_receives_the_node_wavelength():
     planned = AngularMask(Profile(), lens).planned(Band(600.0, 600.0))
     field = Field(jnp.ones(pupil.shape), pupil, PlaneKind.PUPIL)
     assert float(planned.at_wavelength(600.0)(field).energy()) == pytest.approx(0.75**2)
+
+
+def test_leak_and_mix_at_the_ends_and_middle():
+    """Fails if the leak vanishes in shadow or the mix changes clear glass."""
+
+    class Ramp(eqx.Module):
+        def transmission(self, x_arcsec, y_arcsec, wavelength_nm):
+            return x_arcsec * wavelength_nm / 500 + 0 * y_arcsec
+
+        def spectral_breaks_nm(self):
+            return [450]
+
+    knots = [400, 600]
+    mask = CorrectedMask(Ramp(), knots, [0.2, 0.6], [0j, 0.4j])
+    np.testing.assert_array_equal(mask.spectral_breaks_nm(), [400, 450, 600])
+    x = jnp.array([0.0, 0.5, 1.0])
+    actual = mask.transmission(x, 0.0, 500.0)
+    np.testing.assert_allclose(
+        actual, [0.2j, 0.6 + 0.1j, 1], rtol=0, atol=ulps(4, x[-1])
+    )
+    with pytest.raises(ValueError, match="increasing"):
+        CorrectedMask(Ramp(), knots[::-1], [0, 0], [0, 0])
+
+
+def test_relative_map_stops_at_nyquist():
+    """Fails if a point on the next lattice node leaks into the central sample."""
+    mask = CorrectedMask(
+        BandLimitedRoundMask(1.0),
+        [400, 600],
+        [0, 0],
+        [1, 1],
+        relative=[[1, 2j, 3]],
+        pitch_arcsec=0.5,
+        pupil_xy_m=(1.0, 1.0),
+    )
+    x = jnp.array([[-0.5, 0.0, 0.5]])
+    actual = mask.transmission(x, jnp.zeros((1, 1)), 500)
+    np.testing.assert_allclose(
+        actual, [[2, 1 + 2j, 4]], rtol=0, atol=ulps(8, x.max() * 8)
+    )
+
+
+def test_small_disc_removes_its_area_times_the_passband():
+    """Fails if a disc is subtracted before the base or counted as one pixel.
+
+    At the disc center the maximum phase is below 0.001 radian, so replacing
+    the cosine by one costs less than 5e-7 of the peak. Allow 2e-6 including
+    rounding the disc integral in single precision.
+    """
+    radius = 1e-5
+    profile = CorrectedMask(
+        BandLimitedRoundMask(1.0),
+        [400, 600],
+        [0, 0],
+        [0, 0],
+        spots_arcsec=[[0, 0, radius]],
+        pupil_xy_m=(1.0, 0.5),
+    )
+    cutoff = arcsec2rad / (500 * nm2m)
+    peak = np.pi * radius**2 * (2 * cutoff) * cutoff
+    np.testing.assert_allclose(profile.transmission(0, 0, 500), -peak, rtol=2e-6)
+    lens = FullBandFraunhofer(PixelGrid.pupil(5), Frame(500.0, 1.0, "circumscribed"), 3)
+    stage = AngularMask(profile, lens)
+    np.testing.assert_array_equal(stage.spectral_breaks_nm(), [400, 600])
+    bound = stage.at_wavelength(500.0)
+    np.testing.assert_allclose(bound.transmission[7, 7], -peak, rtol=2e-6)
