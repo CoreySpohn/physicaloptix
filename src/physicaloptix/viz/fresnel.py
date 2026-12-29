@@ -220,10 +220,11 @@ def plot_near_to_far(
 
     Example::
 
-        res = plot_near_to_far(*prepare_near_to_far(np.geomspace(26, 0.08, 241)))
+        nf = np.geomspace(26, 0.08, 241)
+        res = plot_near_to_far(*prepare_near_to_far(nf))
         theta = np.linspace(-8.0, 8.0, 241)
         prep = prepare_near_to_far(nf, angles=theta, normalize="row")
-        plot_near_to_far(*prep, ax=right, vlim=1.0)
+        plot_near_to_far(*prep, vlim=1.0)
 
     Args:
         intensity: Brightness indexed ``[row, x]``, one row per Fresnel

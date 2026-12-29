@@ -409,6 +409,8 @@ def mirror_train(
 
     Example::
 
+        from physicaloptix.viz.raytrace import parabola
+
         first = parabola((4.0, 0.0), 1.0, piece=(1.0, 3.0))
         second = parabola((2.0, 0.0), 1.0, opens=+1.0, piece=(-3.0, -1.0))
         res = mirror_train(

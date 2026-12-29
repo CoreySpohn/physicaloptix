@@ -187,7 +187,7 @@ report("clear plate", start)
 report("fitted on 180 samples", design)
 ```
 
-The clear plate gives the same three times, so its light is real. The gray plate does not: its hole is five times brighter on fine samples
+The clear plate gives the same three times, so its light is real. The gray plate does not: its brightest starlight is about 4.3 times as high on fine samples
 than on those of the fit. One sample in a gap was too few. Fit again with more:
 
 ```{code-cell} ipython3

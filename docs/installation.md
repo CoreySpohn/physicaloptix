@@ -17,7 +17,7 @@ wavelengths, phase-screen realizations, or off-axis field points. JAX with
 CUDA 12:
 
 ```bash
-pip install physicaloptix jax[cuda12]
+pip install physicaloptix "jax[cuda12]"
 ```
 
 On a fresh Linux machine with a CUDA-capable GPU, that single command gets
@@ -64,7 +64,8 @@ sibling of `yippy`; a camera reads the optics of either.
 
 | Package | Role |
 |---|---|
-| `optixstuff` | Hardware description: primary aperture, coronagraph interface, detector, filters |
+| `optixstuff` | Hardware description: primary aperture, coronagraph interface, pixel grids, filters |
+| `priorities` | Probability distributions and drift models |
 | `hwoutils` | Shared unit conversions, transforms, JAX configuration |
 | `yippy` | Sampled-YIP PSF synthesis (the interpolated sibling of live propagation) |
 | `tiptilt` | Wavefront-error generation and wavefront control, built on the `(E_nom, G)` linearization |
@@ -72,7 +73,7 @@ sibling of `yippy`; a camera reads the optics of either.
 | `jaxedith` | Exposure times from published performance curves |
 | `skyscapes` | Scene model: stars, planets, disks, zodi |
 
-`pip install physicaloptix` installs `optixstuff` and `hwoutils`, and none of the others.
+`pip install physicaloptix` installs `optixstuff`, `priorities` and `hwoutils`, and none of the others.
 
 ## Verifying the install
 
