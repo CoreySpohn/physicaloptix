@@ -97,14 +97,20 @@ class SlicerRelay(eqx.Module):
         require_float64("mirror diffraction", self, delta_arcsec)
         if axis not in (0, 1):
             raise ValueError("axis must be 0 or 1")
-        center, span, path, slope = (
-            v[:, axis, None, None, :] for v in self._intervals()
-        )
         scale = arcsec2rad / (nm2m * wavelength_nm)
-        offset = -delta_arcsec[..., None] * scale
-        waves = center * offset + path / wavelength_nm
-        envelope = jnp.sinc(span * (offset + slope / wavelength_nm))
-        return scale * jnp.sum(span * envelope * jnp.exp(1j * two_pi * waves), -1)
+        offset = -delta_arcsec * scale
+        pieces = tuple(v[:, axis].T[..., None, None] for v in self._intervals())
+
+        # A dense stack grows as mirrors * output * input * path knots.
+        # Recompute a ramp on the reverse pass instead of saving that stack.
+        def add(total, piece):
+            center, span, path, slope = piece
+            waves = center * offset + path / wavelength_nm
+            envelope = jnp.sinc(span * (offset + slope / wavelength_nm))
+            return total + span * envelope * jnp.exp(1j * two_pi * waves), None
+
+        zero = jnp.zeros_like(offset + pieces[0][0]) * 1j
+        return scale * jax.lax.scan(jax.checkpoint(add), zero, pieces)[0]
 
     def reimage(self, incident: Array, facets: tuple, slits: tuple, wavelength_nm):
         """Return piston-free slit fields, shape (strips, copies, along, across).
@@ -129,6 +135,11 @@ class SlicerRelay(eqx.Module):
     def _source(self, images, slits, scale):
         """Weight slit fields for integration and apply pupil displacement."""
         u, v, root = slits
+        if images.shape[:1] + images.shape[2:] != root.shape or len(images) != len(
+            self.path_nm
+        ):
+            raise ValueError("give one field per slit on its quadrature grid")
+        images = refuse_if(~jnp.isfinite(images), images, "nonfinite slit field")
         walk = -self.walk_m.T[:, :, None, None] * scale
         phase = tilt_phasor((u[:, None], v[:, :, None]), tuple(walk))
         return images * (root * phase)[:, None]
@@ -169,7 +180,12 @@ class SlicerRelay(eqx.Module):
             low = jnp.rint(mid).astype(jnp.int32) - stencil.count[axis] // 2
             local.append(place - low[:, None, None])
             origin.append(low + shape[axis] // 2)
-        bad = (fx * dx > 2 * stencil.cycles[1]) | (fy * dy > 2 * stencil.cycles[0])
+        bad = ~(
+            (0 < dx)
+            & (0 < dy)
+            & (fx * dx <= 2 * stencil.cycles[1])
+            & (fy * dy <= 2 * stencil.cycles[0])
+        )
         for low, size, n in zip(origin, stencil.count, shape, strict=True):
             bad |= jnp.any((low < 0) | (low + size > n))
         source = refuse_if(

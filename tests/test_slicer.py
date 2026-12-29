@@ -57,6 +57,9 @@ def test_slits_and_edges():
     mapped = relay.diffract(
         field, slits, centers, xx, yy, nm, registration=(sx, sy, jnp.ones_like(root))
     )
+    # Broadcasting the first field over both slits invents a second beam.
+    with pytest.raises(ValueError, match="one field per slit"):
+        relay.diffract(field[:1], slits, centers, x, y, nm)
     np.testing.assert_allclose(
         mapped[1, 0], slit(xx - 1.25) * slit(yy), rtol=0, atol=1e-10
     )
