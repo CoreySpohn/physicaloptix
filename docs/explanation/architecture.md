@@ -231,6 +231,9 @@ Everything that sits in a path between propagators is an element:
   are ordinary PyTree leaves, a screen is differentiable and swappable with
   `equinox.tree_at`; the same mechanism a gradient-based dark-hole solver
   uses to drive it.
+- {class}`~physicaloptix.DispersiveTilt`: an image that moves with the wavelength, as
+  behind a wedge of glass or under an atmosphere. The angle is a polynomial in the
+  wavelength, and its coefficients are free values for a fit.
 
 ### Leakage through an angular mask
 

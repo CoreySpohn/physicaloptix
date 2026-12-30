@@ -1,15 +1,18 @@
 """Screens whose path or response depends on wavelength in a tabulated way."""
 
 import dataclasses
+import math
 from typing import ClassVar, Self
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.constants import nm2um
+from hwoutils.conversions import lambda_d_to_arcsec
 from hwoutils.interpolation import interp_linear
 from hwoutils.leaves import HostGrid, as_complex_leaf, as_float_leaf, is_concrete
-from hwoutils.precision import complex_of
+from hwoutils.precision import complex_of, like
 from jaxtyping import Array, ArrayLike
 from optixstuff.grids import PixelGrid
 
@@ -22,6 +25,7 @@ from physicaloptix.core import (
 from physicaloptix.elements.base import AbstractCommandableElement, SampledOptic
 from physicaloptix.elements.basis import ModeBasis
 from physicaloptix.elements.phase_screen import SampledPhaseScreen
+from physicaloptix.phasors import tilt_phasor
 
 
 class DispersiveScreen(AbstractCommandableElement, AbstractChromaticOp):
@@ -301,3 +305,67 @@ class TabulatedPhaseScreen(AbstractChromaticOp):
             wavelength_nm, self.wavelengths_nm, self.opd_nm, axis=0, tail="raise"
         )
         return SampledPhaseScreen(opd, self.grid).at_wavelength(wavelength_nm)
+
+
+class DispersiveTilt(AbstractChromaticOp):
+    """Move the image by an angle that changes smoothly with the wavelength.
+
+    Glass with a wedge does this, such as a filter, the substrate of a mask or a prism,
+    and so do the atmosphere and what a dispersion corrector leaves of it. In front of a
+    focal mask the star moves on the mask. Behind the mask only the image moves.
+
+    The angle is a polynomial in ``t``, the wavelength less ``reference_nm`` in
+    micrometers::
+
+        shift_arcsec[0] + shift_arcsec[1] * t + shift_arcsec[2] * t**2 + ...
+
+    The coefficients are free values for a fit. The first one moves every wavelength
+    alike, as the pointing does in front of a mask and the place of the detector behind
+    it, so do not fit both. A polynomial has no bend, and an integral over a band needs
+    no break. ``TabulatedPhaseScreen`` holds a path of any shape instead, on straight
+    lines between the wavelengths of its table.
+
+    A pupil of ``n`` samples repeats its image every ``n`` lambda/D. Take more samples
+    if the image moves by a good part of that.
+
+    Attributes:
+        shift_arcsec: Coefficients (x, y) of each power, shape (K, 2), in arcsec per
+            micrometer to that power. The image moves toward larger x and y of the
+            plane in which the stage stands.
+        reference_nm: Wavelength in nm at which the shift is the first coefficient.
+        diameter_m: Width of the pupil grid in meters.
+        grid: Pupil grid, in pupil diameters.
+        plane: The stage acts in a pupil.
+    """
+
+    shift_arcsec: Array = eqx.field(converter=as_float_leaf)
+    reference_nm: float = eqx.field(static=True, converter=float, kw_only=True)
+    diameter_m: float = eqx.field(static=True, converter=float, kw_only=True)
+    grid: PixelGrid = eqx.field(kw_only=True)
+    plane: ClassVar[PlaneKind] = PlaneKind.PUPIL
+
+    def __check_init__(self):
+        """Refuse a table, a wavelength or a pupil that does not give an angle."""
+        if self.shift_arcsec.ndim != 2 or self.shift_arcsec.shape[1] != 2:
+            raise ValueError(
+                "shift_arcsec needs a row (x, y) for each power of the wavelength, "
+                f"got shape {self.shift_arcsec.shape}"
+            )
+        for name in ("reference_nm", "diameter_m"):
+            if not 0 < getattr(self, name) < math.inf:
+                raise ValueError(f"{name} must be positive and finite")
+        if self.grid.unit != "pupil_diameter":
+            raise ValueError("the grid of a tilt must be in pupil diameters")
+
+    def spectral_breaks_nm(self) -> np.ndarray:
+        """Return no wavelengths: the angle has no bend."""
+        return np.empty(0)
+
+    def at_wavelength(self, wavelength_nm: ArrayLike) -> SampledOptic:
+        """Return the tilt at one wavelength in nm, which may be traced."""
+        nm = like(wavelength_nm, self.shift_arcsec)
+        away_um = (nm - self.reference_nm) * nm2um
+        shift_arcsec = jnp.polyval(self.shift_arcsec[::-1], away_um)
+        shift_lod = shift_arcsec / lambda_d_to_arcsec(1.0, nm, self.diameter_m)
+        xy = self.grid.coordinates(dtype=nm.dtype)
+        return SampledOptic(tilt_phasor(tuple(xy), shift_lod), self.grid, self.plane)

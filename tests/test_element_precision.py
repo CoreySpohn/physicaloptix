@@ -15,6 +15,7 @@ from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.stage import stage_norm_bound
 from physicaloptix.elements import (
     DispersiveScreen,
+    DispersiveTilt,
     FocalPlaneMask,
     ModeBasis,
     MultiScaleVortex,
@@ -99,6 +100,20 @@ def test_screen_components(pupil):
     assert narrow.table_wavelengths_nm.dtype == jnp.float32
     queries = jnp.array([440.0, 510.0, 560.0])
     _check(lambda op, w: op.kernel_at(w), (dispersion, queries), 5)
+
+
+def test_dispersive_tilt(pupil):
+    """Two steps of the polynomial, two scales, a sum over axes and an exponential.
+
+    The phases stay below two radians.
+    """
+    shift_arcsec = [[0.01, -0.02], [0.3, 0.1], [2.0, -1.0]]
+    tilt = DispersiveTilt(
+        shift_arcsec, reference_nm=500, diameter_m=6.0, grid=pupil.grid
+    )
+    _check(
+        lambda op, nm: op.at_wavelength(nm).transmission, (tilt, jnp.array(530.0)), 16
+    )
 
 
 @pytest.mark.parametrize("transform", ["fft", "mft"])

@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 from hwoutils.conversions import arcsec_to_rad, lambda_d_to_arcsec
 from hwoutils.testing import ulps
+from jax.test_util import check_grads
 from optixstuff.grids import Frame, PixelGrid
 from optixstuff.light import PIXEL_UNKNOWN, BandRule, Lattice, Pose, Wavefront
 from optixstuff.optics import AbstractOptics
@@ -35,6 +36,7 @@ from physicaloptix.elements import (
     BandLimitedRoundMask,
     CoordinateInversion,
     DispersiveScreen,
+    DispersiveTilt,
     MaskRegion,
     ModeBasis,
     MultiScaleVortex,
@@ -266,6 +268,44 @@ def test_reflected_tilts(axes):
     np.testing.assert_allclose(
         tilted, expected, rtol=0, atol=float(ulps(256, expected.max()))
     )
+
+
+@vv.case("airy-fraunhofer", "code-verification", basis="floating-point")
+def test_an_image_moves_with_the_wavelength():
+    """Fails if a tilt has a wrong sign, axis, reference or power of the wavelength.
+
+    20 nm above and below 530 nm the squares of 0.02 um agree and the lines do not, so
+    the image moves by (1.5, 0.75) and (-0.5, 0.75) lambda/D. Behind the mask that is
+    the still image on a grid moved back, in front of it a star at another place. The
+    Fourier sums round as those of the reflected tilts do.
+    """
+    optic, nodes_nm = _optic("lyot"), np.array([550.0, 510.0])
+    moves = np.array([[1.5, 0.75], [-0.5, 0.75]]) * LOD
+    shift_arcsec = np.array([[0.5, -0.25], [50.0, 0.0], [0.0, 2500.0]]) * LOD
+
+    def tilt(shift_arcsec):
+        grid = optic.entrance.grid
+        return DispersiveTilt(shift_arcsec, reference_nm=530, diameter_m=D, grid=grid)
+
+    def image(stages, nm, at=AT, move=(0.0, 0.0)):
+        center = 4 + np.asarray(move) / (0.4 * LOD)
+        grid = PixelGrid.regular((9, 9), 0.4 * LOD, "arcsec", center=tuple(center))
+        one = replace(optic, path=OpticalPath(stages))
+        return np.asarray(one.columns(at, None, [nm], grid).data[0])
+
+    still, wedge = optic.path.stages, (Stage("wedge", tilt(shift_arcsec)),)
+    for nm, move in zip(nodes_nm, moves, strict=True):
+        for got, expected in (
+            (image((*still, *wedge), nm), image(still, nm, move=move)),
+            (image((*wedge, *still), nm), image(still, nm, at=AT + move)),
+        ):
+            atol = float(ulps(256, expected.max()))
+            np.testing.assert_allclose(got, expected, rtol=0, atol=atol)
+
+    def seen(scale):
+        return tilt(scale * shift_arcsec).at_wavelength(550.0).transmission[::8, ::8]
+
+    check_grads(seen, (jnp.ones((3, 2)),), order=2, eps=1e-4, atol=1e-4, rtol=1e-4)
 
 
 @vv.case("airy-fraunhofer", "code-verification", basis="floating-point")
@@ -537,6 +577,9 @@ def test_incompatible_stages():
     table = TabulatedPhaseScreen(jnp.zeros((2, 24, 24)), [510.0, 600.0], pupil)
     with pytest.raises(ValueError, match="'table' does not cover"):
         replace(optic, path=OpticalPath((Stage("table", table),)))
+    wedge = DispersiveTilt([[0, 0]], reference_nm=530, diameter_m=2 * D, grid=pupil)
+    with pytest.raises(ValueError, match="'wedge' has pupil diameter"):
+        replace(optic, path=OpticalPath((Stage("wedge", wedge),)))
     named = PhaseScreen(optic.modes, pupil, wavelength_nm=550.0)
     for screen in (named, valid):
         pair = OpticalPath((Stage("retarder", screen),)), OpticalPath(())

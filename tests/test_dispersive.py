@@ -12,6 +12,7 @@ from optixstuff.spectral import Band, Quadrature
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.elements import (
     DispersiveScreen,
+    DispersiveTilt,
     ModeBasis,
     PhaseScreen,
     TabulatedPhaseScreen,
@@ -207,3 +208,17 @@ def test_path_between_measured_wavelengths():
         TabulatedPhaseScreen(maps[:1], (3000.0,), pupil)
     with pytest.raises(ValueError, match="positive"):
         TabulatedPhaseScreen(maps, (-100.0, 3500.0), pupil)
+
+
+def test_tilt_refuses_what_gives_no_angle():
+    """Fails if one row stands for two axes, or a pupil in meters for diameters."""
+    known = dict(reference_nm=500.0, diameter_m=6.0, grid=PixelGrid.pupil(4))
+    with pytest.raises(ValueError, match="row"):
+        DispersiveTilt([1.0, 2.0], **known)
+    with pytest.raises(ValueError, match="reference_nm"):
+        DispersiveTilt([[1.0, 2.0]], **known | {"reference_nm": 0.0})
+    with pytest.raises(ValueError, match="diameter_m"):
+        DispersiveTilt([[1.0, 2.0]], **known | {"diameter_m": np.inf})
+    with pytest.raises(ValueError, match="pupil diameters"):
+        grid = PixelGrid.regular((4, 4), 1.5, "arcsec")
+        DispersiveTilt([[1.0, 2.0]], **known | {"grid": grid})
