@@ -17,6 +17,7 @@ from hwoutils.testing import ulps
 from optixstuff import Arc, Outline, Segment
 from optixstuff.grids import Frame, PixelGrid
 from optixstuff.spectral import Band
+from scipy.special import j1
 from slopes import check_slopes
 
 from physicaloptix.core import Field, PlaneKind
@@ -691,3 +692,37 @@ def test_small_disc_removes_its_area_times_the_passband():
     np.testing.assert_array_equal(stage.spectral_breaks_nm(), [400, 600])
     bound = stage.at_wavelength(500.0)
     np.testing.assert_allclose(bound.transmission[7, 7], -peak, rtol=2e-6)
+
+
+def test_widest_disc_removes_the_light_that_the_passband_returns():
+    """Fails if the nodes inside a disc are too few for the widest that is taken.
+
+    The Fourier transform of a disc is a Bessel function. Its integral over the
+    rectangular passband is a second route, with 60 nodes for two waves at most. The
+    phase from the middle to the edge is 7.9 radians in the corner of the passband. Each
+    route sums up to 60 terms along two axes, so 256 roundings cover both.
+    """
+    pupil_xy_m, waves = (1.0, 0.5), np.array([[0.3, -1.2, 0.0], [0.4, 2.0, 0.0]])
+    cutoff = np.array(pupil_xy_m) * arcsec2rad / (500 * nm2m)
+    radius = 7.9 / (2 * np.pi * np.hypot(*cutoff))
+    away_x, away_y = waves / cutoff[:, None]
+    x, y = 0.2 + away_x, away_y
+    node, weight = np.polynomial.legendre.leggauss(60)
+    fx, fy = cutoff[0] * node, cutoff[1] * node[:, None]
+    f = np.hypot(fx, fy)
+    disc = radius * j1(2 * np.pi * radius * f) / f * weight * weight[:, None]
+    shift = 2 * np.pi * (fx * away_x[:, None, None] + fy * away_y[:, None, None])
+    expected = -np.prod(cutoff) * np.sum(disc * np.cos(shift), axis=(1, 2))
+
+    def mask(radius):
+        spots, zero = [[0.2, 0.0, radius]], [0.0, 0.0]
+        clear = BandLimitedRoundMask(1.0)
+        return CorrectedMask(
+            clear, [500, 600], zero, zero, spots_arcsec=spots, pupil_xy_m=pupil_xy_m
+        )
+
+    base = BandLimitedRoundMask(1.0).transmission(x, y)
+    actual = mask(radius).transmission(x, y, 500.0) - base
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=ulps(256, 1.0))
+    with pytest.raises(ValueError, match="at most 8 radians"):
+        mask(8.1 / 7.9 * radius)

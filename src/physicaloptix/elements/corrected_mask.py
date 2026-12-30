@@ -68,8 +68,9 @@ class CorrectedMask(eqx.Module):
         half_width_arcsec: Optional half-width of the square outside which
             the projected relative error is set to zero, in arcsec.
         spots_arcsec: Opaque discs (N, 3), each (x, y, radius) in arcsec.
-            Use small discs whose maximum phase across a radius at the
-            passband corner is at most 4 radians at every wavelength used.
+            The phase from the middle to the edge, at the corner of the
+            passband, may be at most 8 radians at every wavelength used. On a
+            square pupil that is a radius of 0.9 lambda/D.
             A radius outside this range at the first knot is refused. A
             traced radius or a shorter wavelength outside it gives NaN.
         pupil_xy_m: Widths (x, y) in meters defining the rectangular passband.
@@ -137,13 +138,14 @@ class CorrectedMask(eqx.Module):
                 radius = np.asarray(self.spots_arcsec)[:, 2]
                 if np.any(radius <= 0) or np.any(radius > self._radius_limit(knots[0])):
                     raise ValueError(
-                        "spot radius must be positive and span at most 4 radians"
+                        "spot radius must be positive and span at most 8 radians"
                     )
 
     def _radius_limit(self, wavelength_nm):
-        # For phase <= 4, the degree-31 Taylor remainder is <= 4**32 / 32!.
+        # Of cos(phase t) on -1 < t < 1 the 16 nodes along an axis miss less than 2e-16
+        # of the length up to a phase of 8, by the remainder of Gauss's rule.
         return wavelength_nm * (
-            4 * nm2m / (2 * math.pi * math.hypot(*self.pupil_xy_m) * arcsec2rad)
+            8 * nm2m / (2 * math.pi * math.hypot(*self.pupil_xy_m) * arcsec2rad)
         )
 
     def spectral_breaks_nm(self):
