@@ -3,7 +3,7 @@
 hwoutils @ git+https://github.com/CoreySpohn/hwoutils@be4076a9c99d750f351e1dfe32e98c9ab5036545
 orbix @ git+https://github.com/CoreySpohn/orbix@83c76cc98d3e9e59d3c5a5c3f03e3a585eacc993
 optixstuff @ git+https://github.com/CoreySpohn/optixstuff@46650ba057484fe7e1f833a2d32ebb9e7ac05d7a
-skyscapes @ git+https://github.com/CoreySpohn/skyscapes@58c2a302f82dc72f7f3e690b7d0d75d021e41adb
-sinchole @ git+https://github.com/CoreySpohn/sinchole@c35fda285c267fa5259d3dd17f1b1bdf5954544b
+skyscapes @ git+https://github.com/CoreySpohn/skyscapes@b272faaeb7d936e9ec6374ebc0eb8de238b916bb
+sinchole @ git+https://github.com/CoreySpohn/sinchole@32dda8ea5391d483467338dab6162732ccb0cce4
 priorities @ git+https://github.com/CoreySpohn/priorities@739b6284e962f1a3b50efa3b994abfe3e3ec5a8b
 chargedup @ git+https://github.com/CoreySpohn/chargedup@6fd9ce752baec48bb6530c8bc6c022110c85f137
