@@ -210,25 +210,118 @@ def segment_ptt_basis(pupil, entrance, *, ptt_nm=1.0):
             no light at all, or a value that is not finite. A traced entrance is not
             checked.
     """
+    rms = math.sqrt(5 / 24)  # of x over a hexagon with its corners at a radius of 1
+    return _segment_modes(
+        pupil, entrance, lambda x, y: (np.ones_like(x), x / rms, y / rms), ptt_nm
+    )
+
+
+def segment_bend_basis(pupil, entrance, *, rms_nm=1.0):
+    """Focus and the two astigmatisms of each segment as an OPD ``ModeBasis``.
+
+    Segments bend when their temperature or their mounts change, and piston and tilts
+    cannot say so. The shapes are orthonormal over the full hexagon and orthogonal to
+    its piston and tilts, so a coefficient of 1 is ``rms_nm`` nm rms over the full
+    segment, and they can stand beside :func:`segment_ptt_basis`, whose notes on shared
+    cells hold here too.
+
+    With ``x`` and ``y`` from the center of a segment over its radius to a corner they
+    are ``x**2 + y**2 - 5/12``, ``x**2 - y**2`` and ``2 * x * y``, each over its rms.
+
+    Args:
+        pupil: A ``SegmentedPupil``.
+        entrance: Field that the modes act on, from ``pupil.outline``, with the same
+            rules as for :func:`segment_ptt_basis`.
+        rms_nm: Per-mode RMS amplitude in nanometers for a unit coefficient.
+
+    Returns:
+        A ``ModeBasis`` with ``B`` of shape ``(3 * n_segments, ny, nx)`` in nanometers
+        and zero coefficients: focus, the astigmatism along x and y and the one along
+        the diagonals of each segment, in the order of ``pupil.segment_centers_m``.
+
+    Raises:
+        ValueError: As for :func:`segment_ptt_basis`.
+    """
+    # Over the hexagon r**2 has the mean 5/12 and r**4 has 7/30. What goes as the cosine
+    # or the sine of twice the angle has half of the latter in its square.
+    focus, astigmatism = math.sqrt(7 / 30 - (5 / 12) ** 2), math.sqrt(7 / 60)
+
+    def shapes(x, y):
+        return (
+            (x**2 + y**2 - 5 / 12) / focus,
+            (x**2 - y**2) / astigmatism,
+            2 * x * y / astigmatism,
+        )
+
+    return _segment_modes(pupil, entrance, shapes, rms_nm)
+
+
+def segment_amplitude_basis(pupil, entrance):
+    """Brightness of each segment as an amplitude ``ModeBasis``.
+
+    A coefficient ``c`` multiplies the field from its segment by ``1 + c``, so the light
+    that the segment reflects by ``(1 + c)**2``. A reflectance that is 0.2 percent
+    higher is a coefficient of 0.001. All segments at one ``c`` scale the whole picture
+    by ``(1 + c)**2``.
+
+    In a cell that a segment shares with another one, its mode is its share of what is
+    open there, as in :func:`segment_ptt_basis`. The field is a line in the amplitude,
+    so here that is exact for a coefficient of any size, and not only to first order.
+
+    Args:
+        pupil: A ``SegmentedPupil``.
+        entrance: Field that the modes act on, from ``pupil.outline``, with the same
+            rules as for :func:`segment_ptt_basis`.
+
+    Returns:
+        A ``ModeBasis`` of kind ``"amplitude"`` with ``B`` of shape
+        ``(n_segments, ny, nx)`` without unit and zero coefficients, in the order of
+        ``pupil.segment_centers_m``. Its modes have no names yet, and
+        ``LiveOptics.amplitude_modes`` asks for them.
+
+    Raises:
+        ValueError: As for :func:`segment_ptt_basis`.
+    """
+    stack = jnp.asarray(_segment_shares(pupil, entrance))
+    return ModeBasis(B=stack, coeffs=jnp.zeros(stack.shape[0]), kind="amplitude")
+
+
+def _segment_modes(pupil, entrance, shapes, size_nm):
+    """Path modes of each segment: its share of a cell times some shapes.
+
+    ``shapes`` gives them at ``x`` and ``y`` from the center of a segment, over its
+    radius to a corner.
+    """
     grid, diameter_m = entrance.grid, pupil.diameter("circumscribed")
-    modes = np.zeros((pupil.n_segments, 3, *grid.shape))
-    for maps, edge in zip(modes, pupil.segment_outlines, strict=True):
-        maps[0] = outline_moments(edge, grid, diameter_m)[0]
-    opening = modes[:, 0].sum(axis=0)
+    shares = _segment_shares(pupil, entrance)
+    places_m = units_per_grid_unit("m", grid, diameter_m) * _coordinates(grid)
+    radius_m = pupil.segment_point_to_point_m / 2
+    modes = []
+    for share, center_m in zip(shares, pupil.segment_centers_m, strict=True):
+        inside = share > 0
+        x, y = (places_m[:, inside] - np.asarray(center_m)[:, None]) / radius_m
+        values = size_nm * share[inside] * np.stack(shapes(x, y))
+        maps = np.zeros((len(values), *grid.shape))
+        maps[:, inside] = values
+        modes.append(maps)
+    stack = jnp.asarray(np.concatenate(modes))
+    return ModeBasis(B=stack, coeffs=jnp.zeros(stack.shape[0]))
+
+
+def _segment_shares(pupil, entrance):
+    """Share of each segment in what is open in a cell, ``(n_segments, ny, nx)``."""
+    grid, diameter_m = entrance.grid, pupil.diameter("circumscribed")
+    shares = np.stack(
+        [outline_moments(edge, grid, diameter_m)[0] for edge in pupil.segment_outlines]
+    )
+    opening = shares.sum(axis=0)
     if is_concrete(entrance.data):
         _check_entrance(np.abs(np.asarray(entrance.data, dtype=complex)), opening)
-    x_m, y_m = units_per_grid_unit("m", grid, diameter_m) * _coordinates(grid)
-    # The mean of x**2 over a hexagon is 5/24 of its squared radius to a corner.
-    rms_m = math.sqrt(5 / 24) * pupil.segment_point_to_point_m / 2
-    for maps, center_m in zip(modes, pupil.segment_centers_m, strict=True):
-        inside = maps[0] > _DUST
-        share = ptt_nm * maps[0, inside] / opening[inside]
-        maps[0] = 0
-        maps[0, inside] = share
-        maps[1, inside] = share * (x_m[inside] - center_m[0]) / rms_m
-        maps[2, inside] = share * (y_m[inside] - center_m[1]) / rms_m
-    stack = jnp.asarray(modes.reshape(-1, *grid.shape))
-    return ModeBasis(B=stack, coeffs=jnp.zeros(stack.shape[0]))
+    for share in shares:
+        inside = share > _DUST
+        share[~inside] = 0
+        share[inside] /= opening[inside]
+    return shares
 
 
 def _check_entrance(light, opening):

@@ -239,6 +239,9 @@ modes = segment_ptt_basis(pupil, entrance)
 assert modes.n_modes == 3 * pupil.n_segments
 ```
 
+Segments also bend. {func}`~physicaloptix.segment_bend_basis` takes the same two arguments and gives focus and the
+two astigmatisms of each segment, orthonormal over the hexagon and orthogonal to its piston and tilts.
+
 ### Edges that a fit can move
 
 A mirror and a stop can be given as outlines. {class}`~physicaloptix.PlacedStop` draws one on the pupil
@@ -290,8 +293,21 @@ not reach them. A fit names their coefficients, `optic.amplitude_modes.coeffs`, 
 prior is one number for each mode.
 
 Modes of single segments are named modes like any other: append their maps to the `B` of `modes`, or of
-`amplitude_modes`, with a name for each. `segment_ptt_basis` draws them for an entrance that comes from
-a segmented outline, and a pupil that is a raster needs its maps from whoever made the raster.
+`amplitude_modes`, with a name for each. For an entrance that comes from a segmented outline
+`segment_ptt_basis` draws the paths and {func}`~physicaloptix.segment_amplitude_basis` the brightness. A pupil
+that is a raster needs its maps from whoever made the raster.
+
+A coefficient `c` of a brightness mode multiplies the field of one segment by `1 + c`, and its light by the
+square. So a segment that reflects 0.2 percent more than the others has `c = 0.001`:
+
+```python continuation
+from physicaloptix import segment_amplitude_basis
+
+bright = segment_amplitude_basis(pupil, entrance)
+names = tuple(f"reflectance {i}" for i in range(pupil.n_segments))
+bright = replace(bright, names=names)
+assert bright.kind == "amplitude" and bright.n_modes == pupil.n_segments
+```
 
 ### Size of the image
 
