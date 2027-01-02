@@ -1,5 +1,6 @@
 """Tests for the mode-basis constructors (Zernike, segment piston/tip/tilt)."""
 
+import dataclasses
 import math
 import typing
 
@@ -24,14 +25,17 @@ from physicaloptix.design import (
     circular_outline,
     score_at_samplings,
 )
-from physicaloptix.elements import ModeBasis
+from physicaloptix.elements import ModeBasis, SampledOptic
 from physicaloptix.elements.modes import (
     fourier_dm_basis,
     noll_zernike,
+    segment_amplitude_basis,
+    segment_bend_basis,
     segment_ptt_basis,
     zernike_basis,
 )
 from physicaloptix.linearize import linearity_residual, linearize, perturbed_map
+from physicaloptix.live import LiveOptics
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.sources import broadcast_to_spectrum
 from physicaloptix.transforms import Fraunhofer
@@ -159,6 +163,92 @@ def test_segments_share_the_light_of_a_cell(gap_m):
             part * opening, own, atol=float(ulps(4096, 1.0)), rtol=0
         )
     assert np.all(modes[np.broadcast_to(share[:, None] == 0, modes.shape)] == 0)
+
+
+def test_segments_bend_apart_from_piston_and_tilt():
+    """Fails if a moment of the hexagon is wrong, or a bend reaches another segment.
+
+    Cells count with their exact open share, and a shape with its value at the center of
+    a cell. That errs by the square of the cell: the worst entry is off by 1.3e-2,
+    3.3e-3 and 7.5e-4 at 80, 160 and 320 samples. A sphere of known depth on one
+    segment, ``s * r**2`` with ``r`` over the radius to a corner, has to come back as
+    focus ``s * sqrt(43 / 720)`` and piston ``5 / 12 * s``, and as nothing else there or
+    elsewhere.
+    """
+    pupil = SegmentedPupil(n_rings=1, segment_point_to_point_m=2.0, segment_gap_m=0.2)
+    entrance = _entrance(pupil, 160)
+    grid, width_m = entrance.grid, pupil.circumscribed_diameter_m
+    bases = segment_ptt_basis(pupil, entrance), segment_bend_basis(pupil, entrance)
+    stacks = [np.asarray(one.B).reshape(7, 3, *grid.shape) for one in bases]
+    modes = np.concatenate(stacks, axis=1).reshape(42, *grid.shape)
+    opening = np.asarray(entrance.data.real)
+    area = opening.sum() / 7
+    gram = np.einsum("iyx,jyx,yx->ij", modes, modes, opening, optimize=True) / area
+    np.testing.assert_allclose(gram, np.eye(42), rtol=0, atol=4e-3)
+
+    which, depth_nm = 3, 20.0
+    x_m, y_m = width_m * np.asarray(grid.coordinates())
+    east_m, north_m = pupil.segment_centers_m[which]
+    own = stacks[0][which, 0] > 0
+    sphere = depth_nm * own * ((x_m - east_m) ** 2 + (y_m - north_m) ** 2)
+    found = np.einsum("iyx,yx,yx->i", modes, sphere, opening, optimize=True) / area
+    wanted = np.zeros(42)
+    wanted[6 * which] = depth_nm * 5 / 12
+    wanted[6 * which + 3] = depth_nm * np.sqrt(43 / 720)
+    np.testing.assert_allclose(found, wanted, rtol=0, atol=4e-3 * depth_nm)
+
+
+@pytest.mark.float64_only(reason="LiveOptics requires float64")
+@pytest.mark.parametrize("gap_m", [0.0, 0.2])
+def test_a_segment_brightens_its_own_light(gap_m):
+    """Fails if a shared cell takes the gain of one segment whole, or a gain is halved.
+
+    The field of a pupil is the sum of those of its segments, each times ``1 + c``. So
+    behind a stop that opens one segment the light goes with ``(1 + c)**2``, and with
+    all at one ``c`` so does the picture of the whole pupil. What one segment adds is
+    its own exact drawing, also where it touches the next one. Light is quadratic in
+    ``c``, so a central difference is its slope but for rounding.
+    """
+    pupil = SegmentedPupil(n_rings=1, segment_point_to_point_m=2.0, segment_gap_m=gap_m)
+    entrance = _entrance(pupil, 64)
+    basis = segment_amplitude_basis(pupil, entrance)
+    assert basis.kind == "amplitude" and basis.n_modes == pupil.n_segments
+    opening, maps = np.asarray(entrance.data.real), np.asarray(basis.B)
+    width_m = pupil.circumscribed_diameter_m
+    for edge, mode in zip(pupil.segment_outlines, maps, strict=True):
+        own = outline_moments(edge, entrance.grid, width_m)[0]
+        atol = float(ulps(4096, 1.0))
+        np.testing.assert_allclose(opening * mode, own, rtol=0, atol=atol)
+    shared = np.sum(maps > 0, axis=0) > 1
+    assert shared.any() == (gap_m == 0.0)
+
+    basis = dataclasses.replace(basis, names=tuple(map(str, range(pupil.n_segments))))
+    alone = jnp.asarray(maps[2] == 1.0, dtype=opening.dtype)
+    stop = Stage("stop", SampledOptic(alone, entrance.grid, PlaneKind.PUPIL))
+    grid = PixelGrid.regular((6, 5), 0.005, "arcsec")
+    band = Band(545.0, 555.0)
+
+    def light(coeffs, path):
+        seen = dataclasses.replace(basis, coeffs=coeffs)
+        optic = LiveOptics(entrance, path, band, width_m, amplitude_modes=seen)
+        at = jnp.array([0.004, -0.003])
+        return optic.columns(at, None, jnp.array([550.0]), grid).data
+
+    one, still = jnp.eye(pupil.n_segments)[2], jnp.zeros(pupil.n_segments)
+    for path, step in (
+        (OpticalPath((stop,)), one),
+        (OpticalPath(()), jnp.ones_like(one)),
+    ):
+        calm = light(still, path)
+        atol = float(ulps(4096, 4 * calm.max()))
+        for c in (1.0, -0.002):
+            found = light(c * step, path)
+            np.testing.assert_allclose(found, (1 + c) ** 2 * calm, rtol=0, atol=atol)
+    whole = OpticalPath(())
+    _, slope = jax.jvp(lambda c: light(c, whole), (still,), (one,))
+    numeric = (light(0.5 * one, whole) - light(-0.5 * one, whole)) / 1.0
+    np.testing.assert_allclose(slope, numeric, rtol=0, atol=atol)
+    assert abs(slope).max() > 0.01 * calm.max()
 
 
 @pytest.mark.parametrize(
