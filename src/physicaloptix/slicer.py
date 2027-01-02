@@ -3,10 +3,13 @@
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from hwoutils.constants import two_pi
 from hwoutils.conversions import arcsec_to_lambda_d
 from hwoutils.leaves import as_float64, refuse_if, require_range
+from hwoutils.numerics import eps
 from hwoutils.precision import require_float64
+from hwoutils.quadrature import gauss_legendre_rule
 from hwoutils.short_read import ShortRead
 from jaxtyping import Array, ArrayLike
 
@@ -19,63 +22,86 @@ class SlicerRelay(eqx.Module):
 
     Give widths, centers and outgoing displacements (walk) in meters as
     (slices, 2), x first. Positive walk moves the pupil toward increasing
-    grating coordinate. Each axis has K path increments in nm on K equal
-    intervals across the mirror. The resulting piecewise linear ramp has
-    zero mean. A positive slope moves the focus toward increasing coordinate.
-    The piston in nm includes reflection. Hold one piston fixed in a fit.
+    grating coordinate. The path in nm behind slice i is
+    ``numpy.polynomial.legendre.legval2d(x, y, slice_path_nm[i])``, with x and
+    y from -1 to 1 across its mirror. Shape (slices, 1, 1) is a clear mirror.
+    The path belongs to the mirror, so one array serves every grating. A
+    positive slope moves the focus toward increasing coordinate. The piston
+    in nm includes reflection and replaces the constant term of the path,
+    which must be zero. Hold one piston fixed in a fit.
     """
 
     mirror_width_m: Array = eqx.field(converter=as_float64)
     mirror_center_m: Array = eqx.field(converter=as_float64)
     walk_m: Array = eqx.field(converter=as_float64)
-    slice_ramp_nm: Array = eqx.field(converter=as_float64)
+    slice_path_nm: Array = eqx.field(converter=as_float64)
     slice_piston_nm: Array = eqx.field(converter=as_float64)
 
     def __check_init__(self):
-        """Require two axes per mirror and a finite path at every knot."""
+        """Require two axes per mirror and a finite path without a constant."""
         n = self.slice_piston_nm.size
         if not n or self.slice_piston_nm.shape != (n,):
             raise ValueError("give one piston per slice")
-        if (
-            self.slice_ramp_nm.ndim != 3
-            or self.slice_ramp_nm.shape[:2] != (n, 2)
-            or not self.slice_ramp_nm.size
-        ):
-            raise ValueError("give one or more path increments on both axes")
+        path = self.slice_path_nm
+        if path.ndim != 3 or len(path) != n or not path.size:
+            raise ValueError("slice_path_nm needs Legendre terms in x and y per slice")
         for name in ("mirror_width_m", "mirror_center_m", "walk_m"):
             if getattr(self, name).shape != (n, 2):
                 raise ValueError(f"{name} needs a pair per mirror")
         require_range("mirror width", self.mirror_width_m, 0, open_low=True)
+        require_range("constant path (use slice_piston_nm)", path[:, 0, 0], 0, 0)
         for leaf in jax.tree.leaves(self):
             require_range("mirror", leaf)
 
     def _mirror_kernel(self, axis, delta_arcsec, wavelength_nm):
-        """Integrate the pupil over each linear piece at output minus input."""
+        """Integrate the clear mirror along one axis at output minus input."""
         cycles_per_m_arcsec = arcsec_to_lambda_d(1, wavelength_nm, 1)
         offset = -delta_arcsec * cycles_per_m_arcsec
-        ramp = self.slice_ramp_nm[:, axis]
-        n = ramp.shape[-1]
-        width = self.mirror_width_m[:, axis, None] / n
-        center = self.mirror_center_m[:, axis, None] + width * (
-            jnp.arange(n) - (n - 1) / 2
-        )
-        path = jnp.cumsum(ramp, 1) - ramp / 2
-        pieces = tuple(
-            a.T[..., None, None]
-            for a in (center, path - path.mean(1, keepdims=True), ramp / width)
-        )
-        span = width[..., None]
+        width = self.mirror_width_m[:, axis, None, None]
+        waves = self.mirror_center_m[:, axis, None, None] * offset
+        kernel = width * jnp.sinc(width * offset) * jnp.exp(1j * two_pi * waves)
+        return cycles_per_m_arcsec * kernel
 
-        # A dense stack grows as mirrors * output * input * path knots.
-        # Accumulate pieces without materializing all the kernels.
-        def add(total, piece):
-            center, path, slope = piece
-            waves = center * offset + path / wavelength_nm
-            envelope = jnp.sinc(span * (offset + slope / wavelength_nm))
-            return total + span * envelope * jnp.exp(1j * two_pi * waves), None
+    def _path_wave(self, incident, entrance_rule, exit_rule, wavelength_nm):
+        """Field that the path adds to that of clear mirrors.
 
-        zero = jnp.zeros_like(offset + pieces[0][0]) * 1j
-        return cycles_per_m_arcsec * jax.lax.scan(add, zero, pieces)[0]
+        The phasor minus one is integrated over the mirror, so a path of
+        zero adds exactly zero. The Gauss rule of the exit opening serves the
+        mirror too: both integrals span mirror width times opening in cycles.
+        """
+        cycles_per_m_arcsec = arcsec_to_lambda_d(1, wavelength_nm, 1)
+        size = abs(self.slice_path_nm)
+        inward, outward, terms, bad = [], [], [], False
+        for k in (0, 1):
+            source, image = entrance_rule[k], exit_rule[k]
+            n, degree = image.shape[1], self.slice_path_nm.shape[k + 1] - 1
+            t, weight = gauss_legendre_rule(-1, 1, n)
+            half = self.mirror_width_m[:, k, None] / 2
+            waves = (self.mirror_center_m[:, k, None] + half * t) * cycles_per_m_arcsec
+            into = jnp.exp(1j * two_pi * waves[:, :, None] * source[:, None])
+            inward.append((half * weight)[:, :, None] * into)
+            outward.append(jnp.exp(-1j * two_pi * image[:, :, None] * waves[:, None]))
+            terms.append(np.polynomial.legendre.legvander(t, degree))
+            # On the ellipse with half axes cosh(1) and sinh(1), a Legendre
+            # polynomial is largest at its real end. Gauss error falls as
+            # exp(-2n) times the largest integrand there.
+            ends = np.polynomial.legendre.legvander(np.cosh(1.0), degree)[0]
+            swing = (jnp.moveaxis(size, k + 1, 2) @ ends).sum(1) / wavelength_nm
+            reach = jnp.maximum(
+                image.max(1) - source.min(1), source.max(1) - image.min(1)
+            )
+            turns = np.sinh(1.0) * half[:, 0] * reach * cycles_per_m_arcsec + swing
+            bad |= jnp.any(two_pi * turns - 2 * n + np.log(8) > np.log(eps(size)))
+        path = jnp.einsum("sjk,xj,yk->syx", self.slice_path_nm, *terms)
+        path = refuse_if(bad, path, "increase slit quadrature for the slice path")
+        bend = jnp.expm1(1j * two_pi * path / wavelength_nm)
+
+        def one(fields, bend, into_x, into_y, out_x, out_y):
+            pupil = bend * (into_y @ fields @ into_x.T)
+            return out_y @ pupil @ out_x.T
+
+        wave = jax.vmap(one)(incident, bend, *inward, *outward)
+        return cycles_per_m_arcsec**2 * wave
 
     def reimage(
         self, incident: Array, entrance_rule: tuple, exit_rule: tuple, wavelength_nm
@@ -97,9 +123,12 @@ class SlicerRelay(eqx.Module):
             )
             for k in (0, 1)
         ]
+        incident = incident * entrance_rule[2][:, None]
         wave = jax.vmap(cmft_fwd_kernels, (0, 0, 0, None))(
-            incident * entrance_rule[2][:, None], kernels[1], kernels[0], 1.0
+            incident, kernels[1], kernels[0], 1.0
         )
+        if self.slice_path_nm.shape[1:] != (1, 1):
+            wave += self._path_wave(incident, entrance_rule, exit_rule, wavelength_nm)
         return wave * exit_rule[2][:, None]
 
     def _source(self, images, exit_rule, cycles_per_m_arcsec):
